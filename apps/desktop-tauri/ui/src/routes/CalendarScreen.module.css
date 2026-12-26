@@ -1,0 +1,449 @@
+/* Exact upstream 0.1.45-beta CalendarWideLayout.kt / CalendarMonthPanel.kt / CalendarEpisodeCard.kt parity */
+
+.root {
+  --cal-premiere: #7c3aed;
+  --cal-new-season: #b45309;
+  --cal-upcoming: #1d4ed8;
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.navIconBtn {
+  width: calc(38 * var(--dp));
+  height: calc(38 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.navIconBtn:hover {
+  background: var(--overlay-hover);
+}
+
+.navIconBtn:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.dirIcon {
+  display: inline-flex;
+}
+
+:global(html[dir="rtl"]) .dirIcon {
+  transform: scaleX(-1);
+}
+
+.monthTitle {
+  min-width: calc(176 * var(--dp));
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* CalendarWideLayout.kt:30-31: day panel 320dp, pane gap 20dp */
+.monthLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: calc(20 * var(--dp));
+  align-items: start;
+}
+
+:global(html[data-bp-960="1"]) .monthLayout {
+  grid-template-columns: minmax(0, 1fr) calc(320 * var(--dp));
+}
+
+.calendarCard {
+  padding: 0;
+  border-radius: calc(16 * var(--dp));
+  background: transparent;
+  box-shadow: none;
+}
+
+.weekdayRow {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: calc(4 * var(--dp));
+  margin-block-end: calc(6 * var(--dp));
+}
+
+.weekdayLabel {
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  color: var(--text-muted);
+  text-align: center;
+  padding-block: calc(4 * var(--dp));
+}
+
+/* CalendarMonthPanel.kt:50: 4dp grid gap */
+.grid42 {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: calc(4 * var(--dp));
+}
+
+/* CalendarMonthPanel.kt:260-316: r:10dp, sel 2dp accent border, img alpha 1/0.35, top scrim 0.65->0 */
+.cell {
+  position: relative;
+  min-height: calc(88 * var(--dp));
+  padding: 0;
+  border-radius: calc(10 * var(--dp));
+  border: calc(2 * var(--dp)) solid transparent;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-align: start;
+  transition: border-color var(--dur-fast) var(--ease-standard);
+}
+
+.cellOutside {
+  background: transparent;
+}
+
+.cellSelected {
+  border-color: var(--accent);
+}
+
+.cell:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.cellBg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 1;
+  pointer-events: none;
+}
+
+.cellBgOutside {
+  opacity: 0.35;
+}
+
+.cellTopScrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.65) 0%,
+    transparent 55%
+  );
+  pointer-events: none;
+}
+
+.dayNum {
+  position: absolute;
+  inset-block-start: calc(4 * var(--dp));
+  inset-inline-start: calc(4 * var(--dp));
+  z-index: 1;
+  min-width: calc(22 * var(--dp));
+  height: calc(22 * var(--dp));
+  padding-inline: calc(4 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cellOutside .dayNum {
+  color: var(--text-muted);
+}
+
+.dayNumToday {
+  border-radius: calc(999 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+.overflowPill {
+  position: absolute;
+  inset-block-end: calc(3 * var(--dp));
+  inset-inline-end: calc(3 * var(--dp));
+  z-index: 1;
+  padding: calc(1 * var(--dp)) calc(4 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+  background: rgb(0 0 0 / 0.65);
+  color: var(--color-white);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(11 * var(--sp));
+  font-weight: 600;
+}
+
+/* CalendarWideLayout.kt:85-89: r:16dp, p:16dp, surface, flat */
+.detailPanel {
+  padding: calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  min-height: calc(240 * var(--dp));
+  box-shadow: none;
+}
+
+/* CalendarEpisodeCard.kt:42-115: user cornerRadius, scrim 0.45->0.78(0.70)->1(0.95), p:10dp, badge 7dp */
+.entryCard {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  border: none;
+  border-radius: var(--poster-corner-radius, var(--radius-poster));
+  background: var(--surface-card);
+  color: var(--text-primary);
+  text-align: start;
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+  box-shadow: none;
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+.entryCard:hover {
+  transform: translateY(calc(-2 * var(--dp)));
+}
+
+.entryCard:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.thumbImg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: filter var(--dur-normal) var(--ease-standard), transform var(--dur-normal) var(--ease-standard);
+}
+
+.entryCard:hover .thumbImg {
+  transform: scale(1.03);
+}
+
+.thumbBlurred {
+  filter: blur(calc(18 * var(--dp)));
+  transform: scale(1.1);
+}
+
+.thumbFallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: calc(12.5 * var(--sp));
+  font-weight: 700;
+  color: var(--text-muted);
+  background: linear-gradient(160deg, var(--surface-card), var(--surface-elevated));
+}
+
+.entryScrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent 45%,
+    color-mix(in srgb, var(--color-bg) 70%, transparent) 78%,
+    color-mix(in srgb, var(--color-bg) 95%, transparent) 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+.entryText {
+  position: relative;
+  z-index: 4;
+  width: 100%;
+  padding: calc(10 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+  min-width: 0;
+}
+
+.entryCode {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.entryTitle {
+  font-size: calc(14 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entryEpTitle {
+  font-size: calc(12 * var(--sp));
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  position: absolute;
+  inset-block-start: calc(7 * var(--dp));
+  inset-inline-end: calc(7 * var(--dp));
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  padding: calc(3 * var(--dp)) calc(7 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+  font-size: calc(11 * var(--sp));
+  font-weight: 600;
+  color: var(--color-white);
+  box-shadow: none;
+}
+
+.badgePremiere {
+  background: var(--cal-premiere);
+}
+
+.badgeNewSeason {
+  background: var(--cal-new-season);
+}
+
+.badgeUpcoming {
+  background: var(--cal-upcoming);
+}
+
+.badgeToday {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* CalendarWideLayout.kt:33,120-149: Agenda bare centered 64dp date badge + horizontal 16:9 row (12dp gap) */
+.agendaList {
+  display: flex;
+  flex-direction: column;
+  gap: calc(20 * var(--dp));
+}
+
+.agendaDay {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--dp));
+}
+
+.dateBadge {
+  flex: 0 0 calc(64 * var(--dp));
+  width: calc(64 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(2 * var(--dp));
+  text-align: center;
+  background: transparent;
+  padding: 0;
+  border: none;
+}
+
+.dateDayNum {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(20 * var(--sp));
+  line-height: 1.15;
+  font-weight: 700;
+  color: var(--text-primary);
+  min-width: calc(32 * var(--dp));
+  padding-inline: calc(4 * var(--dp));
+}
+
+.dateDayNumToday {
+  border-radius: calc(999 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.dateWeekday {
+  font-size: calc(11 * var(--sp));
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.agendaCards {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  gap: calc(12 * var(--dp));
+  overflow-x: auto;
+  padding-block: calc(2 * var(--dp));
+}
+
+.agendaCards > .entryCard {
+  flex: 0 0 calc(264 * var(--dp));
+  width: calc(264 * var(--dp));
+}
+
+.errorBox {
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+  font-size: calc(13 * var(--sp));
+}
+
+/* CalendarEmptyState matching ref/calendar_1280.png */
+.emptyCard {
+  padding: calc(20 * var(--dp)) calc(24 * var(--dp));
+  border-radius: calc(20 * var(--dp));
+  border: calc(0.5 * var(--dp)) solid var(--border-subtle);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: calc(6 * var(--dp));
+}
+
+.emptyTitle {
+  font-size: calc(16 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.emptySubtitle {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  color: var(--text-muted);
+}

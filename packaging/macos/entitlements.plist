@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  NuvioAir macOS Hardened Runtime entitlements (P0-08, P1-15).
+
+  Notes on libmpv & third-party dylib loading:
+  - `com.apple.security.cs.disable-library-validation` is intentionally OMITTED.
+    Every bundled Mach-O dylib (libmpv.2.dylib, libMoltenVK.dylib, transitive
+    @rpath dylibs, and optional lazy libnuvio_engine.dylib) MUST be re-signed
+    with the same Developer ID Application Team ID and `--options runtime`
+    before signing the outer .app bundle so macOS Library Validation passes.
+  - `com.apple.security.device.audio-input` is omitted (playback only; no mic).
+  - `com.apple.security.cs.allow-jit` and `allow-unsigned-executable-memory`
+    are required for WKWebView / JavaScriptCore under Hardened Runtime.
+  - `com.apple.security.network.server` is required strictly for loopback
+    HTTP streaming endpoints used by local P2P / Usenet / header proxy paths.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <key>com.apple.security.network.server</key>
+  <true/>
+  <key>com.apple.security.files.user-selected.read-write</key>
+  <true/>
+</dict>
+</plist>

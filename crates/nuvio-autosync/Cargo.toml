@@ -1,0 +1,22 @@
+[package]
+name = "nuvio-autosync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+hex.workspace = true
+lru.workspace = true
+nuvio-core = { path = "../nuvio-core" }
+nuvio-streams = { path = "../nuvio-streams" }
+reqwest.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true

@@ -1,0 +1,852 @@
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lru::LruCache;
+use nuvio_core::{AppError, build_http_client};
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+pub const TRAILER_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const TRAILER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub const TRAILER_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const TRAILER_CACHE_CAPACITY: usize = 64;
+pub const TRAILER_IDLE_REAP_TIMEOUT: Duration = Duration::from_secs(20);
+pub const MN_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InnerTubeClient {
+    pub key: &'static str,
+    pub id: &'static str,
+    pub version: &'static str,
+    pub user_agent: &'static str,
+    pub client_name: &'static str,
+    pub device_make: Option<&'static str>,
+    pub device_model: &'static str,
+    pub os_name: &'static str,
+    pub os_version: &'static str,
+    pub priority: u8,
+}
+
+/// Exact 3-client priority order matching `InAppYouTubeExtractor.kt`: `visionos` -> `android` -> `ios`.
+pub const INNERTUBE_CLIENTS: [InnerTubeClient; 3] = [
+    InnerTubeClient {
+        key: "visionos",
+        id: "101",
+        version: "1.02",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        client_name: "VISIONOS",
+        device_make: Some("Apple"),
+        device_model: "RealityDevice17,1",
+        os_name: "visionOS",
+        os_version: "26.5.23O471",
+        priority: 0,
+    },
+    InnerTubeClient {
+        key: "android",
+        id: "3",
+        version: "20.10.35",
+        user_agent: "com.google.android.youtube/20.10.35 (Linux; U; Android 14; en_US) gzip",
+        client_name: "ANDROID",
+        device_make: None,
+        device_model: "Android",
+        os_name: "Android",
+        os_version: "14",
+        priority: 1,
+    },
+    InnerTubeClient {
+        key: "ios",
+        id: "5",
+        version: "20.10.1",
+        user_agent: "com.google.ios.youtube/20.10.1 (iPhone16,2; U; CPU iOS 17_4 like Mac OS X)",
+        client_name: "IOS",
+        device_make: None,
+        device_model: "iPhone16,2",
+        os_name: "iPhone",
+        os_version: "17.4.0.21E219",
+        priority: 2,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailerMode {
+    /// Muxed H.264/MP4 or HLS without custom headers -> HTML5 `<video muted playsinline>`.
+    Html5Direct,
+    /// Requires custom headers or Range proxy -> local HTML5 proxy stream.
+    Html5Proxy,
+    /// VP9/AV1 or separate adaptive video+audio -> warm headless `libmpv` software frame stream.
+    MpvHeadlessFrames,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrailerSource {
+    pub video_url: String,
+    pub audio_url: Option<String>,
+    pub mime_type: String,
+    pub is_hls: bool,
+    pub headers: HashMap<String, String>,
+    pub mode: TrailerMode,
+}
+
+/// Decides hybrid trailer playback route.
+pub fn choose_trailer_mode(
+    mime_type: &str,
+    is_hls: bool,
+    has_separate_audio: bool,
+    has_custom_headers: bool,
+) -> TrailerMode {
+    let lower = mime_type.to_ascii_lowercase();
+    let is_vp9_or_av1 = lower.contains("vp9")
+        || lower.contains("vp09")
+        || lower.contains("av01")
+        || lower.contains("av1")
+        || lower.contains("webm");
+    if has_separate_audio || is_vp9_or_av1 {
+        return TrailerMode::MpvHeadlessFrames;
+    }
+    if has_custom_headers {
+        return TrailerMode::Html5Proxy;
+    }
+    if is_hls || lower.contains("mp4") || lower.contains("avc1") || lower.contains("h264") {
+        TrailerMode::Html5Direct
+    } else {
+        TrailerMode::MpvHeadlessFrames
+    }
+}
+
+/// Extracts an 11-character YouTube video ID from IDs, `watch?v=`, `youtu.be/`, `embed/`, `shorts/`, or `live/`.
+pub fn extract_youtube_video_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if is_valid_video_id(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let url = Url::parse(trimmed).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        let id = url.path_segments()?.next()?;
+        return is_valid_video_id(id).then(|| id.to_owned());
+    }
+    if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "v") {
+        if is_valid_video_id(&v) {
+            return Some(v.into_owned());
+        }
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 2 && matches!(segs[0], "embed" | "shorts" | "live") && is_valid_video_id(segs[1])
+    {
+        return Some(segs[1].to_owned());
+    }
+    None
+}
+
+fn is_valid_video_id(s: &str) -> bool {
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Builds alternate `googlevideo.com` CDN host URLs using the `mn` query parameter, matching
+/// `TrailerExtractionPlatform.desktop.kt`.
+pub fn build_mn_alternate_urls(raw_url: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
+        return Vec::new();
+    };
+    if !host.contains("googlevideo.com") {
+        return vec![raw_url.trim().to_owned()];
+    }
+    let servers: Vec<String> = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "mn")
+        .map(|(_, v)| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = vec![parsed.to_string()];
+    for (idx, server) in servers.iter().enumerate() {
+        let mut alt = replace_rr_prefix(&host, idx + 1);
+        alt = replace_sn_segment(&alt, server);
+        if alt != host {
+            let mut cloned = parsed.clone();
+            if cloned.set_host(Some(&alt)).is_ok() {
+                let s = cloned.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn replace_rr_prefix(host: &str, idx_one_based: usize) -> String {
+    if let Some(rest) = host.strip_prefix("rr") {
+        if let Some(pos) = rest.find("---") {
+            if pos > 0 && rest[..pos].bytes().all(|b| b.is_ascii_digit()) {
+                return format!("rr{idx_one_based}{}", &rest[pos..]);
+            }
+        }
+    }
+    host.to_owned()
+}
+
+fn replace_sn_segment(host: &str, server: &str) -> String {
+    let Some(start) = host.find("sn-") else {
+        return host.to_owned();
+    };
+    let tail = &host[start + 3..];
+    let Some(dash1) = tail.find('-') else {
+        return host.to_owned();
+    };
+    let after1 = &tail[dash1 + 1..];
+    let seg2_len = after1
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if dash1 == 0 || seg2_len == 0 {
+        return host.to_owned();
+    }
+    let end = start + 3 + dash1 + 1 + seg2_len;
+    format!("{}{}{}", &host[..start], server, &host[end..])
+}
+
+/// Races parallel `Range: bytes=0-0` probes across alternate `mn` URLs with cancellation support.
+pub async fn probe_best_stream_url(
+    client: &reqwest::Client,
+    raw_url: &str,
+    cancel: CancellationToken,
+) -> Option<String> {
+    let candidates = build_mn_alternate_urls(raw_url);
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        let single = candidates[0].clone();
+        return tokio::select! {
+            _ = cancel.cancelled() => None,
+            ok = probe_single_range_url(client, &single) => ok.then_some(single),
+        };
+    }
+
+    let mut set = JoinSet::new();
+    for url in candidates {
+        let c = client.clone();
+        let tok = cancel.child_token();
+        set.spawn(async move {
+            tokio::select! {
+                _ = tok.cancelled() => None,
+                ok = probe_single_range_url(&c, &url) => ok.then_some(url),
+            }
+        });
+    }
+
+    let result = tokio::time::timeout(MN_PROBE_TIMEOUT, async {
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(winner)) = joined {
+                set.abort_all();
+                return Some(winner);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if result.is_none() {
+        set.abort_all();
+    }
+    result
+}
+
+async fn probe_single_range_url(client: &reqwest::Client, url: &str) -> bool {
+    let Ok(resp) = client
+        .get(url)
+        .header("Range", "bytes=0-0")
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let code = resp.status().as_u16();
+    code == 206 || (200..300).contains(&code)
+}
+
+#[derive(Debug, Clone)]
+struct CachedTrailer {
+    source: TrailerSource,
+    expires_at: Instant,
+}
+
+/// Bounded 10-minute TTL LRU cache for resolved InnerTube trailer sources.
+pub struct TrailerExtractor {
+    client: reqwest::Client,
+    cache: Mutex<LruCache<String, CachedTrailer>>,
+    ttl: Duration,
+}
+
+impl TrailerExtractor {
+    pub fn new() -> Result<Self, AppError> {
+        let client = build_http_client(true, TRAILER_REQUEST_TIMEOUT)?;
+        let cap = NonZeroUsize::new(TRAILER_CACHE_CAPACITY).unwrap();
+        Ok(Self {
+            client,
+            cache: Mutex::new(LruCache::new(cap)),
+            ttl: TRAILER_CACHE_TTL,
+        })
+    }
+
+    pub fn get_cached(&self, key: &str, now: Instant) -> Option<TrailerSource> {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(entry) = cache.get(key) {
+            if now < entry.expires_at {
+                return Some(entry.source.clone());
+            }
+        }
+        cache.pop(key);
+        None
+    }
+
+    pub fn put_cached(&self, key: String, source: TrailerSource, now: Instant) {
+        let mut cache = self.cache.lock().unwrap();
+        cache.put(
+            key,
+            CachedTrailer {
+                source,
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    pub async fn extract(
+        &self,
+        youtube_url: &str,
+        cancel: CancellationToken,
+    ) -> Result<TrailerSource, AppError> {
+        let video_id = extract_youtube_video_id(youtube_url)
+            .ok_or_else(|| AppError::InvalidArgument("invalid YouTube URL or video ID".to_owned()))?;
+        if let Some(hit) = self.get_cached(&video_id, Instant::now()) {
+            return Ok(hit);
+        }
+
+        let work = async {
+            let watch_url = format!("https://www.youtube.com/watch?v={video_id}&hl=en");
+            let html = self
+                .client
+                .get(&watch_url)
+                .timeout(TRAILER_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| AppError::Network(format!("watch page failed: {e}")))?
+                .text()
+                .await
+                .map_err(|e| AppError::Network(format!("watch body failed: {e}")))?;
+
+            let (api_key, visitor_data) = parse_watch_config(&html)
+                .ok_or_else(|| AppError::NotFound("INNERTUBE_API_KEY not found".to_owned()))?;
+
+            let mut best_video: Option<(i64, String, String)> = None;
+            let mut best_audio: Option<(i64, String)> = None;
+            let mut best_prog: Option<(i64, String, String)> = None;
+            let mut best_hls: Option<String> = None;
+
+            for client in &INNERTUBE_CLIENTS {
+                if cancel.is_cancelled() {
+                    return Err(AppError::Network("trailer extraction cancelled".to_owned()));
+                }
+                let Ok(json) = self
+                    .fetch_player_response(&api_key, &video_id, client, visitor_data.as_deref())
+                    .await
+                else {
+                    continue;
+                };
+                let Some(sd) = json.get("streamingData") else {
+                    continue;
+                };
+                if best_hls.is_none() {
+                    if let Some(hls) = sd.get("hlsManifestUrl").and_then(|v| v.as_str()) {
+                        if !hls.is_empty() {
+                            best_hls = Some(hls.to_owned());
+                        }
+                    }
+                }
+                if let Some(formats) = sd.get("formats").and_then(|v| v.as_array()) {
+                    for f in formats {
+                        if let (Some(url), mime) = (
+                            f.get("url").and_then(|v| v.as_str()),
+                            f.get("mimeType").and_then(|v| v.as_str()).unwrap_or(""),
+                        ) {
+                            let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let score = h * 1_000_000_000 + br;
+                            if best_prog.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                                best_prog = Some((score, url.to_owned(), mime.to_owned()));
+                            }
+                        }
+                    }
+                }
+                if let Some(adaptive) = sd.get("adaptiveFormats").and_then(|v| v.as_array()) {
+                    for f in adaptive {
+                        let Some(url) = f.get("url").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                        let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if mime.contains("video/") {
+                            let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let score = h * 1_000_000_000 + br;
+                            if best_video.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                                best_video = Some((score, url.to_owned(), mime.to_owned()));
+                            }
+                        } else if mime.contains("audio/") {
+                            let is_default = f
+                                .get("audioTrack")
+                                .and_then(|t| t.get("audioIsDefault"))
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(true);
+                            let score = if is_default { 1_000_000_000_000 + br } else { br };
+                            if best_audio.as_ref().is_none_or(|(s, _)| score > *s) {
+                                best_audio = Some((score, url.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let source = if let (Some((_, v_url, mime)), Some((_, a_url))) = (best_video, best_audio)
+            {
+                let v_best = probe_best_stream_url(&self.client, &v_url, cancel.clone())
+                    .await
+                    .unwrap_or(v_url);
+                let a_best = probe_best_stream_url(&self.client, &a_url, cancel.clone())
+                    .await
+                    .unwrap_or(a_url);
+                let mode = choose_trailer_mode(&mime, false, true, false);
+                TrailerSource {
+                    video_url: v_best,
+                    audio_url: Some(a_best),
+                    mime_type: mime,
+                    is_hls: false,
+                    headers: HashMap::new(),
+                    mode,
+                }
+            } else if let Some(hls) = best_hls {
+                TrailerSource {
+                    video_url: hls,
+                    audio_url: None,
+                    mime_type: "application/vnd.apple.mpegurl".to_owned(),
+                    is_hls: true,
+                    headers: HashMap::new(),
+                    mode: TrailerMode::Html5Direct,
+                }
+            } else if let Some((_, p_url, mime)) = best_prog {
+                let v_best = probe_best_stream_url(&self.client, &p_url, cancel.clone())
+                    .await
+                    .unwrap_or(p_url);
+                let mode = choose_trailer_mode(&mime, false, false, false);
+                TrailerSource {
+                    video_url: v_best,
+                    audio_url: None,
+                    mime_type: mime,
+                    is_hls: false,
+                    headers: HashMap::new(),
+                    mode,
+                }
+            } else {
+                return Err(AppError::NotFound("no playable trailer streams found".to_owned()));
+            };
+
+            self.put_cached(video_id, source.clone(), Instant::now());
+            Ok(source)
+        };
+
+        tokio::select! {
+            _ = cancel.cancelled() => Err(AppError::Network("trailer extraction cancelled".to_owned())),
+            res = tokio::time::timeout(TRAILER_TOTAL_TIMEOUT, work) => {
+                res.map_err(|_| AppError::Network("trailer extraction timed out".to_owned()))?
+            }
+        }
+    }
+
+    async fn fetch_player_response(
+        &self,
+        api_key: &str,
+        video_id: &str,
+        client: &InnerTubeClient,
+        visitor_data: Option<&str>,
+    ) -> Result<serde_json::Value, AppError> {
+        let mut endpoint = Url::parse("https://www.youtube.com/youtubei/v1/player")
+            .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
+        endpoint.query_pairs_mut().append_pair("key", api_key);
+
+        let mut ctx = serde_json::json!({
+            "clientName": client.client_name,
+            "clientVersion": client.version,
+            "deviceModel": client.device_model,
+            "osName": client.os_name,
+            "osVersion": client.os_version,
+            "hl": "en",
+            "gl": "US",
+        });
+        if let Some(make) = client.device_make {
+            ctx["deviceMake"] = serde_json::Value::String(make.to_owned());
+        }
+
+        let body = serde_json::json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": { "client": ctx },
+            "playbackContext": {
+                "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" }
+            }
+        });
+
+        let mut req = self
+            .client
+            .post(endpoint)
+            .timeout(TRAILER_REQUEST_TIMEOUT)
+            .header("origin", "https://www.youtube.com")
+            .header("x-youtube-client-name", client.id)
+            .header("x-youtube-client-version", client.version)
+            .header("user-agent", client.user_agent)
+            .json(&body);
+        if let Some(vd) = visitor_data {
+            req = req.header("x-goog-visitor-id", vd);
+        }
+        req.send()
+            .await
+            .map_err(|e| AppError::Network(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| AppError::Network(e.to_string()))
+    }
+}
+
+fn parse_watch_config(html: &str) -> Option<(String, Option<String>)> {
+    let api_key = extract_json_str_field(html, "\"INNERTUBE_API_KEY\":\"")?;
+    let visitor = extract_json_str_field(html, "\"VISITOR_DATA\":\"");
+    Some((api_key, visitor))
+}
+
+fn extract_json_str_field(haystack: &str, needle: &str) -> Option<String> {
+    let start = haystack.find(needle)? + needle.len();
+    let end = haystack[start..].find('"')?;
+    let val = &haystack[start..start + end];
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+/// Pure-Rust `64x120` luma letterbox/pillarbox detector matching `LetterboxDetector.kt`.
+pub struct LetterboxDetector;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LetterboxBars {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+    /// Recommended zoom ratio (`1.0` for full-frame or unconfirmed bars).
+    pub zoom_ratio: f32,
+}
+
+impl LetterboxDetector {
+    pub const SAMPLE_INTERVAL_MS: u64 = 400;
+    pub const SAMPLE_WINDOW_FRACTION: f32 = 0.2;
+    pub const SAMPLE_WIDTH: usize = 64;
+    pub const SAMPLE_HEIGHT: usize = 120;
+
+    const DARK_LUMA: u32 = 40;
+    const BRIGHT_PIXEL_TOLERANCE: f32 = 0.03;
+    const MIN_BAR_FRACTION: f32 = 0.03;
+    const MAX_BAR_FRACTION: f32 = 0.20;
+    const EDGE_PADDING: f32 = 0.01;
+
+    /// Matches Kotlin `detectBar(pixels, width, height)` (vertical top/bottom symmetric padded bar).
+    pub fn detect_bar(pixels_argb: &[u32], width: usize, height: usize) -> Option<f32> {
+        if width == 0 || height == 0 || pixels_argb.len() < width.checked_mul(height)? {
+            return None;
+        }
+        let top = (0..height).find(|&row| !is_dark_row(pixels_argb, width, row))?;
+        let bottom = (0..height).rev().find(|&row| !is_dark_row(pixels_argb, width, row))?;
+        let bar = top.min(height - 1 - bottom) as f32 / height as f32;
+        if bar > Self::MAX_BAR_FRACTION {
+            None
+        } else if bar < Self::MIN_BAR_FRACTION {
+            Some(0.0)
+        } else {
+            Some(bar + Self::EDGE_PADDING)
+        }
+    }
+
+    /// Scans all 4 sides (top/bottom/left/right) and returns exact raw fractions plus recommended crop zoom.
+    /// Returns `None` when the entire frame is dark (dark scene guard).
+    pub fn detect_bars(pixels_argb: &[u32], width: usize, height: usize) -> Option<LetterboxBars> {
+        if width == 0 || height == 0 || pixels_argb.len() < width.checked_mul(height)? {
+            return None;
+        }
+        let top_row = (0..height).find(|&r| !is_dark_row(pixels_argb, width, r))?;
+        let bot_row = (0..height).rev().find(|&r| !is_dark_row(pixels_argb, width, r))?;
+        let left_col = (0..width).find(|&c| !is_dark_col(pixels_argb, width, height, c))?;
+        let right_col = (0..width).rev().find(|&c| !is_dark_col(pixels_argb, width, height, c))?;
+
+        let top = top_row as f32 / height as f32;
+        let bottom = (height - 1 - bot_row) as f32 / height as f32;
+        let left = left_col as f32 / width as f32;
+        let right = (width - 1 - right_col) as f32 / width as f32;
+
+        let sym_v = top.min(bottom);
+        let sym_h = left.min(right);
+        let zoom_ratio = if sym_v >= Self::MIN_BAR_FRACTION && sym_v <= Self::MAX_BAR_FRACTION {
+            Self::zoom_for(sym_v)
+        } else if sym_h >= Self::MIN_BAR_FRACTION && sym_h <= Self::MAX_BAR_FRACTION {
+            Self::zoom_for(sym_h)
+        } else {
+            1.0
+        };
+
+        Some(LetterboxBars {
+            top,
+            bottom,
+            left,
+            right,
+            zoom_ratio,
+        })
+    }
+
+    pub fn is_sample_window_over(position_ms: u64, duration_ms: u64) -> bool {
+        duration_ms > 0 && position_ms as f32 >= duration_ms as f32 * Self::SAMPLE_WINDOW_FRACTION
+    }
+
+    pub fn zoom_for(bar: f32) -> f32 {
+        if bar <= 0.0 || bar >= 0.49 {
+            1.0
+        } else {
+            1.0 / (1.0 - 2.0 * bar)
+        }
+    }
+
+    /// Runs `detect_bars` on Tokio's blocking worker pool so detection never stalls the render callback.
+    pub async fn detect_bars_background(
+        pixels_argb: Vec<u32>,
+        width: usize,
+        height: usize,
+    ) -> Option<LetterboxBars> {
+        tokio::task::spawn_blocking(move || Self::detect_bars(&pixels_argb, width, height))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+fn is_dark_row(pixels: &[u32], width: usize, row: usize) -> bool {
+    let offset = row * width;
+    let allowed_bright = (width as f32 * LetterboxDetector::BRIGHT_PIXEL_TOLERANCE) as usize;
+    let mut bright = 0usize;
+    for &px in &pixels[offset..offset + width] {
+        if luma(px) > LetterboxDetector::DARK_LUMA {
+            bright += 1;
+            if bright > allowed_bright {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_dark_col(pixels: &[u32], width: usize, height: usize, col: usize) -> bool {
+    let allowed_bright = (height as f32 * LetterboxDetector::BRIGHT_PIXEL_TOLERANCE) as usize;
+    let mut bright = 0usize;
+    for row in 0..height {
+        if luma(pixels[row * width + col]) > LetterboxDetector::DARK_LUMA {
+            bright += 1;
+            if bright > allowed_bright {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn luma(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xff;
+    let g = (argb >> 8) & 0xff;
+    let b = argb & 0xff;
+    (r * 299 + g * 587 + b * 114) / 1000
+}
+
+#[derive(Debug, Default)]
+pub struct LetterboxTracker {
+    streak_bar: Option<f32>,
+    streak: usize,
+}
+
+impl LetterboxTracker {
+    const STABLE_SAMPLES: usize = 4;
+    const STABLE_TOLERANCE: f32 = 0.015;
+
+    pub fn on_sample(&mut self, bar: f32) -> Option<f32> {
+        let stable_bar = match self.streak_bar {
+            Some(cur) if (bar - cur).abs() <= Self::STABLE_TOLERANCE => {
+                self.streak += 1;
+                cur.min(bar)
+            }
+            _ => {
+                self.streak = 1;
+                bar
+            }
+        };
+        self.streak_bar = Some(stable_bar);
+        if self.streak < Self::STABLE_SAMPLES || stable_bar <= 0.0 {
+            return None;
+        }
+        Some(LetterboxDetector::zoom_for(stable_bar))
+    }
+}
+
+/// Abstract backend slot for the warm reusable headless trailer player (real `libmpv` or mock in tests).
+pub trait TrailerBackend: Send {
+    fn open(&mut self, video_url: &str, audio_url: Option<&str>);
+    fn park_idle(&mut self);
+    fn shutdown(&mut self);
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrailerEngineStats {
+    pub active_instances: usize,
+    pub max_concurrent_instances: usize,
+    pub total_created: u64,
+    pub total_reused: u64,
+    pub total_reaped: u64,
+    pub dropped_stale_frames: u64,
+}
+
+struct WarmSlot {
+    backend: Box<dyn TrailerBackend>,
+    generation: u64,
+    idle_since: Option<Instant>,
+}
+
+/// Warm reusable headless trailer manager: strictly max `1` warm instance, monotonic `u64`
+/// generation token dropping stale frames on rapid card hover, and idle auto-reaper (`20s` default).
+pub struct TrailerEngine {
+    slot: Option<WarmSlot>,
+    next_gen: Arc<AtomicU64>,
+    idle_timeout: Duration,
+    stats: TrailerEngineStats,
+}
+
+impl TrailerEngine {
+    pub fn new(idle_timeout: Duration) -> Self {
+        Self {
+            slot: None,
+            next_gen: Arc::new(AtomicU64::new(1)),
+            idle_timeout,
+            stats: TrailerEngineStats::default(),
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.slot.as_ref().map_or(0, |s| s.generation)
+    }
+
+    pub fn stats(&self) -> TrailerEngineStats {
+        self.stats.clone()
+    }
+
+    /// Acquires or reuses the single warm headless trailer instance and returns its monotonic generation token.
+    pub fn acquire_or_reuse(
+        &mut self,
+        video_url: &str,
+        audio_url: Option<&str>,
+        factory: impl FnOnce() -> Box<dyn TrailerBackend>,
+    ) -> u64 {
+        let generation = self.next_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(slot) = self.slot.as_mut() {
+            slot.generation = generation;
+            slot.idle_since = None;
+            slot.backend.open(video_url, audio_url);
+            self.stats.total_reused += 1;
+        } else {
+            let mut backend = factory();
+            backend.open(video_url, audio_url);
+            self.slot = Some(WarmSlot {
+                backend,
+                generation,
+                idle_since: None,
+            });
+            self.stats.active_instances = 1;
+            self.stats.max_concurrent_instances = self.stats.max_concurrent_instances.max(1);
+            self.stats.total_created += 1;
+        }
+        generation
+    }
+
+    /// Accepts a frame ONLY if its generation matches the active session; stale frames are silently dropped.
+    pub fn accept_frame(&mut self, generation: u64) -> bool {
+        if self.slot.as_ref().is_some_and(|s| s.generation == generation && s.idle_since.is_none()) {
+            true
+        } else {
+            self.stats.dropped_stale_frames += 1;
+            false
+        }
+    }
+
+    /// Hover-out: parks the warm instance idle without blocking synchronously on `mpv_terminate_destroy`.
+    pub fn release(&mut self, generation: u64, now: Instant) {
+        if let Some(slot) = self.slot.as_mut() {
+            if slot.generation == generation {
+                slot.idle_since = Some(now);
+                slot.backend.park_idle();
+                // Advance generation so any in-flight frame from this released hover is rejected.
+                slot.generation = self.next_gen.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Auto-reaps the warm instance once idle duration exceeds `idle_timeout`.
+    pub fn reap_if_idle(&mut self, now: Instant) -> bool {
+        let should_reap = self
+            .slot
+            .as_ref()
+            .and_then(|s| s.idle_since)
+            .is_some_and(|idle_at| now.saturating_duration_since(idle_at) >= self.idle_timeout);
+        if should_reap {
+            self.force_shutdown();
+            return true;
+        }
+        false
+    }
+
+    pub fn force_shutdown(&mut self) {
+        if let Some(mut slot) = self.slot.take() {
+            slot.backend.shutdown();
+            self.stats.active_instances = 0;
+            self.stats.total_reaped += 1;
+        }
+    }
+}
+
+impl Default for TrailerEngine {
+    fn default() -> Self {
+        Self::new(TRAILER_IDLE_REAP_TIMEOUT)
+    }
+}
+
+impl Drop for TrailerEngine {
+    fn drop(&mut self) {
+        self.force_shutdown();
+    }
+}

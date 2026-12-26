@@ -1,0 +1,765 @@
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
+import { PosterCard } from "../components/PosterCard";
+import {
+  LoadingArc,
+  NuvioScreenHeader,
+  primitiveStyles,
+  Skeleton,
+} from "../components/Primitives";
+import {
+  discoveryIpc,
+  normalizeDiscoveryError,
+  stableMetaKey,
+  type DiscoverCatalogOptionDto,
+  type DiscoverInitDto,
+  type HomeRowDto,
+  type MetaPreviewDto,
+  type SearchEmptyStateReason,
+} from "../core/discoveryIpc";
+import { IconChevronRight, IconClose } from "../core/icons";
+import { getFocusState } from "../core/focus";
+import { router } from "../core/router";
+import styles from "./SearchScreen.module.css";
+
+const SEARCH_DEBOUNCE_MS = 350;
+const MAX_RECENT_SEARCHES = 10;
+const RECENT_SEARCHES_KEY = "nuvio_recent_searches_enabled";
+const RECENT_SEARCHES_EVENT = "nuvio:recent-searches-changed";
+
+function readLocalRecentSearchesPref(): boolean | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (raw === null) return null;
+    return raw !== "0" && raw !== "false";
+  } catch {
+    return null;
+  }
+}
+
+function combineRecentEnabled(backendEnabled: boolean): boolean {
+  const local = readLocalRecentSearchesPref();
+  return local === null ? backendEnabled : backendEnabled && local;
+}
+
+interface DropdownOption {
+  key: string;
+  label: string;
+}
+
+function formatTypeLabel(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "movie") return "Movies";
+  if (lower === "series" || lower === "tv") return "Series";
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function emptyMessageForReason(reason: SearchEmptyStateReason | null): {
+  title: string;
+  body: string;
+  cta?: { label: string; onClick: () => void };
+} {
+  switch (reason) {
+    case "no_active_addons":
+      return {
+        title: "No active search addons",
+        body: "Install a catalog addon supporting search extras to search titles.",
+        cta: {
+          label: "Open Addons",
+          onClick: () => router.push({ name: "Addons", title: "Addons" }),
+        },
+      };
+    case "no_search_catalogs":
+      return {
+        title: "No searchable catalogs",
+        body: "None of your active addons expose a search-capable catalog.",
+      };
+    case "request_failed":
+      return {
+        title: "Search failed",
+        body: "Every configured search source failed to respond. Check connection and retry.",
+      };
+    case "no_results":
+    default:
+      return {
+        title: "No matches found",
+        body: "Try a broader title or switch back to Discover mode.",
+      };
+  }
+}
+
+/* Exact upstream DropdownChip.kt:71-118 — borderless r:12dp surface chip + popover menu */
+function DiscoverDropdownChip(props: {
+  label: string;
+  selectedKey: string;
+  options: readonly DropdownOption[];
+  disabled?: boolean;
+  focusId: string;
+  onSelect: (key: string) => void;
+}) {
+  const [open, setOpen] = createSignal(false);
+
+  createEffect(() => {
+    if (!open()) return;
+    const unreg = router.registerBackHandler(() => {
+      setOpen(false);
+      return true;
+    });
+    const onDocClick = () => setOpen(false);
+    const tid = window.setTimeout(() => {
+      window.addEventListener("click", onDocClick, { once: true });
+    }, 0);
+    onCleanup(() => {
+      window.clearTimeout(tid);
+      unreg();
+      window.removeEventListener("click", onDocClick);
+    });
+  });
+
+  return (
+    <div
+      class={styles.dropdownAnchor}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        class={styles.dropdownChip}
+        data-focus-id={props.focusId}
+        disabled={props.disabled}
+        aria-expanded={open()}
+        aria-haspopup="listbox"
+        onClick={() => {
+          if (!props.disabled) setOpen((v) => !v);
+        }}
+      >
+        <span class={styles.dropdownChipText}>{props.label}</span>
+        <span class={styles.dropdownChevron} aria-hidden="true">
+          <IconChevronRight size={18} />
+        </span>
+      </button>
+      <Show when={open()}>
+        <div class={styles.dropdownMenu} role="listbox">
+          <For each={props.options}>
+            {(opt) => (
+              <button
+                type="button"
+                role="option"
+                aria-selected={props.selectedKey === opt.key}
+                class={`${styles.dropdownItem} ${props.selectedKey === opt.key ? styles.dropdownItemSelected : ""}`}
+                onClick={() => {
+                  props.onSelect(opt.key);
+                  setOpen(false);
+                }}
+              >
+                {opt.label}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+export function SearchScreen() {
+  let inputRef: HTMLInputElement | undefined;
+  let sentinelEl: HTMLDivElement | undefined;
+  let debounceTimer = 0;
+  let activeReqId: number | null = null;
+  let searchSeq = 0;
+  let discoverSeq = 0;
+  let loadMoreInFlight = false;
+  let alive = true;
+  let backendRecentEnabled = true;
+
+  const [query, setQuery] = createSignal("");
+  const [isSearchFocused, setIsSearchFocused] = createSignal(false);
+  const [recent, setRecent] = createSignal<string[]>([]);
+  const [recentEnabled, setRecentEnabled] = createSignal(combineRecentEnabled(true));
+  const [discoverInit, setDiscoverInit] = createSignal<DiscoverInitDto | null>(null);
+  const [selectedType, setSelectedType] = createSignal<string | null>(null);
+  const [selectedCatalogKey, setSelectedCatalogKey] = createSignal<string | null>(null);
+  const [selectedGenre, setSelectedGenre] = createSignal<string | null>(null);
+
+  const [discoverItems, setDiscoverItems] = createSignal<MetaPreviewDto[]>([]);
+  const [discoverNextSkip, setDiscoverNextSkip] = createSignal<number | null>(null);
+  const [discoverExhausted, setDiscoverExhausted] = createSignal(false);
+  const [discoverLoading, setDiscoverLoading] = createSignal(false);
+  const [discoverLoadingMore, setDiscoverLoadingMore] = createSignal(false);
+  const [discoverError, setDiscoverError] = createSignal<string | null>(null);
+
+  const [searchSlots, setSearchSlots] = createSignal<Map<number, HomeRowDto>>(new Map());
+  const [searchLoading, setSearchLoading] = createSignal(false);
+  const [searchEmptyReason, setSearchEmptyReason] = createSignal<SearchEmptyStateReason | null>(
+    null,
+  );
+  const [searchError, setSearchError] = createSignal<string | null>(null);
+
+  const cancelActiveSearch = () => {
+    if (activeReqId != null) {
+      const id = activeReqId;
+      activeReqId = null;
+      void discoveryIpc.searchCancel(id).catch(() => {
+        // Best-effort cancellation.
+      });
+    }
+  };
+
+  const loadDiscoverQuery = async (
+    type: string | null,
+    catalogKey: string | null,
+    genre: string | null,
+  ) => {
+    const seq = ++discoverSeq;
+    loadMoreInFlight = false;
+    setDiscoverLoading(true);
+    setDiscoverLoadingMore(false);
+    setDiscoverError(null);
+    setDiscoverExhausted(false);
+    setDiscoverNextSkip(null);
+    try {
+      const res = await discoveryIpc.discoverQuery({
+        content_type: type,
+        catalog_key: catalogKey,
+        genre,
+        skip: 0,
+      });
+      if (!alive || seq !== discoverSeq) return;
+      setDiscoverItems(res.items);
+      setDiscoverNextSkip(res.next_skip);
+      setDiscoverExhausted(res.exhausted);
+      setDiscoverLoading(false);
+    } catch (err) {
+      if (!alive || seq !== discoverSeq) return;
+      setDiscoverError(normalizeDiscoveryError(err));
+      setDiscoverLoading(false);
+    }
+  };
+
+  const loadMoreDiscover = async () => {
+    const skip = discoverNextSkip();
+    if (
+      query().trim().length > 0 ||
+      discoverLoading() ||
+      discoverExhausted() ||
+      skip == null ||
+      loadMoreInFlight
+    ) {
+      return;
+    }
+    loadMoreInFlight = true;
+    const seq = discoverSeq;
+    setDiscoverLoadingMore(true);
+    try {
+      const res = await discoveryIpc.discoverQuery({
+        content_type: selectedType(),
+        catalog_key: selectedCatalogKey(),
+        genre: selectedGenre(),
+        skip,
+      });
+      if (!alive || seq !== discoverSeq) return;
+      const seen = new Set(discoverItems().map((it) => stableMetaKey(it.type, it.id)));
+      const merged = [...discoverItems()];
+      let added = 0;
+      for (const candidate of res.items) {
+        const k = stableMetaKey(candidate.type, candidate.id);
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(candidate);
+          added += 1;
+        }
+      }
+      setDiscoverItems(merged);
+      setDiscoverNextSkip(added === 0 ? null : res.next_skip);
+      setDiscoverExhausted(res.exhausted || added === 0);
+    } catch (err) {
+      if (!alive || seq !== discoverSeq) return;
+      setDiscoverError(normalizeDiscoveryError(err));
+    } finally {
+      loadMoreInFlight = false;
+      if (alive) setDiscoverLoadingMore(false);
+    }
+  };
+
+  onMount(() => {
+    if (!getFocusState().isControllerActive) {
+      queueMicrotask(() => inputRef?.focus());
+    }
+    const initSeq = ++discoverSeq;
+    void discoveryIpc
+      .discoverInit()
+      .then((res) => {
+        if (!alive || initSeq !== discoverSeq) return;
+        setDiscoverInit(res);
+        setSelectedType(res.selected_type);
+        setSelectedCatalogKey(res.selected_catalog_key);
+        setSelectedGenre(res.selected_genre);
+        setRecent(res.recent_searches.slice(0, MAX_RECENT_SEARCHES));
+        backendRecentEnabled = res.recent_searches_enabled;
+        setRecentEnabled(combineRecentEnabled(backendRecentEnabled));
+        void loadDiscoverQuery(
+          res.selected_type,
+          res.selected_catalog_key,
+          res.selected_genre,
+        );
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setDiscoverError(normalizeDiscoveryError(err));
+      });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        inputRef?.focus();
+        inputRef?.select();
+      }
+    };
+
+    const onScroll = () => {
+      if (query().trim().length > 0) return;
+      const docHeight = document.documentElement.scrollHeight;
+      const viewBottom = window.scrollY + window.innerHeight;
+      if (docHeight - viewBottom <= 900) {
+        void loadMoreDiscover();
+      }
+    };
+
+    const observer =
+      typeof IntersectionObserver !== "undefined" && sentinelEl
+        ? new IntersectionObserver(
+            (entries) => {
+              if (entries.some((e) => e.isIntersecting)) {
+                void loadMoreDiscover();
+              }
+            },
+            { rootMargin: "600px" },
+          )
+        : null;
+    if (observer && sentinelEl) observer.observe(sentinelEl);
+
+    const onRecentPrefChanged = () => {
+      setRecentEnabled(combineRecentEnabled(backendRecentEnabled));
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === RECENT_SEARCHES_KEY || e.key === null) {
+        onRecentPrefChanged();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener(RECENT_SEARCHES_EVENT, onRecentPrefChanged);
+    window.addEventListener("storage", onStorage);
+    onCleanup(() => {
+      alive = false;
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      cancelActiveSearch();
+      observer?.disconnect();
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener(RECENT_SEARCHES_EVENT, onRecentPrefChanged);
+      window.removeEventListener("storage", onStorage);
+    });
+  });
+
+  const catalogsForType = createMemo<DiscoverCatalogOptionDto[]>(() => {
+    const all = discoverInit()?.catalogs ?? [];
+    const t = selectedType();
+    if (!t) return all;
+    return all.filter((c) => c.content_type === t);
+  });
+
+  const activeCatalog = createMemo<DiscoverCatalogOptionDto | null>(() => {
+    const list = catalogsForType();
+    const key = selectedCatalogKey();
+    return list.find((c) => c.key === key) ?? list[0] ?? null;
+  });
+
+  const genreDropdownOptions = createMemo<DropdownOption[]>(() => {
+    const opts: DropdownOption[] = [];
+    if (!activeCatalog()?.genre_required) {
+      opts.push({ key: "", label: "All Genres" });
+    }
+    for (const g of activeCatalog()?.genre_options ?? []) {
+      opts.push({ key: g, label: g });
+    }
+    return opts;
+  });
+
+  createEffect(() => {
+    const q = query().trim();
+    if (debounceTimer) {
+      window.clearTimeout(debounceTimer);
+      debounceTimer = 0;
+    }
+    cancelActiveSearch();
+    if (!q) {
+      setSearchSlots(new Map());
+      setSearchLoading(false);
+      setSearchEmptyReason(null);
+      setSearchError(null);
+      void discoveryIpc
+        .searchHistoryGet()
+        .then((hist) => {
+          if (alive) setRecent(hist.slice(0, MAX_RECENT_SEARCHES));
+        })
+        .catch(() => {
+          // Keep existing history on transient error.
+        });
+      return;
+    }
+
+    const seq = ++searchSeq;
+    setSearchLoading(true);
+    setSearchError(null);
+    setSearchEmptyReason(null);
+    setSearchSlots(new Map());
+
+    debounceTimer = window.setTimeout(() => {
+      void discoveryIpc
+        .searchStart(q, (event) => {
+          if (!alive || seq !== searchSeq) return;
+          if (activeReqId != null && event.req_id !== activeReqId) return;
+          if (event.section) {
+            setSearchSlots((prev) => {
+              const next = new Map(prev);
+              next.set(event.index, event.section!);
+              return next;
+            });
+          }
+          if (event.done) {
+            setSearchLoading(false);
+            if (event.empty_state_reason) setSearchEmptyReason(event.empty_state_reason);
+            if (event.error_message) setSearchError(event.error_message);
+          }
+        })
+        .then((started) => {
+          if (!alive || seq !== searchSeq) {
+            void discoveryIpc.searchCancel(started.req_id).catch((err) => {
+              console.warn("searchCancel failed for stale request:", normalizeDiscoveryError(err));
+            });
+            return;
+          }
+          activeReqId = started.req_id;
+          if (started.empty_state_reason) {
+            setSearchEmptyReason(started.empty_state_reason);
+            setSearchLoading(false);
+          }
+        })
+        .catch((err) => {
+          if (!alive || seq !== searchSeq) return;
+          setSearchError(normalizeDiscoveryError(err));
+          setSearchEmptyReason("request_failed");
+          setSearchLoading(false);
+        });
+    }, SEARCH_DEBOUNCE_MS);
+  });
+
+  const orderedSections = createMemo<HomeRowDto[]>(() => {
+    const entries = [...searchSlots().entries()].sort((a, b) => a[0] - b[0]);
+    return entries.map(([, row]) => row);
+  });
+
+  const openDetails = (item: MetaPreviewDto) => {
+    router.push({
+      name: "Detail",
+      type: item.type,
+      id: item.id,
+      title: item.name,
+    });
+  };
+
+  const handleTypeChange = (nextType: string) => {
+    setSelectedType(nextType);
+    const matching = (discoverInit()?.catalogs ?? []).filter(
+      (c) => c.content_type === nextType,
+    );
+    const nextCat = matching[0] ?? null;
+    const nextGenre = nextCat?.genre_required ? nextCat.genre_options[0] ?? null : null;
+    setSelectedCatalogKey(nextCat?.key ?? null);
+    setSelectedGenre(nextGenre);
+    void loadDiscoverQuery(nextType, nextCat?.key ?? null, nextGenre);
+  };
+
+  const handleCatalogChange = (nextKey: string) => {
+    setSelectedCatalogKey(nextKey);
+    const nextCat = catalogsForType().find((c) => c.key === nextKey) ?? null;
+    const nextGenre = nextCat?.genre_required ? nextCat.genre_options[0] ?? null : null;
+    setSelectedGenre(nextGenre);
+    void loadDiscoverQuery(selectedType(), nextKey, nextGenre);
+  };
+
+  const handleGenreChange = (nextGenre: string) => {
+    const normalized = nextGenre || null;
+    setSelectedGenre(normalized);
+    void loadDiscoverQuery(selectedType(), selectedCatalogKey(), normalized);
+  };
+
+  const removeRecent = async (q: string) => {
+    try {
+      const next = await discoveryIpc.searchHistoryRemove(q);
+      if (alive) setRecent(next.slice(0, MAX_RECENT_SEARCHES));
+    } catch {
+      // Keep UI responsive.
+    }
+  };
+
+  const isBlankQuery = () => query().trim().length === 0;
+
+  return (
+    <section class={styles.screen}>
+      <div class={styles.stickyHeader}>
+        <NuvioScreenHeader title="Search" class={styles.screenHeader} />
+        <div class={styles.inputFieldWrap}>
+          <input
+            ref={inputRef}
+            type="search"
+            dir="auto"
+            class={styles.inputField}
+            data-focus-id="search_input_field"
+            placeholder="Search movies, shows..."
+            aria-label="Search titles"
+            value={query()}
+            onFocus={() => setIsSearchFocused(true)}
+            onBlur={() => setIsSearchFocused(false)}
+            onInput={(e) => setQuery(e.currentTarget.value)}
+          />
+          <Show when={query().length > 0}>
+            <button
+              type="button"
+              class={styles.clearBtn}
+              aria-label="Clear search"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setQuery("");
+                inputRef?.focus();
+              }}
+            >
+              <IconClose size={20} />
+            </button>
+          </Show>
+        </div>
+      </div>
+
+      <Show when={isBlankQuery()}>
+        <Show when={isSearchFocused() && recentEnabled() && recent().length > 0}>
+          <div class={styles.recentSection}>
+            <span class={styles.recentHeading}>Recent searches</span>
+            <For each={recent()}>
+              {(term) => (
+                <div class={styles.recentRow}>
+                  <button
+                    type="button"
+                    class={styles.recentQueryBtn}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setQuery(term)}
+                  >
+                    {term}
+                  </button>
+                  <button
+                    type="button"
+                    class={styles.recentRemoveBtn}
+                    aria-label={`Remove ${term}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void removeRecent(term)}
+                  >
+                    <IconClose size={20} />
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        {/* Exact upstream SearchDiscoverContent.kt stacked order: header -> filter row -> context line */}
+        <div class={styles.discoverHeaderBlock}>
+          <h2 class={styles.discoverTitle}>Discover</h2>
+          <div class={styles.discoverFilters} data-focus-group="discover-filters">
+            <DiscoverDropdownChip
+              focusId="discover-type"
+              label={selectedType() ? formatTypeLabel(selectedType()!) : "Type"}
+              selectedKey={selectedType() ?? ""}
+              options={(discoverInit()?.types ?? []).map((t) => ({
+                key: t,
+                label: formatTypeLabel(t),
+              }))}
+              disabled={(discoverInit()?.types.length ?? 0) === 0}
+              onSelect={handleTypeChange}
+            />
+            <DiscoverDropdownChip
+              focusId="discover-catalog"
+              label={activeCatalog()?.catalog_name ?? "Catalog"}
+              selectedKey={selectedCatalogKey() ?? ""}
+              options={catalogsForType().map((c) => ({
+                key: c.key,
+                label: c.catalog_name,
+              }))}
+              disabled={catalogsForType().length === 0}
+              onSelect={handleCatalogChange}
+            />
+            <DiscoverDropdownChip
+              focusId="discover-genre"
+              label={selectedGenre() ?? "All Genres"}
+              selectedKey={selectedGenre() ?? ""}
+              options={genreDropdownOptions()}
+              disabled={
+                genreDropdownOptions().length <= 1 && !activeCatalog()?.genre_required
+              }
+              onSelect={handleGenreChange}
+            />
+          </div>
+          <Show when={activeCatalog()}>
+            {(cat) => (
+              <p class={styles.discoverContext}>
+                {cat().addon_name} · {formatTypeLabel(cat().content_type)}
+              </p>
+            )}
+          </Show>
+        </div>
+
+        <Show when={discoverError()}>
+          {(msg) => (
+            <div class={styles.errorBanner} role="alert">
+              {msg()}
+            </div>
+          )}
+        </Show>
+
+        <Show
+          when={!discoverLoading()}
+          fallback={
+            <div class={styles.grid}>
+              <For each={Array.from({ length: 12 })}>
+                {() => (
+                  <div class={styles.skeletonCard}>
+                    <Skeleton height="100%" />
+                  </div>
+                )}
+              </For>
+            </div>
+          }
+        >
+          <Show
+            when={discoverItems().length > 0}
+            fallback={
+              <div class={styles.stateCard}>
+                <h2 class="nuvio-title-md">Nothing in this Discover slice</h2>
+                <p class={styles.stateBody}>
+                  Switch Type, Catalog, or Genre above to browse another feed.
+                </p>
+              </div>
+            }
+          >
+            <div class={styles.grid} data-focus-group="discover-grid">
+              <For each={discoverItems()}>
+                {(item, idx) => (
+                  <PosterCard
+                    item={item}
+                    variant="grid"
+                    hoverPreviewEnabled
+                    focusId={`discover-item-${idx()}`}
+                    onOpenDetails={openDetails}
+                  />
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <div ref={sentinelEl} class={styles.discoverFooter}>
+            <Show when={discoverLoadingMore()}>
+              <LoadingArc size={22} />
+            </Show>
+          </div>
+        </Show>
+      </Show>
+
+      <Show when={!isBlankQuery()}>
+        <Show when={searchError()}>
+          {(msg) => (
+            <div class={styles.errorBanner} role="alert">
+              {msg()}
+            </div>
+          )}
+        </Show>
+
+        <Show when={searchLoading() && orderedSections().length === 0}>
+          <div class={styles.railSkeleton}>
+            <Skeleton width="calc(180 * var(--dp))" height="calc(24 * var(--dp))" />
+            <div class={styles.shelfTrack}>
+              <For each={Array.from({ length: 6 })}>
+                {() => (
+                  <div class={styles.skeletonShelfCard}>
+                    <Skeleton height="100%" />
+                  </div>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
+
+        <For each={orderedSections()}>
+          {(section) => (
+            <section class={styles.searchSection} aria-label={section.title}>
+              <h2 class={styles.sectionTitle}>{section.title}</h2>
+              <div class={styles.shelfTrack} data-focus-group={`search-${section.key}`}>
+                <For each={section.items}>
+                  {(item, idx) => (
+                    <PosterCard
+                      item={item}
+                      variant="shelf"
+                      widthPx={176}
+                      hoverPreviewEnabled
+                      focusId={`search-${section.key}-${idx()}`}
+                      onOpenDetails={openDetails}
+                    />
+                  )}
+                </For>
+              </div>
+            </section>
+          )}
+        </For>
+
+        <Show when={searchLoading() && orderedSections().length > 0}>
+          <div class={styles.discoverFooter}>
+            <LoadingArc size={22} />
+          </div>
+        </Show>
+
+        <Show when={!searchLoading() && orderedSections().length === 0}>
+          {(() => {
+            const info = emptyMessageForReason(searchEmptyReason());
+            return (
+              <div class={styles.stateCard}>
+                <h2 class="nuvio-title-md">{info.title}</h2>
+                <p class={styles.stateBody}>{info.body}</p>
+                <Show when={info.cta}>
+                  {(cta) => (
+                    <div>
+                      <button
+                        type="button"
+                        class={primitiveStyles.btnPrimary}
+                        onClick={cta().onClick}
+                      >
+                        {cta().label}
+                      </button>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            );
+          })()}
+        </Show>
+      </Show>
+    </section>
+  );
+}

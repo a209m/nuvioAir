@@ -1,0 +1,261 @@
+/* Exact upstream 0.1.45-beta DownloadsScreen.kt / DownloadRows.kt / DownloadArtwork.kt parity:
+ * - flat 0-bg rows (zero card bg, zero tabs/stepper, zero summary tiles)
+ * - inline SummaryText
+ * - 48dp poster / 96dp 16:9 thumb
+ * - 32dp 2dp-stroke circular progress ring
+ */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--dp));
+  max-width: calc(980 * var(--dp));
+}
+
+.root:has(.emptyState) {
+  max-width: none;
+}
+
+.folderDimmed {
+  opacity: 0.35;
+}
+
+.summaryText {
+  margin: 0;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  color: var(--text-secondary);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.sectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+}
+
+.sectionActionBtn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(14 * var(--sp));
+  font-weight: 600;
+  padding: calc(4 * var(--dp)) calc(8 * var(--dp));
+  border-radius: calc(8 * var(--dp));
+}
+
+.sectionActionBtn:hover {
+  background: var(--overlay-hover);
+}
+
+/* DownloadRows.kt:200-238: flat 0-bg row, 12dp gap */
+.row {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--dp));
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding-block: calc(4 * var(--dp));
+  text-align: start;
+}
+
+.row:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(4 * var(--dp));
+  border-radius: calc(8 * var(--dp));
+}
+
+/* DownloadArtwork.kt:46: 48dp poster width (2:3) */
+.poster48 {
+  width: calc(48 * var(--dp));
+  aspect-ratio: 0.675;
+  flex-shrink: 0;
+  border-radius: var(--poster-corner-radius, var(--radius-poster));
+  background: var(--surface-card);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* DownloadArtwork.kt:61: 96dp 16:9 thumbnail width */
+.thumb96 {
+  width: calc(96 * var(--dp));
+  aspect-ratio: 16 / 9;
+  flex-shrink: 0;
+  border-radius: var(--poster-corner-radius, var(--radius-poster));
+  background: var(--surface-card);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rowBody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+}
+
+.rowTitle {
+  font-size: calc(16 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowSubtitle {
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowError {
+  font-size: calc(12 * var(--sp));
+  color: var(--color-danger);
+}
+
+.rowTrailing {
+  display: flex;
+  align-items: center;
+  gap: calc(4 * var(--dp));
+  flex-shrink: 0;
+}
+
+/* DownloadRows.kt:240-275: 32dp circular progress ring (2dp stroke) */
+.ringBtn {
+  width: calc(44 * var(--dp));
+  height: calc(44 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.ringBtn:hover:not(:disabled) {
+  background: var(--overlay-hover);
+}
+
+.ringWrap {
+  position: relative;
+  width: calc(32 * var(--dp));
+  height: calc(32 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ringSvg {
+  width: calc(32 * var(--dp));
+  height: calc(32 * var(--dp));
+  transform: rotate(-90deg);
+}
+
+.ringCenterIcon {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-primary);
+}
+
+.ringRetryIcon {
+  color: var(--color-danger);
+}
+
+.trailingIconBtn {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.trailingIconBtn:hover:not(:disabled) {
+  background: var(--overlay-hover);
+  color: var(--text-primary);
+}
+
+.trailingDanger:hover:not(:disabled) {
+  color: var(--color-danger);
+}
+
+.errorBox {
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+  font-size: calc(13 * var(--sp));
+}
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: calc(8 * var(--dp));
+  padding: calc(64 * var(--dp)) calc(20 * var(--dp)) calc(40 * var(--dp));
+  color: var(--text-secondary);
+}
+
+.emptyTitle {
+  margin: 0;
+  font-size: calc(16 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.emptyMessage {
+  margin: 0;
+  max-width: calc(460 * var(--dp));
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  color: var(--text-muted);
+}
+
+.emptyIconCircle {
+  width: calc(56 * var(--dp));
+  height: calc(56 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-block-end: calc(6 * var(--dp));
+}
+
+.warnCallout {
+  padding: calc(12 * var(--dp)) calc(14 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: color-mix(in srgb, var(--color-warning) 10%, var(--surface-card));
+  color: var(--text-primary);
+  font-size: calc(13 * var(--sp));
+}

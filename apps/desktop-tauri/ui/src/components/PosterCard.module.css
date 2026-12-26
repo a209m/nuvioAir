@@ -1,0 +1,238 @@
+/* Exact upstream 0.1.45-beta NuvioPosterCard / HomePosterCard / PosterActionSheet / CardDepthEffect */
+
+.card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: calc(12 * var(--dp));
+  background: transparent;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+  transform-origin: center center;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Exact desktop catalog shelf widths: 176dp poster (0.675), 288dp landscape (1.77) */
+.shelfPoster {
+  width: calc(176 * var(--dp));
+  flex-shrink: 0;
+}
+
+.shelfLandscape {
+  width: calc(288 * var(--dp));
+  flex-shrink: 0;
+}
+
+.card:hover,
+.card:focus-visible {
+  z-index: 3;
+}
+
+.card:hover {
+  transform: scale(1.045);
+}
+
+.card:active {
+  transform: scale(1.015);
+  transition-duration: var(--dur-fast);
+}
+
+.card:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(3 * var(--dp));
+}
+
+/* Flat 0dp shadow */
+.frame {
+  position: relative;
+  width: 100%;
+  border-radius: calc(12 * var(--dp));
+  overflow: hidden;
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+/* CardDepthEffect: default OFF. Enabled via cardDepth prop or html[data-card-depth="true"] (unless cardDepth=false). */
+.cardDepth::before,
+:global(html[data-card-depth="true"]) .frame:not([data-card-depth="false"])::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  height: 22%;
+  border-radius: inherit;
+  background: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / var(--card-depth-sheen, 0.10)),
+    transparent
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cardDepth::after,
+:global(html[data-card-depth="true"]) .frame:not([data-card-depth="false"])::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: calc(1 * var(--dp));
+  background: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / var(--card-depth-edge, 0.28)) 0%,
+    rgb(255 255 255 / calc(var(--card-depth-edge, 0.28) * (0.33 + 0.67 * var(--card-depth-coverage, 0)))) 50%,
+    rgb(255 255 255 / calc(var(--card-depth-edge, 0.28) * var(--card-depth-coverage, 0))) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.blurred {
+  filter: blur(calc(18 * var(--dp)));
+  transform: scale(1.12);
+}
+
+.fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: calc(12 * var(--dp));
+}
+
+.monogram {
+  font-size: calc(25 * var(--sp));
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  color: rgb(255 255 255 / 0.90);
+  line-height: 1;
+}
+
+.fallbackType {
+  align-self: flex-start;
+  padding: calc(2 * var(--dp)) calc(6 * var(--dp));
+  border-radius: calc(4 * var(--dp));
+  background: rgb(0 0 0 / 0.44);
+  color: var(--text-secondary);
+  font-size: calc(10 * var(--sp));
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* PosterActionSheet.kt:47-63,141-152: single mutually exclusive 20dp accent circle, 6dp inset, 12dp icon */
+.cornerBadge {
+  position: absolute;
+  inset-block-start: calc(6 * var(--dp));
+  inset-inline-end: calc(6 * var(--dp));
+  width: calc(20 * var(--dp));
+  height: calc(20 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-gradient);
+  color: var(--on-accent);
+  border: none;
+  box-shadow: none;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.cornerBadgeIcon {
+  width: calc(12 * var(--dp));
+  height: calc(12 * var(--dp));
+}
+
+/* ShelfComponents.kt:714-753: 58% -> 100% black/75% gradient, 128x34dp logo, 10dp pad */
+.landscapeOverlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  padding: calc(10 * var(--dp));
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    transparent 58%,
+    rgb(0 0 0 / 0.75) 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+.landscapeLogo {
+  width: calc(128 * var(--dp));
+  height: calc(34 * var(--dp));
+  max-width: 100%;
+  object-fit: contain;
+  object-position: left bottom;
+}
+
+html[dir="rtl"] .landscapeLogo {
+  object-position: right bottom;
+}
+
+.landscapeTitle {
+  max-width: calc(156 * var(--dp));
+  color: var(--text-primary);
+  font-size: calc(12 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 600;
+  letter-spacing: calc(0.8 * var(--sp));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+  min-width: 0;
+}
+
+.title {
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subtitle {
+  color: var(--text-muted);
+  font-size: calc(11 * var(--sp));
+  line-height: calc(16 * var(--sp));
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.confirmBody {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}

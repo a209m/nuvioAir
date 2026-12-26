@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  NuvioAir Windows WiX v3 fragment (P0-07, P0-08, P1-04).
+
+  Wire into apps/desktop-tauri/tauri.conf.json after Wave 2A/2B via:
+    bundle.windows.wix.upgradeCode = "A7E2D8C4-5B19-4F63-9C2E-81D4B6A0F371"
+    bundle.windows.wix.fragmentPaths = ["../../packaging/windows/wix-fragment.wxs"]
+    bundle.windows.wix.componentRefs = ["NuvioAirProtocolHandlers"]
+
+  Security & Upgrade Safety (P0-07):
+  - Uses a fresh NuvioAir-only UpgradeCode (distinct from NuvioDesktop).
+  - Contains strictly zero legacy recursive folder-removal custom actions or
+    RM_RF* registry markers so user data, shared directories, and junctions
+    under %APPDATA%\Nuvio and %LOCALAPPDATA%\Nuvio survive upgrade/uninstall.
+  - Registers nuvio:// and stremio:// URL protocol handlers under HKMU
+    (HKCU for per-user installs, HKLM for per-machine installs) (P1-04).
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Reference constant: fresh NuvioAir UpgradeCode (must match tauri.conf.json). -->
+    <?define NuvioAirUpgradeCode = "A7E2D8C4-5B19-4F63-9C2E-81D4B6A0F371" ?>
+
+    <Property Id="NUVIOAIR_UPGRADE_CODE" Value="$(var.NuvioAirUpgradeCode)" />
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="NuvioAirProtocolHandlers" Guid="6F4C92A8-3D71-4E1B-A8B5-24E9D70C1F53">
+        <!-- nuvio:// custom URI scheme handler (HKMU -> HKCU or HKLM by install scope) -->
+        <RegistryKey Root="HKMU" Key="Software\Classes\nuvio">
+          <RegistryValue Type="string" Value="URL:NuvioAir Protocol" KeyPath="yes" />
+          <RegistryValue Type="string" Name="URL Protocol" Value="" />
+          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[#mainbinary]&quot;,0" />
+          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[#mainbinary]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <!-- stremio:// custom URI scheme handler -->
+        <RegistryKey Root="HKMU" Key="Software\Classes\stremio">
+          <RegistryValue Type="string" Value="URL:Stremio Protocol" />
+          <RegistryValue Type="string" Name="URL Protocol" Value="" />
+          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[#mainbinary]&quot;,0" />
+          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[#mainbinary]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

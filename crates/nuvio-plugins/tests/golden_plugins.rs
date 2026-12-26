@@ -1,0 +1,1113 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use nuvio_core::db::AppStorage;
+use nuvio_core::paths::AppPaths;
+use nuvio_core::{AppError, MasterKeyProvider};
+use nuvio_plugins::{
+    DEFAULT_MEMORY_LIMIT_BYTES, PluginCallArgs, PluginExecutionOptions, PluginRepository,
+    PluginRuntime, parse_manifest, resolve_and_validate_redirect, scraper_secret_vault_key,
+    to_stream_clear_keys,
+};
+
+fn matrix_args() -> PluginCallArgs<'static> {
+    PluginCallArgs {
+        tmdb_id: "603",
+        media_type: "movie",
+        season: None,
+        episode: None,
+    }
+}
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+struct MemoryKeyProvider {
+    key: Mutex<Option<[u8; 32]>>,
+}
+
+impl MemoryKeyProvider {
+    fn new() -> Self {
+        Self {
+            key: Mutex::new(None),
+        }
+    }
+}
+
+impl MasterKeyProvider for MemoryKeyProvider {
+    fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+        Ok(*self.key.lock().unwrap())
+    }
+    fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+        *self.key.lock().unwrap() = Some(*key);
+        Ok(())
+    }
+    fn delete_key(&self) -> Result<(), AppError> {
+        *self.key.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "nuvio_plugins_test_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Minimal single-response/multi-response HTTP/1.1 mock server on `127.0.0.1:0`.
+async fn spawn_http_server<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (u16, &'static str, Vec<(String, String)>, Vec<u8>)>
+        + Send
+        + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_owned();
+                let (status, reason, headers, body) = h(path).await;
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn infinite_loop_is_killed_by_interrupt_handler() {
+    let rt = PluginRuntime::new();
+    let opts = PluginExecutionOptions {
+        timeout: Duration::from_millis(250),
+        respect_search_pause: false,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let res = rt
+        .execute_plugin(
+            "loop-test",
+            "module.exports.getStreams = function() { while (true) {} };",
+            "{}",
+            matrix_args(),
+            opts,
+        )
+        .await;
+    let elapsed = start.elapsed();
+    assert!(res.is_err(), "expected infinite loop to return Err, got {res:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "infinite loop took too long to terminate: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn oom_allocation_terminated_by_64mib_cap() {
+    let rt = PluginRuntime::new();
+    let opts = PluginExecutionOptions {
+        memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+        timeout: Duration::from_secs(5),
+        respect_search_pause: false,
+        ..Default::default()
+    };
+
+    // Case 1: String doubling loop exceeding 64 MiB
+    let res1 = rt
+        .execute_plugin(
+            "oom-string",
+            r#"
+            module.exports.getStreams = function() {
+                var s = "0123456789abcdef";
+                while (true) { s = s + s; }
+            };
+            "#,
+            "{}",
+            matrix_args(),
+            opts.clone(),
+        )
+        .await;
+    assert!(res1.is_err(), "string doubling OOM should fail cleanly: {res1:?}");
+
+    // Case 2: Huge array allocation loop exceeding 64 MiB
+    let res2 = rt
+        .execute_plugin(
+            "oom-array",
+            r#"
+            module.exports.getStreams = function() {
+                var chunks = [];
+                for (var i = 0; i < 200; i++) {
+                    chunks.push(new Uint8Array(1024 * 1024));
+                }
+                return [{ title: "never", url: "https://example.test/never" }];
+            };
+            "#,
+            "{}",
+            matrix_args(),
+            opts,
+        )
+        .await;
+    assert!(res2.is_err(), "typed-array OOM should fail cleanly: {res2:?}");
+}
+
+#[tokio::test]
+async fn ssrf_blocks_loopback_localhost_and_redirect_unless_opted_in() {
+    let (port, server) = spawn_http_server(|path| async move {
+        if path == "/redirect" {
+            (
+                302,
+                "Found",
+                vec![("Location".to_owned(), format!("http://127.0.0.1/secret"))],
+                Vec::new(),
+            )
+        } else {
+            (200, "OK", vec![], b"TOP_SECRET".to_vec())
+        }
+    })
+    .await;
+
+    // Redirect hop validator blocks loopback targets when allow_private_network = false.
+    let public_url = Url::parse("https://public.example.com/start").unwrap();
+    assert!(resolve_and_validate_redirect(&public_url, &format!("http://127.0.0.1:{port}/secret"), false).is_err());
+    assert!(resolve_and_validate_redirect(&public_url, "http://localhost/admin", false).is_err());
+    assert!(resolve_and_validate_redirect(&public_url, "http://169.254.169.254/latest", false).is_err());
+    assert!(resolve_and_validate_redirect(&public_url, &format!("http://127.0.0.1:{port}/secret"), true).is_ok());
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        module.exports.getStreams = async function() {{
+            var r1 = await fetch("http://127.0.0.1:{port}/secret");
+            var r2 = await fetch("http://localhost:{port}/secret");
+            return [{{
+                title: JSON.stringify({{ r1Ok: r1.ok, r1Status: r1.status, r2Ok: r2.ok, r1Body: await r1.text() }}),
+                url: "https://example.test/ok"
+            }}];
+        }};
+        "#
+    );
+
+    // Default allow_private_network = false -> blocked!
+    let blocked = rt
+        .execute_plugin(
+            "ssrf-blocked",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let info: Value = serde_json::from_str(&blocked[0].title).unwrap();
+    assert_eq!(info["r1Ok"], json!(false));
+    assert_eq!(info["r1Status"], json!(0));
+    assert_eq!(info["r2Ok"], json!(false));
+    assert!(!info["r1Body"].as_str().unwrap_or("").contains("TOP_SECRET"));
+
+    // Explicit opt-in allow_private_network = true -> allowed!
+    let allowed = rt
+        .execute_plugin(
+            "ssrf-allowed",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_private_network: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let allowed_info: Value = serde_json::from_str(&allowed[0].title).unwrap();
+    assert_eq!(allowed_info["r1Ok"], json!(true));
+    assert_eq!(allowed_info["r1Status"], json!(200));
+    assert_eq!(allowed_info["r1Body"], json!("TOP_SECRET"));
+
+    // Repository add also enforces SSRF by default.
+    let tmp = TestDir::new("repo_ssrf");
+    let storage = Arc::new(
+        AppStorage::open_with_key_provider(
+            AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None),
+            Arc::new(MemoryKeyProvider::new()),
+        )
+        .unwrap(),
+    );
+    let repo = PluginRepository::new(storage);
+    assert!(
+        repo.add_repository(1, &format!("http://127.0.0.1:{port}/manifest.json"), false)
+            .await
+            .is_err()
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn tmdb_api_key_is_gated_by_allow_tmdb_key_permission() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        module.exports.getStreams = function() {
+            return [{
+                title: JSON.stringify({
+                    type: typeof TMDB_API_KEY,
+                    hasProp: Object.prototype.hasOwnProperty.call(globalThis, 'TMDB_API_KEY'),
+                    value: typeof TMDB_API_KEY === 'string' ? TMDB_API_KEY : null,
+                    hasWasm: typeof WebAssembly !== 'undefined'
+                }),
+                url: "https://example.test/check"
+            }];
+        };
+    "#;
+
+    let denied = rt
+        .execute_plugin(
+            "tmdb-denied",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_tmdb_key: false,
+                tmdb_api_key: Some("SUPER_SECRET_TMDB_KEY".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let denied_val: Value = serde_json::from_str(&denied[0].title).unwrap();
+    assert_eq!(denied_val["type"], json!("undefined"));
+    assert_eq!(denied_val["hasProp"], json!(false));
+    assert_eq!(denied_val["value"], json!(null));
+    assert_eq!(denied_val["hasWasm"], json!(false), "dead WasmBridge stub must be removed");
+
+    let granted = rt
+        .execute_plugin(
+            "tmdb-granted",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_tmdb_key: true,
+                tmdb_api_key: Some("SUPER_SECRET_TMDB_KEY".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let granted_val: Value = serde_json::from_str(&granted[0].title).unwrap();
+    assert_eq!(granted_val["type"], json!("string"));
+    assert_eq!(granted_val["hasProp"], json!(true));
+    assert_eq!(granted_val["value"], json!("SUPER_SECRET_TMDB_KEY"));
+}
+
+#[tokio::test]
+async fn binary_png_fetch_array_buffer_preserves_exact_bytes() {
+    // Non-UTF-8 PNG header + arbitrary 0x00..0xFF bytes (`P0-04`).
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0xFF, 0xFE, 0x80, 0x81, 0xC0, 0xC1, 0x7F, 0x01, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF,
+    ];
+    let expected_hex = hex::encode(&png_bytes);
+    let body_for_srv = png_bytes.clone();
+
+    let (port, server) = spawn_http_server(move |_| {
+        let bytes = body_for_srv.clone();
+        async move {
+            (
+                200,
+                "OK",
+                vec![("Content-Type".to_owned(), "image/png".to_owned())],
+                bytes,
+            )
+        }
+    })
+    .await;
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        module.exports.getStreams = async function() {{
+            var resp = await fetch("http://127.0.0.1:{port}/img.png");
+            var buf = await resp.arrayBuffer();
+            var bytes = new Uint8Array(buf);
+            var hex = '';
+            for (var i = 0; i < bytes.length; i++) {{
+                var h = bytes[i].toString(16);
+                hex += h.length < 2 ? '0' + h : h;
+            }}
+            return [{{ title: hex, url: "https://example.test/png" }}];
+        }};
+        "#
+    );
+
+    let res = rt
+        .execute_plugin(
+            "binary-png",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_private_network: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].title, expected_hex);
+    server.abort();
+}
+
+#[tokio::test]
+async fn abort_controller_and_timeout_cancel_slow_http_promptly() {
+    let server_completed_slow = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&server_completed_slow);
+    let (port, server) = spawn_http_server(move |_| {
+        let flag = Arc::clone(&flag);
+        async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            flag.store(true, Ordering::SeqCst);
+            (200, "OK", vec![], b"TOO_LATE".to_vec())
+        }
+    })
+    .await;
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        module.exports.getStreams = async function() {{
+            var ac = new AbortController();
+            var t0 = Date.now();
+            setTimeout(function() {{ ac.abort(); }}, 60);
+            var manualErr = null;
+            try {{
+                await fetch("http://127.0.0.1:{port}/slow", {{ signal: ac.signal }});
+            }} catch (e) {{
+                manualErr = e && e.name ? e.name : String(e);
+            }}
+            var manualMs = Date.now() - t0;
+
+            var t1 = Date.now();
+            var timeoutErr = null;
+            try {{
+                await fetch("http://127.0.0.1:{port}/slow2", {{ signal: AbortSignal.timeout(60) }});
+            }} catch (e) {{
+                timeoutErr = e && e.name ? e.name : String(e);
+            }}
+            var timeoutMs = Date.now() - t1;
+
+            return [{{
+                title: JSON.stringify({{ manualErr: manualErr, manualMs: manualMs, timeoutErr: timeoutErr, timeoutMs: timeoutMs }}),
+                url: "https://example.test/abort"
+            }}];
+        }};
+        "#
+    );
+
+    let start = Instant::now();
+    let res = rt
+        .execute_plugin(
+            "abort-test",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_private_network: true,
+                timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let total_elapsed = start.elapsed();
+    let payload: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(payload["manualErr"], json!("AbortError"));
+    assert_eq!(payload["timeoutErr"], json!("TimeoutError"));
+    assert!(
+        total_elapsed < Duration::from_secs(2),
+        "AbortSignal failed to cancel promptly: {total_elapsed:?} payload={payload}"
+    );
+    assert!(!server_completed_slow.load(Ordering::SeqCst));
+    server.abort();
+}
+
+#[tokio::test]
+async fn url_search_params_supports_multi_value_round_trip() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        module.exports.getStreams = function() {
+            var p = new URLSearchParams("?tag=a&tag=b&single=1&msg=hello+world");
+            p.append("tag", "c");
+            var before = p.getAll("tag");
+            var first = p.get("tag");
+            var msg = p.get("msg");
+            p.set("tag", "only");
+            var afterSet = p.getAll("tag");
+            p.append("z", "9");
+            p.append("a", "0");
+            p.delete("single");
+            p.sort();
+            var hasSingle = p.has("single");
+            var u = new URL("/watch?k=1&k=2#top", "https://example.com/dir/page");
+            var fromArr = new URLSearchParams([["x", "1"], ["x", "2"]]).getAll("x");
+            return [{
+                title: JSON.stringify({
+                    before: before,
+                    first: first,
+                    msg: msg,
+                    afterSet: afterSet,
+                    hasSingle: hasSingle,
+                    qs: p.toString(),
+                    entriesCount: p.entries().length,
+                    uHref: u.href,
+                    uK: u.searchParams.getAll("k"),
+                    fromArr: fromArr
+                }),
+                url: "https://example.test/url"
+            }];
+        };
+    "#;
+    let res = rt
+        .execute_plugin("url-test", code, "{}", matrix_args(), PluginExecutionOptions::default())
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["before"], json!(["a", "b", "c"]));
+    assert_eq!(v["first"], json!("a"));
+    assert_eq!(v["msg"], json!("hello world"));
+    assert_eq!(v["afterSet"], json!(["only"]));
+    assert_eq!(v["hasSingle"], json!(false));
+    assert_eq!(v["qs"], json!("a=0&msg=hello+world&tag=only&z=9"));
+    assert_eq!(v["entriesCount"], json!(4));
+    assert_eq!(v["uHref"], json!("https://example.com/watch?k=1&k=2#top"));
+    assert_eq!(v["uK"], json!(["1", "2"]));
+    assert_eq!(v["fromArr"], json!(["1", "2"]));
+}
+
+#[tokio::test]
+async fn cheerio_dom_bridge_fixes_parent_children_filter_and_pseudos() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        var cheerio = require('cheerio');
+        var cheerioAlt = require('cheerio-without-node-native');
+        module.exports.getStreams = function() {
+            var html = '<div class="outer"><div class="card active" data-id="10" disabled=""><span>One</span><p><span class="deep">Deep</span></p></div><div class="card" data-id="20"><span>Two</span></div><div class="card" data-id="30"><a href="https://stream.test/v1">Watch Now</a></div></div>';
+            var $ = cheerio.load(html);
+            var outer = $('.outer');
+            var directChildren = outer.children();
+            var activeChild = outer.children('.active');
+            var firstCard = $('.card').first();
+            var parentClass = firstCard.parent().attr('class');
+            var filteredSel = $('.card').filter('.active').attr('data-id');
+            var filteredFn = $('.card').filter(function(i, el) { return el.attr('data-id') === '20'; }).attr('data-id');
+            var containsText = $('a:contains("Watch Now")').attr('href');
+            var eqNeg = $('.card').eq(-1).attr('data-id');
+            var nextId = firstCard.next().attr('data-id');
+            var prevId = firstCard.next().prev().attr('data-id');
+            var sibCount = firstCard.siblings().length;
+            var closestClass = $('.deep').closest('.outer').attr('class');
+            var hasLink = $('.card:has(a)').attr('data-id');
+            var emptyAttr = firstCard.attr('disabled');
+            var missingAttr = firstCard.attr('nonexistent');
+            var unsupportedSafe = $('.card:visible').length;
+            var mapped = $('.card').map(function(i, el) { return el.attr('data-id'); }).toArray();
+            var innerHtml = activeChild.html();
+            var fullHtmlHasOuter = $.html().indexOf('class="outer"') >= 0;
+            return [{
+                title: JSON.stringify({
+                    sameAlias: cheerio === cheerioAlt,
+                    directChildCount: directChildren.length,
+                    activeChildId: activeChild.attr('data-id'),
+                    parentClass: parentClass,
+                    filteredSel: filteredSel,
+                    filteredFn: filteredFn,
+                    containsText: containsText,
+                    eqNeg: eqNeg,
+                    nextId: nextId,
+                    prevId: prevId,
+                    sibCount: sibCount,
+                    closestClass: closestClass,
+                    hasLink: hasLink,
+                    emptyAttr: emptyAttr,
+                    missingIsUndef: missingAttr === undefined,
+                    unsupportedSafe: unsupportedSafe,
+                    mapped: mapped,
+                    innerHtml: innerHtml,
+                    fullHtmlHasOuter: fullHtmlHasOuter
+                }),
+                url: "https://example.test/dom"
+            }];
+        };
+    "#;
+    let res = rt
+        .execute_plugin("dom-test", code, "{}", matrix_args(), PluginExecutionOptions::default())
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["sameAlias"], json!(true));
+    assert_eq!(v["directChildCount"], json!(3), "children() must return direct children only, not descendants");
+    assert_eq!(v["activeChildId"], json!("10"));
+    assert_eq!(v["parentClass"], json!("outer"));
+    assert_eq!(v["filteredSel"], json!("10"));
+    assert_eq!(v["filteredFn"], json!("20"));
+    assert_eq!(v["containsText"], json!("https://stream.test/v1"));
+    assert_eq!(v["eqNeg"], json!("30"));
+    assert_eq!(v["nextId"], json!("20"));
+    assert_eq!(v["prevId"], json!("10"));
+    assert_eq!(v["sibCount"], json!(2));
+    assert_eq!(v["closestClass"], json!("outer"));
+    assert_eq!(v["hasLink"], json!("30"));
+    assert_eq!(v["emptyAttr"], json!(""));
+    assert_eq!(v["missingIsUndef"], json!(true));
+    assert_eq!(v["unsupportedSafe"], json!(0));
+    assert_eq!(v["mapped"], json!(["10", "20", "30"]));
+    assert!(v["innerHtml"].as_str().unwrap().contains("<span>One</span>"));
+    assert_eq!(v["fullHtmlHasOuter"], json!(true));
+}
+
+#[tokio::test]
+async fn cryptojs_openssl_salted_and_webcrypto_golden_vectors() {
+    // Compute a real OpenSSL Salted__ EVP_BytesToKey MD5 ciphertext in Rust as golden vector.
+    let passphrase = b"SecretPass123!";
+    let salt: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let (evp_key, evp_iv) = nuvio_plugins::crypto_bridge::evp_bytes_to_key_md5(passphrase, &salt, 32, 16);
+    let plaintext = b"Hello OpenSSL Salted__ Vector!";
+    let ct = nuvio_plugins::crypto_bridge::crypto_aes_encrypt("AES-CBC", &evp_key, &evp_iv, plaintext).unwrap();
+    let mut openssl_blob = Vec::from(*b"Salted__");
+    openssl_blob.extend_from_slice(&salt);
+    openssl_blob.extend_from_slice(&ct);
+    let golden_salted_b64 = BASE64_STD.encode(&openssl_blob);
+
+    // Generate P-256 and RSA-1024 PKCS#8 / SPKI DER keys for WebCrypto tests.
+    let mut rng = rand::rngs::OsRng;
+    let ec_sk = p256::ecdsa::SigningKey::random(&mut rng);
+    let ec_vk = p256::ecdsa::VerifyingKey::from(&ec_sk);
+    let ec_pkcs8_b64 = BASE64_STD.encode(ec_sk.to_pkcs8_der().unwrap().as_bytes());
+    let ec_spki_b64 = BASE64_STD.encode(ec_vk.to_public_key_der().unwrap().as_bytes());
+
+    let rsa_sk = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+    let rsa_vk = rsa::RsaPublicKey::from(&rsa_sk);
+    let rsa_pkcs8_b64 = BASE64_STD.encode(rsa_sk.to_pkcs8_der().unwrap().as_bytes());
+    let rsa_spki_b64 = BASE64_STD.encode(rsa_vk.to_public_key_der().unwrap().as_bytes());
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        var CryptoJS = require('crypto-js');
+        function b64ToBytes(s) {{
+            var bin = atob(s);
+            var out = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+        }}
+        function hex(buf) {{
+            var b = new Uint8Array(buf);
+            var s = '';
+            for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+            return s;
+        }}
+        module.exports.getStreams = async function() {{
+            // 1. Golden OpenSSL Salted__ decrypt + roundtrip encrypt
+            var decGolden = CryptoJS.AES.decrypt("{golden_salted_b64}", "SecretPass123!").toString(CryptoJS.enc.Utf8);
+            var encPass = CryptoJS.AES.encrypt("RoundTripMsg", "MyPass").toString();
+            var decPass = CryptoJS.AES.decrypt(encPass, "MyPass").toString(CryptoJS.enc.Utf8);
+
+            // 2. AES-ECB NoPadding
+            var ecbKey = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
+            var ecbPt = CryptoJS.enc.Hex.parse("00112233445566778899aabbccddeeff");
+            var ecbCt = CryptoJS.AES.encrypt(ecbPt, ecbKey, {{ mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.NoPadding }});
+            var ecbDec = CryptoJS.AES.decrypt(ecbCt, ecbKey, {{ mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.NoPadding }}).toString(CryptoJS.enc.Hex);
+
+            // 3. Digests & HMAC & PBKDF2
+            var md5abc = CryptoJS.MD5("abc").toString();
+            var sha1abc = CryptoJS.SHA1("abc").toString();
+            var sha256abc = CryptoJS.SHA256("abc").toString();
+            var hmacSha256 = CryptoJS.HmacSHA256("The quick brown fox jumps over the lazy dog", "key").toString();
+            var hmacSha1 = CryptoJS.HmacSHA1("The quick brown fox jumps over the lazy dog", "key").toString();
+            var pbkdf2Hex = CryptoJS.PBKDF2("password", "salt", {{ keySize: 8, iterations: 1, hasher: CryptoJS.algo.SHA256 }}).toString();
+
+            // 4. WebCrypto digest, AES-GCM, AES-CBC, HMAC, PBKDF2
+            var enc = new TextEncoder();
+            var dec = new TextDecoder();
+            var dSha256 = hex(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
+            var gcmKey = await crypto.subtle.importKey("raw", new Uint8Array(16).fill(7), {{ name: "AES-GCM" }}, true, ["encrypt", "decrypt"]);
+            var gcmJwk = await crypto.subtle.exportKey("jwk", gcmKey);
+            var gcmKey2 = await crypto.subtle.importKey("jwk", gcmJwk, {{ name: "AES-GCM" }}, true, ["encrypt", "decrypt"]);
+            var iv12 = new Uint8Array(12).fill(3);
+            var gcmCt = await crypto.subtle.encrypt({{ name: "AES-GCM", iv: iv12 }}, gcmKey2, enc.encode("GCM-OK"));
+            var gcmPt = dec.decode(await crypto.subtle.decrypt({{ name: "AES-GCM", iv: iv12 }}, gcmKey2, gcmCt));
+
+            var pbkBase = await crypto.subtle.importKey("raw", enc.encode("password"), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+            var derivedHex = hex(await crypto.subtle.deriveBits({{ name: "PBKDF2", salt: enc.encode("salt"), iterations: 1, hash: "SHA-256" }}, pbkBase, 256));
+
+            var hmacKey = await crypto.subtle.importKey("raw", enc.encode("key"), {{ name: "HMAC", hash: "SHA-256" }}, false, ["sign", "verify"]);
+            var hSig = await crypto.subtle.sign("HMAC", hmacKey, enc.encode("The quick brown fox jumps over the lazy dog"));
+            var hOk = await crypto.subtle.verify("HMAC", hmacKey, hSig, enc.encode("The quick brown fox jumps over the lazy dog"));
+            var hBad = await crypto.subtle.verify("HMAC", hmacKey, hSig, enc.encode("tampered"));
+
+            // 5. ECDSA P-256 PKCS#8/SPKI + JWK roundtrip
+            var ecPriv = await crypto.subtle.importKey("pkcs8", b64ToBytes("{ec_pkcs8_b64}"), {{ name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" }}, true, ["sign"]);
+            var ecPub = await crypto.subtle.importKey("spki", b64ToBytes("{ec_spki_b64}"), {{ name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" }}, true, ["verify"]);
+            var ecPubJwk = await crypto.subtle.exportKey("jwk", ecPub);
+            var ecPubFromJwk = await crypto.subtle.importKey("jwk", ecPubJwk, {{ name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" }}, true, ["verify"]);
+            var ecSig = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, ecPriv, enc.encode("ecdsa-msg"));
+            var ecOk = await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-256" }}, ecPubFromJwk, ecSig, enc.encode("ecdsa-msg"));
+            var ecBad = await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-256" }}, ecPubFromJwk, ecSig, enc.encode("ecdsa-bad"));
+
+            // 6. RSASSA-PKCS1-v1_5 PKCS#8/SPKI
+            var rsaPriv = await crypto.subtle.importKey("pkcs8", b64ToBytes("{rsa_pkcs8_b64}"), {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }}, true, ["sign"]);
+            var rsaPub = await crypto.subtle.importKey("spki", b64ToBytes("{rsa_spki_b64}"), {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }}, true, ["verify"]);
+            var rsaSig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsaPriv, enc.encode("rsa-msg"));
+            var rsaOk = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", rsaPub, rsaSig, enc.encode("rsa-msg"));
+            var rsaBad = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", rsaPub, rsaSig, enc.encode("rsa-bad"));
+
+            return [{{
+                title: JSON.stringify({{
+                    decGolden: decGolden,
+                    decPass: decPass,
+                    encStartsWithU2F: encPass.indexOf("U2FsdGVkX1") === 0,
+                    ecbDec: ecbDec,
+                    ecbCtHex: ecbCt.ciphertext.toString(CryptoJS.enc.Hex),
+                    md5abc: md5abc,
+                    sha1abc: sha1abc,
+                    sha256abc: sha256abc,
+                    hmacSha256: hmacSha256,
+                    hmacSha1: hmacSha1,
+                    pbkdf2Hex: pbkdf2Hex,
+                    dSha256: dSha256,
+                    gcmPt: gcmPt,
+                    derivedHex: derivedHex,
+                    hOk: hOk,
+                    hBad: hBad,
+                    ecOk: ecOk,
+                    ecBad: ecBad,
+                    rsaOk: rsaOk,
+                    rsaBad: rsaBad,
+                    uuidLen: crypto.randomUUID().length
+                }}),
+                url: "https://example.test/crypto"
+            }}];
+        }};
+        "#
+    );
+
+    let res = rt
+        .execute_plugin("crypto-test", &code, "{}", matrix_args(), PluginExecutionOptions::default())
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["decGolden"], json!("Hello OpenSSL Salted__ Vector!"));
+    assert_eq!(v["decPass"], json!("RoundTripMsg"));
+    assert_eq!(v["encStartsWithU2F"], json!(true));
+    assert_eq!(v["ecbDec"], json!("00112233445566778899aabbccddeeff"));
+    // FIPS 197 AES-128 single-block test vector
+    assert_eq!(v["ecbCtHex"], json!("69c4e0d86a7b0430d8cdb78070b4c55a"));
+    assert_eq!(v["md5abc"], json!("900150983cd24fb0d6963f7d28e17f72"));
+    assert_eq!(v["sha1abc"], json!("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    assert_eq!(v["sha256abc"], json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert_eq!(v["hmacSha256"], json!("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"));
+    assert_eq!(v["hmacSha1"], json!("de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"));
+    // RFC 7914 / PBKDF2-HMAC-SHA256 c=1 dkLen=32
+    assert_eq!(v["pbkdf2Hex"], json!("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"));
+    assert_eq!(v["dSha256"], v["sha256abc"]);
+    assert_eq!(v["gcmPt"], json!("GCM-OK"));
+    assert_eq!(v["derivedHex"], v["pbkdf2Hex"]);
+    assert_eq!(v["hOk"], json!(true));
+    assert_eq!(v["hBad"], json!(false));
+    assert_eq!(v["ecOk"], json!(true));
+    assert_eq!(v["ecBad"], json!(false));
+    assert_eq!(v["rsaOk"], json!(true));
+    assert_eq!(v["rsaBad"], json!(false));
+    assert_eq!(v["uuidLen"], json!(36));
+}
+
+#[tokio::test]
+async fn end_to_end_repo_settings_vault_secret_and_matrix_test_scraper() {
+    let tmp = TestDir::new("e2e");
+    let paths = AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None);
+    let storage = Arc::new(
+        AppStorage::open_with_key_provider(paths.clone(), Arc::new(MemoryKeyProvider::new())).unwrap(),
+    );
+    let repo = PluginRepository::new(Arc::clone(&storage));
+    let rt = PluginRuntime::new();
+
+    let manifest_json = r#"{
+        "name": "Golden Repo",
+        "version": "1.2.3",
+        "description": "Test repo",
+        "scrapers": [
+            {
+                "id": "matrix-provider",
+                "name": "Matrix Provider",
+                "description": "Returns streams using settings",
+                "version": "1.0.0",
+                "filename": "matrix.js",
+                "supportedTypes": ["movie", "tv"],
+                "enabled": true,
+                "hasSettings": true,
+                "contentLanguage": ["en"]
+            },
+            {
+                "id": "ios-only",
+                "name": "iOS Only",
+                "version": "1.0.0",
+                "filename": "ios.js",
+                "supportedPlatforms": ["ios"]
+            }
+        ]
+    }"#;
+    let manifest = parse_manifest(manifest_json).unwrap();
+    let scraper_js = r#"
+        module.exports.onSettings = function() {
+            return [
+                { type: "header", key: "", label: "Auth" },
+                { type: "text", key: "apiKey", label: "API Key", isPassword: true },
+                { type: "select", key: "quality", label: "Quality", defaultValue: "1080p", options: [
+                    { label: "1080p", value: "1080p" },
+                    { label: "4K", value: "4k" }
+                ]}
+            ];
+        };
+
+        module.exports.getStreams = async function(tmdbId, mediaType, season, episode) {
+            var q = SCRAPER_SETTINGS.quality || "720p";
+            var hasKey = !!SCRAPER_SETTINGS.apiKey && SCRAPER_SETTINGS.apiKey === "TOP_SECRET_PLUGIN_KEY_9999";
+            return [{
+                name: "Matrix Stream",
+                title: "The Matrix " + tmdbId + " " + mediaType + " keyOk=" + hasKey + " s=" + season + " e=" + episode,
+                url: "https://cdn.example.test/matrix-" + q + ".mp4",
+                quality: q,
+                size: "4.2 GB",
+                headers: {
+                    "Referer": "https://cdn.example.test/",
+                    "Range": "bytes=0-100"
+                },
+                behaviorHints: {
+                    clearKeys: {
+                        "00112233445566778899aabbccddeeff": "ffeeddccbbaa99887766554433221100"
+                    }
+                }
+            }];
+        };
+    "#;
+
+    let mut scripts = BTreeMap::new();
+    scripts.insert("matrix-provider".to_owned(), scraper_js.to_owned());
+    scripts.insert("ios-only".to_owned(), "module.exports.getStreams = () => [];".to_owned());
+
+    let repo_item = repo
+        .upsert_repository_from_manifest(
+            1,
+            "https://plugins.example.test/manifest.json",
+            &manifest,
+            &scripts,
+            0,
+            true,
+        )
+        .unwrap();
+    assert_eq!(repo_item.scraper_count, 1, "ios-only scraper must be filtered out on desktop");
+
+    let scrapers = repo.list_scrapers(1).unwrap();
+    assert_eq!(scrapers.len(), 1);
+    let scraper = &scrapers[0];
+    assert_eq!(scraper.id, "https://plugins.example.test/manifest.json:matrix-provider");
+    assert_eq!(scraper.code_sha256.len(), 64);
+
+    // Secondary profile with uses_primary_plugins=1 resolves to profile 1.
+    storage.ensure_profile_exists(2).unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute("UPDATE profiles SET uses_primary_plugins = 1 WHERE profile_index = 2", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(repo.effective_profile_index(2).unwrap(), 1);
+    assert_eq!(repo.list_scrapers(2).unwrap().len(), 1);
+
+    // Run onSettings() to discover schema incl. isPassword: true.
+    let layout = rt
+        .get_plugin_settings_layout(&scraper.id, &scraper.code, PluginExecutionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(layout.len(), 3);
+    assert!(layout[1].is_password);
+
+    // Save settings: secret MUST go to SecretVault ONLY (`P0-06`).
+    let mut updates = Map::new();
+    updates.insert("apiKey".to_owned(), json!("TOP_SECRET_PLUGIN_KEY_9999"));
+    updates.insert("quality".to_owned(), json!("4k"));
+    repo.save_scraper_settings(1, &scraper.id, &layout, &updates)
+        .unwrap();
+
+    let expected_vault_key = scraper_secret_vault_key(1, &scraper.id, "apiKey");
+    assert_eq!(
+        storage.vault().get_secret(&expected_vault_key).unwrap().as_deref(),
+        Some("TOP_SECRET_PLUGIN_KEY_9999")
+    );
+
+    // Confirm SQLite settings_json & raw DB bytes contain ZERO plaintext secret!
+    let sqlite_settings: String = storage
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT settings_json FROM plugin_scrapers WHERE profile_index = 1 AND scraper_id = ?1",
+                [&scraper.id],
+                |r| r.get(0),
+            )
+            .map_err(AppError::from)
+        })
+        .unwrap();
+    assert!(!sqlite_settings.contains("TOP_SECRET_PLUGIN_KEY_9999"));
+    assert!(!sqlite_settings.contains("apiKey"));
+    let db_bytes = fs::read(paths.db_path()).unwrap();
+    assert!(!db_bytes.windows(20).any(|w| w == b"TOP_SECRET_PLUGIN_KE"));
+
+    // UI view masks secret value and exposes has_value + secret_hint only.
+    let ui_view = repo
+        .load_scraper_settings_for_ui(1, &scraper.id, &layout)
+        .unwrap();
+    let api_key_view = ui_view.iter().find(|v| v.field.key == "apiKey").unwrap();
+    assert_eq!(api_key_view.value, None);
+    assert!(api_key_view.has_value);
+    assert_eq!(api_key_view.secret_hint.as_deref(), Some("••••9999"));
+    let qual_view = ui_view.iter().find(|v| v.field.key == "quality").unwrap();
+    assert_eq!(qual_view.value, Some(json!("4k")));
+
+    // Runtime execution merges vault secret into SCRAPER_SETTINGS and runs testScraper Matrix 603.
+    let runtime_settings = repo
+        .load_scraper_settings_json_for_runtime(1, &scraper.id)
+        .unwrap();
+    let results = rt
+        .test_scraper(scraper, &runtime_settings, PluginExecutionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].title,
+        "The Matrix 603 movie keyOk=true s=undefined e=undefined"
+    );
+    assert_eq!(results[0].url, "https://cdn.example.test/matrix-4k.mp4");
+    assert_eq!(
+        results[0].clear_keys.as_deref(),
+        Some("00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100")
+    );
+
+    // Normalized stream item strips Range header and sets not_web_ready = true.
+    let stream = results[0].to_stream_item(scraper, None, None, false);
+    assert!(stream.behavior_hints.not_web_ready);
+    let req_headers = &stream.behavior_hints.proxy_headers.unwrap().request;
+    assert_eq!(req_headers.get("Referer").map(String::as_str), Some("https://cdn.example.test/"));
+    assert!(!req_headers.contains_key("Range"));
+
+    // ClearKey base64url normalization check.
+    let b64_ck = to_stream_clear_keys(Some(&json!([{"kid": "ABEiM0RVZneImaq7zN3u_w", "k": "_-7dzLuqmYh3ZlVEMyIRAA"}])));
+    assert_eq!(
+        b64_ck.as_deref(),
+        Some("00112233445566778899aabbccddeeff:ffee ddccbbaa99887766554433221100".replace(' ', "").as_str())
+    );
+
+    // Removing repository deletes vault secrets cleanly.
+    assert!(
+        repo.remove_repository(1, "https://plugins.example.test/manifest.json")
+            .unwrap()
+    );
+    assert!(!storage.vault().has_secret(&expected_vault_key).unwrap());
+    assert!(repo.list_scrapers(1).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn top_level_throw_executes_strictly_once_on_miss_and_cache_hit() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let (port, server) = spawn_http_server(move |_| {
+        hits_srv.fetch_add(1, Ordering::SeqCst);
+        async move { (200, "OK", vec![], b"counted".to_vec()) }
+    })
+    .await;
+
+    let rt = PluginRuntime::new();
+    let opts = PluginExecutionOptions {
+        allow_private_network: true,
+        respect_search_pause: false,
+        ..Default::default()
+    };
+    let code = format!(
+        r#"
+        fetch("http://127.0.0.1:{port}/hit");
+        throw new Error("boom-top-level");
+        "#
+    );
+
+    // First call (cache miss): must execute once and propagate boom-top-level.
+    let err1 = rt
+        .execute_plugin("throw-once", &code, "{}", matrix_args(), opts.clone())
+        .await
+        .expect_err("expected top-level throw error");
+    assert!(
+        err1.to_string().contains("boom-top-level"),
+        "expected preserved throw message on cache miss, got: {err1}"
+    );
+    // Allow any spawned local fetch started during eval to reach server if triggered.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after_first = hits.load(Ordering::SeqCst);
+    assert!(after_first <= 1, "expected <= 1 execution on cache miss, got {after_first}");
+
+    // Second check (miss then cache hit): must execute strictly ONCE per invocation (never recompile/re-exec on JS throw).
+    let count_code = r#"
+        var c = (globalThis.__evalCount || 0) + 1;
+        globalThis.__evalCount = c;
+        console.error("EVAL_MARKER:" + c);
+        throw new Error("boom-count=" + c);
+    "#;
+    let res_miss = rt
+        .execute_plugin("throw-count", count_code, "{}", matrix_args(), opts.clone())
+        .await
+        .expect_err("expected throw on miss");
+    assert!(
+        res_miss.to_string().contains("boom-count=1"),
+        "miss must execute strictly once, got: {res_miss}"
+    );
+    let res_hit = rt
+        .execute_plugin("throw-count", count_code, "{}", matrix_args(), opts)
+        .await
+        .expect_err("expected throw on cache hit");
+    assert!(
+        res_hit.to_string().contains("boom-count=1"),
+        "cache hit must execute strictly once (never recompile/re-exec on JS throw), got: {res_hit}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn pbkdf2_overflow_iterations_and_ecdsa_sha384_rejected() {
+    let mut rng = rand::rngs::OsRng;
+    let ec_sk = p256::ecdsa::SigningKey::random(&mut rng);
+    let ec_vk = p256::ecdsa::VerifyingKey::from(&ec_sk);
+    let pkcs8 = ec_sk.to_pkcs8_der().unwrap();
+    let spki = ec_vk.to_public_key_der().unwrap();
+    let ec_pkcs8_b64 = BASE64_STD.encode(pkcs8.as_bytes());
+    let ec_spki_b64 = BASE64_STD.encode(spki.as_bytes());
+
+    // Direct Rust API checks for ECDSA-SHA384/SHA512 rejection.
+    assert!(
+        nuvio_plugins::crypto_bridge::crypto_sign("ECDSA-SHA384", pkcs8.as_bytes(), b"msg")
+            .is_err()
+    );
+    assert!(
+        nuvio_plugins::crypto_bridge::crypto_sign("ECDSA-SHA512", pkcs8.as_bytes(), b"msg")
+            .is_err()
+    );
+    assert!(
+        nuvio_plugins::crypto_bridge::crypto_verify("ECDSA-SHA384", spki.as_bytes(), &[0u8; 64], b"msg")
+            .is_err()
+    );
+    assert!(
+        nuvio_plugins::crypto_bridge::crypto_verify("ECDSA-SHA512", spki.as_bytes(), &[0u8; 64], b"msg")
+            .is_err()
+    );
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        function b64ToBytes(s) {{
+            var bin = atob(s);
+            var out = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+        }}
+        module.exports.getStreams = async function() {{
+            var enc = new TextEncoder();
+            var pbkBase = await crypto.subtle.importKey("raw", enc.encode("password"), "PBKDF2", false, ["deriveBits"]);
+            var pbkdf2Rejected = false;
+            try {{
+                await crypto.subtle.deriveBits({{ name: "PBKDF2", salt: enc.encode("salt"), iterations: 4294967297, hash: "SHA-256" }}, pbkBase, 256);
+            }} catch (e) {{
+                pbkdf2Rejected = true;
+            }}
+
+            var ecPriv = await crypto.subtle.importKey("pkcs8", b64ToBytes("{ec_pkcs8_b64}"), {{ name: "ECDSA", namedCurve: "P-256", hash: "SHA-384" }}, false, ["sign"]);
+            var ecPub = await crypto.subtle.importKey("spki", b64ToBytes("{ec_spki_b64}"), {{ name: "ECDSA", namedCurve: "P-256", hash: "SHA-384" }}, false, ["verify"]);
+            var signRejected = false;
+            try {{
+                await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-384" }}, ecPriv, enc.encode("msg"));
+            }} catch (e) {{
+                signRejected = true;
+            }}
+            var verifyRejected = false;
+            try {{
+                await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-384" }}, ecPub, new Uint8Array(64), enc.encode("msg"));
+            }} catch (e) {{
+                verifyRejected = true;
+            }}
+            return [{{
+                title: JSON.stringify({{ pbkdf2Rejected: pbkdf2Rejected, signRejected: signRejected, verifyRejected: verifyRejected }}),
+                url: "https://example.test/crypto-guard"
+            }}];
+        }};
+        "#
+    );
+
+    let res = rt
+        .execute_plugin(
+            "crypto-guard",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["pbkdf2Rejected"], json!(true), "4294967297 must be rejected before u32 cast");
+    assert_eq!(v["signRejected"], json!(true), "ECDSA-SHA384 sign must reject");
+    assert_eq!(v["verifyRejected"], json!(true), "ECDSA-SHA384 verify must reject");
+}

@@ -1,0 +1,164 @@
+/* ServerConfigScreen — exact ServerConnectionDialogs.kt flat sheet/dialog style */
+
+.page {
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--grad-overlay-mobile);
+  overflow-x: clip;
+}
+
+:global(html[data-bp-900="1"]) .page {
+  background: var(--grad-overlay);
+}
+
+.inner {
+  width: 100%;
+  padding-inline: var(--space-screen-x);
+  padding-block-start: var(--space-screen-top);
+  padding-block-end: calc(24 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(20 * var(--dp));
+}
+
+.sheet {
+  width: 100%;
+  max-width: calc(520 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-sheet);
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.subtitle {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  margin-block-start: calc(8 * var(--dp));
+}
+
+.urlInput {
+  width: 100%;
+  height: calc(52 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: calc(15 * var(--sp));
+  user-select: text;
+}
+
+.urlInput::placeholder {
+  color: var(--text-muted);
+}
+
+.urlInput:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.errorText {
+  margin: calc(10 * var(--dp)) 0 0;
+  color: var(--color-danger);
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 * var(--sp));
+}
+
+.connectBtn {
+  margin-block-start: calc(20 * var(--dp));
+  width: 100%;
+  height: calc(56 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: calc(16 * var(--sp));
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+}
+
+.connectBtn:disabled {
+  opacity: 0.45;
+}
+
+.officialBtn {
+  width: 100%;
+}
+
+.dialogStack {
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.dialogDesc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+.detailBox {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4 * var(--dp));
+  padding: calc(14 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  background: var(--surface-card);
+}
+
+.detailLabel {
+  color: var(--text-muted);
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+}
+
+.detailValue {
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  overflow-wrap: anywhere;
+}
+
+.warningBox {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+  padding: calc(14 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  background: color-mix(in srgb, var(--color-warning) 15%, transparent);
+}
+
+.warningTitle {
+  color: var(--color-warning);
+  font-size: calc(14 * var(--sp));
+  font-weight: 600;
+}
+
+.warningBody {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+.warningNote {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 * var(--sp));
+}

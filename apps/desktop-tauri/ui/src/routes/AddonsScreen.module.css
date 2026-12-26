@@ -1,0 +1,291 @@
+/* Exact upstream 0.1.45-beta AddonsScreen.kt parity:
+ * - 1 overview card + 1dp x 64dp vertical dividers
+ * - stacked install field + full-width button (18dp gap)
+ * - 64x64dp r:20dp logo, 26sp headlineLarge title, drag handle, M3 Switch (52x32dp), BuiltInUsenet row
+ */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+  width: 100%;
+}
+
+.sectionBlock {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--dp));
+}
+
+.sectionLabel {
+  padding-inline: calc(4 * var(--dp));
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  line-height: calc(14 * var(--sp));
+  letter-spacing: calc(0.2 * var(--sp));
+  color: var(--text-muted);
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--dp));
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: color-mix(in srgb, var(--color-info) 12%, var(--surface-elevated));
+  color: var(--text-primary);
+  font-size: calc(13 * var(--sp));
+}
+
+.overviewCard {
+  padding: calc(18 * var(--dp));
+}
+
+.overviewRow {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.overviewStat {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(2 * var(--dp));
+}
+
+.statValue {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.statLabel {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  color: var(--text-secondary);
+}
+
+.verticalSeparator {
+  width: calc(1 * var(--dp));
+  height: calc(64 * var(--dp));
+  margin-inline: calc(10 * var(--dp));
+  background: var(--border-default);
+  flex-shrink: 0;
+}
+
+.installCard {
+  padding: calc(18 * var(--dp));
+}
+
+.installForm {
+  display: flex;
+  flex-direction: column;
+  gap: calc(18 * var(--dp));
+}
+
+.installForm button:disabled {
+  background: #6d6d6d;
+  color: #1a1a1a;
+  opacity: 1;
+}
+
+.input {
+  width: 100%;
+  min-width: 0;
+  min-height: calc(56 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border-radius: calc(14 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(15 * var(--dp));
+  user-select: text;
+}
+
+.input:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+  margin-block-start: calc(6 * var(--dp));
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  padding: calc(18 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.cardDisabled {
+  opacity: 0.66;
+}
+
+.cardDragging {
+  opacity: 0.8;
+}
+
+.cardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+}
+
+.identity {
+  display: flex;
+  align-items: flex-start;
+  gap: calc(16 * var(--dp));
+  min-width: 0;
+  flex: 1;
+}
+
+.logoBox {
+  width: calc(64 * var(--dp));
+  height: calc(64 * var(--dp));
+  border-radius: calc(20 * var(--dp));
+  background: var(--surface-card);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: #71bde8;
+  flex-shrink: 0;
+}
+
+.logoImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.titleCol {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+  min-width: 0;
+  flex: 1;
+}
+
+.addonTitle {
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.versionText {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  color: var(--text-secondary);
+}
+
+.cardActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: calc(8 * var(--dp));
+}
+
+.iconBtn {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.iconBtn:hover:not(:disabled) {
+  background: var(--overlay-hover);
+}
+
+.iconBtn:disabled {
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+.iconBtn:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.iconBtnPrimary {
+  color: var(--accent);
+}
+
+.iconBtnDanger {
+  color: var(--color-danger);
+}
+
+.cardDivider {
+  width: 100%;
+  height: calc(1 * var(--dp));
+  background: var(--border-default);
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.description {
+  margin: 0;
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  color: var(--text-secondary);
+}
+
+.summaryLine {
+  margin: 0;
+  font-size: calc(13.5 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  color: var(--text-muted);
+}
+
+.errorBox {
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+  font-size: calc(13 * var(--sp));
+}
+
+.consentList {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+  margin-block: calc(10 * var(--dp));
+  padding: calc(12 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: var(--surface-card);
+}
+
+.consentCheck {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  margin-block-start: calc(10 * var(--dp));
+  font-size: calc(13.5 * var(--sp));
+  color: var(--text-primary);
+}

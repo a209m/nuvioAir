@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.nuvio.media.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>NuvioAir</name>
+  <summary>Native cross-platform media center and streaming player</summary>
+
+  <description>
+    <p>
+      NuvioAir is a lightweight native media center built with Rust, Tauri,
+      SolidJS, and libmpv for fast startup, low memory usage, hardware-accelerated
+      4K HDR playback, subtitle auto-sync, tracking integrations, and Watch Party.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">com.nuvio.media.desktop.desktop</launchable>
+
+  <provides>
+    <binary>nuvio-desktop-tauri</binary>
+    <mediatype>x-scheme-handler/nuvio</mediatype>
+    <mediatype>x-scheme-handler/stremio</mediatype>
+  </provides>
+
+  <url type="homepage">https://nuvio.tv</url>
+  <url type="bugtracker">https://github.com/a209m/nuvioAir/issues</url>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-25">
+      <description>
+        <p>Initial NuvioAir release with cross-platform packaging and verified updates.</p>
+      </description>
+    </release>
+  </releases>
+</component>

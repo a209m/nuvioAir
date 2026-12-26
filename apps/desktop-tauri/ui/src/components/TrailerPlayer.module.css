@@ -1,0 +1,74 @@
+/* Exact upstream 0.1.45-beta TrailerPlayer.kt — flat black container, zero invented blur/borders/shadows */
+
+.container {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--color-black);
+}
+
+.mediaLayer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 480ms var(--ease-standard);
+}
+
+.mediaReady {
+  opacity: 1;
+}
+
+.muteBtn {
+  position: absolute;
+  inset-inline-end: calc(12 * var(--dp));
+  inset-block-end: calc(12 * var(--dp));
+  z-index: 4;
+  pointer-events: auto;
+  width: calc(34 * var(--dp));
+  height: calc(34 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: rgb(0 0 0 / 0.72);
+  color: var(--player-controls-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: none;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-fast) var(--ease-standard);
+}
+
+.muteBtn:hover {
+  background: rgb(0 0 0 / 0.88);
+}
+
+.muteBtn:active {
+  transform: scale(0.95);
+}
+
+.muteBtn:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.errorOverlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  padding: calc(24 * var(--dp));
+  background: var(--color-black);
+  color: rgb(255 255 255 / 0.7);
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 400;
+  text-align: center;
+}

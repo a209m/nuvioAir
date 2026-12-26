@@ -1,0 +1,554 @@
+/* Hallmark · macrostructure: Desktop Shell Workbench · genre: atmospheric · theme: Nuvio 13-palette dark system */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
+
+@font-face {
+  font-family: "JetBrains Sans";
+  src: url("/fonts/jetbrains_sans_regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Sans";
+  src: url("/fonts/jetbrains_sans_semibold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Sans";
+  src: url("/fonts/jetbrains_sans_bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+html {
+  font-size: 16px;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Desktop logical-pixel scaling (Theme.kt desktopUiScaleForWindow — never CSS zoom or root transform) */
+  --ui-scale: 1;
+  --font-scale: 1.08;
+  --dp: calc(1px * var(--ui-scale));
+  --sp: calc(1.08px * var(--ui-scale));
+
+  /* Typography */
+  --font-sans: "JetBrains Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Fixed semantic colors (identical across all 13 themes) */
+  --text-primary: #F5F7F8;
+  --text-secondary: #B8BEC5;
+  --text-muted: #969CA3;
+  --text-disabled: rgb(150 156 163 / 0.38);
+  --text-inverse: #111111;
+  --border-default: #252A2A;
+  --border-subtle: rgb(37 42 42 / 0.55);
+  --border-strong: #3A4040;
+  --border-selected: color-mix(in srgb, var(--accent) 75%, transparent);
+  --color-success: #66BB6A;
+  --color-warning: #FFC857;
+  --color-danger: #E36A8A;
+  --color-on-danger: #FCE5EC;
+  --color-info: #42A5F5;
+  --color-parental-guide: #5D1F1F;
+  --color-transparent: transparent;
+  --color-black: #000000;
+  --color-white: #FFFFFF;
+
+  /* Xbox controller glyph colors (a1 §4.3) */
+  --xbox-a: #38D430;
+  --xbox-b: #FF3B30;
+  --xbox-x: #2899FF;
+  --xbox-y: #FFC800;
+  --controller-hint-bg: rgb(16 16 18 / 0.68);
+  --controller-hint-divider: rgb(255 255 255 / 0.12);
+
+  /* Overlays & player tokens */
+  --overlay-scrim: rgb(0 0 0 / 0.56);
+  --overlay-scrim-soft: rgb(0 0 0 / 0.34);
+  --overlay-scrim-zoom: rgb(0 0 0 / 0.45);
+  --overlay-scrim-streams: rgb(0 0 0 / 0.36);
+  --overlay-scrim-deep: rgb(0 0 0 / 0.78);
+  --overlay-hover: rgb(255 255 255 / 0.08);
+  --overlay-pressed: rgb(255 255 255 / 0.12);
+  --overlay-selected: rgb(255 255 255 / 0.15);
+  --overlay-subtle: rgb(255 255 255 / 0.06);
+  --overlay-disabled: rgb(0 0 0 / 0.38);
+  --shimmer: rgb(255 255 255 / 0.10);
+  --skeleton: rgb(255 255 255 / 0.06);
+  --player-controls-bg: rgb(0 0 0 / 0.72);
+  --player-controls-fg: #FFFFFF;
+  --player-timeline-track: rgb(255 255 255 / 0.30);
+  --player-subtitle-preview: rgb(0 0 0 / 0.55);
+  --danger-surface: color-mix(in srgb, var(--color-danger) 18%, var(--surface-card));
+  --danger-border: color-mix(in srgb, var(--color-danger) 60%, transparent);
+
+  /* Surface rim highlight (SurfaceEdge) & CardDepthEffect defaults (enabled=false per CardDepthStyleRepository.kt) */
+  --surface-edge-grad: linear-gradient(to bottom, rgb(255 255 255 / 0.16), rgb(255 255 255 / 0.04));
+  --surface-edge-top: rgb(255 255 255 / 0.16);
+  --card-depth-enabled: 0;
+  --card-depth-edge: 0.28;
+  --card-depth-sheen: 0.10;
+  --card-depth-coverage: 0;
+
+  /* Radii (exact Tokens.kt NuvioTokens.Radius parity) */
+  --radius-none: 0px;
+  --radius-xs: calc(4 * var(--dp));
+  --radius-sm: calc(6 * var(--dp));
+  --radius-md: calc(8 * var(--dp));
+  --radius-lg: calc(12 * var(--dp));
+  --radius-xl: calc(16 * var(--dp));
+  --radius-popover: calc(20 * var(--dp));
+  --radius-compact-card: calc(12 * var(--dp));
+  --radius-card: calc(24 * var(--dp));
+  --radius-xxl: calc(24 * var(--dp));
+  --radius-player-panel: calc(24 * var(--dp));
+  --radius-dialog: calc(28 * var(--dp));
+  --radius-sheet: calc(24 * var(--dp));
+  --radius-chip: calc(999 * var(--dp));
+  --radius-pill: calc(999 * var(--dp));
+  --radius-button: calc(16 * var(--dp));
+  --radius-poster: calc(12 * var(--dp));
+  --radius-full: calc(999 * var(--dp));
+
+  /* Border widths (Tokens.kt NuvioTokens.Border) */
+  --border-hairline: calc(0.5 * var(--dp));
+  --border-thin: calc(1 * var(--dp));
+  --border-medium: calc(2 * var(--dp));
+  --hero-top-fade-h: calc(160 * var(--dp));
+  --surface-dialog-shadow: 0 calc(20 * var(--dp)) calc(56 * var(--dp)) rgb(0 0 0 / 0.56);
+
+  /* Spacing (semantic + 4pt rhythm) */
+  --space-0: 0px;
+  --space-1: calc(4 * var(--dp));
+  --space-2: calc(8 * var(--dp));
+  --space-3: calc(12 * var(--dp));
+  --space-4: calc(16 * var(--dp));
+  --space-5: calc(20 * var(--dp));
+  --space-6: calc(24 * var(--dp));
+  --space-7: calc(28 * var(--dp));
+  --space-8: calc(32 * var(--dp));
+  --space-10: calc(40 * var(--dp));
+  --space-12: calc(48 * var(--dp));
+  --space-14: calc(56 * var(--dp));
+  --space-16: calc(64 * var(--dp));
+  --space-screen-x: calc(16 * var(--dp));
+  --space-screen-top: calc(10 * var(--dp));
+  --space-screen-bottom: calc(18 * var(--dp));
+  --space-section-gap: calc(24 * var(--dp));
+  --space-list-gap: calc(12 * var(--dp));
+  --space-rail-gap: calc(14 * var(--dp));
+  --space-card-pad: calc(18 * var(--dp));
+  --space-card-pad-compact: calc(14 * var(--dp));
+  --space-control-gap: calc(8 * var(--dp));
+  --space-dialog-pad: calc(20 * var(--dp));
+  --space-sheet-pad: calc(20 * var(--dp));
+  --space-player-pad: 24px;
+
+  /* Shell geometry & live insets */
+  --sidebar-collapsed-w: calc(68 * var(--dp));
+  --sidebar-expanded-w: calc(192 * var(--dp));
+  --sidebar-content-w: calc(156 * var(--dp));
+  --sidebar-fixed-inset: 0px;
+  --sidebar-bleed-inset: 0px;
+  --topbar-height: calc(112 * var(--dp));
+  --topbar-clearance: calc(112 * var(--dp));
+  --dialog-max-w: calc(460 * var(--dp));
+  --sheet-max-w: calc(520 * var(--dp));
+
+  /* Haze glassmorphism blur tokens */
+  --glass-blur-bar: calc(14 * var(--dp));
+  --glass-blur-nav: calc(24 * var(--dp));
+  --glass-blur-zoom: calc(36 * var(--dp));
+  --glass-blur-streams: calc(56 * var(--dp));
+  --glass-bg-frosted: rgb(28 28 30 / 0.30);
+  --glass-bg-idle: rgb(15 15 17 / 0.20);
+  --glass-bg-popup: rgb(28 28 30 / 0.55);
+  --glass-bg-popup-solid: rgb(28 28 30 / 0.94);
+  --glass-top-sheen: linear-gradient(to bottom, rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.03) 45%, transparent 100%);
+
+  /* Motion & easing */
+  --dur-instant: 0ms;
+  --dur-fast: 150ms;
+  --dur-normal: 220ms;
+  --dur-sidebar: 200ms;
+  --dur-sheet-in: 300ms;
+  --dur-sheet-out: 250ms;
+  --dur-slow: 400ms;
+  --dur-mesh: 520ms;
+  --dur-cinematic: 700ms;
+  --dur-stream-fade: 160ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-decel: cubic-bezier(0, 0, 0, 1);
+  --ease-accel: cubic-bezier(0.3, 0, 1, 1);
+  --ease-fast-out-slow-in: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Z-index layers */
+  --z-base: 0;
+  --z-sticky: 2;
+  --z-nav: 4;
+  --z-sheet: 8;
+  --z-dialog: 10;
+  --z-player: 12;
+  --z-prompt: 15;
+  --z-toast: 16;
+  --z-hints: 100;
+  --z-splash: 120;
+
+  /* Canonical gradients (AuthScreen.kt 122deg wide & Gradients.kt 148deg narrow) */
+  --grad-overlay: linear-gradient(
+    122deg,
+    #21113B 0%,
+    #21113B 14%,
+    #1A0E2F 26%,
+    #130A23 36%,
+    #0A060F 48%,
+    #050408 60%,
+    #000000 70%,
+    #000000 100%
+  );
+  --grad-overlay-mobile: linear-gradient(
+    148deg,
+    #21113B 0%,
+    #21113B 12%,
+    #1A0E2F 24%,
+    #130A23 34%,
+    #0A060F 44%,
+    #050408 58%,
+    #000000 64%,
+    #000000 100%
+  );
+  --grad-backdrop-scrim: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.34) 0%,
+    rgb(0 0 0 / 0.48) 55%,
+    rgb(0 0 0 / 0.64) 100%
+  );
+  --scrim-top: linear-gradient(to bottom, rgb(0 0 0 / 0.80) 0%, rgb(0 0 0 / 0.38) 65%, transparent 100%);
+  --scrim-bottom: linear-gradient(to top, rgb(0 0 0 / 0.86) 0%, rgb(0 0 0 / 0.44) 68%, transparent 100%);
+  --hero-fade-top: linear-gradient(to bottom, color-mix(in srgb, var(--color-bg) 82%, transparent) 0%, transparent 100%);
+  /* Exact HeroArtwork.kt desktopHeroGradients side scrim (clipped at 54% width so right artwork stays crisp!) */
+  --hero-fade-side: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-bg) 96%, transparent) 0%,
+    color-mix(in srgb, var(--color-bg) 90%, transparent) 8%,
+    color-mix(in srgb, var(--color-bg) 76%, transparent) 16%,
+    color-mix(in srgb, var(--color-bg) 54%, transparent) 26%,
+    color-mix(in srgb, var(--color-bg) 30%, transparent) 36%,
+    color-mix(in srgb, var(--color-bg) 12%, transparent) 46%,
+    transparent 54%,
+    transparent 100%
+  );
+
+  /* Luminance-adaptive scrollbar tokens (a1 §4.2) */
+  --scrollbar-thumb: rgb(150 156 163 / 0.34);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--accent) 78%, transparent);
+}
+
+html[dir="rtl"] {
+  --hero-fade-side: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--color-bg) 96%, transparent) 0%,
+    color-mix(in srgb, var(--color-bg) 90%, transparent) 8%,
+    color-mix(in srgb, var(--color-bg) 76%, transparent) 16%,
+    color-mix(in srgb, var(--color-bg) 54%, transparent) 26%,
+    color-mix(in srgb, var(--color-bg) 30%, transparent) 36%,
+    color-mix(in srgb, var(--color-bg) 12%, transparent) 46%,
+    transparent 54%,
+    transparent 100%
+  );
+}
+
+/* Responsive desktop page horizontal padding (PageLayout.kt scaled-dp breakpoints) */
+html[data-bp-768="1"] {
+  --space-screen-x: calc(24 * var(--dp));
+}
+
+html[data-bp-1024="1"] {
+  --space-screen-x: calc(28 * var(--dp));
+}
+
+html[data-bp-1440="1"] {
+  --space-screen-x: calc(32 * var(--dp));
+}
+
+/* Luminance-adaptive scrollbar overrides when over bright/dark tinted backdrops */
+[data-backdrop-light="true"] {
+  --scrollbar-thumb: rgb(0 0 0 / 0.72);
+  --scrollbar-thumb-hover: rgb(0 0 0 / 0.94);
+}
+
+[data-backdrop-light="false"] {
+  --scrollbar-thumb: rgb(255 255 255 / 0.72);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 0.94);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow-x: clip;
+  background-color: var(--color-bg);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+body {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+}
+
+#root {
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
+}
+
+/* Transparent overlay mode: exposes live native libmpv surface directly beneath WebView */
+html.player-active,
+body.player-active {
+  background: var(--color-transparent) !important;
+  background-color: var(--color-transparent) !important;
+}
+
+/* Raw unscaled density escape hatch (matches LocalNuvioPlatformDensity) */
+.nuvio-raw-density {
+  font-size: 16px;
+}
+
+/* Explicit LTR lock for player controls, timelines, and gestures (a1 §5.3) */
+[data-force-ltr="true"] {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+/* Exact CardDepthEffect.kt live token parity (default --card-depth-enabled: 0) */
+.nuvio-card-depth {
+  position: relative;
+}
+
+.nuvio-card-depth::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  height: 22%;
+  border-radius: inherit;
+  background: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / var(--card-depth-sheen)),
+    transparent
+  );
+  opacity: var(--card-depth-enabled);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.nuvio-card-depth::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: calc(1 * var(--dp));
+  background: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / var(--card-depth-edge)) 0%,
+    rgb(255 255 255 / calc(var(--card-depth-edge) * (0.33 + 0.67 * var(--card-depth-coverage)))) 50%,
+    rgb(255 255 255 / calc(var(--card-depth-edge) * var(--card-depth-coverage))) 100%
+  );
+  opacity: var(--card-depth-enabled);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* Exact Gradients.kt SurfaceEdge: 1dp vertical rim (16% -> 4%) */
+.nuvio-surface-edge {
+  position: relative;
+}
+
+.nuvio-surface-edge::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: calc(1 * var(--dp));
+  background: var(--surface-edge-grad);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* Exact Haze glassmorphism layers */
+.nuvio-glass-bar {
+  background: var(--glass-bg-frosted);
+  background-image: var(--glass-top-sheen);
+  backdrop-filter: blur(var(--glass-blur-bar)) saturate(1.18);
+  -webkit-backdrop-filter: blur(var(--glass-blur-bar)) saturate(1.18);
+}
+
+.nuvio-glass-nav {
+  background: rgb(22 22 26 / 0.52);
+  backdrop-filter: blur(var(--glass-blur-nav)) saturate(1.16);
+  -webkit-backdrop-filter: blur(var(--glass-blur-nav)) saturate(1.16);
+}
+
+.nuvio-glass-popup {
+  background: var(--glass-bg-popup);
+  backdrop-filter: blur(var(--glass-blur-zoom)) saturate(1.18);
+  -webkit-backdrop-filter: blur(var(--glass-blur-zoom)) saturate(1.18);
+}
+
+/* Ken Perlin smootherstep 17-stop featherArtwork mask starting at 58% height (a1 §1.5)
+ * alpha(t) = 1 - (6t^5 - 15t^4 + 10t^3) for t = i/16 in [0..1] across [58%..100%]
+ */
+.feather-artwork {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 1) 0%,
+    rgb(0 0 0 / 1) 58%,
+    rgb(0 0 0 / 0.9978) 60.625%,
+    rgb(0 0 0 / 0.9839) 63.25%,
+    rgb(0 0 0 / 0.9512) 65.875%,
+    rgb(0 0 0 / 0.8965) 68.5%,
+    rgb(0 0 0 / 0.8200) 71.125%,
+    rgb(0 0 0 / 0.7248) 73.75%,
+    rgb(0 0 0 / 0.6160) 76.375%,
+    rgb(0 0 0 / 0.5000) 79%,
+    rgb(0 0 0 / 0.3840) 81.625%,
+    rgb(0 0 0 / 0.2752) 84.25%,
+    rgb(0 0 0 / 0.1800) 86.875%,
+    rgb(0 0 0 / 0.1035) 89.5%,
+    rgb(0 0 0 / 0.0488) 92.125%,
+    rgb(0 0 0 / 0.0161) 94.75%,
+    rgb(0 0 0 / 0.0022) 97.375%,
+    rgb(0 0 0 / 0) 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 1) 0%,
+    rgb(0 0 0 / 1) 58%,
+    rgb(0 0 0 / 0.9978) 60.625%,
+    rgb(0 0 0 / 0.9839) 63.25%,
+    rgb(0 0 0 / 0.9512) 65.875%,
+    rgb(0 0 0 / 0.8965) 68.5%,
+    rgb(0 0 0 / 0.8200) 71.125%,
+    rgb(0 0 0 / 0.7248) 73.75%,
+    rgb(0 0 0 / 0.6160) 76.375%,
+    rgb(0 0 0 / 0.5000) 79%,
+    rgb(0 0 0 / 0.3840) 81.625%,
+    rgb(0 0 0 / 0.2752) 84.25%,
+    rgb(0 0 0 / 0.1800) 86.875%,
+    rgb(0 0 0 / 0.1035) 89.5%,
+    rgb(0 0 0 / 0.0488) 92.125%,
+    rgb(0 0 0 / 0.0161) 94.75%,
+    rgb(0 0 0 / 0.0022) 97.375%,
+    rgb(0 0 0 / 0) 100%
+  );
+}
+
+/* Custom luminance-adaptive 6px scrollbar (a1 §4.2, min-height 48px, 180ms hover) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+  margin-block: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  min-height: 48px;
+  border-radius: var(--radius-full);
+  background: var(--scrollbar-thumb);
+  transition: background-color 180ms var(--ease-standard);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* Base element resets */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+/* Typography purity: no italic headers */
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  margin: 0;
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* Screen suspension marker for inactive retained tabs */
+[data-screen-active="false"] * {
+  animation-play-state: paused !important;
+}
+
+/* Stream route 160ms fade (a1 §3.5) */
+@keyframes nuvio-stream-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.nuvio-stream-enter {
+  animation: nuvio-stream-fade-in var(--dur-stream-fade) var(--ease-standard) both;
+}
+
+/* Reduced motion respects user accessibility preference */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 80ms !important;
+    animation-duration: 120ms !important;
+    scroll-behavior: auto !important;
+  }
+}

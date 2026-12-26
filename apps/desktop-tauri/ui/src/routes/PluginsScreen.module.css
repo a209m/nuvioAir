@@ -1,0 +1,340 @@
+/* Exact upstream 0.1.45-beta PluginsSettingsScreen.kt parity (flat 0dp cards, M3 Switch 52x32dp, scaled dp/sp) */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: calc(13 * var(--dp));
+  width: 100%;
+}
+
+.sectionBlock {
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.sectionLabel {
+  padding-inline: calc(4 * var(--dp));
+  font-size: calc(12 * var(--dp));
+  font-weight: 600;
+  line-height: calc(14 * var(--dp));
+  letter-spacing: calc(0.8 * var(--dp));
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.overviewCard {
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--dp));
+  padding: calc(17 * var(--dp)) calc(18 * var(--dp)) calc(23 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.overviewBadges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(10 * var(--dp));
+}
+
+.overviewRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+}
+
+/* Upstream PluginsSettingsScreen.kt uses default M3 Switch() without custom colors */
+.overviewRow > button[aria-checked="false"] {
+  border-color: var(--border-default);
+  background: #36343b;
+}
+
+.overviewRow > button[aria-checked="false"] > span {
+  background: var(--border-default);
+}
+
+.overviewRowText {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+  min-width: 0;
+  flex: 1;
+}
+
+.overviewRowTitle {
+  font-size: calc(15 * var(--dp));
+  line-height: calc(20 * var(--dp));
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.overviewRowDesc {
+  font-size: calc(14 * var(--dp));
+  line-height: calc(18 * var(--dp));
+  color: var(--text-muted);
+}
+
+.divider {
+  width: 100%;
+  height: calc(0.5 * var(--dp));
+  background: var(--border-default);
+}
+
+.addCard {
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--dp));
+  padding: calc(18 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.addForm {
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--dp));
+}
+
+.installBtn:disabled {
+  background: #6d6d6d;
+  color: #4a4a4a;
+  opacity: 1;
+}
+
+.input,
+.select {
+  min-height: calc(56 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border-radius: calc(14 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(15 * var(--dp));
+  user-select: text;
+}
+
+.input::placeholder {
+  color: var(--text-muted);
+}
+
+.input:focus-visible,
+.select:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+.addInput {
+  width: 100%;
+  min-width: 0;
+}
+
+.emptyCard {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+  padding: calc(18 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.emptyTitle {
+  margin: 0;
+  font-size: calc(17 * var(--dp));
+  line-height: calc(22 * var(--dp));
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.emptyDesc {
+  margin: 0;
+  font-size: calc(14 * var(--dp));
+  line-height: calc(20 * var(--dp));
+  color: var(--text-muted);
+}
+
+.repoCard {
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  padding: calc(18 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.repoHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.actionsRow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.scraperRow {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--dp));
+  padding: calc(16 * var(--dp)) calc(20 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: var(--surface-card);
+}
+
+.scraperTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.scraperIdentity {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--dp));
+  min-width: 0;
+  flex: 1 1 calc(220 * var(--dp));
+}
+
+.scraperLogo {
+  width: calc(42 * var(--dp));
+  height: calc(42 * var(--dp));
+  flex-shrink: 0;
+  border-radius: calc(12 * var(--dp));
+  background: var(--surface-elevated);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: calc(13.5 * var(--sp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+  flex-wrap: wrap;
+  margin-block-start: calc(4 * var(--dp));
+  font-size: calc(11.5 * var(--sp));
+  color: var(--text-muted);
+}
+
+.versionPill {
+  padding: calc(2 * var(--dp)) calc(8 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(11 * var(--sp));
+  font-weight: 700;
+}
+
+.tag {
+  padding: calc(2 * var(--dp)) calc(8 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--overlay-subtle);
+  color: var(--text-secondary);
+  font-size: calc(11 * var(--sp));
+  font-weight: 600;
+}
+
+.permBadge {
+  padding: calc(2 * var(--dp)) calc(8 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: color-mix(in srgb, var(--color-warning) 16%, transparent);
+  color: var(--color-warning);
+  font-size: calc(11 * var(--sp));
+  font-weight: 700;
+}
+
+.testResult {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+  padding: calc(9 * var(--dp)) calc(12 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: calc(12 * var(--sp));
+}
+
+.testPass {
+  background: color-mix(in srgb, var(--color-success) 16%, transparent);
+  color: var(--color-success);
+}
+
+.testFail {
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  font-size: calc(13 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.toggle input {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+  accent-color: var(--accent);
+}
+
+.settingsForm {
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+}
+
+.fieldBlock {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+}
+
+.permBox {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--dp));
+  padding: calc(12 * var(--dp)) calc(14 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background: color-mix(in srgb, var(--color-warning) 8%, var(--surface-card));
+}
+
+.permTitle {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  font-size: calc(13 * var(--sp));
+  font-weight: 700;
+  color: var(--color-warning);
+}
+
+.errorBox {
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+  font-size: calc(13 * var(--sp));
+}

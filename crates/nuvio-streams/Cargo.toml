@@ -1,0 +1,26 @@
+[package]
+name = "nuvio-streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chardetng.workspace = true
+chrono.workspace = true
+encoding_rs.workspace = true
+fancy-regex.workspace = true
+hex.workspace = true
+lru.workspace = true
+nuvio-core = { path = "../nuvio-core" }
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true

@@ -1,0 +1,143 @@
+/* Exact M3 + Nuvio custom scale slots from Theme.kt / Tokens.kt / TypeScale.kt (roman, never italic) */
+
+/* Material 3 slots */
+.type-display-large {
+  font-size: calc(38 * var(--sp));
+  line-height: calc(42 * var(--sp));
+  font-weight: 700;
+  letter-spacing: calc(-1.2 * var(--sp));
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.type-headline-large {
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 600;
+  letter-spacing: calc(-0.8 * var(--sp));
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.type-title-large {
+  font-size: calc(18 * var(--sp));
+  line-height: calc(24 * var(--sp));
+  font-weight: 600;
+  letter-spacing: 0;
+  font-style: normal;
+}
+
+.type-title-medium {
+  font-size: calc(16 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  letter-spacing: 0;
+  font-style: normal;
+}
+
+.type-body-large {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.type-body-medium {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.type-label-large {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.type-label-medium {
+  font-size: calc(12 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 600;
+  letter-spacing: calc(0.8 * var(--sp));
+}
+
+/* Custom nuvioTypeScale slots */
+.nuvio-label-xs {
+  font-size: calc(11 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 600;
+}
+
+.nuvio-label-sm {
+  font-size: calc(12 * var(--sp));
+  line-height: calc(15 * var(--sp));
+  font-weight: 600;
+}
+
+.nuvio-body-sm {
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 400;
+}
+
+.nuvio-body-md {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+}
+
+.nuvio-body-lg {
+  font-size: calc(16 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 400;
+}
+
+.nuvio-title-sm {
+  font-size: calc(18 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 600;
+  font-style: normal;
+}
+
+.nuvio-title-md {
+  font-size: calc(22 * var(--sp));
+  line-height: calc(26 * var(--sp));
+  font-weight: 600;
+  font-style: normal;
+}
+
+.nuvio-title-lg {
+  font-size: calc(28 * var(--sp));
+  line-height: calc(32 * var(--sp));
+  font-weight: 600;
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nuvio-display-sm {
+  font-size: calc(32 * var(--sp));
+  line-height: calc(36 * var(--sp));
+  font-weight: 700;
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.nuvio-display-md {
+  font-size: calc(48 * var(--sp));
+  line-height: calc(52 * var(--sp));
+  font-weight: 700;
+  font-style: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.type-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

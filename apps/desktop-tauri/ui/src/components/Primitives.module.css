@@ -1,0 +1,714 @@
+/* Core Nuvio primitive styles (exact upstream 0.1.45-beta Tokens.kt / Components.kt / Chip.kt / Dialog.kt) */
+
+.screen {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  min-height: 100%;
+  width: 100%;
+  padding-inline: var(--space-screen-x);
+  padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
+  padding-block-start: var(--space-screen-top);
+  padding-block-end: calc(18 * var(--dp));
+}
+
+/* NuvioScreenHeader (Components.kt:162-248): bottom-aligned, 4dp bottom pad */
+.screenHeader {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: calc(16 * var(--dp));
+  padding-block-end: calc(4 * var(--dp));
+}
+
+.headerLead {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  min-width: 0;
+  flex: 1;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-shrink: 0;
+}
+
+.headerTitleWrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.headerSubtitle {
+  margin: calc(4 * var(--dp)) 0 0;
+  color: var(--text-muted);
+}
+
+.iconActionBtn {
+  width: calc(48 * var(--dp));
+  height: calc(48 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.iconActionBtn:hover:not(:disabled) {
+  background: var(--overlay-hover);
+}
+
+.iconActionBtn:active:not(:disabled) {
+  background: var(--overlay-pressed);
+}
+
+.iconActionBtn:disabled {
+  color: var(--text-disabled);
+}
+
+/* ---- NuvioSurfaceCard (Components.kt:142-159): flat 0dp shadow, no border/blur/rim ---- */
+.surfaceCard {
+  width: 100%;
+  padding: calc(18 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  border: none;
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+/* ---- Buttons ---- */
+/* NuvioPrimaryButton (Components.kt:361-376): 52dp H, 16dp r, titleMedium (16/20/600) */
+.btnPrimary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  min-height: calc(52 * var(--dp));
+  padding-inline: calc(24 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: calc(16 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
+}
+
+.btnPrimaryBlock {
+  width: 100%;
+}
+
+.btnPrimary:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.btnPrimary:active:not(:disabled) {
+  transform: translateY(calc(1 * var(--dp)));
+}
+
+.btnPrimary:disabled {
+  opacity: 0.38;
+}
+
+/* DialogButton Secondary (Dialog.kt:133-155): minH 48dp, padX 16dp, borderless, labelLarge (14/18/600) */
+.btnSecondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  min-height: calc(48 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: var(--overlay-hover);
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.btnSecondary:hover:not(:disabled) {
+  background: var(--overlay-pressed);
+}
+
+.btnSecondary:active:not(:disabled) {
+  transform: translateY(calc(1 * var(--dp)));
+}
+
+.btnSecondary:disabled {
+  opacity: 0.38;
+}
+
+/* DialogButton Destructive (Dialog.kt:136,143): solid #E36A8A fill, borderless, minH 48dp */
+.btnDanger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  min-height: calc(48 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: var(--color-danger);
+  color: var(--on-accent);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.btnDanger:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.btnDanger:active:not(:disabled) {
+  transform: translateY(calc(1 * var(--dp)));
+}
+
+.btnDanger:disabled {
+  opacity: 0.38;
+}
+
+/* ---- NuvioChip (Chip.kt:15-55): 8dp radius, 8x12dp padding, borderDefault disabled ---- */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+  padding: calc(8 * var(--dp)) calc(12 * var(--dp));
+  border-radius: calc(8 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.chip:hover:not(:disabled) {
+  background: var(--overlay-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.chip:active:not(:disabled) {
+  background: var(--overlay-pressed);
+}
+
+.chipActive {
+  background: var(--overlay-selected);
+  border-color: var(--border-selected);
+  color: var(--text-primary);
+}
+
+.chip:disabled {
+  color: var(--text-disabled);
+  border-color: var(--border-default);
+}
+
+/* ---- NuvioInfoBadge (Components.kt:426-445): 999dp pill, 6x10dp padding ---- */
+.infoBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: calc(6 * var(--dp)) calc(10 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-muted);
+  font-size: calc(12 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 600;
+  letter-spacing: calc(0.8 * var(--sp));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Switch (Material 3 exact geometry + SettingsComponents.kt:381-391 colors) ---- */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: calc(52 * var(--dp));
+  height: calc(32 * var(--dp));
+  padding: 0;
+  border-radius: calc(999 * var(--dp));
+  border: calc(2 * var(--dp)) solid transparent;
+  background: var(--border-default);
+  box-shadow: none;
+  cursor: pointer;
+  transition:
+    background-color 200ms var(--ease-standard),
+    border-color 200ms var(--ease-standard);
+}
+
+.switch:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.switchChecked {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.switch:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.switch:disabled:not(.switchChecked) {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--color-white) 12%, transparent);
+  background: color-mix(in srgb, var(--border-strong) 10%, transparent);
+  background-clip: padding-box;
+}
+
+.switch:disabled:not(.switchChecked) .switchThumb {
+  background: color-mix(in srgb, var(--text-primary) 38%, var(--surface-elevated));
+}
+
+.switchThumb {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: calc(6 * var(--dp));
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--text-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+  transition:
+    inset-inline-start 200ms cubic-bezier(0.2, 0, 0, 1),
+    width 200ms cubic-bezier(0.2, 0, 0, 1),
+    height 200ms cubic-bezier(0.2, 0, 0, 1),
+    background-color 200ms var(--ease-standard);
+}
+
+.switchChecked .switchThumb {
+  inset-inline-start: calc(22 * var(--dp));
+  width: calc(24 * var(--dp));
+  height: calc(24 * var(--dp));
+  background: var(--on-accent);
+}
+
+/* ---- SurfaceEdge rim highlight (exact Gradients.kt 16% -> 4% vertical stroke) ---- */
+.surfaceEdge {
+  position: relative;
+  border: none;
+}
+
+.surfaceEdge::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: calc(1 * var(--dp));
+  background: var(--surface-edge-grad);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* ---- Modal Backdrop ---- */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(20 * var(--dp));
+  background: var(--overlay-scrim);
+  animation: nuvio-stream-fade-in var(--dur-fast) var(--ease-standard) both;
+}
+
+.dialogLayer {
+  z-index: var(--z-dialog);
+}
+
+.sheetLayer {
+  z-index: var(--z-sheet);
+  align-items: flex-end;
+  padding: calc(10 * var(--dp));
+}
+
+/* ---- DialogSurface / NuvioDialog (Dialog.kt:46-95): 28dp r, max 460dp, 18/24sp title, flat ---- */
+.dialog {
+  width: 100%;
+  max-width: calc(460 * var(--dp));
+  max-height: calc(100vh - calc(40 * var(--dp)));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(28 * var(--dp));
+  background-color: var(--surface-dialog);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.dialogTitle {
+  font-size: calc(18 * var(--sp));
+  line-height: calc(24 * var(--sp));
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-primary);
+}
+
+.dialogMessage {
+  margin: 0;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.dialogActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: calc(10 * var(--dp));
+  margin-block-start: calc(8 * var(--dp));
+}
+
+.dialogActions > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* ---- NuvioBottomSheet (floating 10dp inset, 24dp radius, max 520dp) ---- */
+.sheet {
+  width: 100%;
+  max-width: calc(520 * var(--dp));
+  max-height: calc(100vh - calc(28 * var(--dp)));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background-color: var(--surface-sheet);
+  box-shadow: none;
+}
+
+.sheetHandle {
+  width: calc(36 * var(--dp));
+  height: calc(4 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--border-strong);
+  margin-inline: auto;
+  margin-block-end: calc(4 * var(--dp));
+}
+
+.sheetRow {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--dp));
+  min-height: calc(56 * var(--dp));
+  padding: calc(10 * var(--dp)) calc(12 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: none;
+  background: var(--overlay-subtle);
+  color: var(--text-primary);
+  text-align: start;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.sheetRow:hover {
+  background: var(--overlay-hover);
+}
+
+.sheetRow:active {
+  background: var(--overlay-pressed);
+}
+
+.sheetRowText {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+  min-width: 0;
+}
+
+.sheetRowDesc {
+  color: var(--text-muted);
+}
+
+.sheetIconBox {
+  width: calc(36 * var(--dp));
+  height: calc(36 * var(--dp));
+  flex-shrink: 0;
+  border-radius: calc(8 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+
+/* ---- NuvioMenu (min 180dp, 16dp radius) ---- */
+.menuAnchor {
+  position: relative;
+  display: inline-block;
+}
+
+.menuPanel {
+  position: absolute;
+  inset-block-start: calc(100% + calc(6 * var(--dp)));
+  inset-inline-start: 0;
+  z-index: var(--z-dialog);
+  min-width: calc(180 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+  padding: calc(6 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background-color: var(--surface-popover);
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.5);
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(10 * var(--dp));
+  padding: calc(10 * var(--dp)) calc(12 * var(--dp));
+  border: none;
+  border-radius: calc(12 * var(--dp));
+  background: transparent;
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  text-align: start;
+}
+
+.menuItem:hover {
+  background: var(--overlay-hover);
+}
+
+.menuItemSelected {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--text-primary);
+}
+
+/* ---- NuvioToastHost / ToastHost (Components.kt:497-560): 12x16dp, 400 weight, borderless, z:16 ---- */
+.toastHost {
+  position: fixed;
+  inset-block-start: calc(22 * var(--dp));
+  inset-inline: 0;
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  pointer-events: none;
+  padding-inline: calc(16 * var(--dp));
+}
+
+.toastItem {
+  pointer-events: auto;
+  max-width: calc(480 * var(--dp));
+  padding: calc(12 * var(--dp)) calc(16 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: none;
+  background-color: var(--surface-popover);
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.5);
+  animation: nuvio-toast-in var(--dur-normal) var(--ease-standard) both;
+}
+
+@keyframes nuvio-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-10 * var(--dp)));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---- FloatingPrompt (bottom-center above 72dp, 24dp radius, 15s auto-dismiss) ---- */
+.floatingPromptWrap {
+  position: fixed;
+  inset-inline: 0;
+  inset-block-end: calc(72 * var(--dp));
+  z-index: var(--z-prompt);
+  display: flex;
+  justify-content: center;
+  padding-inline: calc(16 * var(--dp));
+  pointer-events: none;
+}
+
+.floatingPrompt {
+  pointer-events: auto;
+  width: 100%;
+  max-width: calc(520 * var(--dp));
+  display: flex;
+  align-items: center;
+  gap: calc(14 * var(--dp));
+  padding: calc(12 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background-color: var(--surface-popover);
+  box-shadow: 0 calc(8 * var(--dp)) calc(24 * var(--dp)) rgb(0 0 0 / 0.46);
+}
+
+.promptThumb {
+  width: calc(54 * var(--dp));
+  height: calc(78 * var(--dp));
+  flex-shrink: 0;
+  border-radius: calc(12 * var(--dp));
+  background: var(--accent-gradient);
+}
+
+.promptBody {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+}
+
+.promptSubtitle {
+  color: var(--text-secondary);
+}
+
+.promptTrack {
+  height: calc(8 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--overlay-hover);
+  overflow: hidden;
+}
+
+.promptFill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.promptPlayBtn {
+  width: calc(42 * var(--dp));
+  height: calc(42 * var(--dp));
+  flex-shrink: 0;
+  border: none;
+  border-radius: calc(999 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---- PosterZoomActionOverlay (36dp blur + 0.45 scrim + ash burn canvas) ---- */
+.zoomBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(24 * var(--dp));
+  flex-wrap: wrap;
+  padding: calc(24 * var(--dp));
+  background: var(--overlay-scrim-zoom);
+  backdrop-filter: blur(calc(36 * var(--dp)));
+  -webkit-backdrop-filter: blur(calc(36 * var(--dp)));
+}
+
+.zoomPosterWrap {
+  position: relative;
+  width: calc(196 * var(--dp));
+  height: calc(294 * var(--dp));
+  border-radius: calc(18 * var(--dp));
+  overflow: hidden;
+}
+
+.zoomPosterArt {
+  width: 100%;
+  height: 100%;
+  border-radius: calc(18 * var(--dp));
+  background:
+    radial-gradient(circle at 28% 22%, color-mix(in srgb, var(--focus-ring) 58%, transparent), transparent 62%),
+    var(--accent-gradient);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: calc(18 * var(--dp));
+  color: var(--on-accent);
+  box-shadow: 0 calc(20 * var(--dp)) calc(56 * var(--dp)) rgb(0 0 0 / 0.55);
+}
+
+.ashCanvas {
+  position: absolute;
+  inset: calc(-40 * var(--dp));
+  width: calc(100% + calc(80 * var(--dp)));
+  height: calc(100% + calc(80 * var(--dp)));
+  pointer-events: none;
+}
+
+.zoomMenu {
+  width: min(calc(280 * var(--dp)), calc(100vw - calc(48 * var(--dp))));
+  display: flex;
+  flex-direction: column;
+  border-radius: calc(20 * var(--dp));
+  background-color: var(--surface-elevated);
+  overflow: hidden;
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.5);
+}
+
+.zoomMenuRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(14 * var(--dp)) calc(16 * var(--dp));
+  border: none;
+  border-block-end: calc(0.5 * var(--dp)) solid var(--overlay-hover);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  text-align: start;
+}
+
+.zoomMenuRow:last-child {
+  border-block-end: none;
+}
+
+.zoomMenuRow:hover {
+  background: var(--overlay-hover);
+}
+
+.zoomMenuDanger {
+  color: var(--color-danger);
+}
+
+.skeletonBox {
+  border-radius: calc(12 * var(--dp));
+}

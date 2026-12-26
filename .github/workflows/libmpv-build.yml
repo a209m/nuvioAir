@@ -1,0 +1,249 @@
+name: libmpv-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/libmpv/**"
+      - "scripts/size-budget-check.py"
+      - ".github/workflows/libmpv-build.yml"
+  pull_request:
+    paths:
+      - "scripts/libmpv/**"
+      - "scripts/size-budget-check.py"
+      - ".github/workflows/libmpv-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 (${{ matrix.shader_compiler }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shader_compiler: [glslang, shaderc]
+    env:
+      SHADER_COMPILER: ${{ matrix.shader_compiler }}
+      FFMPEG_LINK_MODE: static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git curl tar xz make
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-meson
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-nasm
+            mingw-w64-clang-x86_64-python-jinja
+            mingw-w64-clang-x86_64-freetype
+            mingw-w64-clang-x86_64-fribidi
+            mingw-w64-clang-x86_64-harfbuzz
+            mingw-w64-clang-x86_64-libunibreak
+            mingw-w64-clang-x86_64-libxml2
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-bzip2
+            mingw-w64-clang-x86_64-libiconv
+            mingw-w64-clang-x86_64-spirv-cross
+            mingw-w64-clang-x86_64-glslang
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-ffmpeg
+
+      - name: Compute build cache key
+        id: cache-key
+        shell: bash
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-windows.sh | sha256sum | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/cache@v4
+        id: libmpv-cache
+        with:
+          path: dist/libmpv/windows-x86_64-${{ matrix.shader_compiler }}
+          key: libmpv-win-x64-${{ matrix.shader_compiler }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Build Windows libmpv
+        if: steps.libmpv-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          OUT_DIR="${PWD}/dist/libmpv/windows-x86_64-${SHADER_COMPILER}" \
+          bash scripts/libmpv/build-windows.sh
+
+      - name: Run media verification matrix
+        shell: msys2 {0}
+        run: |
+          python3 scripts/libmpv/verify-media-matrix.py \
+            --fixtures-dir fixtures/generated \
+            --libmpv "${PWD}/dist/libmpv/windows-x86_64-${SHADER_COMPILER}/libmpv-2.dll" \
+            --report "${PWD}/dist/libmpv/windows-x86_64-${SHADER_COMPILER}/media-matrix-report.json"
+
+      - name: Enforce size budget gate
+        shell: bash
+        run: |
+          python scripts/size-budget-check.py \
+            --platform windows \
+            --arch x86_64 \
+            --size-report "dist/libmpv/windows-x86_64-${SHADER_COMPILER}/size-report.json" \
+            --ccs-manifest "dist/libmpv/windows-x86_64-${SHADER_COMPILER}/ccs-manifest.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-windows-x86_64-${{ matrix.shader_compiler }}
+          path: dist/libmpv/windows-x86_64-${{ matrix.shader_compiler }}
+          if-no-files-found: error
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          # Switch to macos-14 cross-compile if macos-15-intel is unavailable on org plan.
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      ARCH: ${{ matrix.arch }}
+      SHADER_COMPILER: glslang
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build tools
+        run: |
+          brew install meson ninja pkg-config nasm yasm freetype fribidi harfbuzz libunibreak libxml2 vulkan-headers vulkan-loader glslang spirv-cross ffmpeg
+          python3 -m pip install --quiet jinja2
+
+      - name: Compute build cache key
+        id: cache-key
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-macos.sh | shasum -a 256 | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/cache@v4
+        id: libmpv-cache
+        with:
+          path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          key: libmpv-mac-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Build macOS libmpv
+        if: steps.libmpv-cache.outputs.cache-hit != 'true'
+        run: |
+          OUT_DIR="${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}" \
+          bash scripts/libmpv/build-macos.sh
+
+      - name: Run media verification matrix
+        run: |
+          python3 scripts/libmpv/verify-media-matrix.py \
+            --fixtures-dir fixtures/generated \
+            --libmpv "${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/libmpv.2.dylib" \
+            --report "${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/media-matrix-report.json"
+
+      - name: Enforce size budget gate
+        run: |
+          python3 scripts/size-budget-check.py \
+            --platform macos \
+            --arch "${ARCH}" \
+            --size-report "dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/size-report.json" \
+            --ccs-manifest "dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/ccs-manifest.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [verify-system, bundle]
+    env:
+      SHADER_COMPILER: glslang
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system deps (verify-system)
+        if: matrix.mode == 'verify-system'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev libmpv2 pkg-config binutils ffmpeg
+
+      - name: Install build deps (bundle)
+        if: matrix.mode == 'bundle'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl tar xz-utils meson ninja-build pkg-config nasm \
+            libass-dev libfreetype6-dev libfribidi-dev libharfbuzz-dev libunibreak-dev \
+            libxml2-dev zlib1g-dev libbz2-dev libwayland-dev wayland-protocols libxkbcommon-dev \
+            libx11-dev libxext-dev libxrandr-dev libxscrnsaver-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libva-dev libvulkan-dev glslang-tools glslang-dev spirv-cross python3-jinja2 ffmpeg
+
+      - name: Compute build cache key
+        id: cache-key
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-linux.sh | sha256sum | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/cache@v4
+        id: libmpv-cache
+        if: matrix.mode == 'bundle'
+        with:
+          path: dist/libmpv/linux-x86_64-bundle
+          key: libmpv-linux-x86_64-bundle-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Build or verify Linux libmpv
+        if: matrix.mode == 'verify-system' || steps.libmpv-cache.outputs.cache-hit != 'true'
+        run: |
+          OUT_DIR="${PWD}/dist/libmpv/linux-x86_64-${{ matrix.mode }}" \
+          bash scripts/libmpv/build-linux.sh --mode=${{ matrix.mode }}
+
+      - name: Run media verification matrix
+        run: |
+          if [ "${{ matrix.mode }}" = "verify-system" ]; then
+            LIBMPV_PATH="$(cat "dist/libmpv/linux-x86_64-verify-system/system-libmpv-path.txt")"
+          else
+            LIBMPV_PATH="$(find "dist/libmpv/linux-x86_64-bundle" -maxdepth 1 -name 'libmpv.so.2.*' | head -n 1)"
+          fi
+          python3 scripts/libmpv/verify-media-matrix.py \
+            --fixtures-dir fixtures/generated \
+            --libmpv "${LIBMPV_PATH}" \
+            --report "dist/libmpv/linux-x86_64-${{ matrix.mode }}/media-matrix-report.json"
+
+      - name: Enforce size budget gate
+        run: |
+          args=(--platform linux --arch x86_64 --size-report "dist/libmpv/linux-x86_64-${{ matrix.mode }}/size-report.json")
+          if [ "${{ matrix.mode }}" = "bundle" ]; then
+            args+=(--ccs-manifest "dist/libmpv/linux-x86_64-bundle/ccs-manifest.json")
+          fi
+          python3 scripts/size-budget-check.py "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-linux-x86_64-${{ matrix.mode }}
+          path: dist/libmpv/linux-x86_64-${{ matrix.mode }}
+          if-no-files-found: error

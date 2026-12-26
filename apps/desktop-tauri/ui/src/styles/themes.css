@@ -1,0 +1,197 @@
+/* All 13 dark palettes verbatim from ThemeColors.kt (no light theme exists) */
+
+[data-theme="white"] {
+  --accent: #F5F5F5;
+  --accent-var: #E0E0E0;
+  --native-accent-hex: #F5F5F5;
+  --on-accent: #111111;
+  --on-accent-var: #111111;
+  --accent-gradient: linear-gradient(135deg, #F5F5F5, #F5F5F5);
+  --focus-ring: #FFFFFF;
+  --focus-bg: #303030;
+  --color-bg: #0D0D0D;
+  --surface-elevated: #1A1A1A;
+  --surface-card: #222222;
+}
+
+[data-theme="gold"] {
+  --accent: #E8A91C;
+  --accent-var: #9A6200;
+  --native-accent-hex: #FFD45C;
+  --on-accent: #111111;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #8A5700, #E8A91C, #FFF1A8, #FFD45C, #9A6200);
+  --focus-ring: #FFD45C;
+  --focus-bg: #3D2D1A;
+  --color-bg: #0F0E0B;
+  --surface-elevated: #1D1A14;
+  --surface-card: #262116;
+}
+
+[data-theme="jade"] {
+  --accent: #22D37C;
+  --accent-var: #0BBF9A;
+  --native-accent-hex: #7BF08D;
+  --on-accent: #111111;
+  --on-accent-var: #111111;
+  --accent-gradient: linear-gradient(135deg, #7BF08D, #22D37C, #0BBF9A);
+  --focus-ring: #7BF08D;
+  --focus-bg: #153A2C;
+  --color-bg: #0B0F0D;
+  --surface-elevated: #141D18;
+  --surface-card: #16251D;
+}
+
+[data-theme="rose_gold"] {
+  --accent: #EC70A9;
+  --accent-var: #B75AFF;
+  --native-accent-hex: #FFB37A;
+  --on-accent: #111111;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #B75AFF, #EC70A9, #FFB37A);
+  --focus-ring: #FFB37A;
+  --focus-bg: #442037;
+  --color-bg: #100C0F;
+  --surface-elevated: #1F161D;
+  --surface-card: #281A24;
+}
+
+[data-theme="arctic_blue"] {
+  --accent: #3185F5;
+  --accent-var: #4D55E8;
+  --native-accent-hex: #4DE3FF;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #4DE3FF, #3185F5, #4D55E8);
+  --focus-ring: #4DE3FF;
+  --focus-bg: #172844;
+  --color-bg: #0B0E14;
+  --surface-elevated: #141A24;
+  --surface-card: #161E2A;
+}
+
+[data-theme="graphite"] {
+  --accent: #AAB2BE;
+  --accent-var: #687381;
+  --native-accent-hex: #F3F5F7;
+  --on-accent: #111111;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #F3F5F7, #AAB2BE, #687381);
+  --focus-ring: #F3F5F7;
+  --focus-bg: #30343A;
+  --color-bg: #0C0D0F;
+  --surface-elevated: #17191D;
+  --surface-card: #20242A;
+}
+
+[data-theme="crimson"] {
+  --accent: #E53935;
+  --accent-var: #C62828;
+  --native-accent-hex: #E53935;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #E53935, #E53935);
+  --focus-ring: #FF5252;
+  --focus-bg: #3D1A1A;
+  --color-bg: #0D0D0D;
+  --surface-elevated: #1A1A1A;
+  --surface-card: #241A1A;
+}
+
+[data-theme="ocean"] {
+  --accent: #1E88E5;
+  --accent-var: #1565C0;
+  --native-accent-hex: #1E88E5;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #1E88E5, #1E88E5);
+  --focus-ring: #42A5F5;
+  --focus-bg: #1A2D3D;
+  --color-bg: #0D0D0F;
+  --surface-elevated: #1A1A1E;
+  --surface-card: #1A1F24;
+}
+
+[data-theme="violet"] {
+  --accent: #8E24AA;
+  --accent-var: #6A1B9A;
+  --native-accent-hex: #8E24AA;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #8E24AA, #8E24AA);
+  --focus-ring: #AB47BC;
+  --focus-bg: #2D1A3D;
+  --color-bg: #0D0D0F;
+  --surface-elevated: #1A1A1E;
+  --surface-card: #1F1A24;
+}
+
+[data-theme="emerald"] {
+  --accent: #43A047;
+  --accent-var: #2E7D32;
+  --native-accent-hex: #43A047;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #43A047, #43A047);
+  --focus-ring: #66BB6A;
+  --focus-bg: #1A3D1E;
+  --color-bg: #0D0D0D;
+  --surface-elevated: #1A1A1A;
+  --surface-card: #1A241A;
+}
+
+[data-theme="amber"] {
+  --accent: #FB8C00;
+  --accent-var: #EF6C00;
+  --native-accent-hex: #FB8C00;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #FB8C00, #FB8C00);
+  --focus-ring: #FFA726;
+  --focus-bg: #3D2D1A;
+  --color-bg: #0F0D0D;
+  --surface-elevated: #1E1A1A;
+  --surface-card: #24201A;
+}
+
+[data-theme="rose"] {
+  --accent: #D81B60;
+  --accent-var: #C2185B;
+  --native-accent-hex: #D81B60;
+  --on-accent: #FFFFFF;
+  --on-accent-var: #FFFFFF;
+  --accent-gradient: linear-gradient(135deg, #D81B60, #D81B60);
+  --focus-ring: #EC407A;
+  --focus-bg: #3D1A2D;
+  --color-bg: #0D0D0D;
+  --surface-elevated: #1A1A1A;
+  --surface-card: #241A1F;
+}
+
+/* Custom fallback defaults — overridden live by core/customTheme.ts */
+[data-theme="custom"] {
+  --accent: #EC70A9;
+  --accent-var: #FFB37A;
+  --native-accent-hex: #FFB37A;
+  --on-accent: #000000;
+  --on-accent-var: #000000;
+  --accent-gradient: linear-gradient(135deg, #B75AFF, #EC70A9, #FFB37A);
+  --focus-ring: #FFB37A;
+  --focus-bg: color-mix(in srgb, #242424 82%, #EC70A9 18%);
+  --color-bg: color-mix(in srgb, #0C0D0F 97.5%, #EC70A9 2.5%);
+  --surface-elevated: color-mix(in srgb, #17191D 95.5%, #EC70A9 4.5%);
+  --surface-card: color-mix(in srgb, #20242A 94%, #EC70A9 6%);
+}
+
+/* Derived surface aliases shared by dialogs, sheets, menus, popovers */
+[data-theme] {
+  --surface-dialog: var(--surface-elevated);
+  --surface-sheet: var(--surface-elevated);
+  --surface-popover: var(--surface-card);
+  --border-focus: var(--focus-ring);
+}
+
+/* AMOLED overrides --color-bg ONLY; elevated/card/dialog/sheet/popover remain palette-tinted */
+[data-amoled="true"] {
+  --color-bg: #000000;
+}

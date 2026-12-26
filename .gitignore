@@ -1,0 +1,37 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+apps/desktop-tauri/ui/dist/
+apps/desktop-tauri/ui/.vite/
+*.local
+
+# Tauri / Native runtime binaries & scratch fixtures
+apps/desktop-tauri/gen/
+apps/desktop-tauri/target/
+*.dll
+*.dylib
+*.so
+*.so.*
+*.pdb
+*.lib
+*.exp
+*.a
+.ref/
+.tmp/
+tmp/
+fixtures/generated/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example

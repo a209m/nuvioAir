@@ -1,0 +1,28 @@
+[package]
+name = "nuvio-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+lru.workspace = true
+nuvio-autosync = { path = "../nuvio-autosync" }
+nuvio-catalog = { path = "../nuvio-catalog" }
+nuvio-cloud = { path = "../nuvio-cloud" }
+nuvio-core = { path = "../nuvio-core" }
+nuvio-mpv = { path = "../nuvio-mpv" }
+nuvio-os = { path = "../nuvio-os" }
+nuvio-p2p = { path = "../nuvio-p2p" }
+nuvio-plugins = { path = "../nuvio-plugins" }
+nuvio-streams = { path = "../nuvio-streams" }
+nuvio-usenet = { path = "../nuvio-usenet" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url = "2"

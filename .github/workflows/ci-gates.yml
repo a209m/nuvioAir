@@ -1,0 +1,96 @@
+name: ci-gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-size:
+    name: Hygiene, Assets, Licenses & Config Gates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install cryptography for checksum self-test
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Run release hygiene & self-tests
+        run: |
+          python3 scripts/ci/verify-release-hygiene.py
+          python3 scripts/ci/verify-release-hygiene.py --self-test
+          python3 scripts/size-budget-check.py --self-test
+          python3 scripts/ci/sign-checksums.py --self-test
+
+      - name: Validate packaging XML, YAML, and shell syntax
+        run: |
+          python3 -c "
+          import pathlib, xml.etree.ElementTree as ET, yaml
+          for xf in ('packaging/windows/wix-fragment.wxs', 'packaging/linux/com.nuvio.media.desktop.metainfo.xml'):
+              ET.parse(xf)
+          for yf in ('.github/workflows/ci-gates.yml', '.github/workflows/release.yml', 'packaging/linux/com.nuvio.media.desktop.yml'):
+              yaml.safe_load(pathlib.Path(yf).read_text(encoding='utf-8'))
+          print('OK: XML and YAML valid.')
+          "
+          bash -n packaging/macos/verify-single-arch-dmg.sh packaging/linux/build-appimage-zsync.sh
+
+  ui-checks:
+    name: UI Typecheck, Build & Unit Tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/desktop-tauri/ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop-tauri/ui/pnpm-lock.yaml
+
+      - name: Install, typecheck, build, and test UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          pnpm run test:unit
+
+  rust-matrix:
+    name: Rust Compile & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GTK/WebKit/MPRIS/libmpv build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libdbus-1-dev libsecret-1-dev libmpv-dev libmpv2 libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-platform compile check (incl. Linux zbus MPRIS2 & Keep-Awake)
+        run: cargo check --workspace --all-targets
+
+      - name: Run workspace unit & golden tests
+        run: cargo test --workspace

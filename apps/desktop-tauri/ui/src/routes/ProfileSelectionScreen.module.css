@@ -1,0 +1,496 @@
+/* ProfileSelectionScreen & PinEntryDialog — exact 1:1 parity with upstream 0.1.45-beta */
+
+@keyframes profile-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(calc(20 * var(--dp)));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes profile-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(calc(30 * var(--dp))) scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes profile-manage-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pin-dot-pop {
+  0% {
+    transform: scale(1.5);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* Exact MemberBrandWordmark.kt sweep: 2750ms ease-in-out alternate */
+@keyframes member-badge-sweep {
+  from {
+    background-position: 0% 50%;
+  }
+  to {
+    background-position: 100% 50%;
+  }
+}
+
+.page {
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+
+.backBtn {
+  position: absolute;
+  inset-block-start: calc(8 * var(--dp));
+  inset-inline-start: calc(16 * var(--dp));
+  z-index: 2;
+}
+
+.center {
+  --wordmark-h: calc(34 * var(--dp));
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding-inline: calc(24 * var(--dp));
+  padding-block-start: calc(60 * var(--dp));
+  padding-block-end: calc(32 * var(--dp));
+}
+
+:global(html[data-bp-768="1"]) .center {
+  --wordmark-h: calc(42 * var(--dp));
+  justify-content: center;
+  padding-block: 0;
+}
+
+.memberWordmarkRow {
+  display: inline-flex;
+  align-items: center;
+  height: var(--wordmark-h);
+  animation: profile-fade-up 600ms var(--ease-fast-out-slow-in) both;
+}
+
+.brandWordmark {
+  height: var(--wordmark-h);
+  font-size: var(--wordmark-h);
+  max-width: 100%;
+}
+
+.memberBadge {
+  margin-inline-start: calc(var(--wordmark-h) * 0.14);
+  font-size: calc(var(--wordmark-h) * 132 / 344 * 1.08);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transform: translateY(calc(var(--wordmark-h) * -12 / 344));
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: member-badge-sweep 2750ms cubic-bezier(0.42, 0, 0.58, 1) infinite alternate;
+}
+
+.memberBadgeSupporter {
+  background-image: linear-gradient(
+    100deg,
+    #D4843D 0%,
+    #FFDE90 50%,
+    #D4843D 100%
+  );
+}
+
+.memberBadgePlus {
+  background-image: linear-gradient(
+    100deg,
+    #91A8FF 0%,
+    #F08BD8 52%,
+    #FF9B8E 78%,
+    #91A8FF 100%
+  );
+}
+
+/* Exact ProfileSelectionScreen.kt:195-204: 30sp / bold / letter-spacing 0 */
+.heading {
+  margin: calc(18 * var(--dp)) 0 0;
+  text-align: center;
+  color: var(--text-primary);
+  font-size: calc(30 * var(--sp));
+  line-height: calc(36 * var(--sp));
+  font-weight: 700;
+  letter-spacing: 0;
+  animation: profile-fade-up 600ms var(--ease-fast-out-slow-in) both;
+}
+
+:global(html[data-bp-768="1"]) .heading {
+  margin-block-start: calc(22 * var(--dp));
+}
+
+/* Mobile (<768dp): 2-column rows; Tablet/Desktop (>=768dp): horizontalScroll single row */
+.gridScroll {
+  width: 100%;
+  margin-block-start: calc(48 * var(--dp));
+  display: flex;
+  justify-content: center;
+}
+
+:global(html[data-bp-768="1"]) .gridScroll {
+  margin-block-start: calc(28 * var(--dp));
+  overflow-x: auto;
+  overflow-y: visible;
+  padding-inline: calc(4 * var(--dp));
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, calc(150 * var(--dp)));
+  gap: calc(20 * var(--dp));
+  justify-content: center;
+}
+
+:global(html[data-bp-768="1"]) .grid {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: calc(20 * var(--dp));
+  width: max-content;
+  margin-inline: auto;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: calc(150 * var(--dp));
+  padding: calc(8 * var(--dp));
+  border: none;
+  border-radius: calc(20 * var(--dp));
+  background: transparent;
+  color: var(--text-primary);
+  flex-shrink: 0;
+  animation: profile-card-in 500ms var(--ease-fast-out-slow-in) var(--card-delay, 150ms) both;
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+
+.card:active {
+  transform: scale(0.95);
+}
+
+.avatarWrap {
+  position: relative;
+  width: calc(110 * var(--dp));
+  height: calc(110 * var(--dp));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Static 110dp halo shown behind image avatars only (ProfileSelectionScreen.kt:429-436) */
+.avatarHalo {
+  position: absolute;
+  inset: 0;
+  border-radius: calc(999 * var(--dp));
+  background: color-mix(in srgb, var(--avatar-color, var(--accent)) 20%, transparent);
+  pointer-events: none;
+}
+
+.avatarCircle {
+  position: relative;
+  z-index: 1;
+  width: calc(100 * var(--dp));
+  height: calc(100 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: calc(2 * var(--dp)) solid color-mix(in srgb, var(--avatar-color, var(--accent)) 40%, transparent);
+  background: color-mix(in srgb, var(--avatar-color, var(--accent)) 15%, transparent);
+  color: var(--avatar-color, var(--accent));
+  font-size: calc(38 * var(--sp));
+  font-weight: 700;
+}
+
+.avatarCircleImage {
+  border: none;
+  background: var(--avatar-color, var(--accent));
+}
+
+.avatarFallbackIcon {
+  width: calc(46 * var(--dp));
+  height: calc(46 * var(--dp));
+}
+
+.avatarImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.badgeCorner {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: 0;
+  inset-block-end: 0;
+  border-radius: calc(999 * var(--dp));
+  border: calc(2 * var(--dp)) solid var(--color-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.badgeEdit {
+  width: calc(34 * var(--dp));
+  height: calc(34 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.badgeEditIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+}
+
+.badgeLock {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+  background: var(--surface-card);
+  color: var(--text-muted);
+}
+
+.badgeLockIcon {
+  width: calc(14 * var(--dp));
+  height: calc(14 * var(--dp));
+}
+
+.addCircle {
+  background: color-mix(in srgb, var(--surface-card) 50%, transparent);
+  border: calc(2 * var(--dp)) solid color-mix(in srgb, var(--text-muted) 20%, transparent);
+  color: color-mix(in srgb, var(--text-muted) 70%, transparent);
+}
+
+.addIcon {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+}
+
+.profileName {
+  margin-block-start: calc(12 * var(--dp));
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(16 * var(--sp));
+  font-weight: 600;
+  text-align: center;
+  color: var(--text-primary);
+}
+
+.addProfileName {
+  margin-block-start: calc(12 * var(--dp));
+  font-size: calc(16 * var(--sp));
+  font-weight: 600;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+/* Exact Manage Profiles button (ProfileSelectionScreen.kt:290-316): pad 10×24dp, r:24dp */
+.manageBtn {
+  margin-block-start: calc(48 * var(--dp));
+  padding: calc(10 * var(--dp)) calc(24 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  border: calc(1 * var(--dp)) solid color-mix(in srgb, var(--text-muted) 30%, transparent);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: calc(15 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  animation: profile-manage-fade 500ms var(--ease-standard) 300ms both;
+}
+
+:global(html[data-bp-768="1"]) .manageBtn {
+  margin-block-start: calc(28 * var(--dp));
+}
+
+.manageBtnActive {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+}
+
+/* ---- PinEntryDialog (exact PinEntryDialog.kt: DialogSurface, no title header/Cancel, 16dp dots, 64dp borderless keys) ---- */
+.pinBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(20 * var(--dp));
+  background: var(--overlay-scrim);
+}
+
+.pinDialog {
+  width: 100%;
+  max-width: calc(460 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(28 * var(--dp));
+  background: var(--surface-dialog);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  outline: none;
+}
+
+.pinHeading {
+  color: var(--text-primary);
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 700;
+  text-align: center;
+}
+
+.pinSubtext {
+  margin: calc(4 * var(--dp)) 0 0;
+  color: var(--text-muted);
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  text-align: center;
+}
+
+.pinDots {
+  display: flex;
+  align-items: center;
+  gap: calc(16 * var(--dp));
+  margin-block-start: calc(28 * var(--dp));
+}
+
+.pinDot {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: calc(2 * var(--dp)) solid var(--border-default);
+  background: transparent;
+}
+
+.pinDotFilled {
+  border-color: transparent;
+  background: var(--accent);
+  animation: pin-dot-pop 180ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+.pinDotError {
+  border-color: var(--color-danger);
+}
+
+.pinDotFilled.pinDotError {
+  border-color: transparent;
+  background: var(--color-danger);
+}
+
+.pinSpinner {
+  margin-block-start: calc(12 * var(--dp));
+}
+
+.pinError {
+  margin: calc(12 * var(--dp)) 0 0;
+  text-align: center;
+  font-size: calc(14 * var(--sp));
+  color: var(--color-danger);
+}
+
+.pinLockout {
+  margin: calc(8 * var(--dp)) 0 0;
+  font-size: calc(13 * var(--sp));
+  color: var(--color-warning);
+  text-align: center;
+}
+
+.keypad {
+  display: grid;
+  grid-template-columns: repeat(3, calc(64 * var(--dp)));
+  gap: calc(12 * var(--dp));
+  justify-content: center;
+  margin-block-start: calc(28 * var(--dp));
+}
+
+.keySpacer {
+  width: calc(64 * var(--dp));
+  height: calc(64 * var(--dp));
+}
+
+.keyBtn {
+  width: calc(64 * var(--dp));
+  height: calc(64 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.keyBtn:disabled {
+  opacity: 0.4;
+}
+
+.keyBackspaceIcon {
+  width: calc(24 * var(--dp));
+  height: calc(24 * var(--dp));
+}
+
+.forgotLink {
+  margin-block-start: calc(16 * var(--dp));
+  border: none;
+  border-radius: calc(8 * var(--dp));
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(14 * var(--sp));
+  font-weight: 500;
+  padding: calc(6 * var(--dp)) calc(12 * var(--dp));
+}
+
+.resetForm {
+  width: 100%;
+  margin-block-start: calc(20 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--dp));
+}
+
+.resetInput {
+  width: 100%;
+  height: calc(48 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  user-select: text;
+}

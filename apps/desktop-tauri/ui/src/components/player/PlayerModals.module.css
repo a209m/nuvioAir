@@ -1,0 +1,2213 @@
+/* Verbatim port of upstream NuvioDesktop 0.1.45-beta player-ui/controls.css */
+/* Raw px geometry, opaque #16171d side panels & dialogs, ZERO backdrop-filter blur */
+
+.modalBackdrop,
+.railBackdrop,
+.sideBackdrop {
+  --theme-accent: var(--accent, #2f6fed);
+  --theme-accent-strong: color-mix(in srgb, var(--theme-accent) 90%, #fff);
+  --theme-on-accent: var(--on-accent, #fff);
+  --theme-focus: var(--focus-ring, #9ecaff);
+  --theme-surface-elevated: #16171d;
+  --theme-surface-card: rgba(255, 255, 255, 0.08);
+  --theme-surface-popover: rgba(255, 255, 255, 0.08);
+  --theme-text-primary: var(--player-controls-fg, #fff);
+  --theme-text-secondary: rgba(255, 255, 255, 0.72);
+  --theme-text-muted: rgba(255, 255, 255, 0.6);
+  --theme-border-default: rgba(255, 255, 255, 0.12);
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion-fast: 120ms;
+  --motion-standard: 180ms;
+  --motion-panel: 220ms;
+}
+
+/* Exact controls.css:2101-2114 modal-layer */
+.modalBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.54);
+  pointer-events: auto;
+  animation: modalFadeIn var(--motion-standard) ease both;
+}
+
+/* Exact controls.css:2169-2187 player-rail-modal + #subtitleModal */
+.railBackdrop {
+  --rail-bottom-clearance: calc(var(--slider-bottom, 16px) + 90px);
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: clamp(28px, 4vw, 52px) clamp(28px, 4vw, 52px) max(clamp(64px, 11vh, 124px), var(--rail-bottom-clearance));
+  background:
+    linear-gradient(90deg, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.66) 36%, transparent 82%),
+    linear-gradient(180deg, rgba(0, 0, 0, 0.6) 0%, rgba(0, 0, 0, 0.34) 30%, rgba(0, 0, 0, 0.14) 60%, transparent 100%),
+    rgba(0, 0, 0, 0.34);
+  pointer-events: auto;
+  animation: modalFadeIn var(--motion-standard) ease both;
+}
+
+/* Exact controls.css:2216-2222 player-side-modal */
+.sideBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
+  background: rgba(0, 0, 0, 0.34);
+  pointer-events: auto;
+  animation: modalFadeIn var(--motion-standard) ease both;
+}
+
+@keyframes modalFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes panelSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes panelSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* Exact controls.css:2125-2158 track-panel.submit (opaque #16171d, zero blur) */
+.panelCard {
+  position: relative;
+  width: min(92vw, 520px);
+  max-height: min(90vh, 600px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px 20px;
+  border-radius: 24px;
+  border: 1px solid var(--theme-border-default);
+  background: #16171d;
+  color: #fff;
+  box-shadow: 0 20px 70px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  animation: panelSlideUp var(--motion-panel) var(--ease-out) both;
+}
+
+/* Exact controls.css:2189-2201 transparent subtitle rail wrapper */
+.railPanel {
+  width: auto;
+  max-width: calc(100vw - clamp(56px, 8vw, 104px));
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: #fff;
+  animation: panelSlideUp var(--motion-panel) var(--ease-out) both;
+}
+
+.railBackdropBottom {
+  align-items: flex-end;
+}
+
+.audioRailPanel {
+  width: min(444px, calc(100vw - clamp(56px, 8vw, 104px)));
+}
+
+.railHeaderTitle {
+  margin: 0;
+  padding: 0 0 12px;
+  color: #fff;
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 500;
+}
+
+.audioRailList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: min(620px, calc(100vh - clamp(120px, 18vh, 160px)));
+  overflow-y: auto;
+  padding: 8px 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+}
+
+.railPanel.audioRailPanel .audioRailRow {
+  padding: 8px 12px;
+}
+
+.audioTrackCopy {
+  min-width: 0;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.audioTrackName {
+  overflow: hidden;
+  color: inherit;
+  font-size: 16px;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audioTrackLang {
+  overflow: hidden;
+  color: var(--theme-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listRowActive .audioTrackLang {
+  color: color-mix(in srgb, var(--theme-on-accent) 82%, transparent);
+}
+
+.audioTrackCheck {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  color: var(--theme-on-accent);
+  opacity: 0;
+}
+
+.listRowActive .audioTrackCheck {
+  opacity: 1;
+}
+
+.speedRailLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  line-height: 1.25;
+}
+
+.panelContext {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--theme-text-secondary);
+  font-size: 16px;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.sourceTopRow {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.statusChip {
+  flex: 0 0 auto;
+  border-radius: 999px;
+  padding: 3px 7px;
+  font-size: 10px;
+  line-height: 1.1;
+  font-weight: 800;
+  letter-spacing: 0;
+  background: var(--theme-accent);
+  color: var(--theme-on-accent);
+}
+
+.streamBadgeRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  margin-bottom: 2px;
+}
+
+.streamSizeBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--theme-surface-popover);
+  border: 1px solid var(--theme-border-default);
+  color: var(--theme-text-primary);
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
+.seasonChipRow {
+  gap: 12px;
+  padding: 4px;
+}
+
+.sidePanel .sourceChipRow {
+  gap: 16px;
+  padding: 4px 8px;
+  margin-top: 4px;
+}
+
+.sidePanel .sourceChip {
+  padding: 10px 16px;
+  border-radius: 20px;
+}
+
+.sidePanel .chaptersList {
+  gap: 8px;
+  padding-top: 14px;
+}
+
+.sidePanel .sourceViewport {
+  margin-top: 10px;
+  padding: 4px 10px 8px;
+}
+
+.seasonChip {
+  padding: 10px 20px;
+  border-radius: 24px;
+}
+
+.seasonChip.chipSelected,
+.seasonChip.chipSelected:hover:not(:disabled) {
+  border-color: transparent;
+  background: #f5f5f5;
+  color: #000;
+}
+
+/* Exact controls.css:2224-2232 player-side-panel (520px, 16px 0 0 16px, opaque #16171d, zero blur) */
+.sidePanel {
+  position: relative;
+  width: min(520px, calc(100vw - 24px));
+  height: 100%;
+  max-height: none;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+  border: 0;
+  border-radius: 16px 0 0 16px;
+  background: #16171d;
+  color: #fff;
+  box-shadow: -18px 0 54px rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+  animation: panelSlideIn var(--motion-panel) var(--ease-out) both;
+}
+
+.panelHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.panelTitle {
+  margin: 0;
+  color: var(--theme-text-primary);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.railPanel .panelHeader {
+  padding-bottom: 12px;
+}
+
+.railPanel .panelTitle {
+  color: #fff;
+  font-size: 28px;
+  line-height: 34px;
+  font-weight: 500;
+}
+
+.railCloseBtn {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.68);
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease,
+    color var(--motion-standard) ease;
+}
+
+.railCloseBtn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.railCloseBtn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.railCloseBtn:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 2px;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Exact controls.css:2454-2481 3-rail subtitle geometry: 200px 300px 280px, gap 14px */
+.subtitleRails {
+  display: grid;
+  grid-template-columns: 200px 300px 280px;
+  grid-template-rows: minmax(0, 1fr);
+  flex: 0 1 auto;
+  min-height: 0;
+  align-items: stretch;
+  gap: 14px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.subtitleRails::-webkit-scrollbar {
+  display: none;
+}
+
+.railCol {
+  min-width: 0;
+  min-height: 0;
+  max-height: calc(100vh - clamp(152px, 22vh, 220px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.railTitle {
+  flex-shrink: 0;
+  overflow: hidden;
+  color: var(--theme-text-muted);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.scrollList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 8px 4px 8px 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+}
+
+.sidePanel .scrollList {
+  gap: 8px;
+  padding: 4px 8px 8px;
+}
+
+.scrollList::-webkit-scrollbar {
+  width: 6px;
+}
+
+.scrollList::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+/* Exact controls.css:2864-2925 track-row & source-row */
+.listRow {
+  width: 100%;
+  min-height: 42px;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  text-align: left;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease,
+    border-color var(--motion-standard) ease,
+    color var(--motion-standard) ease;
+}
+
+.railPanel .listRow {
+  padding: 8px 10px;
+}
+
+.listRow:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.listRow:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.listRow:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.listRowActive {
+  background: var(--theme-accent);
+  color: var(--theme-on-accent);
+  font-weight: 700;
+}
+
+.listRowActive:hover:not(:disabled) {
+  background: var(--theme-accent-strong);
+}
+
+.sourceRow {
+  min-height: 68px;
+  align-items: flex-start;
+  padding: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+
+.sourceRow.listRowActive {
+  border-color: color-mix(in srgb, var(--theme-accent) 52%, transparent);
+  background: color-mix(in srgb, var(--theme-accent) 12%, transparent);
+  color: var(--theme-text-primary);
+}
+
+.sourceRow.listRowActive:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--theme-accent) 18%, transparent);
+}
+
+.listRowText {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.listRowPrimary {
+  font-size: 15px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.listRowMeta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--theme-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.listRowActive .listRowMeta {
+  color: color-mix(in srgb, var(--theme-on-accent) 82%, transparent);
+}
+
+.sourceRow.listRowActive .listRowMeta {
+  color: var(--theme-text-secondary);
+}
+
+.sourceRow .listRowPrimary {
+  font-size: 14px;
+  font-weight: 700;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.sourceRow .listRowMeta {
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+/* Exact party.css:752-795 segmented tab bar */
+.tabBar {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex-shrink: 0;
+  height: 40px;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--theme-surface-card);
+}
+
+.tabBarBtn {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--theme-text-secondary);
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 500;
+  transition:
+    color var(--motion-panel) ease,
+    background-color var(--motion-standard) ease;
+}
+
+.tabBarBtn:hover:not(.tabBarBtnActive) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.tabBarBtnActive {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--theme-text-primary);
+  font-weight: 600;
+}
+
+.tabBarBtn:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 2px;
+}
+
+/* Exact controls.css:2315-2412 panel-button & filter-chip */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--theme-border-default);
+  background: var(--theme-surface-card);
+  color: var(--theme-text-secondary);
+  font-size: 14px;
+  line-height: 1.2;
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease,
+    border-color var(--motion-standard) ease,
+    color var(--motion-standard) ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btnPrimary {
+  background: var(--theme-accent);
+  color: var(--theme-on-accent);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.btnPrimary:hover:not(:disabled) {
+  background: var(--theme-accent-strong);
+  color: var(--theme-on-accent);
+}
+
+.btnDanger {
+  border-color: color-mix(in srgb, var(--color-danger, #e36a8a) 60%, transparent);
+  background: color-mix(in srgb, var(--color-danger, #e36a8a) 22%, transparent);
+  color: var(--color-on-danger, #fce5ec);
+}
+
+.btnActive {
+  background: #fff;
+  color: #000;
+  border-color: transparent;
+}
+
+.btnActive:hover:not(:disabled) {
+  background: #f5f5f5;
+  color: #000;
+}
+
+.chipRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 4px 0;
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+
+.chipRow::-webkit-scrollbar {
+  display: none;
+}
+
+.chip {
+  min-height: 40px;
+  padding: 10px 16px;
+  border-radius: 20px;
+  border: 1px solid var(--theme-border-default);
+  background: var(--theme-surface-card);
+  color: var(--theme-text-secondary);
+  font-size: 14px;
+  line-height: 1.2;
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease,
+    color var(--motion-standard) ease;
+}
+
+.chip:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.chip:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.chip:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.chipSelected {
+  background: #fff;
+  color: #000;
+  border-color: transparent;
+}
+
+.chipSelected:hover:not(:disabled) {
+  background: #fff;
+  color: #000;
+}
+
+/* Exact controls.css:3386-3456 segment-row & modal-actions */
+.segmentRow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.segmentBtn {
+  min-width: 0;
+  min-height: 42px;
+  padding: 9px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+  line-height: 1.2;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.segmentBtn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.segmentBtnSelected {
+  background: var(--theme-accent);
+  color: var(--theme-on-accent);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.segmentBtnSelected:hover:not(:disabled) {
+  background: var(--theme-accent-strong);
+  color: var(--theme-on-accent);
+}
+
+.modalActionsGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 10px;
+}
+
+/* Exact controls.css:2602-2615 flat style-section inside subtitle style rail */
+.sectionBox {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-width: 0;
+}
+
+.railPanel .sectionBox {
+  padding-top: 10px;
+}
+
+.rowBetween {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fieldLabel {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: #fff;
+}
+
+.monoValue {
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  color: var(--theme-text-secondary);
+}
+
+/* Exact controls.css:2686-2716 stepper, round-step & stepper-value */
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.roundStep {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease;
+}
+
+.roundStep:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.roundStep:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.roundStep:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.stepperValue {
+  min-width: 84px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  text-align: center;
+  color: #fff;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Exact controls.css:2718-2745 swatch */
+.swatchRow {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.swatch {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  padding: 0;
+}
+
+.swatch:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.swatch:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.swatchSelected {
+  border-color: #fff;
+}
+
+.slider {
+  width: 100%;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -6px;
+  border: 0;
+  border-radius: 999px;
+  background: #fff;
+}
+
+.slider:focus-visible {
+  outline: none;
+}
+
+.slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px var(--theme-focus);
+}
+
+/* Exact controls.css:3419-3431 time-input */
+.textInput {
+  width: 100%;
+  min-height: 46px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+  user-select: text;
+}
+
+.textInput:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 0;
+}
+
+.previewStage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 6.5;
+  min-height: 76px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0c0e14;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  text-align: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.previewStageLabel {
+  position: absolute;
+  top: 7px;
+  left: 10px;
+  font-size: 10px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
+/* Exact controls.css:2940-2950 subtitle-count / source-chip */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badgeAccent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 0;
+  background: color-mix(in srgb, var(--theme-accent) 85%, transparent);
+  color: var(--theme-on-accent);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.listRowActive .badge {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--theme-on-accent);
+}
+
+.emptyText {
+  padding: 36px 12px 44px;
+  color: rgba(255, 255, 255, 0.64);
+  font-size: 14px;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.errorText {
+  color: #ffb4b4;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.statsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.statCell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 0;
+  background: var(--theme-surface-card);
+  min-width: 0;
+}
+
+.statLabel {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.statVal {
+  font-size: 14px;
+  line-height: 20px;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Exact controls.css:3256-3330 episode-row & episode-thumb */
+.episodeCard {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 110px;
+  padding: 10px;
+  border-radius: 16px;
+  border: 2px solid transparent;
+  background: var(--theme-surface-card);
+  text-align: left;
+  width: 100%;
+  transition:
+    transform var(--motion-fast) var(--ease-out),
+    background-color var(--motion-standard) ease,
+    border-color var(--motion-standard) ease;
+}
+
+.episodeCard:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.episodeCard:active {
+  transform: scale(0.985);
+}
+
+.episodeCard:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.episodeCardActive {
+  border-color: var(--theme-focus);
+  background: var(--theme-surface-card);
+}
+
+.episodeThumb {
+  position: relative;
+  width: 130px;
+  height: 90px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--theme-surface-popover);
+  flex-shrink: 0;
+}
+
+.episodeThumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.episodeThumbBlur {
+  filter: blur(18px);
+  transform: scale(1.15);
+}
+
+.episodeCodeOverlay {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.episodeWatchedOverlay {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--theme-accent);
+  color: var(--theme-on-accent);
+}
+
+.episodeOverview {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--theme-text-secondary);
+}
+
+/* Exact controls.css:1730-1780 chapter-row */
+.chapterRow {
+  width: 100%;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--theme-surface-card);
+  color: var(--theme-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chapterRow:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.chapterRowCurrent {
+  box-shadow: inset 0 0 0 2px var(--theme-focus);
+}
+
+.chapterRowMain {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.chapterRowLead {
+  width: 28px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--theme-text-muted);
+}
+
+.chapterRowCurrent .chapterRowLead svg {
+  width: 20px;
+  height: 20px;
+  fill: var(--theme-accent);
+}
+
+.chapterRowCurrent .chapterRowLead,
+.chapterRowCurrent .chapterRowName {
+  color: var(--theme-accent);
+}
+
+.chapterRowName {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 16px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapterRowExtra {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding-left: 40px;
+}
+
+.chapterProgress {
+  height: 4px;
+  flex: 1 1 auto;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.chapterProgress > span {
+  display: block;
+  height: 100%;
+  background: var(--theme-accent);
+}
+
+/* Exact controls.css:602-667 skip-prompt — bottom-left left: var(--hp), borderless, zero blur */
+.skipPrompt {
+  position: absolute;
+  left: var(--hp, 20px);
+  bottom: calc(var(--overlay-bottom, 136px) + var(--skip-prompt-lift, 0px) + env(safe-area-inset-bottom));
+  z-index: 7;
+  min-width: max-content;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 0;
+  border-radius: 16px;
+  background: rgba(30, 30, 30, 0.85);
+  color: #fff;
+  padding: 0;
+  transform-origin: left bottom;
+  transition:
+    opacity 300ms ease,
+    transform 300ms var(--ease-out);
+}
+
+.skipPrompt:active {
+  transform: scale(0.94);
+}
+
+.skipPrompt:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+}
+
+.skipPromptRow {
+  display: flex;
+  align-items: center;
+  padding: 12px 18px;
+}
+
+.skipPromptRow svg {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+}
+
+.skipPromptLabel {
+  padding-left: 8px;
+  font-size: 14px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.skipProgressTrack {
+  display: block;
+  width: 100%;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 0 0 16px 16px;
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.skipProgressFill {
+  display: block;
+  width: 0%;
+  height: 100%;
+  background: var(--theme-accent);
+}
+
+/* Exact controls.css:675-823 next-episode-card — 292px, 8px 9px, r:16px, rgba(25,25,25,.89), ZERO blur */
+.nextEpisodeCard {
+  position: absolute;
+  right: var(--hp, 20px);
+  bottom: calc(var(--overlay-bottom, 136px) + env(safe-area-inset-bottom));
+  z-index: 7;
+  width: min(292px, calc(100vw - (var(--hp, 20px) * 2)));
+  display: flex;
+  align-items: center;
+  padding: 8px 9px;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(25, 25, 25, 0.89);
+  color: #fff;
+  touch-action: pan-y;
+  transition:
+    opacity 220ms ease,
+    transform 260ms var(--ease-out);
+}
+
+.nextBody {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.nextThumb {
+  position: relative;
+  width: 78px;
+  height: 44px;
+  flex: 0 0 auto;
+  overflow: hidden;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.nextThumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.nextThumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.32));
+  pointer-events: none;
+}
+
+.nextCopy {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding-left: 8px;
+}
+
+.nextKicker {
+  display: block;
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 500;
+}
+
+.nextTitle {
+  display: block;
+  margin-top: 2px;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.25;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nextStatus {
+  display: block;
+  margin-top: 2px;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 10px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nextActions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.nextActionBtn {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  margin-left: 4px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.nextActionBtn svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.nextActionExit {
+  margin-left: 6px;
+  opacity: 0.72;
+}
+
+.nextProgressTrack {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.nextProgressFill {
+  display: block;
+  height: 100%;
+  background: var(--theme-accent);
+  transition: width 250ms linear;
+}
+
+/* Exact controls.css:825-866 desktop next-episode-card scale */
+@media (min-width: 768px) {
+  .nextEpisodeCard {
+    width: min(clamp(380px, 30vw, 460px), calc(100vw - (var(--hp, 20px) * 2)));
+    padding: clamp(11px, 0.8vw, 14px);
+    border-radius: 18px;
+  }
+
+  .nextThumb {
+    width: clamp(108px, 8vw, 132px);
+    height: auto;
+    aspect-ratio: 16 / 9;
+    border-radius: 11px;
+  }
+
+  .nextCopy {
+    padding-left: clamp(11px, 0.8vw, 14px);
+  }
+
+  .nextKicker {
+    font-size: clamp(12px, 0.85vw, 14px);
+  }
+
+  .nextTitle {
+    margin-top: 3px;
+    font-size: clamp(15px, 1vw, 17px);
+  }
+
+  .nextStatus {
+    margin-top: 3px;
+    font-size: clamp(12px, 0.85vw, 14px);
+  }
+
+  .nextActionBtn {
+    gap: 4px;
+    margin-left: 8px;
+    padding: 7px 11px;
+    font-size: clamp(13px, 0.9vw, 15px);
+  }
+
+  .nextActionBtn svg {
+    width: 17px;
+    height: 17px;
+  }
+}
+
+/* Exact controls.css:525-599 parental-guide (no card box, no border, no blur) */
+.parentalGuide {
+  position: absolute;
+  top: calc(var(--slider-bottom, 16px) + env(safe-area-inset-top));
+  left: var(--hp, 20px);
+  z-index: 5;
+  display: flex;
+  align-items: flex-start;
+  pointer-events: none;
+  animation: modalFadeIn 300ms ease both;
+}
+
+.parentalBar {
+  width: 3px;
+  align-self: stretch;
+  border-radius: 1px;
+  background: var(--color-parental-guide, #5D1F1F);
+}
+
+.parentalList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 10px;
+}
+
+.parentalRow {
+  height: 18px;
+  display: flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.85);
+  white-space: nowrap;
+}
+
+.parentalSev {
+  color: rgba(255, 255, 255, 0.5);
+  font-weight: 400;
+}
+
+/* Compact opaque Stats HUD (zero blur) */
+.floatingStatsHud {
+  position: absolute;
+  top: calc(var(--slider-bottom, 16px) + env(safe-area-inset-top) + 52px);
+  right: var(--hp, 20px);
+  z-index: 6;
+  width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--theme-border-default);
+  background: #16171d;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  pointer-events: none;
+}
+
+.hudRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hudKey {
+  color: rgba(255, 255, 255, 0.54);
+  flex-shrink: 0;
+}
+
+.hudVal {
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.virtualViewport {
+  position: relative;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+}
+
+.virtualItem {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  padding-bottom: 8px;
+}
+
+/* Exact controls.css:2940-3038 subtitle 3-rail rows, badges & style controls */
+.railPanel .subtitleLanguageRow {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.subtitleCountBadge {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--theme-accent) 85%, transparent);
+  color: var(--theme-on-accent);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.listRowActive .subtitleCountBadge {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--theme-on-accent);
+}
+
+.railPanel .subtitleOptionRow {
+  min-height: 68px;
+  align-items: center;
+  padding: 9px 12px;
+}
+
+.subtitleOptionCopy {
+  min-width: 0;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subtitleOptionMainBtn {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.subtitleOptionMainBtn:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+.subtitleSourceRow {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subtitleSourceChip {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listRowActive .subtitleSourceChip {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: color-mix(in srgb, var(--theme-on-accent) 92%, transparent);
+}
+
+.subtitleDualChip {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-fast) ease, background-color var(--motion-fast) ease;
+}
+
+.subtitleOptionRow:hover .subtitleDualChip,
+.subtitleOptionRow:focus-within .subtitleDualChip,
+.subtitleDualChipActive {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.subtitleDualChip:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+.subtitleDualChipActive {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+.subtitleOptionTitleRow {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subtitleOptionTitle {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: inherit;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.subtitleFormatChip {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.listRowActive .subtitleFormatChip {
+  background: color-mix(in srgb, var(--theme-on-accent) 14%, transparent);
+  color: color-mix(in srgb, var(--theme-on-accent) 92%, transparent);
+}
+
+.subtitleOptionMeta {
+  overflow: hidden;
+  color: var(--theme-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listRowActive .subtitleOptionMeta {
+  color: color-mix(in srgb, var(--theme-on-accent) 82%, transparent);
+}
+
+.subtitleCheckIcon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  color: var(--theme-on-accent);
+}
+
+.styleScroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px 12px 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+}
+
+.styleScroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.styleScroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.styleStack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.styleSection {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.styleControlRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fontRow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #fff;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fontRow:hover {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.fontRow:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 2px;
+}
+
+.fontRowChevron {
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 22px;
+  line-height: 1;
+}
+
+.collapseDisclosure {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.collapseTrigger {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 4px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--motion-standard) ease, background-color var(--motion-standard) ease;
+}
+
+.collapseTrigger:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.collapseTrigger:focus-visible {
+  outline: 2px solid var(--theme-focus);
+  outline-offset: 2px;
+}
+
+.collapseBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 2px 0 8px;
+}
+
+.fontPickerPanel {
+  width: min(460px, 92vw);
+  max-height: 80vh;
+  gap: 12px;
+}
+
+.fontOptionRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fontOptionRow .listRow {
+  flex: 1 1 auto;
+}
+
+.fontSampleGlyph {
+  display: inline-block;
+  width: 30px;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+
+.asrProgressTrack {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.asrProgressFill {
+  height: 100%;
+  background: var(--theme-accent);
+  transition: width 200ms linear;
+}
+
+/* Exact controls.css:3462-3575 desktop >= 1200px 3-rail & side-panel scale parity */
+@media (min-width: 1200px) {
+  .railPanel {
+    width: min(1280px, calc(100vw - clamp(112px, 12vw, 224px)));
+  }
+
+  .audioRailPanel {
+    width: min(560px, calc(100vw - clamp(112px, 12vw, 224px)));
+  }
+
+  .railHeaderTitle {
+    padding-bottom: 20px;
+    font-size: 34px;
+    line-height: 42px;
+  }
+
+  .audioRailList {
+    gap: 8px;
+    padding-top: 10px;
+  }
+
+  .railPanel.audioRailPanel .audioRailRow {
+    min-height: 58px;
+    padding: 13px 16px;
+    border-radius: 14px;
+  }
+
+  .audioTrackName {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .audioTrackLang {
+    font-size: 14px;
+    line-height: 19px;
+  }
+
+  .audioTrackCheck {
+    width: 21px;
+    height: 21px;
+  }
+
+  .sidePanel {
+    width: clamp(560px, 36vw, 680px);
+    padding: 32px;
+    gap: 20px;
+  }
+
+  .sidePanel .panelTitle {
+    font-size: 28px;
+    line-height: 36px;
+  }
+
+  .sidePanel .scrollList {
+    gap: 10px;
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+
+  .virtualItem {
+    padding-bottom: 8px;
+  }
+
+  .sourceRow {
+    min-height: 78px;
+    padding: 17px;
+  }
+
+  .sourceRow .listRowPrimary {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .sourceRow .listRowMeta {
+    font-size: 14px;
+    line-height: 19px;
+  }
+
+  .episodeCard {
+    grid-template-columns: 150px minmax(0, 1fr);
+    min-height: 124px;
+    gap: 18px;
+    padding: 10px;
+  }
+
+  .episodeThumb {
+    width: 150px;
+    height: 104px;
+  }
+
+  .episodeCard .listRowPrimary {
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 700;
+  }
+
+  .episodeCard .listRowMeta,
+  .episodeOverview {
+    font-size: 14px;
+    line-height: 19px;
+  }
+
+  .railPanel .panelHeader {
+    padding-bottom: 20px;
+  }
+
+  .railPanel .panelTitle {
+    font-size: 34px;
+    line-height: 42px;
+  }
+
+  .subtitleRails {
+    width: 100%;
+    grid-template-columns: minmax(250px, 0.78fr) minmax(400px, 1.25fr) minmax(340px, 1fr);
+    gap: 28px;
+  }
+
+  .railCol {
+    gap: 12px;
+  }
+
+  .railTitle {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .railPanel .scrollList {
+    gap: 7px;
+    padding-top: 10px;
+  }
+
+  .railPanel .listRow {
+    min-height: 50px;
+    padding: 11px 14px;
+    border-radius: 14px;
+  }
+
+  .railPanel .subtitleLanguageRow {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .subtitleCountBadge {
+    margin-left: 10px;
+    padding: 4px 9px;
+    font-size: 12px;
+    line-height: 15px;
+  }
+
+  .railPanel .subtitleOptionRow {
+    min-height: 82px;
+    padding: 12px 16px;
+    border-radius: 14px;
+  }
+
+  .subtitleOptionCopy,
+  .subtitleOptionMainBtn {
+    gap: 8px;
+  }
+
+  .subtitleSourceChip,
+  .subtitleFormatChip {
+    padding: 4px 10px;
+    font-size: 12px;
+    line-height: 15px;
+  }
+
+  .subtitleOptionTitle {
+    font-size: 18px;
+    line-height: 26px;
+  }
+
+  .subtitleOptionMeta {
+    font-size: 14px;
+    line-height: 19px;
+  }
+
+  .subtitleCheckIcon {
+    width: 21px;
+    height: 21px;
+  }
+
+  .styleStack {
+    gap: 20px;
+  }
+
+  .styleSection {
+    gap: 12px;
+  }
+
+  .styleControlRow,
+  .stepper {
+    gap: 10px;
+  }
+
+  .fieldLabel {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .fontRow {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .roundStep {
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+  }
+
+  .stepperValue {
+    min-width: 98px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .swatchRow {
+    gap: 10px;
+  }
+
+  .swatch {
+    width: 38px;
+    height: 38px;
+  }
+}
+
+@media (max-width: 760px) {
+  .sidePanel {
+    width: 100vw;
+    padding: 20px;
+    border-radius: 0;
+  }
+
+  .railBackdrop {
+    padding: 28px 24px var(--rail-bottom-clearance);
+  }
+
+  .subtitleRails {
+    grid-template-columns: 180px 260px 260px;
+  }
+
+  .episodeCard {
+    grid-template-columns: 110px minmax(0, 1fr);
+    min-height: 96px;
+  }
+
+  .episodeThumb {
+    width: 110px;
+    height: 76px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modalBackdrop,
+  .railBackdrop,
+  .sideBackdrop,
+  .panelCard,
+  .railPanel,
+  .sidePanel,
+  .skipPrompt,
+  .nextEpisodeCard,
+  .parentalGuide,
+  .listRow,
+  .btn,
+  .chip,
+  .episodeCard,
+  .nextProgressFill {
+    transition-duration: 1ms;
+    animation-duration: 1ms;
+  }
+}

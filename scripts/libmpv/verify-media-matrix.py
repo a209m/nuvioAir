@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""Synthetic media fixture generator and headless libmpv verification matrix.
+
+Python 3 stdlib only. Supports:
+  --generate-only              Generate compact (<2 MB total) 1-2s test fixtures.
+  --fixtures-dir <path>        Fixture directory (default: fixtures/generated).
+  --libmpv <path>              Load libmpv via ctypes and run full verification.
+  --report <path>              JSON report path (default: <fixtures-dir>/media-matrix-report.json).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import json
+import locale
+import math
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from typing import Any
+
+# Known deterministic 16-byte ClearKey test vectors (synthetic test data only).
+SINGLE_KID = "00112233445566778899aabbccddeeff"
+SINGLE_KEY = "ffeeddccbbaa99887766554433221100"
+MULTI_KID_2 = "102132435465768798a9bacbdcedfe0f"
+MULTI_KEY_2 = "0fedcba9876543210123456789abcdef"
+
+# Unified c1 §2.3 libmpv options (incl. fixed stream-lavf-o 408 typo).
+UNIFIED_MPV_OPTIONS = {
+    "config": "no",
+    "osc": "no",
+    "osd-level": "0",
+    "input-default-bindings": "no",
+    "input-vo-keyboard": "no",
+    "input-cursor": "no",
+    "cursor-autohide": "no",
+    "keep-open": "yes",
+    "idle": "yes",
+    "stop-playback-on-init-failure": "no",
+    "force-seekable": "yes",
+    "dither-depth": "auto",
+    "tone-mapping": "bt.2390",
+    "target-colorspace-hint": "yes",
+    "target-colorspace-hint-mode": "source",
+    "target-colorspace-hint-strict": "no",
+    "hdr-compute-peak": "no",
+    "hwdec-codecs": "all",
+    "gpu-hwdec-interop": "auto",
+    "demuxer-max-bytes": "150MiB",
+    "demuxer-max-back-bytes": "50MiB",
+    "demuxer-seekable-cache": "yes",
+    "audio-channels": "auto",
+    "volume-max": "200",
+    "stream-lavf-o": (
+        "reconnect=1,reconnect_on_network_error=1,"
+        "reconnect_on_http_error=408,429,500,502,503,504,reconnect_delay_max=15"
+    ),
+}
+
+# libmpv C ABI constants
+MPV_FORMAT_STRING = 1
+MPV_FORMAT_FLAG = 3
+MPV_FORMAT_INT64 = 4
+MPV_FORMAT_DOUBLE = 5
+
+MPV_EVENT_NONE = 0
+MPV_EVENT_LOG_MESSAGE = 2
+MPV_EVENT_END_FILE = 7
+MPV_EVENT_FILE_LOADED = 8
+MPV_EVENT_PLAYBACK_RESTART = 21
+
+MPV_END_FILE_REASON_EOF = 0
+MPV_END_FILE_REASON_STOP = 2
+MPV_END_FILE_REASON_QUIT = 3
+MPV_END_FILE_REASON_ERROR = 4
+
+
+class MpvEventEndFile(ctypes.Structure):
+    _fields_ = [
+        ("reason", ctypes.c_int),
+        ("error", ctypes.c_int),
+        ("playlist_entry_id", ctypes.c_int64),
+        ("playlist_insert_id", ctypes.c_int64),
+        ("playlist_insert_num_entries", ctypes.c_int),
+    ]
+
+
+class MpvEventLogMessage(ctypes.Structure):
+    _fields_ = [
+        ("prefix", ctypes.c_char_p),
+        ("level", ctypes.c_char_p),
+        ("text", ctypes.c_char_p),
+        ("log_level", ctypes.c_int),
+    ]
+
+
+class MpvEvent(ctypes.Structure):
+    _fields_ = [
+        ("event_id", ctypes.c_int),
+        ("error", ctypes.c_int),
+        ("reply_userdata", ctypes.c_uint64),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+def run_ffmpeg(ffmpeg_bin: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}")
+    return proc
+
+
+def list_ffmpeg_encoders(ffmpeg_bin: str) -> set[str]:
+    proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    encoders: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] in ("V", "A", "S"):
+            encoders.add(parts[1])
+    return encoders
+
+
+def hex_to_uuid(hex32: str) -> str:
+    h = hex32.lower()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def find_mp4_box_range(data: bytes, target: bytes) -> tuple[int, int] | None:
+    """Return inclusive (start, end) byte range of the first top-level MP4 box."""
+    offset = 0
+    total = len(data)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1 and offset + 16 <= total:
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            break
+        if box_type == target:
+            return (offset, offset + size - 1)
+        offset += size
+    return None
+
+
+def find_init_range(data: bytes) -> tuple[int, int]:
+    """Init segment covers from byte 0 through end of moov box."""
+    moov = find_mp4_box_range(data, b"moov")
+    if moov is None:
+        return (0, min(len(data) - 1, 1024))
+    return (0, moov[1])
+
+
+def write_clearkey_mpd(path: pathlib.Path, mp4_name: str, mp4_bytes: bytes, kid_hex: str) -> None:
+    init_start, init_end = find_init_range(mp4_bytes)
+    sidx = find_mp4_box_range(mp4_bytes, b"sidx")
+    kid_uuid = hex_to_uuid(kid_hex)
+    seg_base_attrs = ""
+    if sidx is not None:
+        seg_base_attrs = f' indexRange="{sidx[0]}-{sidx[1]}"'
+
+    xml_text = f"""<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"
+     xmlns:cenc="urn:mpeg:cenc:2013"
+     type="static"
+     mediaPresentationDuration="PT1.5S"
+     minBufferTime="PT0.5S"
+     profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period id="1" duration="PT1.5S">
+    <AdaptationSet id="1" mimeType="video/mp4" codecs="avc1.42c00d" segmentAlignment="true" subsegmentAlignment="true">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{kid_uuid}"/>
+      <ContentProtection schemeIdUri="urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b" value="ClearKey">
+        <cenc:pssh>AAAANHBzc2gBAAAAEHfv7MCyTQKs4zweUuL7SwAAAAEAIjNEVWZ3iJmqu8zd7v8AAAAA</cenc:pssh>
+      </ContentProtection>
+      <Representation id="v1" bandwidth="150000" width="320" height="180" frameRate="24">
+        <BaseURL>{mp4_name}</BaseURL>
+        <SegmentBase{seg_base_attrs}>
+          <Initialization range="{init_start}-{init_end}"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"""
+    # Validate well-formed XML locally via stdlib ElementTree
+    ET.fromstring(xml_text)
+    path.write_text(xml_text, encoding="utf-8")
+
+
+def write_subtitles(fixtures_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    ass_path = fixtures_dir / "styled_multilingual.ass"
+    ass_content = """[Script Info]
+Title: NuvioAir Multilingual RTL/Indic/CJK/Karaoke Probe
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,18,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,12,1
+Style: Karaoke,Arial,18,&H00FFFFFF,&H0020A0FF,&H00101010,&H80000000,1,0,0,0,100,100,0,0,1,2,1,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.60,Karaoke,,0,0,0,,{\\k20}Nu{\\k20}vio{\\k20}Air {\\i1}Karaoke{\\i0}
+Dialogue: 0,0:00:00.60,0:00:01.00,Default,,0,0,0,,\\Nمرحبا بالعالم (Arabic RTL)
+Dialogue: 0,0:00:01.00,0:00:01.35,Default,,0,0,0,,שלום עולם (Hebrew RTL)
+Dialogue: 0,0:00:01.35,0:00:01.70,Default,,0,0,0,,வணக்கம் உலகம் (Tamil)
+Dialogue: 0,0:00:01.70,0:00:02.00,Default,,0,0,0,,こんにちは世界 (Japanese)
+"""
+    ass_path.write_text(ass_content, encoding="utf-8-sig")
+
+    srt_path = fixtures_dir / "sample.srt"
+    srt_content = """1
+00:00:00,000 --> 00:00:00,900
+NuvioAir subtitle probe
+
+2
+00:00:00,950 --> 00:00:01,900
+مرحبا · שלום · வணக்கம் · こんにちは
+"""
+    srt_path.write_text(srt_content, encoding="utf-8")
+    return ass_path, srt_path
+
+
+def clear_key_lavf_options(pairs: list[tuple[str, str]], sep: str = "=", pair_sep: str = ":") -> str:
+    """Build demuxer-lavf-o value using mpv %len% quoting.
+
+    FFmpeg 8.x AV_OPT_TYPE_DICT (`av_dict_parse_string`) parses `decryption_keys`
+    with `=` between KID/KEY and `:` between pairs (`kid1=key1:kid2=key2`).
+    """
+    keys_str = pair_sep.join(f"{kid.lower()}{sep}{key.lower()}" for kid, key in pairs)
+    # Note: mpv strips %len% on top-level demuxer-lavf-o entries; inside seg_format_options
+    # FFmpeg's dash demuxer uses av_dict_parse_string("=", ":"), where `:` inside values
+    # must be backslash-escaped.
+    escaped_keys = keys_str.replace("\\", "\\\\").replace(":", "\\:")
+    seg_opts = f"decryption_keys={escaped_keys}"
+    parts = [
+        f"cenc_decryption_keys=%{len(keys_str)}%{keys_str}",
+        f"decryption_keys=%{len(keys_str)}%{keys_str}",
+        f"seg_format_options=%{len(seg_opts)}%{seg_opts}",
+    ]
+    if len(pairs) == 1:
+        k = pairs[0][1].lower()
+        parts.append(f"cenc_decryption_key={k}")
+        parts.append(f"decryption_key={k}")
+    return ",".join(parts)
+
+
+def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, Any]:
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    encoders = list_ffmpeg_encoders(ffmpeg_bin)
+    results: dict[str, Any] = {"fixtures": {}, "notes": [], "total_bytes": 0}
+
+    def record(name: str, path: pathlib.Path, status: str = "ok", note: str | None = None) -> None:
+        size = path.stat().st_size if path.is_file() else 0
+        results["total_bytes"] += size
+        entry: dict[str, Any] = {"file": path.name, "status": status, "bytes": size}
+        if note:
+            entry["note"] = note
+        results["fixtures"][name] = entry
+
+    # 1. h264_aac.mp4 (H.264 8-bit + AAC)
+    h264_mp4 = fixtures_dir / "h264_aac.mp4"
+    run_ffmpeg(ffmpeg_bin, [
+        "-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+        "-movflags", "+faststart",
+        str(h264_mp4),
+    ])
+    record("h264_aac", h264_mp4)
+
+    # 2. hevc_10bit_hdr10.mkv (HEVC 10-bit PQ bt2020/bt2020nc + E-AC-3/AC-3)
+    hdr10_mkv = fixtures_dir / "hevc_10bit_hdr10.mkv"
+    ac_codec = "eac3" if "eac3" in encoders else "ac3"
+    run_ffmpeg(ffmpeg_bin, [
+        "-f", "lavfi", "-i", (
+            "testsrc2=duration=1.5:size=320x180:rate=24,"
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+        ),
+        "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=48000:duration=1.5",
+        "-c:v", "libx265", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p10le",
+        "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+        "-x265-params", "log-level=error:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+        "-c:a", ac_codec, "-b:a", "96k", "-ac", "2",
+        str(hdr10_mkv),
+    ])
+    record("hevc_10bit_hdr10", hdr10_mkv, note=f"audio={ac_codec}, color=bt2020/smpte2084/bt2020nc")
+
+    # 3. hevc_10bit_hlg.mkv (HEVC 10-bit HLG arib-std-b67 + Opus)
+    hlg_mkv = fixtures_dir / "hevc_10bit_hlg.mkv"
+    opus_codec = "libopus" if "libopus" in encoders else "opus"
+    run_ffmpeg(ffmpeg_bin, [
+        "-f", "lavfi", "-i", (
+            "testsrc2=duration=1.5:size=320x180:rate=24,"
+            "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+        ),
+        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1.5",
+        "-c:v", "libx265", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p10le",
+        "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+        "-x265-params", "log-level=error:repeat-headers=1:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+        "-c:a", opus_codec, "-b:a", "48k", "-ac", "2",
+        str(hlg_mkv),
+    ])
+    record("hevc_10bit_hlg", hlg_mkv, note=f"audio={opus_codec}, color=bt2020/arib-std-b67/bt2020nc")
+
+    # 4. av1_8bit.mkv (libsvtav1 preferred, else libaom-av1, else graceful skip)
+    av1_mkv = fixtures_dir / "av1_8bit.mkv"
+    if "libsvtav1" in encoders:
+        run_ffmpeg(ffmpeg_bin, [
+            "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=1.5",
+            "-c:v", "libsvtav1", "-preset", "10", "-crf", "35", "-pix_fmt", "yuv420p",
+            "-c:a", opus_codec, "-b:a", "48k", "-ac", "2",
+            str(av1_mkv),
+        ])
+        record("av1_8bit", av1_mkv, note="encoder=libsvtav1")
+    elif "libaom-av1" in encoders:
+        run_ffmpeg(ffmpeg_bin, [
+            "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=1.5",
+            "-c:v", "libaom-av1", "-cpu-used", "8", "-crf", "35", "-pix_fmt", "yuv420p",
+            "-c:a", opus_codec, "-b:a", "48k", "-ac", "2",
+            str(av1_mkv),
+        ])
+        record("av1_8bit", av1_mkv, note="encoder=libaom-av1")
+    else:
+        results["fixtures"]["av1_8bit"] = {
+            "file": av1_mkv.name,
+            "status": "skipped",
+            "bytes": 0,
+            "note": "Local ffmpeg lacks libsvtav1 and libaom-av1 encoders.",
+        }
+        results["notes"].append("av1_8bit.mkv skipped: no AV1 encoder available.")
+
+    # 5. Subtitles (styled ASS v4+ RTL/Tamil/Japanese/karaoke + SRT)
+    ass_path, srt_path = write_subtitles(fixtures_dir)
+    record("styled_multilingual_ass", ass_path)
+    record("sample_srt", srt_path)
+
+    # 6. ClearKey single-key CENC fMP4 (video-only, no +faststart) + DASH MPD XML (libxml2 probe).
+    # Single-track fMP4 avoids FFmpeg 8.1.1 movenc muxed A+V CENC audio corruption and matches
+    # standard DASH single-AdaptationSet packaging.
+    ck_single = fixtures_dir / "clearkey_single.mp4"
+    run_ffmpeg(ffmpeg_bin, [
+        "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-encryption_scheme", "cenc-aes-ctr",
+        "-encryption_kid", SINGLE_KID,
+        "-encryption_key", SINGLE_KEY,
+        str(ck_single),
+    ])
+    record("clearkey_single_mp4", ck_single, note=f"video-only fMP4, kid={SINGLE_KID}")
+
+    ck_mpd = fixtures_dir / "clearkey_single.mpd"
+    write_clearkey_mpd(ck_mpd, ck_single.name, ck_single.read_bytes(), SINGLE_KID)
+    record("clearkey_single_mpd", ck_mpd)
+
+    # 7. ClearKey multi-key CENC fMP4 (video encrypted w/ key1, audio w/ key2)
+    ck_multi = fixtures_dir / "clearkey_multi.mp4"
+    multi_note = "multi-key dual-track"
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            v_enc = td_path / "v_enc.mp4"
+            a_enc = td_path / "a_enc.mp4"
+            run_ffmpeg(ffmpeg_bin, [
+                "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-encryption_scheme", "cenc-aes-ctr",
+                "-encryption_kid", SINGLE_KID,
+                "-encryption_key", SINGLE_KEY,
+                str(v_enc),
+            ])
+            run_ffmpeg(ffmpeg_bin, [
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+                "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-encryption_scheme", "cenc-aes-ctr",
+                "-encryption_kid", MULTI_KID_2,
+                "-encryption_key", MULTI_KEY_2,
+                str(a_enc),
+            ])
+            run_ffmpeg(ffmpeg_bin, [
+                "-i", str(v_enc), "-i", str(a_enc),
+                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                str(ck_multi),
+            ])
+        raw_multi = ck_multi.read_bytes()
+        has_k1 = bytes.fromhex(SINGLE_KID) in raw_multi
+        has_k2 = bytes.fromhex(MULTI_KID_2) in raw_multi
+        if has_k1 and has_k2:
+            record("clearkey_multi_mp4", ck_multi, note=f"{multi_note} (both KIDs verified)")
+        else:
+            ck_multi.unlink(missing_ok=True)
+            results["fixtures"]["clearkey_multi_mp4"] = {
+                "file": ck_multi.name,
+                "status": "fallback",
+                "bytes": 0,
+                "note": "Remux dropped distinct KIDs; verify multi-entry demuxer-lavf-o against clearkey_single.mp4.",
+            }
+            results["notes"].append("clearkey_multi.mp4 fell back to multi-entry demuxer-lavf-o test on clearkey_single.mp4.")
+    except RuntimeError as exc:
+        ck_multi.unlink(missing_ok=True)
+        results["fixtures"]["clearkey_multi_mp4"] = {
+            "file": ck_multi.name,
+            "status": "fallback",
+            "bytes": 0,
+            "note": f"Fallback to multi-entry demuxer-lavf-o test ({exc})",
+        }
+
+    # 8. audiosync_pcm_probe.mkv (48 kHz stereo w/ 440 Hz tone bursts at 0.5s and 1.5s)
+    probe_mkv = fixtures_dir / "audiosync_pcm_probe.mkv"
+    run_ffmpeg(ffmpeg_bin, [
+        "-f", "lavfi", "-i", "color=c=black:s=160x90:r=24:d=2.2",
+        "-f", "lavfi", "-i", (
+            "aevalsrc='0.5*sin(2*PI*440*t)*(between(t,0.5,0.7)+between(t,1.5,1.7))'"
+            ":s=48000:c=stereo:d=2.2"
+        ),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "35", "-pix_fmt", "yuv420p",
+        "-c:a", "flac",
+        str(probe_mkv),
+    ])
+    record("audiosync_pcm_probe", probe_mkv, note="48kHz stereo, 440Hz bursts at 0.5-0.7s and 1.5-1.7s")
+
+    total_mb = results["total_bytes"] / (1024 * 1024)
+    results["total_mib"] = round(total_mb, 3)
+    if results["total_bytes"] >= 2 * 1024 * 1024:
+        raise RuntimeError(f"Generated fixtures exceeded 2 MiB budget: {total_mb:.3f} MiB")
+
+    return results
+
+
+def set_c_numeric_locale() -> str:
+    """Call C setlocale(LC_NUMERIC, 'C') BEFORE mpv_create()."""
+    if os.name == "nt":
+        for crt_name in ("ucrtbase", "msvcrt"):
+            try:
+                crt = ctypes.CDLL(crt_name)
+                crt.setlocale.argtypes = [ctypes.c_int, ctypes.c_char_p]
+                crt.setlocale.restype = ctypes.c_char_p
+                res = crt.setlocale(locale.LC_NUMERIC, b"C")
+                return res.decode("ascii", errors="replace") if res else "C"
+            except OSError:
+                continue
+    libc_name = ctypes.util.find_library("c")
+    libc = ctypes.CDLL(libc_name) if libc_name else ctypes.CDLL(None)
+    libc.setlocale.argtypes = [ctypes.c_int, ctypes.c_char_p]
+    libc.setlocale.restype = ctypes.c_char_p
+    res = libc.setlocale(locale.LC_NUMERIC, b"C")
+    return res.decode("ascii", errors="replace") if res else "C"
+
+
+class LibMpvHandle:
+    def __init__(self, lib_path: str) -> None:
+        p = pathlib.Path(lib_path).resolve()
+        if os.name == "nt" and hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(str(p.parent))
+        self.lib = ctypes.CDLL(str(p))
+
+        self.lib.mpv_client_api_version.restype = ctypes.c_ulong
+        self.lib.mpv_create.restype = ctypes.c_void_p
+        self.lib.mpv_initialize.argtypes = [ctypes.c_void_p]
+        self.lib.mpv_initialize.restype = ctypes.c_int
+        self.lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.mpv_set_option_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        self.lib.mpv_set_option_string.restype = ctypes.c_int
+        self.lib.mpv_get_property_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.mpv_get_property_string.restype = ctypes.c_void_p
+        self.lib.mpv_get_property.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+        self.lib.mpv_get_property.restype = ctypes.c_int
+        self.lib.mpv_free.argtypes = [ctypes.c_void_p]
+        self.lib.mpv_command.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]
+        self.lib.mpv_command.restype = ctypes.c_int
+        self.lib.mpv_wait_event.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        self.lib.mpv_wait_event.restype = ctypes.POINTER(MpvEvent)
+        self.lib.mpv_request_log_messages.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.lib.mpv_request_log_messages.restype = ctypes.c_int
+        self.lib.mpv_error_string.argtypes = [ctypes.c_int]
+        self.lib.mpv_error_string.restype = ctypes.c_char_p
+
+    def err_str(self, code: int) -> str:
+        raw = self.lib.mpv_error_string(code)
+        return raw.decode("utf-8", errors="replace") if raw else str(code)
+
+    def create_ctx(self, options: dict[str, str], log_level: str = "warn") -> tuple[int, list[str]]:
+        set_c_numeric_locale()
+        ctx = self.lib.mpv_create()
+        if not ctx:
+            raise RuntimeError("mpv_create() returned NULL")
+        errors: list[str] = []
+        rc = self.lib.mpv_request_log_messages(ctx, log_level.encode("utf-8"))
+        if rc < 0:
+            errors.append(f"log_level: {self.err_str(rc)}")
+        for k, v in options.items():
+            rc = self.lib.mpv_set_option_string(ctx, k.encode("utf-8"), v.encode("utf-8"))
+            if rc < 0:
+                errors.append(f"option {k}={v}: {self.err_str(rc)}")
+        rc = self.lib.mpv_initialize(ctx)
+        if rc < 0:
+            self.lib.mpv_terminate_destroy(ctx)
+            raise RuntimeError(f"mpv_initialize() failed: {self.err_str(rc)} ({errors})")
+        return ctx, errors
+
+    def get_str(self, ctx: int, prop: str) -> str | None:
+        ptr = self.lib.mpv_get_property_string(ctx, prop.encode("utf-8"))
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr).decode("utf-8", errors="replace")
+        finally:
+            self.lib.mpv_free(ptr)
+
+    def get_int(self, ctx: int, prop: str) -> int | None:
+        val = ctypes.c_int64(0)
+        rc = self.lib.mpv_get_property(ctx, prop.encode("utf-8"), MPV_FORMAT_INT64, ctypes.byref(val))
+        return int(val.value) if rc >= 0 else None
+
+    def get_double(self, ctx: int, prop: str) -> float | None:
+        val = ctypes.c_double(0.0)
+        rc = self.lib.mpv_get_property(ctx, prop.encode("utf-8"), MPV_FORMAT_DOUBLE, ctypes.byref(val))
+        return float(val.value) if rc >= 0 else None
+
+    def command(self, ctx: int, *args: str) -> int:
+        arr = (ctypes.c_char_p * (len(args) + 1))()
+        for idx, a in enumerate(args):
+            arr[idx] = a.encode("utf-8")
+        arr[len(args)] = None
+        return self.lib.mpv_command(ctx, arr)
+
+    def run_file(
+        self,
+        media_path: pathlib.Path,
+        extra_opts: dict[str, str],
+        sub_path: pathlib.Path | None = None,
+        timeout_s: float = 15.0,
+        log_level: str = "warn",
+        wait_for_eof: bool = False,
+    ) -> dict[str, Any]:
+        opts = dict(UNIFIED_MPV_OPTIONS)
+        opts.update(extra_opts)
+        ctx, opt_errors = self.create_ctx(opts, log_level=log_level)
+        logs: list[str] = []
+        file_loaded = False
+        end_reason: int | None = None
+        end_error: int | None = None
+        width: int | None = None
+        height: int | None = None
+        max_time_pos = 0.0
+        track_count: int | None = None
+        sub_added = False
+        try:
+            rc = self.command(ctx, "loadfile", str(media_path))
+            if rc < 0:
+                return {"ok": False, "error": f"loadfile failed: {self.err_str(rc)}", "option_errors": opt_errors}
+
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                ev = self.lib.mpv_wait_event(ctx, 0.1).contents
+                if ev.event_id == MPV_EVENT_NONE:
+                    pos = self.get_double(ctx, "time-pos")
+                    if pos is not None and pos > max_time_pos:
+                        max_time_pos = pos
+                    continue
+                if ev.event_id == MPV_EVENT_LOG_MESSAGE and ev.data:
+                    lm = ctypes.cast(ev.data, ctypes.POINTER(MpvEventLogMessage)).contents
+                    txt = (lm.text or b"").decode("utf-8", errors="replace").strip()
+                    if txt:
+                        prefix = (lm.prefix or b"").decode("utf-8", errors="replace")
+                        logs.append(f"[{prefix}] {txt}")
+                elif ev.event_id == MPV_EVENT_FILE_LOADED:
+                    file_loaded = True
+                    if sub_path is not None:
+                        src = self.command(ctx, "sub-add", str(sub_path), "select")
+                        sub_added = src >= 0
+                elif ev.event_id == MPV_EVENT_PLAYBACK_RESTART:
+                    w = self.get_int(ctx, "video-params/w")
+                    h = self.get_int(ctx, "video-params/h")
+                    if w and h:
+                        width, height = w, h
+                elif ev.event_id == MPV_EVENT_END_FILE and ev.data:
+                    ef = ctypes.cast(ev.data, ctypes.POINTER(MpvEventEndFile)).contents
+                    end_reason = ef.reason
+                    end_error = ef.error
+                    break
+
+                if file_loaded:
+                    if width is None:
+                        w = self.get_int(ctx, "video-params/w")
+                        h = self.get_int(ctx, "video-params/h")
+                        if w and h:
+                            width, height = w, h
+                    pos = self.get_double(ctx, "time-pos")
+                    if pos is not None and pos > max_time_pos:
+                        max_time_pos = pos
+                    if not wait_for_eof and max_time_pos >= 0.4 and end_reason is None:
+                        # For keep-open=yes we'll hit EOF while staying open; grab stats & break once decoded.
+                        track_count = self.get_int(ctx, "track-list/count")
+                        break
+
+            if track_count is None:
+                track_count = self.get_int(ctx, "track-list/count")
+            return {
+                "ok": file_loaded and end_reason != MPV_END_FILE_REASON_ERROR and not opt_errors,
+                "file_loaded": file_loaded,
+                "end_reason": end_reason,
+                "end_error": end_error,
+                "end_error_str": self.err_str(end_error) if end_error else None,
+                "width": width,
+                "height": height,
+                "max_time_pos": round(max_time_pos, 3),
+                "track_count": track_count,
+                "sub_added": sub_added,
+                "option_errors": opt_errors,
+                "logs_tail": logs[-20:],
+            }
+        finally:
+            self.lib.mpv_terminate_destroy(ctx)
+
+
+def pcm_rms(samples: list[float], sample_rate: int, t0: float, t1: float) -> float:
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(len(samples), int(t1 * sample_rate))
+    if i1 <= i0:
+        return 0.0
+    acc = 0.0
+    for s in samples[i0:i1]:
+        acc += s * s
+    return math.sqrt(acc / (i1 - i0))
+
+
+def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[str, Any]) -> dict[str, Any]:
+    mpv = LibMpvHandle(libmpv_path)
+    api_ver = mpv.lib.mpv_client_api_version()
+    base_ctx, base_opt_errors = mpv.create_ctx({**UNIFIED_MPV_OPTIONS, "vo": "null", "ao": "null"})
+    try:
+        mpv_version = mpv.get_str(base_ctx, "mpv-version")
+        ffmpeg_version = mpv.get_str(base_ctx, "ffmpeg-version")
+    finally:
+        mpv.lib.mpv_terminate_destroy(base_ctx)
+
+    report: dict[str, Any] = {
+        "libmpv_path": str(pathlib.Path(libmpv_path).resolve()),
+        "api_version": f"{api_ver >> 16}.{api_ver & 0xFFFF}",
+        "mpv_version": mpv_version,
+        "ffmpeg_version": ffmpeg_version,
+        "unified_option_errors": base_opt_errors,
+        "checks": {},
+        "passed": True,
+    }
+
+    def record_check(name: str, ok: bool, detail: dict[str, Any]) -> None:
+        report["checks"][name] = {**detail, "ok": ok}
+        if not ok:
+            report["passed"] = False
+
+    record_check("unified_options", len(base_opt_errors) == 0, {"option_errors": base_opt_errors})
+
+    null_opts = {"vo": "null", "ao": "null", "keep-open": "no"}
+
+    # Decode core video/audio fixtures
+    for key, fname in [
+        ("h264_aac", "h264_aac.mp4"),
+        ("hevc_10bit_hdr10", "hevc_10bit_hdr10.mkv"),
+        ("hevc_10bit_hlg", "hevc_10bit_hlg.mkv"),
+        ("av1_8bit", "av1_8bit.mkv"),
+    ]:
+        if gen_info["fixtures"].get(key, {}).get("status") == "skipped":
+            record_check(key, True, {"skipped": True, "reason": "encoder unavailable during fixture gen"})
+            continue
+        res = mpv.run_file(fixtures_dir / fname, null_opts)
+        ok = bool(res["ok"] and (res["width"] or 0) > 0)
+        record_check(key, ok, res)
+
+    # Subtitle attachment checks (ASS v4+ multilingual/RTL/karaoke + SRT)
+    for key, sname in [("sub_ass_multilingual", "styled_multilingual.ass"), ("sub_srt", "sample.srt")]:
+        res = mpv.run_file(fixtures_dir / "h264_aac.mp4", null_opts, sub_path=fixtures_dir / sname)
+        ok = bool(res["ok"] and res["sub_added"])
+        record_check(key, ok, res)
+
+    # Headless ao=pcm 16 kHz mono extraction probe
+    with tempfile.TemporaryDirectory() as td:
+        pcm_path = pathlib.Path(td) / "probe.pcm"
+        pcm_opts = {
+            "vid": "no",
+            "sid": "no",
+            "ytdl": "no",
+            "load-scripts": "no",
+            "cache": "no",
+            "ao": "pcm",
+            "ao-pcm-file": str(pcm_path),
+            "ao-pcm-waveheader": "no",
+            "audio-format": "float",
+            "audio-samplerate": "16000",
+            "audio-channels": "mono",
+            "keep-open": "no",
+        }
+        res = mpv.run_file(
+            fixtures_dir / "audiosync_pcm_probe.mkv",
+            pcm_opts,
+            timeout_s=20.0,
+            wait_for_eof=True,
+        )
+        raw = pcm_path.read_bytes() if pcm_path.is_file() else b""
+        n_samples = len(raw) // 4
+        samples = list(struct.unpack(f"<{n_samples}f", raw[: n_samples * 4])) if n_samples else []
+        rms_quiet_1 = pcm_rms(samples, 16000, 0.10, 0.30)
+        rms_burst_1 = pcm_rms(samples, 16000, 0.52, 0.68)
+        rms_quiet_2 = pcm_rms(samples, 16000, 1.00, 1.30)
+        rms_burst_2 = pcm_rms(samples, 16000, 1.52, 1.68)
+        ok = bool(
+            res["file_loaded"]
+            and n_samples >= int(16000 * 1.8)
+            and rms_burst_1 > 0.05
+            and rms_burst_2 > 0.05
+            and rms_burst_1 > max(rms_quiet_1, 1e-4) * 5.0
+            and rms_burst_2 > max(rms_quiet_2, 1e-4) * 5.0
+        )
+        record_check("ao_pcm_16k_mono", ok, {
+            **res,
+            "pcm_bytes": len(raw),
+            "samples": n_samples,
+            "rms_quiet_1": round(rms_quiet_1, 5),
+            "rms_burst_1": round(rms_burst_1, 5),
+            "rms_quiet_2": round(rms_quiet_2, 5),
+            "rms_burst_2": round(rms_burst_2, 5),
+        })
+
+    # ClearKey single-key (positive + negative)
+    single_opts = {**null_opts, "demuxer-lavf-o": clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY)])}
+    ck_ok = mpv.run_file(fixtures_dir / "clearkey_single.mp4", single_opts, log_level="error")
+    record_check("clearkey_single_with_key", bool(ck_ok["ok"] and (ck_ok["width"] or 0) > 0), ck_ok)
+
+    ck_no_key = mpv.run_file(fixtures_dir / "clearkey_single.mp4", null_opts, log_level="error")
+    has_decrypt_error_log = any(
+        tok in " ".join(ck_no_key.get("logs_tail", [])).lower()
+        for tok in (
+            "error",
+            "corrupt",
+            "invalid",
+            "missing",
+            "decrypt",
+            "cenc",
+            "nal",
+            "non-existing pps",
+            "non-existing sps",
+            "truncated",
+        )
+    )
+    negative_detected = (not ck_no_key["ok"]) or ((ck_no_key["width"] or 0) == 0) or has_decrypt_error_log
+    record_check("clearkey_single_without_key_fails", negative_detected, {
+        **ck_no_key,
+        "has_decrypt_error_log": has_decrypt_error_log,
+    })
+
+    # ClearKey multi-key (dual-track fixture if present, else multi-entry demuxer-lavf-o on single)
+    if gen_info["fixtures"].get("clearkey_multi_mp4", {}).get("status") == "ok":
+        multi_opts = {
+            **null_opts,
+            "demuxer-lavf-o": clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY), (MULTI_KID_2, MULTI_KEY_2)]),
+        }
+        ck_m = mpv.run_file(fixtures_dir / "clearkey_multi.mp4", multi_opts, log_level="error")
+        record_check("clearkey_multi_with_keys", bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), ck_m)
+    else:
+        multi_fmt_opts = {
+            **null_opts,
+            "demuxer-lavf-o": clear_key_lavf_options([(MULTI_KID_2, MULTI_KEY_2), (SINGLE_KID, SINGLE_KEY)]),
+        }
+        ck_m = mpv.run_file(fixtures_dir / "clearkey_single.mp4", multi_fmt_opts, log_level="error")
+        record_check("clearkey_multi_demuxer_format", bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), {
+            **ck_m,
+            "note": "Tested multi-entry demuxer-lavf-o against clearkey_single.mp4.",
+        })
+
+    # DASH MPD (exercises libxml2 + ClearKey)
+    dash_res = mpv.run_file(fixtures_dir / "clearkey_single.mpd", single_opts, log_level="error")
+    record_check("dash_mpd_libxml2", bool(dash_res["file_loaded"] and dash_res["end_reason"] != MPV_END_FILE_REASON_ERROR), dash_res)
+
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate and verify NuvioAir libmpv media matrix.")
+    parser.add_argument("--generate-only", action="store_true", help="Only synthesize fixtures.")
+    parser.add_argument("--fixtures-dir", default="fixtures/generated", help="Fixture output directory.")
+    parser.add_argument("--libmpv", default=None, help="Path to libmpv shared library.")
+    parser.add_argument("--report", default=None, help="Path for JSON report.")
+    args = parser.parse_args()
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("ERROR: ffmpeg not found on PATH.", file=sys.stderr)
+        return 2
+
+    fixtures_dir = pathlib.Path(args.fixtures_dir)
+    gen_info = generate_fixtures(fixtures_dir, ffmpeg_bin)
+    report: dict[str, Any] = {"generation": gen_info}
+
+    exit_code = 0
+    if not args.generate_only:
+        if not args.libmpv:
+            print("ERROR: Specify --libmpv <path> or --generate-only.", file=sys.stderr)
+            return 2
+        verification = verify_libmpv(args.libmpv, fixtures_dir, gen_info)
+        report["verification"] = verification
+        if not verification["passed"]:
+            exit_code = 1
+
+    report_path = pathlib.Path(args.report) if args.report else fixtures_dir / "media-matrix-report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

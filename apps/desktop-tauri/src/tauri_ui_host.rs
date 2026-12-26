@@ -1,0 +1,383 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use nuvio_app::{
+    AppEvent, BoxFuture, FileDialogSpec, PlayerTelemetry, ThemeSettings, TrailerFrame, UiHost,
+    WindowAction, encode_trailer_frame, validate_external_url,
+};
+use nuvio_core::AppError;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::tray::focus_main_window;
+
+pub struct TauriUiHost {
+    app: AppHandle,
+    trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
+}
+
+impl TauriUiHost {
+    pub fn new(app: AppHandle, trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>) -> Self {
+        Self {
+            app,
+            trailer_frame_channel,
+        }
+    }
+}
+
+impl UiHost for TauriUiHost {
+    fn emit_event(&self, event: AppEvent) {
+        match event {
+            AppEvent::DeepLink { link } => {
+                let _ = self.app.emit("app:deeplink", link);
+            }
+            AppEvent::LocaleChanged { tag, is_rtl } => {
+                let _ = self.app.emit(
+                    "app:locale",
+                    serde_json::json!({ "tag": tag, "is_rtl": is_rtl }),
+                );
+            }
+            AppEvent::ProfileSwitched {
+                active_profile_index,
+            } => {
+                let _ = self.app.emit(
+                    "app:profile",
+                    serde_json::json!({ "active_profile_index": active_profile_index }),
+                );
+            }
+            AppEvent::ProfilesChanged {
+                profiles,
+                active_profile_index: _,
+            } => {
+                let _ = self.app.emit("app:profiles", profiles);
+            }
+            AppEvent::AuthChanged { state } => {
+                let _ = self.app.emit("app:auth", state);
+            }
+            AppEvent::SyncStatus { status } => {
+                let _ = self.app.emit("sync:status", status);
+            }
+            AppEvent::NetworkChanged { condition } => {
+                let _ = self
+                    .app
+                    .emit("app:network", serde_json::json!({ "condition": condition }));
+            }
+            AppEvent::ThemeChanged { theme, amoled } => {
+                if let Some(window) = self.app.get_webview_window("main") {
+                    let settings = self
+                        .app
+                        .try_state::<Arc<crate::AppState>>()
+                        .and_then(|st| st.facade().ok())
+                        .and_then(|f| f.get_theme().ok())
+                        .unwrap_or_else(|| ThemeSettings {
+                            theme_id: theme.clone(),
+                            amoled,
+                            ..Default::default()
+                        });
+                    crate::apply_chrome_for_theme(&window, &settings);
+                }
+                let _ = self.app.emit(
+                    "app:theme",
+                    serde_json::json!({ "theme": theme, "amoled": amoled }),
+                );
+            }
+            AppEvent::PlayerStateChanged { active } => {
+                let _ = self
+                    .app
+                    .emit("player:state", serde_json::json!({ "active": active }));
+            }
+            AppEvent::PackProgress {
+                pack,
+                phase,
+                bytes,
+                total_bytes,
+                error,
+            } => {
+                let _ = self.app.emit(
+                    "pack:progress",
+                    serde_json::json!({
+                        "pack_id": pack,
+                        "phase": phase,
+                        "bytes": bytes,
+                        "total_bytes": total_bytes,
+                        "error": error,
+                    }),
+                );
+            }
+            AppEvent::PartyState { state } => {
+                let _ = self.app.emit("party:state", state);
+            }
+            AppEvent::PartyChat { message } => {
+                let _ = self.app.emit("party:chat", message);
+            }
+            AppEvent::Error { message } => {
+                tracing::warn!(%message, "app facade emitted error");
+            }
+        }
+    }
+
+    fn push_telemetry(&self, _frame: PlayerTelemetry) {}
+
+    fn push_trailer_frame(&self, frame: TrailerFrame) {
+        let mut guard = self
+            .trailer_frame_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ch) = guard.as_ref() {
+            let bytes = encode_trailer_frame(frame.seq, frame.width, frame.height, &frame.bgra);
+            if ch.send(bytes).is_err() {
+                *guard = None;
+            }
+        }
+    }
+
+    fn request_window_action(&self, action: WindowAction) {
+        match action {
+            WindowAction::Focus => focus_main_window(&self.app),
+            WindowAction::Tray => {
+                if let Some(window) = self.app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            WindowAction::ToggleFullscreen | WindowAction::Pip | WindowAction::Icon => {}
+        }
+    }
+
+    fn open_file_dialog(&self, _spec: FileDialogSpec) -> BoxFuture<'static, Option<PathBuf>> {
+        Box::pin(async { pick_media_file_native().map(PathBuf::from) })
+    }
+
+    fn save_file_dialog(
+        &self,
+        spec: FileDialogSpec,
+        default_name: String,
+    ) -> BoxFuture<'static, Option<PathBuf>> {
+        Box::pin(async move { save_file_native(&spec.extensions, &default_name).map(PathBuf::from) })
+    }
+
+    fn open_external_url(&self, url: String) -> Result<(), AppError> {
+        let safe = validate_external_url(&url)?;
+        open_url_native(&safe)
+    }
+
+    fn clipboard_write(&self, text: String) -> Result<(), AppError> {
+        clipboard_write_native(&text)
+    }
+
+    fn locale_changed(&self, tag: String, is_rtl: bool) {
+        tracing::debug!(%tag, is_rtl, "active locale updated");
+    }
+}
+
+pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let filter: Vec<u16> = filter_spec.encode_utf16().collect();
+        let mut file_buf = vec![0u16; 1024];
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok != 0 {
+            let end = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            return Some(String::from_utf16_lossy(&file_buf[..end]));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = filter_spec;
+        None
+    }
+}
+
+pub fn pick_media_file_native() -> Option<String> {
+    pick_file_with_filter_native(
+        "Media Files\0*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.ts;*.m3u8\0All Files\0*.*\0\0",
+    )
+}
+
+pub fn pick_executable_native() -> Option<String> {
+    pick_file_with_filter_native("Executables\0*.exe\0All Files\0*.*\0\0")
+}
+
+pub fn pick_font_file_native() -> Option<String> {
+    pick_file_with_filter_native("Font Files\0*.ttf;*.otf\0All Files\0*.*\0\0")
+}
+
+pub fn save_file_native(extensions: &[String], default_name: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let pattern = if extensions.is_empty() {
+            "*.*".to_owned()
+        } else {
+            extensions
+                .iter()
+                .map(|e| format!("*.{}", e.trim_start_matches('.')))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let filter_spec = format!("Export Files\0{pattern}\0All Files\0*.*\0\0");
+        let filter: Vec<u16> = filter_spec.encode_utf16().collect();
+        let mut file_buf = vec![0u16; 1024];
+        for (idx, unit) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[idx] = unit;
+        }
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok != 0 {
+            let end = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            return Some(String::from_utf16_lossy(&file_buf[..end]));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (extensions, default_name);
+        None
+    }
+}
+
+fn open_url_native(url: &str) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                wide_url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if result <= 32 {
+            return Err(AppError::Platform(format!(
+                "ShellExecuteW failed with code {result}"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(AppError::Io)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(AppError::Io)?;
+        Ok(())
+    }
+}
+
+fn clipboard_write_native(text: &str) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err(AppError::Platform("OpenClipboard failed".to_owned()));
+            }
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                return Err(AppError::Platform("EmptyClipboard failed".to_owned()));
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err(AppError::Platform("GlobalAlloc failed".to_owned()));
+            }
+            let locked = GlobalLock(hmem);
+            if locked.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(AppError::Platform("GlobalLock failed".to_owned()));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(AppError::Platform("SetClipboardData failed".to_owned()));
+            }
+            let _ = CloseClipboard();
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        pipe_to_command("pbcopy", &[], text)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        pipe_to_command("wl-copy", &[], text)
+            .or_else(|_| pipe_to_command("xclip", &["-selection", "clipboard"], text))
+            .or_else(|_| pipe_to_command("xsel", &["--clipboard", "--input"], text))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pipe_to_command(cmd: &str, args: &[&str], text: &str) -> Result<(), AppError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(AppError::Io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(AppError::Io)?;
+    }
+    let status = child.wait().map_err(AppError::Io)?;
+    if !status.success() {
+        return Err(AppError::Platform(format!("{cmd} exited with {status}")));
+    }
+    Ok(())
+}

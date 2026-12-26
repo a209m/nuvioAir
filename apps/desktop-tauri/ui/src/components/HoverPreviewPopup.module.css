@@ -1,0 +1,260 @@
+/* Exact upstream 0.1.45-beta HomePosterHoverPreview.kt & DetailIconAction */
+
+.popup {
+  position: fixed;
+  z-index: var(--z-sheet);
+  width: calc(420 * var(--dp));
+  max-width: calc(100vw - calc(32 * var(--dp)));
+  border-radius: calc(16 * var(--dp));
+  overflow: hidden;
+  background: var(--color-bg);
+  border: calc(0.5 * var(--dp)) solid var(--border-strong);
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.5);
+  transform-origin: center top;
+  animation: hover-preview-in 260ms var(--ease-decel) both;
+}
+
+.popupClosing {
+  pointer-events: none;
+  animation: hover-preview-out 170ms var(--ease-standard) both;
+}
+
+/* Enter: fade + scale(0.9) + slideY(h/18 = 5.556%) | Exit: fade + scale(0.97) + slideY(h/32 = 3.125%) */
+@keyframes hover-preview-in {
+  from {
+    opacity: 0;
+    transform: translateY(5.556%) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes hover-preview-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(3.125%) scale(0.97);
+  }
+}
+
+.mediaWrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--surface-elevated);
+  cursor: pointer;
+}
+
+.artworkImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.artworkFallback {
+  width: 100%;
+  height: 100%;
+}
+
+.trailerSlot {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.mediaFade {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--color-bg) 8%, transparent) 58%,
+    color-mix(in srgb, var(--color-bg) 94%, transparent) 100%
+  );
+  pointer-events: none;
+}
+
+/* NuvioPosterWatchedOverlay (padding: 10dp, 20dp circle, 12dp icon, flat accentBrush) */
+.watchedBadge {
+  position: absolute;
+  inset-block-start: calc(10 * var(--dp));
+  inset-inline-end: calc(10 * var(--dp));
+  z-index: 4;
+  width: calc(20 * var(--dp));
+  height: calc(20 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-gradient);
+  color: var(--on-accent);
+  border: none;
+  box-shadow: none;
+  pointer-events: none;
+}
+
+.watchedBadgeIcon {
+  width: calc(12 * var(--dp));
+  height: calc(12 * var(--dp));
+}
+
+.logoOverlay {
+  position: absolute;
+  inset-inline-start: calc(18 * var(--dp));
+  inset-block-end: calc(14 * var(--dp));
+  z-index: 3;
+  width: calc(180 * var(--dp));
+  height: calc(52 * var(--dp));
+  object-fit: contain;
+  object-position: left bottom;
+  pointer-events: none;
+}
+
+html[dir="rtl"] .logoOverlay {
+  object-position: right bottom;
+}
+
+.titleOverlay {
+  position: absolute;
+  inset-inline: calc(18 * var(--dp));
+  inset-block-end: calc(16 * var(--dp));
+  z-index: 3;
+  color: var(--text-primary);
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 700;
+  letter-spacing: calc(-0.8 * var(--sp));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.body {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--dp));
+  padding: calc(14 * var(--dp)) calc(18 * var(--dp)) calc(18 * var(--dp));
+}
+
+.metaLine {
+  color: var(--text-secondary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.genres {
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.description {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--dp));
+  margin-block-start: calc(2 * var(--dp));
+}
+
+/* Primary action: View details -> (r: 16dp, H: 40dp, labelLarge) */
+.primaryBtn {
+  flex: 1;
+  min-width: 0;
+  height: calc(40 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.primaryBtn:hover {
+  opacity: 0.92;
+}
+
+.primaryBtn:active {
+  opacity: 0.84;
+}
+
+.primaryBtnIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+  flex-shrink: 0;
+}
+
+html[dir="rtl"] .primaryBtnIcon {
+  transform: scaleX(-1);
+}
+
+/* DetailIconAction (40dp circle, borderless, 21dp icon) */
+.iconBtn {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  box-shadow: none;
+  transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+
+.iconBtn:hover {
+  opacity: 0.9;
+}
+
+.iconBtnActive {
+  background: var(--text-primary);
+  color: var(--color-bg);
+}
+
+.iconBtnSvg {
+  width: calc(21 * var(--dp));
+  height: calc(21 * var(--dp));
+}

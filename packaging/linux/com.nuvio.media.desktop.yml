@@ -1,0 +1,184 @@
+# NOTE: Draft Flatpak manifest — NOT yet wired into release.yml.
+# Before enabling flatpak-builder in CI:
+# 1. Pin verified sha256 digests (from scripts/libmpv ccs-manifest.json) on all 5 remote archive sources.
+# 2. Replace the prebuilt nuvio-desktop-tauri binary copy below with a full reproducible source build.
+app-id: com.nuvio.media.desktop
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+command: nuvio-desktop-tauri
+
+add-extensions:
+  org.freedesktop.Platform.codecs-extra:
+    directory: lib/ffmpeg
+    version: "25.08-extra"
+    add-ld-path: .
+    autodelete: false
+  org.freedesktop.Platform.VAAPI.Intel:
+    directory: lib/dri/intel-vaapi-driver
+    version: "25.08"
+    autodelete: false
+    no-autodownload: true
+  org.freedesktop.Platform.VAAPI.Nvidia:
+    directory: lib/dri/nvidia-vaapi-driver
+    version: "25.08"
+    autodelete: false
+    no-autodownload: true
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  # Discord Rich Presence IPC socket
+  - --filesystem=xdg-run/discord-ipc-0
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
+  # MPRIS2 media controls (P1-06)
+  - --own-name=org.mpris.MediaPlayer2.nuvio
+  - --own-name=org.mpris.MediaPlayer2.nuvio.*
+  # Keep-awake idle inhibition (ScreenSaver + GNOME SessionManager)
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.gnome.SessionManager
+  # OS keyring (libsecret)
+  - --talk-name=org.freedesktop.secrets
+
+modules:
+  - name: dav1d
+    buildsystem: meson
+    config-opts:
+      - -Denable_tools=false
+      - -Denable_tests=false
+      - -Denable_examples=false
+    sources:
+      - type: archive
+        url: https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.gz
+        # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
+        x-checker-data:
+          type: anitya
+          project-id: 18920
+
+  - name: libass
+    buildsystem: meson
+    config-opts:
+      - -Dfontconfig=enabled
+      - -Dtest=disabled
+      - -Dprofile=disabled
+      - -Dfuzz=disabled
+    sources:
+      - type: archive
+        url: https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz
+        # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Dvulkan=enabled
+      - -Dopengl=enabled
+      - -Dglslang=enabled
+      - -Dshaderc=disabled
+      - -Dlcms=disabled
+      - -Ddovi=enabled
+      - -Dlibdovi=disabled
+      - -Ddemos=false
+      - -Dtests=false
+      - -Dbench=false
+      - -Dfuzz=disabled
+    sources:
+      - type: archive
+        url: https://code.videolan.org/videolan/libplacebo/-/archive/v7.360.1/libplacebo-v7.360.1.tar.gz
+        # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
+
+  # Trimmed GPLv3 FFmpeg (--enable-gpl --enable-version3; never --enable-nonfree)
+  - name: ffmpeg-gplv3
+    buildsystem: autotools
+    config-opts:
+      - --enable-gpl
+      - --enable-version3
+      - --enable-shared
+      - --disable-static
+      - --disable-programs
+      - --disable-doc
+      - --disable-debug
+      - --enable-stripping
+      - --disable-everything
+      - --disable-avdevice
+      - --disable-postproc
+      - --disable-encoders
+      - --disable-muxers
+      - --disable-indevs
+      - --disable-outdevs
+      - --disable-gnutls
+      - --disable-libjxl
+      - --disable-libzmq
+      - --disable-libbluray
+      - --disable-librubberband
+      - --disable-libzimg
+      - --enable-avcodec
+      - --enable-avformat
+      - --enable-avfilter
+      - --enable-avutil
+      - --enable-swresample
+      - --enable-swscale
+      - --enable-network
+      - --enable-openssl
+      - --enable-vaapi
+      - --enable-libdav1d
+      - --enable-libxml2
+      - --enable-zlib
+      - --enable-bzlib
+      - --enable-iconv
+      - --enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,aac,aac_latm,ac3,eac3,truehd,mlp,dca,opus,vorbis,flac,alac,mp3,mp2,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,srt,subrip,ass,ssa,webvtt,mov_text,dvdsub,hdmv_pgs_subtitle,dvbsub
+      - --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,aac_latm,ac3,dca,opus,vorbis,flac,mpegaudio
+      - --enable-demuxer=matroska,mov,mpegts,mpegps,hls,dash,flv,avi,ogg,wav,flac,aac,ac3,eac3,dts,mp3,asf,concat,srt,ass,webvtt,sup,vobsub
+      - --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,av1_frame_split,av1_metadata,vp9_superframe,aac_adtstoasc,dovi_rpu,dca_core
+      - --enable-protocol=file,http,https,httpproxy,tcp,udp,crypto,data,pipe,subfile,tls
+      - --enable-filter=format,aformat,scale,crop,pad,null,anull,volume,aresample,pan,atempo,dynaudnorm,loudnorm,hwupload,hwdownload,hwmap
+    sources:
+      - type: archive
+        url: https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz
+        # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
+
+  # Trimmed GPLv3 libmpv 0.41.0 (matches scripts/libmpv/common-ffmpeg-flags.sh)
+  - name: libmpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dbuild-date=false
+      - -Dmanpage-build=disabled
+      - -Dhtml-build=disabled
+      - -Dpdf-build=disabled
+      - -Dlua=disabled
+      - -Djavascript=disabled
+      - -Dlibbluray=disabled
+      - -Ddvdnav=disabled
+      - -Dlibarchive=disabled
+      - -Dzimg=disabled
+      - -Drubberband=disabled
+      - -Dsixel=disabled
+      - -Dgl=enabled
+      - -Degl=enabled
+      - -Dwayland=enabled
+      - -Dx11=enabled
+      - -Dvulkan=enabled
+      - -Dvaapi=enabled
+      - -Dtests=false
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz
+        # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
+
+  - name: nuvio-air
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 nuvio-desktop-tauri /app/bin/nuvio-desktop-tauri
+      - install -Dm644 packaging/linux/com.nuvio.media.desktop.desktop /app/share/applications/com.nuvio.media.desktop.desktop
+      - install -Dm644 packaging/linux/com.nuvio.media.desktop.metainfo.xml /app/share/metainfo/com.nuvio.media.desktop.metainfo.xml
+      - install -Dm644 apps/desktop-tauri/icons/icon.png /app/share/icons/hicolor/256x256/apps/com.nuvio.media.desktop.png
+      - install -Dm644 NOTICE /app/share/licenses/com.nuvio.media.desktop/NOTICE
+      - install -Dm644 THIRD_PARTY_LICENSES.md /app/share/licenses/com.nuvio.media.desktop/THIRD_PARTY_LICENSES.md
+    sources:
+      - type: dir
+        path: ../..

@@ -1,0 +1,940 @@
+/* Hallmark · macrostructure: Desktop Shell Chrome · exact NuvioDesktop 0.1.45-beta parity */
+/* Shared layout CSS module for shell chrome, JellyNav, Mesh, Splash & ControllerHintToolbar */
+
+@property --mesh-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #1E88E5;
+}
+
+@property --nav-label-exp {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+/* ---- ProfileMeshBackground (exact ProfileMeshBackground.kt: base=#000, secondary@32%, tertiary=#EFB8C8@28%) ---- */
+.meshRoot {
+  --mesh-color: #1E88E5;
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-base);
+  pointer-events: none;
+  background-color: var(--color-black);
+  overflow: hidden;
+  transition:
+    --mesh-color var(--dur-mesh) var(--ease-fast-out-slow-in),
+    opacity var(--dur-mesh) var(--ease-standard);
+}
+
+.meshLayer {
+  position: absolute;
+  inset: 0;
+}
+
+.meshRoot[data-mesh-paused="true"] {
+  transition: none;
+}
+
+.meshLayer1 {
+  background: radial-gradient(
+    70vmax 70vmax at -8% -2%,
+    color-mix(in srgb, color-mix(in srgb, var(--color-black) 42%, var(--mesh-color)) 46%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--color-black) 42%, var(--mesh-color)) 20%, transparent) 38%,
+    color-mix(in srgb, color-mix(in srgb, var(--color-black) 42%, var(--mesh-color)) 5%, transparent) 72%,
+    transparent 100%
+  );
+}
+
+.meshLayer2 {
+  background: radial-gradient(
+    46vmax 46vmax at 16% 18%,
+    color-mix(in srgb, var(--mesh-color) 24%, transparent) 0%,
+    color-mix(in srgb, var(--mesh-color) 9%, transparent) 44%,
+    color-mix(in srgb, var(--mesh-color) 2%, transparent) 78%,
+    transparent 100%
+  );
+}
+
+.meshLayer3 {
+  background: radial-gradient(
+    36vmax 36vmax at 90% 12%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 68%, var(--accent-var)) 16%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 68%, var(--accent-var)) 5%, transparent) 50%,
+    transparent 100%
+  );
+}
+
+.meshLayer4 {
+  background: radial-gradient(
+    28vmax 28vmax at 28% 40%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 72%, #EFB8C8) 8%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 72%, #EFB8C8) 3%, transparent) 52%,
+    transparent 100%
+  );
+}
+
+/* ---- DesktopHoverSidebar (exact AppShellComponents.kt: flat fill, zero blur, zero border, 68<->192dp) ---- */
+.sidebar {
+  position: fixed;
+  inset-block: 0;
+  inset-inline-start: 0;
+  z-index: var(--z-nav);
+  width: var(--sidebar-collapsed-w);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  background-color: transparent;
+  overflow: hidden;
+  transition:
+    width var(--dur-sidebar) var(--ease-fast-out-slow-in),
+    background-color var(--dur-sidebar) var(--ease-fast-out-slow-in);
+}
+
+.sidebarExpanded {
+  width: var(--sidebar-expanded-w);
+}
+
+.sidebarBody {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.profileTrigger {
+  position: absolute;
+  inset-block-start: calc(18 * var(--dp));
+  inset-inline-start: calc(6 * var(--dp));
+  inset-inline-end: calc(6 * var(--dp));
+  display: flex;
+  align-items: center;
+  height: calc(56 * var(--dp));
+  padding-block: calc(4 * var(--dp));
+  padding-inline-start: calc(9 * var(--dp));
+  padding-inline-end: 0;
+  border-radius: calc(16 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: start;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.profileTriggerAvatarSlot {
+  width: calc(38 * var(--dp));
+  height: calc(38 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatarCircle {
+  width: calc(32 * var(--dp));
+  height: calc(32 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(14.4 * var(--sp));
+  font-weight: 700;
+  color: var(--avatar-color, var(--accent));
+  background: color-mix(in srgb, var(--avatar-color, var(--accent)) 15%, transparent);
+  border: calc(1.5 * var(--dp)) solid color-mix(in srgb, var(--avatar-color, var(--accent)) 50%, transparent);
+  overflow: hidden;
+}
+
+.avatarImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Inline SidebarProfileSwitcherStack (40dp rows, 4dp gap, 6dp top gap, 156dp width) */
+.profileStack {
+  position: absolute;
+  inset-block-start: calc((18 + 56 + 6) * var(--dp));
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-sheet);
+  display: flex;
+  flex-direction: column;
+  gap: calc(4 * var(--dp));
+  width: var(--sidebar-content-w);
+}
+
+:global(html[dir="rtl"]) .profileStack {
+  transform: translateX(50%);
+}
+
+.profileRow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  width: 100%;
+  height: calc(40 * var(--dp));
+  padding-inline: calc(8 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 * var(--sp));
+  font-weight: 500;
+  white-space: nowrap;
+  text-align: start;
+}
+
+.profileRowActive {
+  background: var(--overlay-selected);
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.profileRowAvatarSlot {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.profileRowAvatar {
+  width: calc(26 * var(--dp));
+  height: calc(26 * var(--dp));
+  font-size: calc(11.7 * var(--sp));
+}
+
+.profileRowAvatarActive {
+  border-color: var(--border-focus);
+}
+
+.addProfileAvatarSlot {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--surface-card);
+  color: var(--text-muted);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.addProfileIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+}
+
+.profileRowName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.profileRowLock {
+  width: calc(12 * var(--dp));
+  height: calc(12 * var(--dp));
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Inline SidebarCompactPinEntry (ProfileSwitcherTab.kt:555-745) */
+.sidebarPinWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding-block: calc(4 * var(--dp));
+  outline: none;
+}
+
+.sidebarPinHeader {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  width: 100%;
+}
+
+.sidebarPinBackBtn {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sidebarPinBackIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+}
+
+.sidebarPinTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: calc(11 * var(--sp));
+  color: var(--text-muted);
+}
+
+.sidebarPinDots {
+  display: flex;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+  margin-block-start: calc(10 * var(--dp));
+}
+
+.sidebarPinDot {
+  width: calc(8 * var(--dp));
+  height: calc(8 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+}
+
+.sidebarPinDotFilled {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.sidebarPinError {
+  margin: calc(6 * var(--dp)) 0 0;
+  font-size: calc(11 * var(--sp));
+  color: var(--color-danger);
+  text-align: center;
+}
+
+.sidebarPinKeypad {
+  display: grid;
+  grid-template-columns: repeat(3, calc(30 * var(--dp)));
+  gap: calc(6 * var(--dp));
+  justify-content: center;
+  margin-block-start: calc(8 * var(--dp));
+}
+
+.sidebarPinSpacer {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+}
+
+.sidebarPinKey {
+  width: calc(30 * var(--dp));
+  height: calc(30 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebarPinKeyIcon {
+  width: calc(14 * var(--dp));
+  height: calc(14 * var(--dp));
+}
+
+/* Nav column centered vertically, shifted down only via animated offset (AppShellComponents.kt:766-773) */
+.navList {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  transition: transform var(--dur-sidebar) var(--ease-fast-out-slow-in);
+}
+
+.sidebarItem {
+  display: flex;
+  align-items: center;
+  width: calc(100% - calc(12 * var(--dp)));
+  height: calc(56 * var(--dp));
+  margin-inline: calc(6 * var(--dp));
+  padding-block: calc(4 * var(--dp));
+  padding-inline-start: calc(9 * var(--dp));
+  padding-inline-end: 0;
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: transparent;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: start;
+}
+
+.sidebarItemActive {
+  color: var(--text-primary);
+}
+
+.sidebarIconSlot {
+  width: calc(38 * var(--dp));
+  height: calc(38 * var(--dp));
+  flex-shrink: 0;
+  border-radius: calc(14 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: inherit;
+}
+
+.sidebarItemActive .sidebarIconSlot {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.sidebarIconSvg {
+  width: calc(24 * var(--dp));
+  height: calc(24 * var(--dp));
+}
+
+.sidebarLabel {
+  margin-inline-start: calc(10 * var(--dp));
+  overflow: hidden;
+  text-overflow: clip;
+  font-size: calc(16 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 80ms var(--ease-standard) 120ms;
+}
+
+.sidebarExpanded .sidebarLabel {
+  opacity: 1;
+  transition: opacity 160ms var(--ease-standard);
+}
+
+/* ---- DesktopTopBar / JellyNavigationBar (exact DesktopNavigationBar.kt + JellyNavigationBar.kt) ---- */
+.topBarWrap {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline: 0;
+  z-index: var(--z-nav);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-block-start: calc(10 * var(--dp));
+  padding-block-end: calc(8 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  pointer-events: none;
+}
+
+.topBarWrapSm {
+  padding-block-start: calc(6 * var(--dp));
+}
+
+.topBarWrapLg {
+  padding-block-start: calc(14 * var(--dp));
+}
+
+.jellyAnchor {
+  --nav-icon-size: calc(28 * var(--dp));
+  --nav-glyph-size: calc(18 * var(--dp));
+  --nav-label-exp: 0px;
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+  pointer-events: auto;
+  transition: --nav-label-exp 320ms var(--ease-fast-out-slow-in);
+}
+
+.jellyAnchor[data-labels="1"] {
+  --nav-label-exp: calc(64 * var(--dp));
+}
+
+.jellyScaleLayer,
+.jellyDistortLayer {
+  max-width: 100%;
+  transform-origin: center;
+}
+
+.jellyTrack {
+  position: relative;
+  width: calc(
+    (var(--nav-icon-size) + calc(20 * var(--dp)) + var(--nav-label-exp)) * 4 + calc(8 * var(--dp))
+  );
+  max-width: calc(100vw - calc(32 * var(--dp)));
+  height: calc(var(--nav-icon-size) + calc(20 * var(--dp)));
+  border-radius: calc(999 * var(--dp));
+  background: rgb(15 15 17 / 0.20);
+  touch-action: none;
+  user-select: none;
+  transition:
+    background-color 320ms var(--ease-fast-out-slow-in),
+    backdrop-filter 320ms var(--ease-fast-out-slow-in),
+    -webkit-backdrop-filter 320ms var(--ease-fast-out-slow-in);
+}
+
+.jellyTrack::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    to bottom,
+    rgb(255 255 255 / 0.14),
+    rgb(255 255 255 / 0.03) 45%,
+    transparent 100%
+  );
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+  transition: opacity 320ms var(--ease-fast-out-slow-in);
+}
+
+.jellyTrackFrosted {
+  background: rgb(28 28 30 / 0.30);
+  backdrop-filter: blur(calc(14 * var(--dp)));
+  -webkit-backdrop-filter: blur(calc(14 * var(--dp)));
+}
+
+.jellyTrackFrosted::before {
+  opacity: 1;
+}
+
+.jellyMaskSvg {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.jellySurfaceClip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.jellyGlow {
+  position: absolute;
+  width: calc(600 * var(--dp));
+  height: calc(600 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--accent) 15%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 6.45%, transparent) 45%,
+    transparent 100%
+  );
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.jellyPill {
+  position: absolute;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.jellyRowLayer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  padding: calc(4 * var(--dp));
+  pointer-events: none;
+  z-index: 2;
+}
+
+.jellyRowClipLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.jellyTargetsRow {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+  padding-inline: calc(4 * var(--dp));
+  z-index: 4;
+}
+
+.jellyTargetBtn {
+  border: none;
+  border-radius: calc(999 * var(--dp));
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+
+.jellyCell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.jellyContent {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  padding-inline: calc(8 * var(--dp));
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.jellyContentActive {
+  color: var(--text-primary);
+}
+
+.jellyContentActive .jellyLabel {
+  font-weight: 700;
+}
+
+.jellyIconSlot {
+  width: var(--nav-icon-size);
+  height: var(--nav-icon-size);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.jellyGlyph {
+  width: var(--nav-glyph-size);
+  height: var(--nav-glyph-size);
+}
+
+.jellyLabel {
+  display: inline-block;
+  max-width: var(--nav-label-exp);
+  margin-inline-start: calc(6 * var(--dp));
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 500;
+  opacity: 1;
+  transition:
+    opacity 320ms var(--ease-fast-out-slow-in),
+    margin-inline-start 320ms var(--ease-fast-out-slow-in);
+}
+
+.jellyAnchor[data-labels="0"] .jellyLabel {
+  margin-inline-start: 0;
+  opacity: 0;
+}
+
+.jellyLabelGhost {
+  color: transparent;
+}
+
+/* 4th-tab ProfileSwitcherTab mini avatar */
+.miniAvatar {
+  width: var(--mini-avatar-size, calc(28 * var(--dp)));
+  height: var(--mini-avatar-size, calc(28 * var(--dp)));
+  border-radius: calc(999 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--avatar-color, var(--accent)) 15%, transparent);
+  border: calc(1.5 * var(--dp)) solid color-mix(in srgb, var(--avatar-color, var(--accent)) 50%, transparent);
+  color: var(--avatar-color, var(--accent));
+  font-size: var(--mini-avatar-font, calc(12.6 * var(--sp)));
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.miniAvatarSelected {
+  border-color: var(--border-focus);
+}
+
+/* Floating ProfilePopupContent (exact ProfilePopupContent.kt: r:22dp, pad:12dp, border:0.5dp, blur:24dp) */
+.profilePopupPanel {
+  position: absolute;
+  inset-block-start: calc(100% + calc(18 * var(--dp)));
+  inset-inline-end: 0;
+  z-index: var(--z-sheet);
+  max-width: min(calc(336 * var(--dp)), calc(100vw - calc(32 * var(--dp))));
+  max-height: min(65vh, calc(420 * var(--dp)));
+  overflow-y: auto;
+  padding: calc(12 * var(--dp));
+  border-radius: calc(22 * var(--dp));
+  background: rgb(28 28 30 / 0.55);
+  backdrop-filter: blur(calc(24 * var(--dp)));
+  -webkit-backdrop-filter: blur(calc(24 * var(--dp)));
+  border: calc(0.5 * var(--dp)) solid var(--border-default);
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.5);
+}
+
+.popupGrid {
+  display: grid;
+  grid-template-columns: repeat(var(--popup-cols, 3), minmax(0, 1fr));
+  gap: calc(4 * var(--dp));
+}
+
+.popupItem {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+  padding: calc(8 * var(--dp)) calc(4 * var(--dp));
+  border: none;
+  border-radius: calc(12 * var(--dp));
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.popupItemHovered {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  transform: scale(1.04);
+}
+
+.popupAvatarWrap {
+  position: relative;
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.popupAddCircle {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--surface-card);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.popupAddIcon {
+  width: calc(22 * var(--dp));
+  height: calc(22 * var(--dp));
+}
+
+.popupCornerBadge {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--surface-popover);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.popupCornerBadgeActive {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.popupCornerIcon {
+  width: calc(11 * var(--dp));
+  height: calc(11 * var(--dp));
+}
+
+.popupItemName {
+  font-size: calc(12 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 500;
+  color: var(--text-muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.popupItemNameActive {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* InlinePinEntry inside ProfilePopupContent (ProfilePinEntry.kt) */
+.popupPinWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(12 * var(--dp));
+  padding-block-start: calc(6 * var(--dp));
+}
+
+.popupPinLabel {
+  font-size: calc(12 * var(--sp));
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.popupPinDots {
+  display: flex;
+  gap: calc(12 * var(--dp));
+}
+
+.popupPinDot {
+  width: calc(14 * var(--dp));
+  height: calc(14 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: calc(2 * var(--dp)) solid var(--border-default);
+}
+
+.popupPinDotFilled {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.popupPinDotError {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+}
+
+.popupPinError {
+  font-size: calc(12 * var(--sp));
+  color: var(--color-danger);
+  text-align: center;
+}
+
+.popupPinKeypad {
+  display: grid;
+  grid-template-columns: repeat(3, calc(40 * var(--dp)));
+  gap: calc(8 * var(--dp));
+}
+
+.popupPinSpacer {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+}
+
+.popupPinKey {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(16 * var(--sp));
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.popupPinKeyIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+}
+
+.popupPinCancel {
+  border: none;
+  border-radius: calc(12 * var(--dp));
+  background: transparent;
+  color: var(--accent);
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  padding: calc(6 * var(--dp)) calc(18 * var(--dp));
+}
+
+/* ---- ControllerHintToolbar (untouched contract) ---- */
+.hintToolbar {
+  position: fixed;
+  inset-inline-end: calc(24 * var(--dp));
+  bottom: calc(20 * var(--dp));
+  z-index: var(--z-hints);
+  display: inline-flex;
+  align-items: center;
+  gap: calc(14 * var(--dp));
+  padding: calc(9 * var(--dp)) calc(14 * var(--dp));
+  border-radius: calc(8 * var(--dp));
+  background: var(--controller-hint-bg);
+  border: calc(1 * var(--dp)) solid rgb(255 255 255 / 0.10);
+  backdrop-filter: blur(var(--glass-blur-bar));
+  -webkit-backdrop-filter: blur(var(--glass-blur-bar));
+  pointer-events: none;
+}
+
+.hintItem {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(7 * var(--dp));
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.hintDivider {
+  width: calc(1 * var(--dp));
+  height: calc(14 * var(--dp));
+  background: var(--controller-hint-divider);
+}
+
+/* ---- SplashLottie (untouched contract) ---- */
+.splashBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-splash);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(18 * var(--dp));
+  background: var(--color-bg);
+  transition: opacity var(--dur-slow) var(--ease-standard);
+}
+
+.splashExiting {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.splashStage {
+  width: calc(220 * var(--dp));
+  height: calc(220 * var(--dp));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.splashWordmark {
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--dp));
+  color: var(--accent);
+  font-size: calc(24 * var(--sp));
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}

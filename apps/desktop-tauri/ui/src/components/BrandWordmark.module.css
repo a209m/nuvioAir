@@ -1,0 +1,37 @@
+.lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22em;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.mark {
+  height: 1em;
+  width: calc(1em * 313 / 344);
+  object-fit: cover;
+  object-position: left center;
+  flex-shrink: 0;
+  display: block;
+}
+
+.word {
+  font-family: var(--font-display, var(--font-sans));
+  font-size: 0.64em;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: #ffffff;
+}
+
+.nuvio {
+  font-weight: 800;
+}
+
+.air {
+  font-weight: 500;
+  opacity: 0.92;
+  letter-spacing: -0.02em;
+}

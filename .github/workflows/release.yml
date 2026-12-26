@@ -1,0 +1,502 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      shader_compiler:
+        description: "libmpv shader compiler leg (matches libmpv-build.yml)"
+        type: choice
+        options: [glslang, shaderc]
+        default: glslang
+      libmpv_run_id:
+        description: "Optional libmpv-build.yml workflow run ID to download prebuilt artifacts from"
+        type: string
+        required: false
+      publish:
+        description: "Publish GitHub Release (requires signing secrets)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SHADER_COMPILER: ${{ inputs.shader_compiler || 'glslang' }}
+
+jobs:
+  precheck:
+    name: Release Hygiene Precheck
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify release hygiene
+        run: |
+          python3 scripts/ci/verify-release-hygiene.py
+          python3 scripts/ci/verify-release-hygiene.py --self-test
+          python3 scripts/size-budget-check.py --self-test
+
+  build-windows:
+    name: Windows x64 (MSI + NSIS, Signed)
+    needs: precheck
+    runs-on: windows-latest
+    env:
+      WINDOWS_SIGN_PFX_PATH: ${{ secrets.WINDOWS_SIGN_PFX_PATH }}
+      WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+      WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop-tauri/ui/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compute libmpv cache key (matches libmpv-build.yml)
+        id: cache-key
+        shell: bash
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-windows.sh | sha256sum | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore cached libmpv artifact
+        id: libmpv-cache
+        if: inputs.libmpv_run_id == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/libmpv/windows-x86_64-${{ env.SHADER_COMPILER }}
+          key: libmpv-win-x64-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Download libmpv artifact from libmpv-build.yml run
+        if: inputs.libmpv_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: libmpv-windows-x86_64-${{ env.SHADER_COMPILER }}
+          path: dist/libmpv/windows-x86_64-${{ env.SHADER_COMPILER }}
+          run-id: ${{ inputs.libmpv_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify libmpv payload exists
+        shell: pwsh
+        run: |
+          $dll = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER/libmpv-2.dll"
+          if (-not (Test-Path $dll)) { throw "Missing cached/downloaded $dll. Run libmpv-build.yml first." }
+
+      - name: Build UI and Tauri Windows bundles (MSI + NSIS)
+        shell: pwsh
+        run: |
+          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
+          pnpm --dir apps/desktop-tauri/ui run build
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --config apps/desktop-tauri/tauri.conf.json --bundles msi,nsis
+
+      - name: Sign & verify Windows installers (Authenticode + RFC-3161 + msiexec /a)
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem -Path "target/release/bundle" -Include *.msi,*.exe -Recurse | Select-Object -ExpandProperty FullName
+          if (-not $installers) { throw "No Windows installers produced." }
+          & packaging/windows/sign-windows.ps1 -Artifacts $installers -ManifestOutDir "dist/release/manifests"
+          New-Item -ItemType Directory -Path "dist/release/windows" -Force | Out-Null
+          foreach ($f in $installers) {
+            Copy-Item -LiteralPath $f -Destination "dist/release/windows/" -Force
+            python scripts/size-budget-check.py --installer $f --platform win-x64 --p2p lazy
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/release/windows/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-manifests
+          path: dist/release/manifests/*
+          if-no-files-found: warn
+
+  build-macos:
+    name: macOS (${{ matrix.arch }}, Single-Arch Signed & Notarized DMG)
+    needs: precheck
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-14
+            budget_platform: mac-arm64
+          # Matches libmpv-build.yml runner choice.
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+            budget_platform: mac-x64
+    env:
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+      MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
+      APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop-tauri/ui/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compute libmpv cache key (matches libmpv-build.yml)
+        id: cache-key
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-macos.sh | shasum -a 256 | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore cached libmpv artifact
+        if: inputs.libmpv_run_id == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          key: libmpv-mac-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Download libmpv artifact from libmpv-build.yml run
+        if: inputs.libmpv_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: libmpv-macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
+          run-id: ${{ inputs.libmpv_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Import Developer ID certificate & Notary key
+        run: |
+          KEYCHAIN="${RUNNER_TEMP}/nuvioair-build.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+          security create-keychain -p "${KC_PASS}" "${KEYCHAIN}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+          security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN}"
+          security import "${RUNNER_TEMP}/cert.p12" -P "${MACOS_CERT_P12_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN}"
+          security list-keychains -d user -s "${KEYCHAIN}" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${KEYCHAIN}"
+          echo "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
+
+      - name: Build UI & single-arch macOS app + DMG
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
+          pnpm --dir apps/desktop-tauri/ui run build
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --target "${RUST_TARGET}" --config apps/desktop-tauri/tauri.conf.json --bundles dmg
+
+      - name: Sign bundled dylibs/so + app with Hardened Runtime, notarize & staple DMG
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          BUDGET_PLATFORM: ${{ matrix.budget_platform }}
+        run: |
+          APP="$(find "target/${RUST_TARGET}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          DMG="$(find "target/${RUST_TARGET}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
+          test -d "${APP}"
+          test -f "${DMG}"
+
+          # Sign every bundled dylib/so first with same Team ID & runtime flag so Library Validation stays enabled.
+          find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" {} +
+          codesign --force --timestamp --options runtime --entitlements packaging/macos/entitlements.plist --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
+          codesign --force --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${DMG}"
+
+          xcrun notarytool submit "${DMG}" \
+            --key "${RUNNER_TEMP}/AuthKey.p8" \
+            --key-id "${APPLE_NOTARY_KEY_ID}" \
+            --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+            --wait
+          xcrun stapler staple "${DMG}"
+
+          bash packaging/macos/verify-single-arch-dmg.sh \
+            --dmg "${DMG}" \
+            --arch "${MATRIX_ARCH}" \
+            --icons-dir assets/icons \
+            --require-stapled
+
+          python3 scripts/size-budget-check.py --installer "${DMG}" --platform "${BUDGET_PLATFORM}" --p2p lazy
+          mkdir -p dist/release/macos
+          cp -f "${DMG}" dist/release/macos/
+
+      - name: Clean temporary signing material
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/cert.p12" "${RUNNER_TEMP}/AuthKey.p8"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/release/macos/*.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x64 (DEB, RPM, AppImage + zsync)
+    needs: precheck
+    runs-on: ubuntu-24.04
+    env:
+      APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop-tauri/ui/pnpm-lock.yaml
+
+      - name: Install Linux packaging & Tauri build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libdbus-1-dev libsecret-1-dev libmpv-dev libmpv2 \
+            libssl-dev rpm zsync desktop-file-utils appstream
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compute libmpv cache key (matches libmpv-build.yml)
+        id: cache-key
+        run: |
+          HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-linux.sh | sha256sum | awk '{print $1}')"
+          echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore cached bundled libmpv artifact
+        if: inputs.libmpv_run_id == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/libmpv/linux-x86_64-bundle
+          key: libmpv-linux-x86_64-bundle-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
+
+      - name: Download bundled libmpv artifact from libmpv-build.yml run
+        if: inputs.libmpv_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: libmpv-linux-x86_64-bundle
+          path: dist/libmpv/linux-x86_64-bundle
+          run-id: ${{ inputs.libmpv_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Validate Linux desktop & AppStream metadata
+        run: |
+          desktop-file-validate packaging/linux/com.nuvio.media.desktop.desktop
+          appstreamcli validate --no-net packaging/linux/com.nuvio.media.desktop.metainfo.xml
+
+      - name: Build UI & Tauri Linux DEB/RPM/AppDir
+        run: |
+          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
+          pnpm --dir apps/desktop-tauri/ui run build
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build --config apps/desktop-tauri/tauri.conf.json --bundles deb,rpm,appimage
+
+      - name: Package zsync AppImage & enforce size budgets
+        env:
+          RELEASE_VERSION: ${{ needs.precheck.outputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist/release/linux
+          cp -f target/release/bundle/deb/*.deb dist/release/linux/
+          cp -f target/release/bundle/rpm/*.rpm dist/release/linux/
+
+          APPDIR="$(find target/release/bundle/appimage -maxdepth 2 -name '*.AppDir' -type d | head -n 1)"
+          if [ -n "${APPDIR}" ] && [ -n "${APPIMAGETOOL_SHA256}" ]; then
+            bash packaging/linux/build-appimage-zsync.sh \
+              --appdir "${APPDIR}" \
+              --out "dist/release/linux/NuvioAir-Linux-x86_64-${RELEASE_VERSION}.AppImage" \
+              --repo "${GITHUB_REPO}" \
+              --channel latest
+          else
+            cp -f target/release/bundle/appimage/*.AppImage dist/release/linux/
+            echo "WARNING: APPIMAGETOOL_SHA256 unset or AppDir missing; skipped .zsync generation." >&2
+          fi
+
+          for f in dist/release/linux/*.deb; do
+            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-deb --p2p lazy
+          done
+          for f in dist/release/linux/*.rpm; do
+            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-rpm --p2p lazy
+          done
+          for f in dist/release/linux/*.AppImage; do
+            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-appimage --p2p lazy
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: dist/release/linux/*
+          if-no-files-found: error
+
+  release-manifest:
+    name: Sign SHA256SUMS + Packs Manifest & Publish
+    needs: [precheck, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      UPDATER_ED25519_PRIVATE_KEY_HEX: ${{ secrets.UPDATER_ED25519_PRIVATE_KEY_HEX }}
+      UPDATER_ED25519_PUBLIC_KEY_HEX: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install cryptography
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/all
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download optional lazy pack artifacts (nuvio_engine, nuvio-usenet, sherpa-onnx)
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/packs
+          pattern: pack-*
+
+      - name: Generate & Ed25519-sign SHA256SUMS.txt + packs-manifest.json (P0-03)
+        env:
+          RELEASE_VERSION: ${{ needs.precheck.outputs.version }}
+          RELEASE_TAG: ${{ needs.precheck.outputs.tag }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist/publish
+          find dist/all -maxdepth 1 -type f -exec cp -f {} dist/publish/ \;
+
+          # Private signing key is read from env directly by sign-checksums.py (never written into $GITHUB_WORKSPACE).
+          python3 scripts/ci/sign-checksums.py generate \
+            --out dist/publish/SHA256SUMS.txt \
+            dist/publish/*
+
+          test -n "${UPDATER_ED25519_PRIVATE_KEY_HEX}"
+          test -n "${UPDATER_ED25519_PUBLIC_KEY_HEX}"
+
+          python3 scripts/ci/sign-checksums.py sign \
+            --input dist/publish/SHA256SUMS.txt \
+            --out dist/publish/SHA256SUMS.txt.sig \
+            --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
+
+          python3 scripts/ci/sign-checksums.py verify \
+            --input dist/publish/SHA256SUMS.txt \
+            --sig dist/publish/SHA256SUMS.txt.sig \
+            --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX \
+            --artifacts-dir dist/publish
+
+          # Build & sign lazy pack manifest (nuvio_engine, nuvio-usenet, sherpa-onnx) if staged.
+          PACK_ARGS=()
+          if [ -d dist/packs ]; then
+            while IFS= read -r pfile; do
+              pdir="$(basename "$(dirname "${pfile}")")"
+              # Expected artifact folder naming: pack-<id>-<target>
+              rest="${pdir#pack-}"
+              case "${rest}" in
+                nuvio_engine-*)
+                  pid="nuvio_engine"
+                  ptarget="${rest#nuvio_engine-}"
+                  ;;
+                nuvio-usenet-*)
+                  pid="nuvio-usenet"
+                  ptarget="${rest#nuvio-usenet-}"
+                  ;;
+                sherpa-onnx-*)
+                  pid="sherpa-onnx"
+                  ptarget="${rest#sherpa-onnx-}"
+                  ;;
+                *)
+                  echo "ERROR: unknown pack artifact dir: ${pdir}" >&2
+                  exit 1
+                  ;;
+              esac
+              PACK_ARGS+=(--pack "${pid}:${ptarget}:${pfile}")
+            done < <(find dist/packs -type f | sort)
+          fi
+          python3 scripts/ci/sign-checksums.py packs-manifest \
+            --version "${RELEASE_VERSION}" \
+            --base-url "https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}" \
+            "${PACK_ARGS[@]}" \
+            --out dist/publish/packs-manifest.json
+          python3 scripts/ci/sign-checksums.py sign \
+            --input dist/publish/packs-manifest.json \
+            --out dist/publish/packs-manifest.json.sig \
+            --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
+          python3 scripts/ci/sign-checksums.py verify \
+            --input dist/publish/packs-manifest.json \
+            --sig dist/publish/packs-manifest.json.sig \
+            --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-bundle
+          path: dist/publish/*
+          if-no-files-found: error
+
+      - name: Upload draft GitHub Release (publish atomically after verification)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: dist/publish/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

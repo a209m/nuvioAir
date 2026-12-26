@@ -1,0 +1,150 @@
+/* DeviceLinkScreen — exact 1:1 parity with DeviceLinkAuthSection.kt (no QR, no copy btn, no frosted card) */
+
+.page {
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--grad-overlay-mobile);
+  overflow-x: clip;
+}
+
+:global(html[data-bp-900="1"]) .page {
+  background: var(--grad-overlay);
+}
+
+.backBtn {
+  position: absolute;
+  inset-block-start: calc(4 * var(--dp));
+  inset-inline-start: calc(8 * var(--dp));
+  z-index: 2;
+}
+
+.center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: calc(30 * var(--dp));
+  padding-block: calc(48 * var(--dp));
+}
+
+.column {
+  width: 100%;
+  max-width: calc(360 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(20 * var(--dp));
+}
+
+.brandWordmark {
+  height: calc(38 * var(--dp));
+  font-size: calc(38 * var(--dp));
+}
+
+.heading {
+  color: #F5F7F8;
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 600;
+  text-align: center;
+}
+
+.waitingStack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.codeBox {
+  width: 100%;
+  padding: calc(18 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid rgb(255 255 255 / 0.08);
+  background: rgb(255 255 255 / 0.04);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.codeText {
+  color: #F5F7F8;
+  font-size: calc(26 * var(--sp));
+  line-height: calc(30 * var(--sp));
+  font-weight: 600;
+  letter-spacing: calc(2.5 * var(--sp));
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.primaryBtn {
+  margin-block-start: calc(12 * var(--dp));
+  width: 100%;
+  height: calc(56 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: #F5F5F5;
+  color: #111111;
+  font-size: calc(16 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.primaryBtn:disabled {
+  background: rgb(245 245 245 / 0.45);
+  color: rgb(17 17 17 / 0.55);
+}
+
+.secondaryBtn {
+  margin-block-start: calc(12 * var(--dp));
+  width: 100%;
+  height: calc(56 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid rgb(255 255 255 / 0.09);
+  background: rgb(255 255 255 / 0.05);
+  color: #F5F7F8;
+  font-size: calc(15 * var(--sp));
+  line-height: calc(21 * var(--sp));
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.secondaryBtn:disabled {
+  background: rgb(255 255 255 / 0.0225);
+  color: rgb(245 247 248 / 0.55);
+}
+
+.statusText {
+  margin: calc(10 * var(--dp)) 0 0;
+  color: #969CA3;
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  text-align: center;
+}
+
+.errorText {
+  margin: calc(8 * var(--dp)) 0 0;
+  color: var(--color-danger);
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  text-align: center;
+}
+
+.cancelLink {
+  margin-block-start: calc(10 * var(--dp));
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #F5F7F8;
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 500;
+}

@@ -1,0 +1,4227 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod protocols;
+mod tauri_ui_host;
+mod tray;
+mod windows_uri;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use nuvio_app::{
+    AddAddonResultDto, AppFacade, AuthStateDto, AvatarCatalogItemDto, BootstrapState,
+    CalendarStateDto, CatalogOpenReq, CatalogPageDto, CloudLibraryItemDto,
+    CollectionImportResultDto, CollectionModelDto, CustomListDto, DebridDeviceAuthDto,
+    DebridDevicePollDto, DebridProviderStatusDto, DebridResolveDto, DebridResolveReq,
+    DeviceLinkPollDto, DeviceLinkSessionDto, DiscoverInitDto, DiscoverQueryReq,
+    DiscoveredServerDto, EntityBrowseDto, EntityBrowseReq, FolderDetailDto, HomeLoadDto,
+    HomeRowDto, HomeSettingsDto, HomeSettingsPatchDto, LibraryItemDto, LibraryItemInputDto,
+    LibraryQueryReq, LibraryStateDto, LocaleOption, LocaleState, ManagedAddonDto,
+    MdbListDeviceAuthDto, MdbListDevicePollDto, MdbListSettingsDto, MdbListSettingsPatch,
+    MemberAccessDto, MetaDetailsDto, MetaScreenSettingsDto, MetaScreenSettingsPatchDto,
+    PersonDetailDto, PinVerifyResultDto, PluginSettingsResponseDto, PluginSettingsSaveReq,
+    PluginTestResultDto, PluginsStateDto, ProfileBackgroundItemDto, ProfileCreateInput,
+    ProfileSummary, ProfileSwitchResult, ProfileUpdateInput, RuntimeInfo, SearchSectionEventDto,
+    SearchStartedDto, SecretStatus, ServerStatusDto, ShellPrefs, ShellPrefsPatch, ShufflePickDto,
+    StreamsOpenReq, StreamsSessionDto, StreamsUpdateEventDto, SyncStatusDto, ThemeSettings,
+    TmdbSettingsDto, TmdbSettingsPatch, ToggleWatchedReq, VideoSurfaceTarget, theme_bg_rgb,
+    // Phase 5+6
+    DispatchOutcomeDto, DownloadEnqueueInput, DownloadEnqueueOutcomeDto, DownloadItem,
+    DownloadProgressEventDto, ExternalLaunchPlanDto, ExternalPlayerInfoDto,
+    ExternalPlayerLaunchInput, JellyfinEmbySignInInput, OnlineSubtitleDto,
+    OnlineSubtitlesRequestDto, P2pCacheClearResult, P2pSettings, P2pStatsSnapshot, P2pStatusDto,
+    ParentalGuideResult, PipState, PipStateDto, PlayerAction, PlayerStreamInfo, PlexPinPollDto,
+    PlexPinStartDto, ServerConnectionDto, SiloLoginInput, SkipIntervalsQuery, SkipInterval,
+    SubmitIntroRequest, SubtitleFontDto, SubtitleStyle, TrailerStartResultDto,
+    TuneRecommendationDto, UsenetSourcesDto, UsenetSourcesSaveInput, UsenetStatusDto,
+    UsenetTestResultDto, parse_pip_resize_edge,
+    // Phase 7+8
+    AutoSyncRunRequest, AutoSyncRunResultDto, AutoSyncSettingsDto, AutoSyncSettingsPatch,
+    FullSettingsDto, LayoutSettingsDto, LayoutSettingsPatch, LicenseNoticeDto, LogEntryDto,
+    MembershipOverviewDto, PartyChatMessageDto, PlaybackSettingsDto, PlaybackSettingsPatch,
+    ResumePromptDto, ShareTargetValidationDto, SupporterEntryDto, SystemSettingsDto,
+    SystemSettingsPatch, TrackerAuthPollDto, TrackerDeviceAuthDto, TrackerSyncSettingsDto,
+    TrackerSyncSettingsPatch, TrackersStatusDto, UpdateCheckDto, WatchPartyStateDto,
+};
+use nuvio_core::AppPaths;
+use nuvio_mpv::pip::{PipAspectLock, PipBounds, WorkArea, current_pip_capability};
+use nuvio_mpv::surface::windows::{NUVIO_CHROME_TEXT_RGB, SavedWindowRect, VideoHostMode};
+use nuvio_mpv::{
+    ActionLane, MpvHandle, MpvPlayerConfig, TelemetrySnapshot, VLC_DEFAULT_POLL_INTERVAL,
+    monitor_mpv_ipc, monitor_vlc_telnet,
+};
+use nuvio_os::{
+    AppIconMetadata, AppIconOption, GamepadEvent, GamepadPoller, IconApplyResult,
+    MediaControlCommand, MIN_USABLE_SIZE, MonitorWorkArea, WindowBounds, should_persist_bounds,
+    validate_restore_bounds,
+};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
+};
+
+use crate::tauri_ui_host::{
+    TauriUiHost, pick_executable_native, pick_font_file_native, pick_media_file_native,
+};
+use crate::tray::{build_tray, focus_main_window, update_tray_and_window_icon};
+
+struct CliArgs {
+    bench_startup: bool,
+    auto_exit_ms: Option<u64>,
+    play_path: Option<String>,
+    raw_args: Vec<String>,
+}
+
+impl CliArgs {
+    fn parse() -> Self {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let mut iter = raw_args.iter();
+        let mut bench_startup = false;
+        let mut auto_exit_ms = None;
+        let mut play_path = None;
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--bench-startup" => bench_startup = true,
+                "--auto-exit-ms" => {
+                    if let Some(val) = iter.next() {
+                        auto_exit_ms = val.parse::<u64>().ok();
+                    }
+                }
+                "--play" => {
+                    play_path = iter.next().cloned();
+                }
+                _ => {}
+            }
+        }
+        Self {
+            bench_startup,
+            auto_exit_ms,
+            play_path,
+            raw_args,
+        }
+    }
+}
+
+pub(crate) struct AppState {
+    started_at: Instant,
+    startup_ms: Mutex<Option<f64>>,
+    bench_startup: bool,
+    auto_exit_ms: Option<u64>,
+    bench_reported: AtomicBool,
+    auto_play_path: Option<String>,
+    video_host_mode: VideoHostMode,
+    surface_target: Mutex<Option<VideoSurfaceTarget>>,
+    surface_ready: (Mutex<bool>, Condvar),
+    child_video_hwnd: Mutex<Option<isize>>,
+    player: Mutex<Option<MpvHandle>>,
+    player_gen: AtomicU64,
+    window_destroyed: AtomicBool,
+    quitting: Arc<AtomicBool>,
+    tray_available: AtomicBool,
+    saved_rect: Mutex<Option<SavedWindowRect>>,
+    fullscreen: AtomicBool,
+    pending_bounds: Mutex<Option<WindowBounds>>,
+    last_bounds_save: Mutex<Instant>,
+    facade: OnceLock<Arc<AppFacade>>,
+    pip_state: Mutex<PipState>,
+    trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
+    trailer_reap_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    p2p_stats_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    downloads_progress_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    media_controls_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    gamepad_channel: Arc<Mutex<Option<Channel<GamepadEvent>>>>,
+    gamepad_poller: Mutex<Option<GamepadPoller>>,
+    _tray: Mutex<Option<tauri::tray::TrayIcon>>,
+}
+
+impl AppState {
+    pub(crate) fn facade(&self) -> Result<Arc<AppFacade>, String> {
+        self.facade
+            .get()
+            .cloned()
+            .ok_or_else(|| "Application facade is not initialized.".to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum PlayerCommand {
+    Play,
+    Pause,
+    TogglePause,
+    SeekAbs { position: f64 },
+    SeekRel { delta: f64 },
+    SetVolume { volume: f64 },
+    SetSpeed { speed: f64 },
+    SetRtxVsr { enabled: bool },
+    SetRtxHdr { enabled: bool },
+    Stop,
+}
+
+#[tauri::command]
+fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
+    let ms = state.started_at.elapsed().as_secs_f64() * 1000.0;
+    let startup_ms = {
+        let mut slot = state.startup_ms.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(ms);
+        }
+        slot.unwrap_or(ms)
+    };
+    let runtime = RuntimeInfo::collect(
+        state.video_host_mode.as_str().to_owned(),
+        Some(startup_ms),
+        state.auto_play_path.clone(),
+    );
+
+    if (state.bench_startup || state.auto_exit_ms.is_some())
+        && !state.bench_reported.swap(true, Ordering::SeqCst)
+    {
+        let summary = serde_json::json!({
+            "event": "startup_bench",
+            "startup_ms": runtime.startup_ms.unwrap_or(ms),
+            "os": runtime.os,
+            "arch": runtime.arch,
+            "video_host": runtime.video_host_mode,
+            "libmpv_loaded": runtime.libmpv.loaded,
+            "libmpv_api": runtime.libmpv.api_version,
+            "ram_tier": runtime.ram_tier,
+            "demuxer_max_bytes_mib": runtime.demuxer_budget.max_bytes_mib,
+        });
+        println!("{summary}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if let Some(exit_ms) = state.auto_exit_ms {
+            let state_exit = Arc::clone(&state);
+            let app_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(exit_ms));
+                if let Some(snap) = state_exit
+                    .player
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.snapshot())
+                {
+                    if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                        "event": "player_bench",
+                        "telemetry": snap,
+                    })) {
+                        println!("{line}");
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                    }
+                }
+                state_exit.quitting.store(true, Ordering::SeqCst);
+                teardown_player(&app_exit, &state_exit);
+                shutdown_facade_blocking(&state_exit);
+                app_exit.exit(0);
+            });
+        }
+    }
+
+    let facade = state.facade()?;
+    facade
+        .bootstrap(startup_ms, runtime)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
+    RuntimeInfo::collect(
+        state.video_host_mode.as_str().to_owned(),
+        *state.startup_ms.lock().unwrap(),
+        state.auto_play_path.clone(),
+    )
+}
+
+#[tauri::command]
+fn get_locale_bundle(state: State<'_, Arc<AppState>>, code: String) -> Result<LocaleState, String> {
+    Ok(state.facade()?.get_locale_bundle(&code))
+}
+
+#[tauri::command]
+fn set_locale(state: State<'_, Arc<AppState>>, code: String) -> Result<LocaleState, String> {
+    state.facade()?.set_locale(&code).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_locales(state: State<'_, Arc<AppState>>) -> Result<Vec<LocaleOption>, String> {
+    Ok(state.facade()?.list_locales())
+}
+
+#[tauri::command]
+fn set_theme(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    theme: String,
+) -> Result<ThemeSettings, String> {
+    let settings = state.facade()?.set_theme(&theme).map_err(|e| e.to_string())?;
+    apply_chrome_for_theme(&window, &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+fn set_amoled(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<ThemeSettings, String> {
+    let settings = state
+        .facade()?
+        .set_amoled(enabled)
+        .map_err(|e| e.to_string())?;
+    apply_chrome_for_theme(&window, &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+fn set_custom_theme_gradient(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    colors: [String; 3],
+) -> Result<ThemeSettings, String> {
+    let settings = state
+        .facade()?
+        .set_custom_theme_gradient(colors)
+        .map_err(|e| e.to_string())?;
+    apply_chrome_for_theme(&window, &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+fn set_shell_prefs(
+    state: State<'_, Arc<AppState>>,
+    prefs: ShellPrefsPatch,
+) -> Result<ShellPrefs, String> {
+    let updated = state
+        .facade()?
+        .set_shell_prefs(prefs)
+        .map_err(|e| e.to_string())?;
+    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
+        poller.set_enabled(updated.controller_enabled);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_app_icon(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    key: String,
+) -> Result<IconApplyResult, String> {
+    let result = state
+        .facade()?
+        .set_app_icon(&key)
+        .map_err(|e| e.to_string())?;
+    update_tray_and_window_icon(&app, result.icon)?;
+    Ok(result)
+}
+
+#[tauri::command]
+fn list_app_icons(state: State<'_, Arc<AppState>>) -> Result<Vec<AppIconMetadata>, String> {
+    Ok(state.facade()?.list_app_icons())
+}
+
+#[tauri::command]
+async fn switch_profile(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+) -> Result<ProfileSwitchResult, String> {
+    let result = state
+        .facade()?
+        .switch_profile_async(index)
+        .await
+        .map_err(|e| e.to_string())?;
+    apply_chrome_for_theme(&window, &result.theme);
+    Ok(result)
+}
+
+// ---- Phase 2: Auth & Server (15) ----
+
+#[tauri::command]
+async fn auth_get_state(state: State<'_, Arc<AppState>>) -> Result<AuthStateDto, String> {
+    Ok(state.facade()?.auth_get_state().await)
+}
+
+#[tauri::command]
+async fn member_get_access(state: State<'_, Arc<AppState>>) -> Result<MemberAccessDto, String> {
+    Ok(state.facade()?.member_get_access().await)
+}
+
+#[tauri::command]
+async fn auth_sign_in_email(
+    state: State<'_, Arc<AppState>>,
+    email: String,
+    password: String,
+) -> Result<AuthStateDto, String> {
+    state
+        .facade()?
+        .auth_sign_in_email(&email, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_sign_up_email(
+    state: State<'_, Arc<AppState>>,
+    email: String,
+    password: String,
+) -> Result<AuthStateDto, String> {
+    state
+        .facade()?
+        .auth_sign_up_email(&email, &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_sign_in_offline_guest(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthStateDto, String> {
+    state
+        .facade()?
+        .auth_sign_in_offline_guest()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_sign_out(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthStateDto, String> {
+    let dto = state
+        .facade()?
+        .auth_sign_out()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state
+        .pending_bounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    apply_chrome_for_theme(&window, &ThemeSettings::default());
+    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn auth_delete_account(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthStateDto, String> {
+    let dto = state
+        .facade()?
+        .auth_delete_account()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state
+        .pending_bounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    apply_chrome_for_theme(&window, &ThemeSettings::default());
+    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn auth_dismiss_signed_out_notice(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .facade()?
+        .auth_dismiss_signed_out_notice()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_device_link_start(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeviceLinkSessionDto, String> {
+    state
+        .facade()?
+        .auth_device_link_start()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_device_link_poll(
+    state: State<'_, Arc<AppState>>,
+    device_code: String,
+) -> Result<DeviceLinkPollDto, String> {
+    state
+        .facade()?
+        .auth_device_link_poll(&device_code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn auth_device_link_cancel(
+    state: State<'_, Arc<AppState>>,
+    device_code: String,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .auth_device_link_cancel(&device_code)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn server_get_status(state: State<'_, Arc<AppState>>) -> Result<ServerStatusDto, String> {
+    Ok(state.facade()?.server_get_status().await)
+}
+
+#[tauri::command]
+async fn server_discover(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<DiscoveredServerDto, String> {
+    state
+        .facade()?
+        .server_discover(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn server_use_custom(
+    state: State<'_, Arc<AppState>>,
+    config: DiscoveredServerDto,
+) -> Result<ServerStatusDto, String> {
+    state
+        .facade()?
+        .server_use_custom(config)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn server_use_official(state: State<'_, Arc<AppState>>) -> Result<ServerStatusDto, String> {
+    state
+        .facade()?
+        .server_use_official()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn network_refresh_status(
+    state: State<'_, Arc<AppState>>,
+    force: Option<bool>,
+) -> Result<String, String> {
+    Ok(state
+        .facade()?
+        .network_refresh_status(force.unwrap_or(false))
+        .await)
+}
+
+// ---- Phase 2: Profiles & PIN (12) ----
+
+#[tauri::command]
+async fn profile_list(state: State<'_, Arc<AppState>>) -> Result<Vec<ProfileSummary>, String> {
+    state
+        .facade()?
+        .profile_list()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_create(
+    state: State<'_, Arc<AppState>>,
+    input: ProfileCreateInput,
+) -> Result<ProfileSummary, String> {
+    state
+        .facade()?
+        .profile_create(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_update(
+    state: State<'_, Arc<AppState>>,
+    input: ProfileUpdateInput,
+) -> Result<ProfileSummary, String> {
+    state
+        .facade()?
+        .profile_update(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_delete(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+) -> Result<Vec<ProfileSummary>, String> {
+    state
+        .facade()?
+        .profile_delete(index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_preload(state: State<'_, Arc<AppState>>, index: i64) -> Result<(), String> {
+    state
+        .facade()?
+        .profile_preload(index)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_set_remember_last(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state
+        .facade()?
+        .profile_set_remember_last(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_verify_pin(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+    pin: String,
+) -> Result<PinVerifyResultDto, String> {
+    state
+        .facade()?
+        .profile_verify_pin(index, &pin)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_set_pin(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+    pin: String,
+    current_pin: Option<String>,
+) -> Result<PinVerifyResultDto, String> {
+    state
+        .facade()?
+        .profile_set_pin(index, &pin, current_pin.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_clear_pin(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+    current_pin: Option<String>,
+) -> Result<PinVerifyResultDto, String> {
+    state
+        .facade()?
+        .profile_clear_pin(index, current_pin.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_clear_pin_with_password(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+    account_password: String,
+) -> Result<PinVerifyResultDto, String> {
+    state
+        .facade()?
+        .profile_clear_pin_with_password(index, &account_password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_list_avatars(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AvatarCatalogItemDto>, String> {
+    state
+        .facade()?
+        .profile_list_avatars()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn profile_list_backgrounds(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ProfileBackgroundItemDto>, String> {
+    state
+        .facade()?
+        .profile_list_backgrounds()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 2: Cloud Sync (2) ----
+
+#[tauri::command]
+fn sync_get_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatusDto, String> {
+    Ok(state.facade()?.sync_get_status())
+}
+
+#[tauri::command]
+async fn sync_pull_now(
+    state: State<'_, Arc<AppState>>,
+    scope: Option<String>,
+) -> Result<SyncStatusDto, String> {
+    state
+        .facade()?
+        .sync_pull_now(scope.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 2: Metadata Settings (9) ----
+
+#[tauri::command]
+async fn metadata_get_tmdb_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TmdbSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_get_tmdb_settings()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_set_tmdb_settings(
+    state: State<'_, Arc<AppState>>,
+    patch: TmdbSettingsPatch,
+) -> Result<TmdbSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_set_tmdb_settings(patch)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_set_tmdb_api_key(
+    state: State<'_, Arc<AppState>>,
+    api_key: String,
+) -> Result<TmdbSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_set_tmdb_api_key(&api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_get_mdblist_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MdbListSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_get_mdblist_settings()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_set_mdblist_settings(
+    state: State<'_, Arc<AppState>>,
+    patch: MdbListSettingsPatch,
+) -> Result<MdbListSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_set_mdblist_settings(patch)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_set_mdblist_api_key(
+    state: State<'_, Arc<AppState>>,
+    api_key: String,
+) -> Result<MdbListSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_set_mdblist_api_key(&api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_mdblist_oauth_start(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MdbListDeviceAuthDto, String> {
+    state
+        .facade()?
+        .metadata_mdblist_oauth_start()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_mdblist_oauth_poll(
+    state: State<'_, Arc<AppState>>,
+    device_code: String,
+) -> Result<MdbListDevicePollDto, String> {
+    state
+        .facade()?
+        .metadata_mdblist_oauth_poll(&device_code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn metadata_mdblist_oauth_disconnect(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MdbListSettingsDto, String> {
+    state
+        .facade()?
+        .metadata_mdblist_oauth_disconnect()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 3: Discovery / Home / Catalog / Search / Details / Person / EntityBrowse (18) ----
+
+#[tauri::command]
+async fn catalog_home_load(
+    state: State<'_, Arc<AppState>>,
+    force: bool,
+) -> Result<HomeLoadDto, String> {
+    state
+        .facade()?
+        .catalog_home_load(force)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_home_complete_rows(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<HomeRowDto>, String> {
+    state
+        .facade()?
+        .catalog_home_complete_rows()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_home_settings_get(state: State<'_, Arc<AppState>>) -> Result<HomeSettingsDto, String> {
+    state
+        .facade()?
+        .catalog_home_settings_get()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_home_settings_patch(
+    state: State<'_, Arc<AppState>>,
+    patch: HomeSettingsPatchDto,
+) -> Result<HomeSettingsDto, String> {
+    state
+        .facade()?
+        .catalog_home_settings_patch(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_open(
+    state: State<'_, Arc<AppState>>,
+    req: CatalogOpenReq,
+) -> Result<CatalogPageDto, String> {
+    state
+        .facade()?
+        .catalog_open(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_load_more(
+    state: State<'_, Arc<AppState>>,
+    launch_id: i64,
+) -> Result<CatalogPageDto, String> {
+    state
+        .facade()?
+        .catalog_load_more(launch_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_save_scroll(
+    state: State<'_, Arc<AppState>>,
+    launch_id: i64,
+    offset: f64,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .catalog_save_scroll(launch_id, offset)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_discover_init(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiscoverInitDto, String> {
+    state
+        .facade()?
+        .catalog_discover_init()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_discover_query(
+    state: State<'_, Arc<AppState>>,
+    req: DiscoverQueryReq,
+) -> Result<CatalogPageDto, String> {
+    state
+        .facade()?
+        .catalog_discover_query(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_search_start(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    on_section: Channel<SearchSectionEventDto>,
+) -> Result<SearchStartedDto, String> {
+    state
+        .facade()?
+        .catalog_search_start(query, move |ev| {
+            let _ = on_section.send(ev);
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_search_cancel(state: State<'_, Arc<AppState>>, req_id: u64) -> Result<(), String> {
+    state
+        .facade()?
+        .catalog_search_cancel(req_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_search_history_get(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+    state
+        .facade()?
+        .catalog_search_history_get()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_search_history_remove(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+) -> Result<Vec<String>, String> {
+    state
+        .facade()?
+        .catalog_search_history_remove(&query)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_search_history_clear(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .facade()?
+        .catalog_search_history_clear()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_details_load(
+    state: State<'_, Arc<AppState>>,
+    media_type: String,
+    id: String,
+) -> Result<MetaDetailsDto, String> {
+    state
+        .facade()?
+        .catalog_details_load(&media_type, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_details_settings_patch(
+    state: State<'_, Arc<AppState>>,
+    patch: MetaScreenSettingsPatchDto,
+) -> Result<MetaScreenSettingsDto, String> {
+    state
+        .facade()?
+        .catalog_details_settings_patch(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_person_load(
+    state: State<'_, Arc<AppState>>,
+    person_id: i64,
+) -> Result<PersonDetailDto, String> {
+    state
+        .facade()?
+        .catalog_person_load(person_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn catalog_entity_browse_load(
+    state: State<'_, Arc<AppState>>,
+    req: EntityBrowseReq,
+) -> Result<EntityBrowseDto, String> {
+    state
+        .facade()?
+        .catalog_entity_browse_load(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 3: Library / Collections / Calendar / Shuffle (19) ----
+
+#[tauri::command]
+fn library_get_state(
+    state: State<'_, Arc<AppState>>,
+    req: LibraryQueryReq,
+) -> Result<LibraryStateDto, String> {
+    state
+        .facade()?
+        .library_get_state(req)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_add_item(
+    state: State<'_, Arc<AppState>>,
+    item: LibraryItemInputDto,
+) -> Result<LibraryItemDto, String> {
+    state
+        .facade()?
+        .library_add_item(item)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_remove_item(
+    state: State<'_, Arc<AppState>>,
+    content_type: String,
+    content_id: String,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .library_remove_item(&content_type, &content_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_set_status(
+    state: State<'_, Arc<AppState>>,
+    content_type: String,
+    content_id: String,
+    status: String,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .library_set_status(&content_type, &content_id, &status)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_toggle_watched(
+    state: State<'_, Arc<AppState>>,
+    req: ToggleWatchedReq,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .library_toggle_watched(req)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn library_mark_previous_watched(
+    state: State<'_, Arc<AppState>>,
+    content_id: String,
+    season: i32,
+    episode: i32,
+) -> Result<u32, String> {
+    state
+        .facade()?
+        .library_mark_previous_watched(&content_id, season, episode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn library_mark_season_watched(
+    state: State<'_, Arc<AppState>>,
+    content_id: String,
+    season: i32,
+    watched: bool,
+) -> Result<u32, String> {
+    state
+        .facade()?
+        .library_mark_season_watched(&content_id, season, watched)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_list_upsert(
+    state: State<'_, Arc<AppState>>,
+    list: CustomListDto,
+) -> Result<Vec<CustomListDto>, String> {
+    state
+        .facade()?
+        .library_list_upsert(list)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn library_list_delete(
+    state: State<'_, Arc<AppState>>,
+    list_id: String,
+) -> Result<Vec<CustomListDto>, String> {
+    state
+        .facade()?
+        .library_list_delete(&list_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_list(state: State<'_, Arc<AppState>>) -> Result<Vec<CollectionModelDto>, String> {
+    state.facade()?.collections_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_save(
+    state: State<'_, Arc<AppState>>,
+    collection: CollectionModelDto,
+) -> Result<Vec<CollectionModelDto>, String> {
+    state
+        .facade()?
+        .collections_save(collection)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_delete(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+) -> Result<Vec<CollectionModelDto>, String> {
+    state
+        .facade()?
+        .collections_delete(&collection_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_reorder(
+    state: State<'_, Arc<AppState>>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<CollectionModelDto>, String> {
+    state
+        .facade()?
+        .collections_reorder(ordered_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_export_json(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    state
+        .facade()?
+        .collections_export_json()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn collections_import_json(
+    state: State<'_, Arc<AppState>>,
+    raw_json: String,
+) -> Result<CollectionImportResultDto, String> {
+    state
+        .facade()?
+        .collections_import_json(&raw_json)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn collections_folder_load(
+    state: State<'_, Arc<AppState>>,
+    collection_id: String,
+    folder_id: String,
+    source_index: Option<usize>,
+    skip: usize,
+) -> Result<FolderDetailDto, String> {
+    state
+        .facade()?
+        .collections_folder_load(&collection_id, &folder_id, source_index, skip)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn calendar_get(
+    state: State<'_, Arc<AppState>>,
+    mode: String,
+    year: Option<i32>,
+    month: Option<u32>,
+) -> Result<CalendarStateDto, String> {
+    state
+        .facade()?
+        .calendar_get(&mode, year, month)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn calendar_refresh(
+    state: State<'_, Arc<AppState>>,
+    mode: Option<String>,
+    year: Option<i32>,
+    month: Option<u32>,
+) -> Result<CalendarStateDto, String> {
+    state
+        .facade()?
+        .calendar_refresh(mode.as_deref(), year, month)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn shuffle_pick(
+    state: State<'_, Arc<AppState>>,
+    content_id: String,
+    surface: String,
+    include_watched: bool,
+    current_video_id: Option<String>,
+) -> Result<ShufflePickDto, String> {
+    state
+        .facade()?
+        .shuffle_pick(&content_id, &surface, include_watched, current_video_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 4: Addons / Plugins / Streams / Debrid (24) ----
+
+#[tauri::command]
+fn addons_list(state: State<'_, Arc<AppState>>) -> Result<Vec<ManagedAddonDto>, String> {
+    state.facade()?.addons_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn addons_add(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<AddAddonResultDto, String> {
+    state
+        .facade()?
+        .addons_add(&manifest_url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn addons_confirm_tracking(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+    granted: bool,
+) -> Result<ManagedAddonDto, String> {
+    state
+        .facade()?
+        .addons_confirm_tracking(&manifest_url, granted)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn addons_remove(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<Vec<ManagedAddonDto>, String> {
+    state
+        .facade()?
+        .addons_remove(&manifest_url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn addons_set_enabled(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+    enabled: bool,
+) -> Result<Vec<ManagedAddonDto>, String> {
+    state
+        .facade()?
+        .addons_set_enabled(&manifest_url, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn addons_reorder(
+    state: State<'_, Arc<AppState>>,
+    ordered_urls: Vec<String>,
+) -> Result<Vec<ManagedAddonDto>, String> {
+    state
+        .facade()?
+        .addons_reorder(ordered_urls)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn addons_refresh(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: Option<String>,
+) -> Result<Vec<ManagedAddonDto>, String> {
+    state
+        .facade()?
+        .addons_refresh(manifest_url.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn plugins_list(state: State<'_, Arc<AppState>>) -> Result<PluginsStateDto, String> {
+    state.facade()?.plugins_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugins_add_repo(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<PluginsStateDto, String> {
+    state
+        .facade()?
+        .plugins_add_repo(&manifest_url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn plugins_remove_repo(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: String,
+) -> Result<PluginsStateDto, String> {
+    state
+        .facade()?
+        .plugins_remove_repo(&manifest_url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugins_refresh(
+    state: State<'_, Arc<AppState>>,
+    manifest_url: Option<String>,
+) -> Result<PluginsStateDto, String> {
+    state
+        .facade()?
+        .plugins_refresh(manifest_url.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn plugins_set_scraper_enabled(
+    state: State<'_, Arc<AppState>>,
+    scraper_id: String,
+    enabled: bool,
+) -> Result<PluginsStateDto, String> {
+    state
+        .facade()?
+        .plugins_set_scraper_enabled(&scraper_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugins_get_settings(
+    state: State<'_, Arc<AppState>>,
+    scraper_id: String,
+) -> Result<PluginSettingsResponseDto, String> {
+    state
+        .facade()?
+        .plugins_get_settings(&scraper_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugins_save_settings(
+    state: State<'_, Arc<AppState>>,
+    req: PluginSettingsSaveReq,
+) -> Result<PluginSettingsResponseDto, String> {
+    state
+        .facade()?
+        .plugins_save_settings(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plugins_test_scraper(
+    state: State<'_, Arc<AppState>>,
+    scraper_id: String,
+) -> Result<PluginTestResultDto, String> {
+    state
+        .facade()?
+        .plugins_test_scraper(&scraper_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn streams_open(
+    state: State<'_, Arc<AppState>>,
+    req: StreamsOpenReq,
+    on_update: Channel<StreamsUpdateEventDto>,
+) -> Result<StreamsSessionDto, String> {
+    state
+        .facade()?
+        .streams_open(req, move |ev| {
+            let _ = on_update.send(ev);
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn streams_cancel(state: State<'_, Arc<AppState>>, launch_id: i64) -> Result<(), String> {
+    state
+        .facade()?
+        .streams_cancel(launch_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn streams_resolve_debrid(
+    state: State<'_, Arc<AppState>>,
+    req: DebridResolveReq,
+) -> Result<DebridResolveDto, String> {
+    state
+        .facade()?
+        .streams_resolve_debrid(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn debrid_status(state: State<'_, Arc<AppState>>) -> Result<Vec<DebridProviderStatusDto>, String> {
+    state.facade()?.debrid_status().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn debrid_set_key(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    api_key: String,
+) -> Result<DebridProviderStatusDto, String> {
+    state
+        .facade()?
+        .debrid_set_key(&provider_id, &api_key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn debrid_disconnect(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<DebridProviderStatusDto, String> {
+    state
+        .facade()?
+        .debrid_disconnect(&provider_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn debrid_device_start(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<DebridDeviceAuthDto, String> {
+    state
+        .facade()?
+        .debrid_device_start(&provider_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn debrid_device_poll(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    device_code: String,
+) -> Result<DebridDevicePollDto, String> {
+    state
+        .facade()?
+        .debrid_device_poll(&provider_id, &device_code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn debrid_cloud_library(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    item_type: Option<String>,
+    query: Option<String>,
+) -> Result<Vec<CloudLibraryItemDto>, String> {
+    state
+        .facade()?
+        .debrid_cloud_library(&provider_id, item_type.as_deref(), query.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn debrid_cloud_resolve_file(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    item_id: String,
+    file_id: String,
+    item_type: Option<String>,
+) -> Result<DebridResolveDto, String> {
+    state
+        .facade()?
+        .debrid_cloud_resolve_file(&provider_id, &item_id, &file_id, item_type.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn play_sfx(state: State<'_, Arc<AppState>>, kind: String) -> Result<(), String> {
+    state.facade()?.play_sfx(&kind).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_secret(
+    state: State<'_, Arc<AppState>>,
+    key: String,
+    value: String,
+) -> Result<SecretStatus, String> {
+    state
+        .facade()?
+        .set_secret(&key, &value)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn has_secret(state: State<'_, Arc<AppState>>, key: String) -> Result<SecretStatus, String> {
+    state.facade()?.has_secret(&key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_secret(state: State<'_, Arc<AppState>>, key: String) -> Result<SecretStatus, String> {
+    state
+        .facade()?
+        .clear_secret(&key)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn wipe_local_data(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .wipe_local_data_async()
+        .await
+        .map_err(|e| e.to_string())?;
+    *state
+        .pending_bounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
+        poller.set_enabled(true);
+    }
+    apply_chrome_for_theme(&window, &ThemeSettings::default());
+    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_splash_data(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    state.facade()?.get_splash_data().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn subscribe_gamepad(state: State<'_, Arc<AppState>>, on_event: Channel<GamepadEvent>) {
+    *state.gamepad_channel.lock().unwrap() = Some(on_event);
+}
+
+#[tauri::command]
+fn open_external_url(state: State<'_, Arc<AppState>>, url: String) -> Result<(), String> {
+    state
+        .facade()?
+        .open_external_url(&url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn copy_clipboard(state: State<'_, Arc<AppState>>, text: String) -> Result<(), String> {
+    state
+        .facade()?
+        .copy_clipboard(&text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_minimize(window: WebviewWindow) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_close_or_hide(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    flush_pending_bounds(&state);
+    let close_to_tray = state
+        .facade()
+        .ok()
+        .and_then(|f| f.get_shell_prefs().ok())
+        .map(|p| p.close_to_tray)
+        .unwrap_or(false);
+    if close_to_tray
+        && state.tray_available.load(Ordering::SeqCst)
+        && !state.quitting.load(Ordering::SeqCst)
+    {
+        window.hide().map_err(|e| e.to_string())
+    } else {
+        state.quitting.store(true, Ordering::SeqCst);
+        teardown_player(&app, &state);
+        window.close().map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn window_toggle_fullscreen(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let next = !state.fullscreen.load(Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let mut saved = state.saved_rect.lock().unwrap();
+        nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, next, &mut saved);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    }
+    state.fullscreen.store(next, Ordering::SeqCst);
+    let _ = &state.saved_rect;
+    Ok(next)
+}
+
+#[tauri::command]
+fn pick_media_file() -> Option<String> {
+    pick_media_file_native()
+}
+
+#[tauri::command]
+async fn player_open(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    rtx_vsr: Option<bool>,
+    rtx_hdr: Option<bool>,
+    has_clear_key: Option<bool>,
+    on_telemetry: Channel<TelemetrySnapshot>,
+) -> Result<TelemetrySnapshot, String> {
+    let trimmed = path.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("Provide a local file path or media URL.".to_owned());
+    }
+    if let Ok(facade) = state.facade() {
+        facade.set_current_stream_clear_key(has_clear_key.unwrap_or(false));
+    }
+    let state_arc = Arc::clone(state.inner());
+    // Run blocking libmpv init / Condvar wait off the main UI thread so `with_webview` and Win32 messages never deadlock.
+    tauri::async_runtime::spawn_blocking(move || {
+        player_open_blocking(app, window, state_arc, trimmed, rtx_vsr, rtx_hdr, on_telemetry)
+    })
+    .await
+    .map_err(|e| format!("player_open task failed: {e}"))?
+}
+
+fn player_open_blocking(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: Arc<AppState>,
+    trimmed: String,
+    rtx_vsr: Option<bool>,
+    rtx_hdr: Option<bool>,
+    on_telemetry: Channel<TelemetrySnapshot>,
+) -> Result<TelemetrySnapshot, String> {
+    if state.window_destroyed.load(Ordering::SeqCst) {
+        return Err("Window is closing.".to_owned());
+    }
+
+    let my_gen = state.player_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    teardown_player_preserve_gen(&app, &state);
+    ensure_surface_captured(&window, &state)?;
+
+    let (wid, created_child_hwnd) = resolve_player_wid(&app, &window, &state)?;
+    let cfg = MpvPlayerConfig {
+        wid,
+        rtx_vsr: rtx_vsr.unwrap_or(false),
+        rtx_hdr: rtx_hdr.unwrap_or(false),
+        ..Default::default()
+    };
+
+    let cleanup_owned_child = |owned: Option<isize>| {
+        if let Some(hwnd) = owned {
+            let mut slot = state.child_video_hwnd.lock().unwrap();
+            let owned_still_current = *slot == Some(hwnd);
+            if owned_still_current {
+                *slot = None;
+            }
+            drop(slot);
+            if owned_still_current {
+                destroy_specific_child_hwnd_on_main(&app, hwnd);
+            }
+        }
+    };
+
+    let handle = match MpvHandle::create(
+        cfg,
+        Arc::new(move |snap| {
+            let _ = on_telemetry.send(snap);
+        }),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            cleanup_owned_child(created_child_hwnd);
+            return Err(e.to_string());
+        }
+    };
+
+    if state.player_gen.load(Ordering::SeqCst) != my_gen
+        || state.window_destroyed.load(Ordering::SeqCst)
+    {
+        drop(handle);
+        cleanup_owned_child(created_child_hwnd);
+        return Err("Player open superseded or cancelled.".to_owned());
+    }
+
+    if let Err(e) = handle.load_file(&trimmed) {
+        drop(handle);
+        cleanup_owned_child(created_child_hwnd);
+        return Err(e.to_string());
+    }
+
+    let initial = handle.snapshot();
+    let (installed, stale_handle) = {
+        let mut slot = state.player.lock().unwrap();
+        if state.player_gen.load(Ordering::SeqCst) != my_gen
+            || state.window_destroyed.load(Ordering::SeqCst)
+        {
+            (false, Some(handle))
+        } else {
+            let prev = slot.replace(handle);
+            (true, prev)
+        }
+    };
+    // Always drop MpvHandle outside `state.player` lock to avoid lock-order deadlocks.
+    drop(stale_handle);
+    if !installed {
+        cleanup_owned_child(created_child_hwnd);
+        return Err("Player open cancelled during startup.".to_owned());
+    }
+    if let Ok(facade) = state.facade() {
+        let title = std::path::Path::new(&trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&trimmed);
+        facade.os_on_playback_state(true, Some(title), 0, None);
+    }
+    Ok(initial)
+}
+
+#[tauri::command]
+fn player_command(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    command: PlayerCommand,
+) -> Result<(), String> {
+    if matches!(command, PlayerCommand::Stop) {
+        teardown_player(&app, &state);
+        return Ok(());
+    }
+    let guard = state.player.lock().unwrap();
+    let Some(player) = guard.as_ref() else {
+        return Err("No active player session.".to_owned());
+    };
+    let res = match command {
+        PlayerCommand::Play => player.set_paused(false),
+        PlayerCommand::Pause => player.set_paused(true),
+        PlayerCommand::TogglePause => player.toggle_pause().map(|_| ()),
+        PlayerCommand::SeekAbs { position } => player.seek_to(position),
+        PlayerCommand::SeekRel { delta } => player.seek_by(delta),
+        PlayerCommand::SetVolume { volume } => player.set_volume(volume),
+        PlayerCommand::SetSpeed { speed } => player.set_speed(speed),
+        PlayerCommand::SetRtxVsr { enabled } => player.set_rtx_vsr(enabled),
+        PlayerCommand::SetRtxHdr { enabled } => player.set_rtx_hdr(enabled),
+        PlayerCommand::Stop => Ok(()),
+    };
+    if res.is_ok() {
+        let snap = player.snapshot();
+        drop(guard);
+        if let Ok(facade) = state.facade() {
+            let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
+            let dur_ms = (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
+            facade.os_on_playback_state(!snap.paused, None, pos_ms, dur_ms);
+        }
+    }
+    res.map_err(|e| e.to_string())
+}
+
+// ---- Phase 5: Player 3-lane dispatch, PiP, External Players, Trailers, Skip & Subtitles (23) ----
+
+fn current_window_bounds_and_work_area(window: &WebviewWindow) -> (PipBounds, WorkArea) {
+    let pos = window.outer_position().unwrap_or(PhysicalPosition::new(80, 80));
+    let size = window.inner_size().unwrap_or(PhysicalSize::new(1280, 820));
+    let bounds = PipBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width as i32,
+        height: size.height as i32,
+    };
+    let work_area = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let area = m.work_area();
+            WorkArea {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width as i32,
+                height: area.size.height as i32,
+            }
+        })
+        .unwrap_or(WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+    (bounds, work_area)
+}
+
+fn apply_pip_window_geometry(window: &WebviewWindow, bounds: PipBounds, active: bool) {
+    let _ = window.set_always_on_top(active);
+    let _ = window.set_decorations(!active);
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        nuvio_mpv::pip::set_pip_topmost(hwnd.0 as isize, active);
+        if active {
+            nuvio_mpv::pip::apply_pip_rounded_corners(hwnd.0 as isize);
+        }
+    }
+    let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+    let _ = window.set_size(PhysicalSize::new(
+        bounds.width.max(1) as u32,
+        bounds.height.max(1) as u32,
+    ));
+}
+
+fn sync_pip_aspect_from_player(state: &AppState) {
+    if let Some(aspect) = state
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|p| p.aspect_lock().load())
+    {
+        state
+            .pip_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_video_aspect(aspect);
+    }
+}
+
+fn toggle_fullscreen_inner(window: &WebviewWindow, state: &AppState) -> Result<bool, String> {
+    let next = !state.fullscreen.load(Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let mut saved = state.saved_rect.lock().unwrap();
+        nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, next, &mut saved);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    }
+    state.fullscreen.store(next, Ordering::SeqCst);
+    let _ = &state.saved_rect;
+    Ok(next)
+}
+
+fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipStateDto, String> {
+    sync_pip_aspect_from_player(state);
+    let already_active = state
+        .pip_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active;
+    if !already_active && state.fullscreen.load(Ordering::SeqCst) {
+        let _ = toggle_fullscreen_inner(window, state);
+    }
+    let (main_bounds, work_area) = current_window_bounds_and_work_area(window);
+    let (dto, next_bounds, active) = {
+        let mut pip = state.pip_state.lock().unwrap_or_else(|e| e.into_inner());
+        if pip.active {
+            let restore = pip.exit();
+            (PipStateDto::from(&*pip), restore, false)
+        } else {
+            let entered = pip.enter(main_bounds, work_area);
+            (PipStateDto::from(&*pip), entered, pip.active)
+        }
+    };
+    if let Some(bounds) = next_bounds {
+        apply_pip_window_geometry(window, bounds, active);
+    }
+    Ok(dto)
+}
+
+fn set_pip_locked_inner(state: &AppState, locked: bool) -> PipStateDto {
+    let mut pip = state.pip_state.lock().unwrap_or_else(|e| e.into_inner());
+    pip.set_locked(locked);
+    PipStateDto::from(&*pip)
+}
+
+fn resize_pip_inner(
+    window: &WebviewWindow,
+    state: &AppState,
+    edge_raw: &str,
+    delta_x: i32,
+    delta_y: i32,
+) -> Result<PipStateDto, String> {
+    let edge = parse_pip_resize_edge(edge_raw).map_err(|e| e.to_string())?;
+    sync_pip_aspect_from_player(state);
+    let (_, work_area) = current_window_bounds_and_work_area(window);
+    let (dto, updated) = {
+        let mut pip = state.pip_state.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = pip.bounds;
+        let candidate = match edge {
+            nuvio_app::PipResizeEdge::Left => PipBounds {
+                x: cur.x.saturating_add(delta_x),
+                y: cur.y,
+                width: cur.width.saturating_sub(delta_x),
+                height: cur.height,
+            },
+            nuvio_app::PipResizeEdge::Right => PipBounds {
+                x: cur.x,
+                y: cur.y,
+                width: cur.width.saturating_add(delta_x),
+                height: cur.height,
+            },
+            nuvio_app::PipResizeEdge::Top => PipBounds {
+                x: cur.x,
+                y: cur.y.saturating_add(delta_y),
+                width: cur.width,
+                height: cur.height.saturating_sub(delta_y),
+            },
+            nuvio_app::PipResizeEdge::Bottom => PipBounds {
+                x: cur.x,
+                y: cur.y,
+                width: cur.width,
+                height: cur.height.saturating_add(delta_y),
+            },
+            nuvio_app::PipResizeEdge::TopLeft => PipBounds {
+                x: cur.x.saturating_add(delta_x),
+                y: cur.y.saturating_add(delta_y),
+                width: cur.width.saturating_sub(delta_x),
+                height: cur.height.saturating_sub(delta_y),
+            },
+            nuvio_app::PipResizeEdge::TopRight => PipBounds {
+                x: cur.x,
+                y: cur.y.saturating_add(delta_y),
+                width: cur.width.saturating_add(delta_x),
+                height: cur.height.saturating_sub(delta_y),
+            },
+            nuvio_app::PipResizeEdge::BottomLeft => PipBounds {
+                x: cur.x.saturating_add(delta_x),
+                y: cur.y,
+                width: cur.width.saturating_sub(delta_x),
+                height: cur.height.saturating_add(delta_y),
+            },
+            nuvio_app::PipResizeEdge::BottomRight => PipBounds {
+                x: cur.x,
+                y: cur.y,
+                width: cur.width.saturating_add(delta_x),
+                height: cur.height.saturating_add(delta_y),
+            },
+        };
+        let next = pip.resize(edge, candidate, work_area);
+        (PipStateDto::from(&*pip), next)
+    };
+    if let Some(bounds) = updated {
+        apply_pip_window_geometry(window, bounds, true);
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+fn player_action(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    action: PlayerAction,
+) -> Result<DispatchOutcomeDto, String> {
+    if let Err(reason) = action.validate() {
+        return Ok(DispatchOutcomeDto::Rejected(reason.to_owned()));
+    }
+    match action.lane() {
+        ActionLane::MpvCore => {
+            if let Ok(facade) = state.facade() {
+                let _ = facade.apply_subtitle_style_action(&action);
+            }
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(player) = guard.as_ref() else {
+                return Ok(DispatchOutcomeDto::Rejected("no active player".to_owned()));
+            };
+            Ok(DispatchOutcomeDto::from(player.dispatch_action(action)))
+        }
+        ActionLane::SurfacePip => {
+            match &action {
+                PlayerAction::ToggleFullscreen { .. } => {
+                    let _ = toggle_fullscreen_inner(&window, &state);
+                }
+                PlayerAction::PictureInPicture => {
+                    let _ = toggle_pip_inner(&window, &state);
+                }
+                PlayerAction::SetPipLocked { locked } => {
+                    let _ = set_pip_locked_inner(&state, *locked);
+                }
+                PlayerAction::DragWindow => {
+                    let locked = state
+                        .pip_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .locked;
+                    if !locked {
+                        let _ = window.start_dragging();
+                    }
+                }
+                PlayerAction::ResizeWindow { hit_test } => {
+                    let edge_name = match *hit_test {
+                        10 => Some("left"),
+                        11 => Some("right"),
+                        12 => Some("top"),
+                        13 => Some("top_left"),
+                        14 => Some("top_right"),
+                        15 => Some("bottom"),
+                        16 => Some("bottom_left"),
+                        17 => Some("bottom_right"),
+                        _ => None,
+                    };
+                    if let Some(name) = edge_name {
+                        let _ = window.emit("player:chrome", serde_json::json!({ "resize_edge": name }));
+                    }
+                }
+                PlayerAction::KeepChromeVisible
+                | PlayerAction::HideChrome
+                | PlayerAction::ToggleChrome => {
+                    let _ = window.emit("player:chrome", &action);
+                }
+                _ => {}
+            }
+            Ok(DispatchOutcomeDto::ForwardSurfacePip)
+        }
+        ActionLane::AppHost => {
+            if let Ok(facade) = state.facade() {
+                if let Ok(Some(reset_style)) = facade.apply_subtitle_style_action(&action) {
+                    if let Some(player) = state
+                        .player
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let _ = player.dispatch_action(PlayerAction::SetSubtitleStyle {
+                            style: reset_style,
+                        });
+                    }
+                }
+            }
+            let _ = window.emit("player:host-action", &action);
+            Ok(DispatchOutcomeDto::ForwardAppHost)
+        }
+    }
+}
+
+#[tauri::command]
+fn player_get_stream_info(state: State<'_, Arc<AppState>>) -> Result<PlayerStreamInfo, String> {
+    let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(player) = guard.as_ref() else {
+        return Ok(PlayerStreamInfo::default());
+    };
+    Ok(player.stream_info())
+}
+
+#[tauri::command]
+fn player_toggle_pip(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PipStateDto, String> {
+    toggle_pip_inner(&window, &state)
+}
+
+#[tauri::command]
+fn player_set_pip_locked(
+    state: State<'_, Arc<AppState>>,
+    locked: bool,
+) -> Result<PipStateDto, String> {
+    Ok(set_pip_locked_inner(&state, locked))
+}
+
+#[tauri::command]
+fn player_drag_pip_start(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let (active, locked) = {
+        let pip = state.pip_state.lock().unwrap_or_else(|e| e.into_inner());
+        (pip.active, pip.locked)
+    };
+    if !active || locked {
+        return Ok(());
+    }
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn player_resize_pip(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    edge: String,
+    delta_x: i32,
+    delta_y: i32,
+) -> Result<PipStateDto, String> {
+    resize_pip_inner(&window, &state, &edge, delta_x, delta_y)
+}
+
+#[tauri::command]
+fn external_players_list(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ExternalPlayerInfoDto>, String> {
+    Ok(state.facade()?.external_players_list())
+}
+
+#[tauri::command]
+fn external_players_set_custom(
+    state: State<'_, Arc<AppState>>,
+    path: Option<String>,
+) -> Result<Vec<ExternalPlayerInfoDto>, String> {
+    state
+        .facade()?
+        .external_players_set_custom(path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn external_players_launch(
+    state: State<'_, Arc<AppState>>,
+    input: ExternalPlayerLaunchInput,
+) -> Result<ExternalLaunchPlanDto, String> {
+    let facade = state.facade()?;
+    let (player, plan) = facade
+        .external_player_build_launch_plan(&input)
+        .map_err(|e| e.to_string())?;
+    let dto = ExternalLaunchPlanDto::from(&plan);
+    std::process::Command::new(&plan.executable)
+        .args(&plan.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch external player: {e}"))?;
+
+    if player.supports_ipc {
+        let profile_index = facade.active_profile_index();
+        let content_id = input.content_id.clone();
+        let content_type = input.content_type.clone().unwrap_or_default();
+        let season = input.season;
+        let episode = input.episode;
+        let save_progress = move |facade_ref: &AppFacade, upd: nuvio_mpv::ExternalPlaybackUpdate| {
+            if upd.should_save_progress {
+                if let Some(cid) = content_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = facade_ref.record_watch_progress(
+                        profile_index,
+                        cid,
+                        &content_type,
+                        season,
+                        episode,
+                        upd.position_ms,
+                        upd.duration_ms,
+                        upd.timestamp_ms,
+                    );
+                }
+            }
+        };
+
+        if let Some(endpoint) = plan.ipc_endpoint.clone() {
+            let commands = plan.ipc_bootstrap_commands.clone();
+            let facade_bg = Arc::clone(&facade);
+            tauri::async_runtime::spawn(async move {
+                let res = tauri::async_runtime::spawn_blocking(move || {
+                    monitor_mpv_ipc(&endpoint, &commands, None, |upd| {
+                        save_progress(&facade_bg, upd);
+                    })
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    tracing::debug!(%err, "mpv external IPC monitor ended");
+                }
+            });
+        } else if let (Some(addr), Some(password)) =
+            (plan.vlc_telnet_addr.clone(), plan.vlc_telnet_password.clone())
+        {
+            let facade_bg = Arc::clone(&facade);
+            tauri::async_runtime::spawn(async move {
+                let res = tauri::async_runtime::spawn_blocking(move || {
+                    monitor_vlc_telnet(&addr, &password, None, VLC_DEFAULT_POLL_INTERVAL, |upd| {
+                        save_progress(&facade_bg, upd);
+                    })
+                })
+                .await;
+                if let Ok(Err(err)) = res {
+                    tracing::debug!(%err, "VLC telnet monitor ended");
+                }
+            });
+        }
+    }
+    Ok(dto)
+}
+
+#[tauri::command]
+fn external_player_pick_custom() -> Result<Option<String>, String> {
+    Ok(pick_executable_native())
+}
+
+#[tauri::command]
+async fn trailer_resolve(
+    state: State<'_, Arc<AppState>>,
+    url_or_key: String,
+    is_hover: bool,
+) -> Result<TrailerStartResultDto, String> {
+    Ok(state.facade()?.trailer_resolve(&url_or_key, is_hover).await)
+}
+
+#[tauri::command]
+async fn trailer_open_embedded(
+    state: State<'_, Arc<AppState>>,
+    url_or_key: String,
+    muted: bool,
+    on_frame: Channel<Vec<u8>>,
+) -> Result<TrailerStartResultDto, String> {
+    let facade = state.facade()?;
+    facade.trailer_set_muted(muted);
+    let resolved = facade.trailer_resolve(&url_or_key, false).await;
+    if resolved.mode == "mpv_frames" {
+        *state
+            .trailer_frame_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(on_frame);
+    } else {
+        *state
+            .trailer_frame_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    Ok(resolved)
+}
+
+#[tauri::command]
+fn trailer_set_muted(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    muted: bool,
+) -> Result<(), String> {
+    let facade = state.facade()?;
+    facade.trailer_set_muted(muted);
+    let _ = app.emit("trailer:muted", serde_json::json!({ "muted": muted }));
+    Ok(())
+}
+
+#[tauri::command]
+fn trailer_close(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    *state
+        .trailer_frame_channel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(facade) = state.facade() {
+        let mut eng = facade
+            .trailer_engine()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let generation = eng.current_generation();
+        eng.release(generation, Instant::now());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn skip_fetch_intervals(
+    state: State<'_, Arc<AppState>>,
+    req: SkipIntervalsQuery,
+) -> Result<Vec<SkipInterval>, String> {
+    state
+        .facade()?
+        .skip_fetch_intervals(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn skip_submit_intro(
+    state: State<'_, Arc<AppState>>,
+    req: SubmitIntroRequest,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .skip_submit_intro(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn skip_parental_guide(
+    state: State<'_, Arc<AppState>>,
+    imdb_id: String,
+) -> Result<ParentalGuideResult, String> {
+    state
+        .facade()?
+        .skip_parental_guide(&imdb_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn subtitles_fetch_online(
+    state: State<'_, Arc<AppState>>,
+    req: OnlineSubtitlesRequestDto,
+) -> Result<Vec<OnlineSubtitleDto>, String> {
+    state
+        .facade()?
+        .subtitles_fetch_online(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn subtitles_get_style(state: State<'_, Arc<AppState>>) -> Result<SubtitleStyle, String> {
+    state
+        .facade()?
+        .subtitles_get_style()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn subtitles_set_style(
+    state: State<'_, Arc<AppState>>,
+    style: SubtitleStyle,
+) -> Result<SubtitleStyle, String> {
+    let saved = state
+        .facade()?
+        .subtitles_set_style(style)
+        .map_err(|e| e.to_string())?;
+    if let Some(player) = state
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = player.dispatch_action(PlayerAction::SetSubtitleStyle {
+            style: saved.clone(),
+        });
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn subtitles_list_fonts(state: State<'_, Arc<AppState>>) -> Result<Vec<SubtitleFontDto>, String> {
+    state
+        .facade()?
+        .subtitles_list_fonts()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn subtitles_import_font(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<SubtitleFontDto>, String> {
+    let Some(path) = pick_font_file_native() else {
+        return Ok(None);
+    };
+    let dto = state
+        .facade()?
+        .subtitles_import_font_from_path(std::path::Path::new(&path))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(dto))
+}
+
+#[tauri::command]
+fn subtitles_remove_font(
+    state: State<'_, Arc<AppState>>,
+    filename: String,
+) -> Result<Vec<SubtitleFontDto>, String> {
+    state
+        .facade()?
+        .subtitles_remove_font(&filename)
+        .map_err(|e| e.to_string())
+}
+
+// ---- Phase 6: P2P, Usenet, 4 Media Servers & Resumable Downloads (35) ----
+
+#[tauri::command]
+async fn p2p_status(state: State<'_, Arc<AppState>>) -> Result<P2pStatusDto, String> {
+    state.facade()?.p2p_status().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn p2p_install_engine(state: State<'_, Arc<AppState>>) -> Result<P2pStatusDto, String> {
+    state
+        .facade()?
+        .p2p_install_engine()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn p2p_set_consent(
+    state: State<'_, Arc<AppState>>,
+    accepted: bool,
+) -> Result<P2pStatusDto, String> {
+    state
+        .facade()?
+        .p2p_set_consent(accepted)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn p2p_set_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: P2pSettings,
+) -> Result<P2pStatusDto, String> {
+    state
+        .facade()?
+        .p2p_set_settings(settings)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn p2p_clear_cache(state: State<'_, Arc<AppState>>) -> Result<P2pCacheClearResult, String> {
+    state
+        .facade()?
+        .p2p_clear_cache()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn p2p_subscribe_stats(
+    state: State<'_, Arc<AppState>>,
+    on_stats: Channel<P2pStatsSnapshot>,
+) -> Result<(), String> {
+    let facade = state.facade()?;
+    let handle = tauri::async_runtime::spawn(async move {
+        loop {
+            AppFacade::p2p_wait_stats_tick().await;
+            if let Some(snap) = facade.p2p_poll_active_stats().await {
+                if on_stats.send(snap).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(prev) = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(handle)
+    {
+        prev.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn usenet_status(state: State<'_, Arc<AppState>>) -> Result<UsenetStatusDto, String> {
+    state
+        .facade()?
+        .usenet_status()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn usenet_install_sidecar(state: State<'_, Arc<AppState>>) -> Result<UsenetStatusDto, String> {
+    state
+        .facade()?
+        .usenet_install_sidecar()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn usenet_get_sources(state: State<'_, Arc<AppState>>) -> Result<UsenetSourcesDto, String> {
+    state
+        .facade()?
+        .usenet_get_sources()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn usenet_save_sources(
+    state: State<'_, Arc<AppState>>,
+    input: UsenetSourcesSaveInput,
+) -> Result<UsenetSourcesDto, String> {
+    state
+        .facade()?
+        .usenet_save_sources(input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn usenet_test_nntp(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<UsenetTestResultDto, String> {
+    state
+        .facade()?
+        .usenet_test_nntp(&provider_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn usenet_tune_nntp(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<TuneRecommendationDto, String> {
+    state
+        .facade()?
+        .usenet_tune_nntp(&provider_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn usenet_get_diagnostics(
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, String> {
+    Ok(state.facade()?.usenet_get_diagnostics().await)
+}
+
+#[tauri::command]
+async fn usenet_get_stats(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    Ok(state.facade()?.usenet_get_stats().await)
+}
+
+#[tauri::command]
+fn usenet_clear_unplayable(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    state
+        .facade()?
+        .usenet_clear_unplayable()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn servers_list(state: State<'_, Arc<AppState>>) -> Result<Vec<ServerConnectionDto>, String> {
+    state.facade()?.servers_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn servers_sign_in_jellyfin_emby(
+    state: State<'_, Arc<AppState>>,
+    input: JellyfinEmbySignInInput,
+) -> Result<ServerConnectionDto, String> {
+    state
+        .facade()?
+        .servers_sign_in_jellyfin_emby(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn servers_plex_pin_start(state: State<'_, Arc<AppState>>) -> Result<PlexPinStartDto, String> {
+    state
+        .facade()?
+        .servers_plex_pin_start()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn servers_plex_pin_poll(
+    state: State<'_, Arc<AppState>>,
+    pin_id: u64,
+) -> Result<PlexPinPollDto, String> {
+    state
+        .facade()?
+        .servers_plex_pin_poll(pin_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn servers_plex_connect(
+    state: State<'_, Arc<AppState>>,
+    server_id: String,
+    name: String,
+    address: String,
+) -> Result<ServerConnectionDto, String> {
+    state
+        .facade()?
+        .servers_plex_connect(&server_id, &name, &address)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn servers_silo_login(
+    state: State<'_, Arc<AppState>>,
+    input: SiloLoginInput,
+) -> Result<ServerConnectionDto, String> {
+    state
+        .facade()?
+        .servers_silo_login(input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn servers_toggle(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    enabled: bool,
+) -> Result<Vec<ServerConnectionDto>, String> {
+    state
+        .facade()?
+        .servers_toggle(&connection_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn servers_remove(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+) -> Result<Vec<ServerConnectionDto>, String> {
+    state
+        .facade()?
+        .servers_remove(&connection_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn servers_select_libraries(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    library_ids: Vec<String>,
+) -> Result<ServerConnectionDto, String> {
+    state
+        .facade()?
+        .servers_select_libraries(&connection_id, library_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_list(state: State<'_, Arc<AppState>>) -> Result<Vec<DownloadItem>, String> {
+    state.facade()?.downloads_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_enqueue(
+    state: State<'_, Arc<AppState>>,
+    req: DownloadEnqueueInput,
+) -> Result<DownloadEnqueueOutcomeDto, String> {
+    state
+        .facade()?
+        .downloads_enqueue(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_pause(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_pause(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_resume(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_resume(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_retry(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_retry(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_cancel(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_cancel(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn downloads_remove(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_remove(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_open_folder(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .facade()?
+        .downloads_open_folder()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_find_playable(
+    state: State<'_, Arc<AppState>>,
+    meta_id: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+    video_id: Option<String>,
+) -> Result<Option<DownloadItem>, String> {
+    state
+        .facade()?
+        .downloads_find_playable(&meta_id, season, episode, video_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_set_concurrency(
+    state: State<'_, Arc<AppState>>,
+    limit: usize,
+) -> Result<usize, String> {
+    state
+        .facade()?
+        .downloads_set_concurrency(limit)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn downloads_subscribe_progress(
+    state: State<'_, Arc<AppState>>,
+    on_progress: Channel<DownloadProgressEventDto>,
+) -> Result<(), String> {
+    let mut rx = state.facade()?.subscribe_download_progress();
+    let handle = tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if on_progress.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Err(nuvio_app::BroadcastRecvError::Lagged(_)) => continue,
+                Err(nuvio_app::BroadcastRecvError::Closed) => break,
+            }
+        }
+    });
+    if let Some(prev) = state
+        .downloads_progress_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(handle)
+    {
+        prev.abort();
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_chrome_for_theme(window: &WebviewWindow, theme: &ThemeSettings) {
+    #[cfg(target_os = "windows")]
+    {
+        let bg = theme_bg_rgb(&theme.theme_id, theme.amoled, &theme.custom_gradient);
+        if let Ok(hwnd) = window.hwnd() {
+            nuvio_mpv::surface::windows::apply_dwm_dark_chrome(
+                hwnd.0 as isize,
+                bg,
+                bg,
+                NUVIO_CHROME_TEXT_RGB,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, theme, theme_bg_rgb("white", false, &["#B75AFF".into(), "#EC70A9".into(), "#FFB37A".into()]), NUVIO_CHROME_TEXT_RGB);
+    }
+}
+
+fn restore_window_bounds(window: &WebviewWindow, facade: &AppFacade) {
+    let monitors: Vec<MonitorWorkArea> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let area = m.work_area();
+            MonitorWorkArea {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width as i32,
+                height: area.size.height as i32,
+                scale_factor: m.scale_factor(),
+            }
+        })
+        .collect();
+    let saved = facade.load_window_bounds();
+    let bounds = validate_restore_bounds(saved.as_ref(), &monitors);
+    let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+    let _ = window.set_size(PhysicalSize::new(
+        bounds.width.max(1) as u32,
+        bounds.height.max(1) as u32,
+    ));
+    if bounds.maximized {
+        let _ = window.maximize();
+    }
+}
+
+fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
+    let pip_active = state
+        .pip_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active;
+    if pip_active {
+        return;
+    }
+    let is_minimized = window.is_minimized().unwrap_or(false);
+    let is_fullscreen = state.fullscreen.load(Ordering::SeqCst)
+        || window.is_fullscreen().unwrap_or(false);
+    if is_minimized || is_fullscreen {
+        return;
+    }
+
+    let is_maximized = window.is_maximized().unwrap_or(false);
+    if is_maximized {
+        // Preserve last known floating rect alongside `maximized: true`.
+        let mut pending = state.pending_bounds.lock().unwrap();
+        let base = (*pending).or_else(|| state.facade().ok().and_then(|f| f.load_window_bounds()));
+        let next = if let Some(mut b) = base {
+            if b.maximized {
+                None
+            } else {
+                b.maximized = true;
+                Some(b)
+            }
+        } else if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            let w = size.width as i32;
+            let h = size.height as i32;
+            let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+            let min_usable = (f64::from(MIN_USABLE_SIZE) * scale).round() as i32;
+            (w >= min_usable && h >= min_usable).then_some(WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: w,
+                height: h,
+                maximized: true,
+            })
+        } else {
+            None
+        };
+        if let Some(b) = next {
+            *pending = Some(b);
+            drop(pending);
+            *state.last_bounds_save.lock().unwrap() = Instant::now();
+            flush_pending_bounds(state);
+        }
+        return;
+    }
+
+    // Save `inner_size()` (client area), matching `window.set_size(...)` on restore.
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let w = size.width as i32;
+    let h = size.height as i32;
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+    let logical_w = (f64::from(w) / scale).round() as i32;
+    let logical_h = (f64::from(h) / scale).round() as i32;
+    if !should_persist_bounds(is_minimized, is_fullscreen, is_maximized, logical_w, logical_h) {
+        return;
+    }
+
+    let mut x = pos.x;
+    let mut y = pos.y;
+    // On Linux Wayland, global coordinates are unavailable and often reported as (0, 0).
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && x == 0 && y == 0 {
+        let prev = (*state.pending_bounds.lock().unwrap())
+            .or_else(|| state.facade().ok().and_then(|f| f.load_window_bounds()));
+        if let Some(p) = prev {
+            if p.x != 0 || p.y != 0 {
+                x = p.x;
+                y = p.y;
+            }
+        }
+    }
+
+    let bounds = WindowBounds {
+        x,
+        y,
+        width: w,
+        height: h,
+        maximized: false,
+    };
+    *state.pending_bounds.lock().unwrap() = Some(bounds);
+
+    let should_flush = {
+        let mut last = state.last_bounds_save.lock().unwrap();
+        if last.elapsed() >= Duration::from_millis(500) {
+            *last = Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if should_flush {
+        flush_pending_bounds(state);
+    }
+}
+
+fn flush_pending_bounds(state: &AppState) {
+    let Some(bounds) = *state.pending_bounds.lock().unwrap() else {
+        return;
+    };
+    if let Ok(facade) = state.facade() {
+        let _ = facade.save_window_bounds(bounds);
+    }
+}
+
+// ---- Phase 7: AutoSync V2 / AudioSync & Watch Party (17) ----
+
+#[tauri::command]
+fn autosync_get_settings(state: State<'_, Arc<AppState>>) -> Result<AutoSyncSettingsDto, String> {
+    state
+        .facade()?
+        .autosync_get_settings()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn autosync_set_settings(
+    state: State<'_, Arc<AppState>>,
+    patch: AutoSyncSettingsPatch,
+) -> Result<AutoSyncSettingsDto, String> {
+    state
+        .facade()?
+        .autosync_set_settings(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn autosync_run(
+    state: State<'_, Arc<AppState>>,
+    req: AutoSyncRunRequest,
+) -> Result<AutoSyncRunResultDto, String> {
+    state
+        .facade()?
+        .autosync_run(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn autosync_cancel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.facade()?.autosync_cancel();
+    Ok(())
+}
+
+#[tauri::command]
+async fn autosync_install_asr(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AutoSyncSettingsDto, String> {
+    state
+        .facade()?
+        .autosync_install_asr()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn autosync_remove_asr(state: State<'_, Arc<AppState>>) -> Result<AutoSyncSettingsDto, String> {
+    state
+        .facade()?
+        .autosync_remove_asr()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn party_get_state(state: State<'_, Arc<AppState>>) -> Result<WatchPartyStateDto, String> {
+    Ok(state.facade()?.party_get_state())
+}
+
+#[tauri::command]
+async fn party_create(
+    state: State<'_, Arc<AppState>>,
+    max_members: Option<i32>,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_create(max_members)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_join(
+    state: State<'_, Arc<AppState>>,
+    code: String,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_join(&code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_leave(state: State<'_, Arc<AppState>>) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_leave()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_set_host_only(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_set_host_only(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_set_sharing(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_set_sharing(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_kick_member(
+    state: State<'_, Arc<AppState>>,
+    user_id: String,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_kick_member(&user_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_transfer_host(
+    state: State<'_, Arc<AppState>>,
+    user_id: String,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_transfer_host(&user_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_send_chat(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+) -> Result<PartyChatMessageDto, String> {
+    state
+        .facade()?
+        .party_send_chat(&text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_fetch_chat(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PartyChatMessageDto>, String> {
+    state
+        .facade()?
+        .party_fetch_chat()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn party_validate_share_target(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    is_server_target: bool,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<ShareTargetValidationDto, String> {
+    Ok(state
+        .facade()?
+        .party_validate_share_target(&url, is_server_target, headers))
+}
+
+// ---- Phase 8: Trackers, Settings, Membership, Diagnostics, Updater & About (22) ----
+
+#[tauri::command]
+async fn trackers_get_status(state: State<'_, Arc<AppState>>) -> Result<TrackersStatusDto, String> {
+    Ok(state.facade()?.trackers_get_status().await)
+}
+
+#[tauri::command]
+fn trackers_set_settings(
+    state: State<'_, Arc<AppState>>,
+    patch: TrackerSyncSettingsPatch,
+) -> Result<TrackerSyncSettingsDto, String> {
+    state
+        .facade()?
+        .trackers_set_settings(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_trakt_auth_start(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackerDeviceAuthDto, String> {
+    state
+        .facade()?
+        .trackers_trakt_auth_start()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_trakt_auth_poll(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackerAuthPollDto, String> {
+    state
+        .facade()?
+        .trackers_trakt_auth_poll()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_trakt_disconnect(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackersStatusDto, String> {
+    state
+        .facade()?
+        .trackers_trakt_disconnect()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_simkl_auth_start(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackerDeviceAuthDto, String> {
+    state
+        .facade()?
+        .trackers_simkl_auth_start()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_simkl_auth_poll(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackerAuthPollDto, String> {
+    state
+        .facade()?
+        .trackers_simkl_auth_poll()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_simkl_disconnect(
+    state: State<'_, Arc<AppState>>,
+) -> Result<TrackersStatusDto, String> {
+    state
+        .facade()?
+        .trackers_simkl_disconnect()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trackers_sync_now(
+    state: State<'_, Arc<AppState>>,
+    provider: Option<String>,
+) -> Result<TrackersStatusDto, String> {
+    state
+        .facade()?
+        .trackers_sync_now(provider)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn watching_check_resume(
+    state: State<'_, Arc<AppState>>,
+    content_id: String,
+    content_type: String,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> Result<Option<ResumePromptDto>, String> {
+    state
+        .facade()?
+        .watching_check_resume(&content_id, &content_type, season, episode)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_get_all(state: State<'_, Arc<AppState>>) -> Result<FullSettingsDto, String> {
+    state
+        .facade()?
+        .settings_get_all()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_update_layout(
+    state: State<'_, Arc<AppState>>,
+    patch: LayoutSettingsPatch,
+) -> Result<LayoutSettingsDto, String> {
+    state
+        .facade()?
+        .settings_update_layout(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_update_playback(
+    state: State<'_, Arc<AppState>>,
+    patch: PlaybackSettingsPatch,
+) -> Result<PlaybackSettingsDto, String> {
+    state
+        .facade()?
+        .settings_update_playback(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_update_system(
+    state: State<'_, Arc<AppState>>,
+    patch: SystemSettingsPatch,
+) -> Result<SystemSettingsDto, String> {
+    let updated = state
+        .facade()?
+        .settings_update_system(patch)
+        .map_err(|e| e.to_string())?;
+    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
+        poller.set_enabled(updated.controller_enabled);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn settings_clear_cw_cache(state: State<'_, Arc<AppState>>) -> Result<u64, String> {
+    state
+        .facade()?
+        .settings_clear_cw_cache()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn membership_get_overview(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MembershipOverviewDto, String> {
+    Ok(state.facade()?.membership_get_overview().await)
+}
+
+#[tauri::command]
+fn diagnostics_list_logs(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+) -> Result<Vec<LogEntryDto>, String> {
+    Ok(state.facade()?.diagnostics_list_logs(limit))
+}
+
+#[tauri::command]
+fn diagnostics_clear_logs(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.facade()?.diagnostics_clear_logs();
+    Ok(())
+}
+
+#[tauri::command]
+async fn diagnostics_export_logs(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    state
+        .facade()?
+        .diagnostics_export_logs()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn updater_check(state: State<'_, Arc<AppState>>) -> Result<UpdateCheckDto, String> {
+    state
+        .facade()?
+        .updater_check()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn about_get_licenses(state: State<'_, Arc<AppState>>) -> Result<Vec<LicenseNoticeDto>, String> {
+    Ok(state.facade()?.about_get_licenses())
+}
+
+#[tauri::command]
+fn about_get_supporters(state: State<'_, Arc<AppState>>) -> Result<Vec<SupporterEntryDto>, String> {
+    Ok(state.facade()?.about_get_supporters())
+}
+
+fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaControlCommand) {
+    match cmd {
+        MediaControlCommand::Play => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.set_paused(false);
+                let snap = player.snapshot();
+                drop(guard);
+                if let Ok(facade) = state.facade() {
+                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
+                    let dur_ms =
+                        (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
+                    facade.os_on_playback_state(true, None, pos_ms, dur_ms);
+                }
+            }
+        }
+        MediaControlCommand::Pause => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.set_paused(true);
+                let snap = player.snapshot();
+                drop(guard);
+                if let Ok(facade) = state.facade() {
+                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
+                    let dur_ms =
+                        (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
+                    facade.os_on_playback_state(false, None, pos_ms, dur_ms);
+                }
+            }
+        }
+        MediaControlCommand::TogglePlayPause => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.toggle_pause();
+                let snap = player.snapshot();
+                drop(guard);
+                if let Ok(facade) = state.facade() {
+                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
+                    let dur_ms =
+                        (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
+                    facade.os_on_playback_state(!snap.paused, None, pos_ms, dur_ms);
+                }
+            }
+        }
+        MediaControlCommand::Stop => teardown_player(app, state),
+        MediaControlCommand::SeekRelativeMs(delta_ms) => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.seek_by(delta_ms as f64 / 1000.0);
+            }
+        }
+        MediaControlCommand::SetPositionMs(pos_ms) => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.seek_to(pos_ms as f64 / 1000.0);
+            }
+        }
+        MediaControlCommand::SetVolume(vol) => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.set_volume((vol * 100.0).clamp(0.0, 100.0));
+            }
+        }
+        MediaControlCommand::Next => {
+            let _ = app.emit("player:host-action", &PlayerAction::PlayNextEpisode);
+        }
+        MediaControlCommand::Previous => {
+            let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = guard.as_ref() {
+                let _ = player.seek_to(0.0);
+            }
+        }
+        MediaControlCommand::Raise => focus_main_window(app),
+        MediaControlCommand::Quit => {
+            state.quitting.store(true, Ordering::SeqCst);
+            teardown_player(app, state);
+            shutdown_facade_blocking(state);
+            app.exit(0);
+        }
+    }
+}
+
+fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
+    state.player_gen.fetch_add(1, Ordering::SeqCst);
+    *state
+        .trailer_frame_channel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    teardown_player_preserve_gen(app, state);
+}
+
+fn abort_subscription_tasks(state: &AppState) {
+    if let Some(task) = state
+        .trailer_reap_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        task.abort();
+    }
+    if let Some(task) = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        task.abort();
+    }
+    if let Some(task) = state
+        .downloads_progress_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        task.abort();
+    }
+    if let Some(task) = state
+        .media_controls_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        task.abort();
+    }
+}
+
+fn shutdown_facade_blocking(state: &Arc<AppState>) {
+    abort_subscription_tasks(state);
+    if let Ok(facade) = state.facade() {
+        let _ = tauri::async_runtime::block_on(async move {
+            facade.shutdown().await;
+        });
+    }
+}
+
+fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>) {
+    if let Ok(facade) = state.facade() {
+        facade.set_current_stream_clear_key(false);
+        facade.os_on_playback_stopped();
+    }
+    let old = state.player.lock().unwrap().take();
+    // Drop MpvHandle outside the mutex so event-loop shutdown cannot deadlock.
+    drop(old);
+    destroy_child_hwnd_on_main(app, state);
+}
+
+fn destroy_specific_child_hwnd_on_main(app: &AppHandle, hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        // Win32 DestroyWindow must execute on the owning UI thread.
+        let _ = app.run_on_main_thread(move || {
+            nuvio_mpv::surface::windows::destroy_child_hwnd(hwnd);
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, hwnd);
+}
+
+fn destroy_child_hwnd_on_main(app: &AppHandle, state: &Arc<AppState>) {
+    if let Some(hwnd) = state.child_video_hwnd.lock().unwrap().take() {
+        destroy_specific_child_hwnd_on_main(app, hwnd);
+    }
+}
+
+fn ensure_surface_captured(window: &WebviewWindow, state: &Arc<AppState>) -> Result<(), String> {
+    if *state.surface_ready.0.lock().unwrap() {
+        return Ok(());
+    }
+    let _ = window;
+    #[cfg(target_os = "windows")]
+    {
+        configure_windows_webview2(window, Arc::clone(state));
+        let (lock, cvar) = &state.surface_ready;
+        let guard = lock.lock().unwrap();
+        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |ready| !*ready);
+    }
+    Ok(())
+}
+
+fn resolve_player_wid(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    state: &Arc<AppState>,
+) -> Result<(Option<i64>, Option<isize>), String> {
+    let target = *state.surface_target.lock().unwrap();
+    #[cfg(target_os = "windows")]
+    {
+        let parent_hwnd = match target {
+            Some(VideoSurfaceTarget::Win32Hwnd(hwnd)) => hwnd,
+            _ => window.hwnd().map_err(|e| e.to_string())?.0 as isize,
+        };
+        if state.video_host_mode == VideoHostMode::ChildHwnd {
+            let size = window.inner_size().map_err(|e| e.to_string())?;
+            // Create child HWND on the main UI thread so creation and DestroyWindow share thread affinity.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let w = size.width as i32;
+            let h = size.height as i32;
+            app.run_on_main_thread(move || {
+                let res = nuvio_mpv::surface::windows::create_child_video_hwnd(parent_hwnd, w, h)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            })
+            .map_err(|e| e.to_string())?;
+            let child = rx
+                .recv_timeout(Duration::from_millis(1000))
+                .map_err(|_| "Timed out creating child video HWND on UI thread.".to_owned())??;
+            if let Some(prev) = state.child_video_hwnd.lock().unwrap().replace(child) {
+                destroy_specific_child_hwnd_on_main(app, prev);
+            }
+            return Ok((Some(child as i64), Some(child)));
+        }
+        Ok((Some(parent_hwnd as i64), None))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, window);
+        Ok((
+            match target {
+                Some(VideoSurfaceTarget::Win32Hwnd(h)) => Some(h as i64),
+                Some(VideoSurfaceTarget::LinuxX11Window(xid)) => Some(xid as i64),
+                _ => None,
+            },
+            None,
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_COLOR, ICoreWebView2Controller2,
+    };
+    use windows::Win32::Foundation::HWND;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |wv| {
+        let controller = wv.controller();
+        unsafe {
+            // Keep WebView2 default background fully transparent so DX11 libmpv video composites beneath.
+            if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 0,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                });
+            }
+            let mut parent_hwnd = HWND::default();
+            if controller.ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid() {
+                *state.surface_target.lock().unwrap() =
+                    Some(VideoSurfaceTarget::Win32Hwnd(parent_hwnd.0 as isize));
+            }
+        }
+        let (lock, cvar) = &state.surface_ready;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+}
+
+fn forward_deep_links<'a>(state: &AppState, args: impl IntoIterator<Item = &'a str>) {
+    let Ok(facade) = state.facade() else {
+        return;
+    };
+    for arg in args {
+        let _ = facade.handle_deep_link_raw(arg);
+    }
+}
+
+fn main() {
+    // Set C numeric locale once before any threads (Tauri/Tokio/tracing) start (MT-Safety).
+    nuvio_mpv::init_process_locale();
+    nuvio_core::ensure_rustls_ring_provider();
+    let started_at = Instant::now();
+    let cli = CliArgs::parse();
+
+    // Linux runtime probe must execute before GTK/WebKitGTK initializes.
+    #[cfg(target_os = "linux")]
+    {
+        let probe = nuvio_mpv::surface::linux::collect_system_probe();
+        let plan = nuvio_mpv::surface::linux::probe_linux_plan(&probe);
+        nuvio_mpv::surface::linux::apply_boot_env(&plan);
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let state = Arc::new(AppState {
+        started_at,
+        startup_ms: Mutex::new(None),
+        bench_startup: cli.bench_startup,
+        auto_exit_ms: cli.auto_exit_ms,
+        bench_reported: AtomicBool::new(false),
+        auto_play_path: cli.play_path,
+        video_host_mode: VideoHostMode::from_env(),
+        surface_target: Mutex::new(None),
+        surface_ready: (Mutex::new(false), Condvar::new()),
+        child_video_hwnd: Mutex::new(None),
+        player: Mutex::new(None),
+        player_gen: AtomicU64::new(0),
+        window_destroyed: AtomicBool::new(false),
+        quitting: Arc::new(AtomicBool::new(false)),
+        tray_available: AtomicBool::new(false),
+        saved_rect: Mutex::new(None),
+        fullscreen: AtomicBool::new(false),
+        pending_bounds: Mutex::new(None),
+        last_bounds_save: Mutex::new(Instant::now()),
+        facade: OnceLock::new(),
+        pip_state: Mutex::new(PipState::new(
+            Arc::new(PipAspectLock::default()),
+            current_pip_capability(),
+        )),
+        trailer_frame_channel: Arc::new(Mutex::new(None)),
+        trailer_reap_task: Mutex::new(None),
+        p2p_stats_task: Mutex::new(None),
+        downloads_progress_task: Mutex::new(None),
+        media_controls_task: Mutex::new(None),
+        gamepad_channel: Arc::new(Mutex::new(None)),
+        gamepad_poller: Mutex::new(None),
+        _tray: Mutex::new(None),
+    });
+
+    let cold_start_args = cli.raw_args;
+    let setup_state = Arc::clone(&state);
+    let event_state = Arc::clone(&state);
+    let run_state = Arc::clone(&state);
+
+    let app = tauri::Builder::default()
+        // Register single-instance FIRST so second launches forward argv and focus cleanly (`P1-04`).
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(st) = app.try_state::<Arc<AppState>>() {
+                forward_deep_links(&st, argv.iter().skip(1).map(String::as_str));
+            }
+            focus_main_window(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        .register_asynchronous_uri_scheme_protocol("nuvio-img", |ctx, request, responder| {
+            let Some(st) = ctx.app_handle().try_state::<Arc<AppState>>() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            let Ok(facade) = st.facade() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            protocols::handle_img_request(facade.images_cache_dir(), facade, request, responder);
+        })
+        .register_asynchronous_uri_scheme_protocol("nuvio-palette", |ctx, request, responder| {
+            let Some(st) = ctx.app_handle().try_state::<Arc<AppState>>() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            let Ok(facade) = st.facade() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            protocols::handle_palette_request(facade.images_cache_dir(), facade, request, responder);
+        })
+        .register_asynchronous_uri_scheme_protocol("nuvio-asset", |ctx, request, responder| {
+            let Some(st) = ctx.app_handle().try_state::<Arc<AppState>>() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            let Ok(facade) = st.facade() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            protocols::handle_asset_request(facade, request, responder);
+        })
+        .register_asynchronous_uri_scheme_protocol("nuvio-sub", |ctx, request, responder| {
+            let Some(st) = ctx.app_handle().try_state::<Arc<AppState>>() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            let Ok(facade) = st.facade() else {
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .expect("503 response"),
+                );
+                return;
+            };
+            protocols::handle_sub_request(facade, request, responder);
+        })
+        .manage(state)
+        .setup(move |app| {
+            let paths = AppPaths::resolve().map_err(|e| e.to_string())?;
+            let ui_host = Arc::new(TauriUiHost::new(
+                app.handle().clone(),
+                Arc::clone(&setup_state.trailer_frame_channel),
+            ));
+            let facade = Arc::new(AppFacade::open(paths, ui_host).map_err(|e| e.to_string())?);
+            let _ = setup_state.facade.set(Arc::clone(&facade));
+            let facade_bg = Arc::clone(&facade);
+            tauri::async_runtime::spawn(async move {
+                facade_bg.run_background_startup().await;
+            });
+
+            let reap_facade = Arc::clone(&facade);
+            let reap_quitting = Arc::clone(&setup_state.quitting);
+            let reap_handle = tauri::async_runtime::spawn(async move {
+                loop {
+                    AppFacade::wait_trailer_reap_tick().await;
+                    if reap_quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(mut eng) = reap_facade.trailer_engine().lock() {
+                        eng.reap_if_idle(Instant::now());
+                    }
+                }
+            });
+            *setup_state
+                .trailer_reap_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(reap_handle);
+
+            // Queue any cold-start deep-link CLI arguments to drain during `app_ready`.
+            forward_deep_links(&setup_state, cold_start_args.iter().map(String::as_str));
+
+            if let Err(err) = windows_uri::register_windows_uri_schemes() {
+                tracing::warn!(%err, "failed to register Windows HKCU URI schemes");
+            }
+
+            let initial_theme = facade.get_theme().unwrap_or_default();
+            let initial_prefs = facade.get_shell_prefs().unwrap_or_default();
+            let initial_icon = facade.get_active_icon();
+
+            let pad_channel = Arc::clone(&setup_state.gamepad_channel);
+            let poller = GamepadPoller::start(move |ev| {
+                let mut guard = pad_channel.lock().unwrap();
+                if let Some(ch) = guard.as_ref() {
+                    if ch.send(ev).is_err() {
+                        *guard = None;
+                    }
+                }
+            });
+            poller.set_enabled(initial_prefs.controller_enabled);
+            *setup_state.gamepad_poller.lock().unwrap() = Some(poller);
+
+            let quit_app = app.handle().clone();
+            let quit_state = Arc::clone(&setup_state);
+            let on_quit = Arc::new(move || {
+                flush_pending_bounds(&quit_state);
+                teardown_player(&quit_app, &quit_state);
+                shutdown_facade_blocking(&quit_state);
+            });
+            match build_tray(
+                app.handle(),
+                initial_icon,
+                Arc::clone(&setup_state.quitting),
+                on_quit,
+            ) {
+                Ok(tray_icon) => {
+                    *setup_state._tray.lock().unwrap() = Some(tray_icon);
+                    setup_state.tray_available.store(true, Ordering::SeqCst);
+                }
+                Err(err) => {
+                    setup_state.tray_available.store(false, Ordering::SeqCst);
+                    tracing::warn!(%err, "system tray initialization failed; continuing without tray");
+                }
+            }
+
+            if let Some(window) = app.get_webview_window("main") {
+                restore_window_bounds(&window, &facade);
+                apply_chrome_for_theme(&window, &initial_theme);
+                let _ = update_tray_and_window_icon(app.handle(), initial_icon);
+                #[cfg(target_os = "windows")]
+                {
+                    configure_windows_webview2(&window, Arc::clone(&setup_state));
+                    if let Ok(hwnd) = window.hwnd() {
+                        if let Err(err) = facade.os_attach_media_controls_hwnd(hwnd.0 as isize) {
+                            tracing::warn!(%err, "failed to attach Windows SMTC to main HWND");
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if let Err(err) = facade.os_attach_media_controls_hwnd(0) {
+                        tracing::warn!(%err, "failed to initialize OS media controls");
+                    }
+                }
+            }
+            let mut media_rx = facade.os_subscribe_media_commands();
+            let media_app = app.handle().clone();
+            let media_state = Arc::clone(&setup_state);
+            let media_handle = tauri::async_runtime::spawn(async move {
+                while let Some(cmd) = media_rx.recv().await {
+                    handle_os_media_command(&media_app, &media_state, cmd);
+                }
+            });
+            *setup_state
+                .media_controls_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(media_handle);
+            Ok(())
+        })
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Resized(size) => {
+                #[cfg(target_os = "windows")]
+                if let Some(child) = *event_state.child_video_hwnd.lock().unwrap() {
+                    nuvio_mpv::surface::windows::resize_child_hwnd(
+                        child,
+                        size.width as i32,
+                        size.height as i32,
+                    );
+                }
+                let pip_correction = {
+                    let mut pip = event_state
+                        .pip_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if pip.active {
+                        if size.width > 0 && size.height > 0 {
+                            let aspect = f64::from(pip.aspect_lock().load());
+                            let target_h = (f64::from(size.width) / aspect).round().max(1.0) as i32;
+                            if (size.height as i32 - target_h).abs() > 2 {
+                                pip.bounds.width = size.width as i32;
+                                pip.bounds.height = target_h;
+                                Some(PhysicalSize::new(size.width, target_h as u32))
+                            } else {
+                                pip.bounds.width = size.width as i32;
+                                pip.bounds.height = size.height as i32;
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(corrected) = pip_correction {
+                    let _ = window.set_size(corrected);
+                }
+                record_floating_bounds(window, &event_state);
+            }
+            WindowEvent::Moved(_) => {
+                let pip_active = event_state
+                    .pip_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active;
+                if !pip_active {
+                    record_floating_bounds(window, &event_state);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(poller) = event_state.gamepad_poller.lock().unwrap().as_ref() {
+                    poller.set_window_focused(*focused);
+                }
+                if *focused {
+                    if let Ok(facade) = event_state.facade() {
+                        tauri::async_runtime::spawn(async move {
+                            facade.run_foreground_refresh_throttled().await;
+                        });
+                    }
+                }
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                flush_pending_bounds(&event_state);
+                let close_to_tray = event_state
+                    .facade()
+                    .ok()
+                    .and_then(|f| f.get_shell_prefs().ok())
+                    .map(|p| p.close_to_tray)
+                    .unwrap_or(false);
+                if close_to_tray
+                    && event_state.tray_available.load(Ordering::SeqCst)
+                    && !event_state.quitting.load(Ordering::SeqCst)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    event_state.quitting.store(true, Ordering::SeqCst);
+                    teardown_player(window.app_handle(), &event_state);
+                    shutdown_facade_blocking(&event_state);
+                }
+            }
+            WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                if let Some(first) = paths.first() {
+                    let _ = window.emit("nuvio://file-drop", first.display().to_string());
+                }
+            }
+            WindowEvent::Destroyed => {
+                flush_pending_bounds(&event_state);
+                event_state.window_destroyed.store(true, Ordering::SeqCst);
+                abort_subscription_tasks(&event_state);
+                teardown_player(window.app_handle(), &event_state);
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_ready,
+            get_runtime_info,
+            get_locale_bundle,
+            set_locale,
+            list_locales,
+            set_theme,
+            set_amoled,
+            set_custom_theme_gradient,
+            set_shell_prefs,
+            set_app_icon,
+            list_app_icons,
+            switch_profile,
+            play_sfx,
+            set_secret,
+            has_secret,
+            clear_secret,
+            wipe_local_data,
+            get_splash_data,
+            subscribe_gamepad,
+            open_external_url,
+            copy_clipboard,
+            window_toggle_fullscreen,
+            window_minimize,
+            window_close_or_hide,
+            pick_media_file,
+            player_open,
+            player_command,
+            // Phase 2: Auth & Server (16)
+            auth_get_state,
+            member_get_access,
+            auth_sign_in_email,
+            auth_sign_up_email,
+            auth_sign_in_offline_guest,
+            auth_sign_out,
+            auth_delete_account,
+            auth_dismiss_signed_out_notice,
+            auth_device_link_start,
+            auth_device_link_poll,
+            auth_device_link_cancel,
+            server_get_status,
+            server_discover,
+            server_use_custom,
+            server_use_official,
+            network_refresh_status,
+            // Phase 2: Profiles & PIN (12)
+            profile_list,
+            profile_create,
+            profile_update,
+            profile_delete,
+            profile_preload,
+            profile_set_remember_last,
+            profile_verify_pin,
+            profile_set_pin,
+            profile_clear_pin,
+            profile_clear_pin_with_password,
+            profile_list_avatars,
+            profile_list_backgrounds,
+            // Phase 2: Cloud Sync (2)
+            sync_get_status,
+            sync_pull_now,
+            // Phase 2: Metadata Settings (9)
+            metadata_get_tmdb_settings,
+            metadata_set_tmdb_settings,
+            metadata_set_tmdb_api_key,
+            metadata_get_mdblist_settings,
+            metadata_set_mdblist_settings,
+            metadata_set_mdblist_api_key,
+            metadata_mdblist_oauth_start,
+            metadata_mdblist_oauth_poll,
+            metadata_mdblist_oauth_disconnect,
+            // Phase 3: Discovery / Home / Catalog / Search / Details / Person / EntityBrowse (18)
+            catalog_home_load,
+            catalog_home_complete_rows,
+            catalog_home_settings_get,
+            catalog_home_settings_patch,
+            catalog_open,
+            catalog_load_more,
+            catalog_save_scroll,
+            catalog_discover_init,
+            catalog_discover_query,
+            catalog_search_start,
+            catalog_search_cancel,
+            catalog_search_history_get,
+            catalog_search_history_remove,
+            catalog_search_history_clear,
+            catalog_details_load,
+            catalog_details_settings_patch,
+            catalog_person_load,
+            catalog_entity_browse_load,
+            // Phase 3: Library / Collections / Calendar / Shuffle (19)
+            library_get_state,
+            library_add_item,
+            library_remove_item,
+            library_set_status,
+            library_toggle_watched,
+            library_mark_previous_watched,
+            library_mark_season_watched,
+            library_list_upsert,
+            library_list_delete,
+            collections_list,
+            collections_save,
+            collections_delete,
+            collections_reorder,
+            collections_export_json,
+            collections_import_json,
+            collections_folder_load,
+            calendar_get,
+            calendar_refresh,
+            shuffle_pick,
+            // Phase 4: Addons / Plugins / Streams / Debrid (24)
+            addons_list,
+            addons_add,
+            addons_confirm_tracking,
+            addons_remove,
+            addons_set_enabled,
+            addons_reorder,
+            addons_refresh,
+            plugins_list,
+            plugins_add_repo,
+            plugins_remove_repo,
+            plugins_refresh,
+            plugins_set_scraper_enabled,
+            plugins_get_settings,
+            plugins_save_settings,
+            plugins_test_scraper,
+            streams_open,
+            streams_cancel,
+            streams_resolve_debrid,
+            debrid_status,
+            debrid_set_key,
+            debrid_disconnect,
+            debrid_device_start,
+            debrid_device_poll,
+            debrid_cloud_library,
+            debrid_cloud_resolve_file,
+            // Phase 5: Player, PiP, External Players, Trailers, Skip & Subtitles (23)
+            player_action,
+            player_get_stream_info,
+            player_toggle_pip,
+            player_set_pip_locked,
+            player_drag_pip_start,
+            player_resize_pip,
+            external_players_list,
+            external_players_set_custom,
+            external_players_launch,
+            external_player_pick_custom,
+            trailer_resolve,
+            trailer_open_embedded,
+            trailer_set_muted,
+            trailer_close,
+            skip_fetch_intervals,
+            skip_submit_intro,
+            skip_parental_guide,
+            subtitles_fetch_online,
+            subtitles_get_style,
+            subtitles_set_style,
+            subtitles_list_fonts,
+            subtitles_import_font,
+            subtitles_remove_font,
+            // Phase 6: P2P, Usenet, 4 Media Servers & Resumable Downloads (35)
+            p2p_status,
+            p2p_install_engine,
+            p2p_set_consent,
+            p2p_set_settings,
+            p2p_clear_cache,
+            p2p_subscribe_stats,
+            usenet_status,
+            usenet_install_sidecar,
+            usenet_get_sources,
+            usenet_save_sources,
+            usenet_test_nntp,
+            usenet_tune_nntp,
+            usenet_get_diagnostics,
+            usenet_get_stats,
+            usenet_clear_unplayable,
+            servers_list,
+            servers_sign_in_jellyfin_emby,
+            servers_plex_pin_start,
+            servers_plex_pin_poll,
+            servers_plex_connect,
+            servers_silo_login,
+            servers_toggle,
+            servers_remove,
+            servers_select_libraries,
+            downloads_list,
+            downloads_enqueue,
+            downloads_pause,
+            downloads_resume,
+            downloads_retry,
+            downloads_cancel,
+            downloads_remove,
+            downloads_open_folder,
+            downloads_find_playable,
+            downloads_set_concurrency,
+            downloads_subscribe_progress,
+            // Phase 7: AutoSync V2 / AudioSync & Watch Party (17)
+            autosync_get_settings,
+            autosync_set_settings,
+            autosync_run,
+            autosync_cancel,
+            autosync_install_asr,
+            autosync_remove_asr,
+            party_get_state,
+            party_create,
+            party_join,
+            party_leave,
+            party_set_host_only,
+            party_set_sharing,
+            party_kick_member,
+            party_transfer_host,
+            party_send_chat,
+            party_fetch_chat,
+            party_validate_share_target,
+            // Phase 8: Trackers, Settings, Membership, Diagnostics, Updater & About (22)
+            trackers_get_status,
+            trackers_set_settings,
+            trackers_trakt_auth_start,
+            trackers_trakt_auth_poll,
+            trackers_trakt_disconnect,
+            trackers_simkl_auth_start,
+            trackers_simkl_auth_poll,
+            trackers_simkl_disconnect,
+            trackers_sync_now,
+            watching_check_resume,
+            settings_get_all,
+            settings_update_layout,
+            settings_update_playback,
+            settings_update_system,
+            settings_clear_cw_cache,
+            membership_get_overview,
+            diagnostics_list_logs,
+            diagnostics_clear_logs,
+            diagnostics_export_logs,
+            updater_check,
+            about_get_licenses,
+            about_get_supporters,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error building nuvioAir desktop host");
+
+    app.run(move |app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Opened { urls } => {
+            if let Some(st) = app_handle.try_state::<Arc<AppState>>() {
+                forward_deep_links(&st, urls.iter().map(|u| u.as_str()));
+            }
+            focus_main_window(app_handle);
+        }
+        tauri::RunEvent::ExitRequested { .. } => {
+            flush_pending_bounds(&run_state);
+            run_state.quitting.store(true, Ordering::SeqCst);
+            teardown_player(app_handle, &run_state);
+            shutdown_facade_blocking(&run_state);
+        }
+        tauri::RunEvent::Exit => {
+            run_state.quitting.store(true, Ordering::SeqCst);
+            abort_subscription_tasks(&run_state);
+        }
+        _ => {}
+    });
+}

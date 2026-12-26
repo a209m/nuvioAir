@@ -1,0 +1,307 @@
+/* ProfileEditScreen — exact 1:1 parity with ProfileEditScreen.kt, AvatarPicker.kt, ProfileBackgroundPicker.kt */
+
+.page {
+  position: relative;
+  min-height: 100vh;
+  width: 100%;
+  background: var(--color-bg);
+  overflow-x: clip;
+}
+
+.stickyHeader {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: var(--z-sticky);
+  background: var(--color-bg);
+  padding-inline: calc(16 * var(--dp));
+  padding-block-start: var(--space-screen-top);
+}
+
+.content {
+  width: 100%;
+  padding-inline: calc(16 * var(--dp));
+  padding-block-start: calc(12 * var(--dp));
+  padding-block-end: calc(18 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(12 * var(--dp));
+}
+
+.identityCardCol {
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--dp));
+}
+
+.cardColumn {
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+}
+
+.cardColumnTight {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+}
+
+.cardHeading {
+  margin: 0;
+}
+
+.cardDesc {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+.cardDescTight {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+}
+
+.identityRow {
+  display: flex;
+  align-items: center;
+  gap: calc(16 * var(--dp));
+}
+
+.previewAvatar {
+  width: calc(88 * var(--dp));
+  height: calc(88 * var(--dp));
+  flex-shrink: 0;
+  border-radius: calc(999 * var(--dp));
+  border: calc(2 * var(--dp)) solid color-mix(in srgb, var(--preview-color, var(--accent)) 35%, transparent);
+  background: color-mix(in srgb, var(--preview-color, var(--accent)) 18%, transparent);
+  color: var(--preview-color, var(--accent));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.previewAvatarImage {
+  border-color: transparent;
+  background: var(--preview-color, var(--accent));
+}
+
+.previewFallbackIcon {
+  width: calc(40 * var(--dp));
+  height: calc(40 * var(--dp));
+}
+
+.previewImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.identityMeta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--dp));
+}
+
+.identityTitle {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.identitySubtitle {
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+/* NuvioInputField (Components.kt:385-417): r:12dp, bg:surfaceCard, border:borderDefault->borderFocus */
+.nuvioInput {
+  width: 100%;
+  min-height: calc(56 * var(--dp));
+  padding-inline: calc(16 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  user-select: text;
+}
+
+.nuvioInput::placeholder {
+  color: var(--text-muted);
+}
+
+.nuvioInput:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.optionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+}
+
+.optionText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(4 * var(--dp));
+}
+
+.optionTitle {
+  color: var(--text-primary);
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+  font-weight: 500;
+}
+
+.optionDesc {
+  color: var(--text-muted);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+}
+
+/* AvatarPicker (AvatarPicker.kt:34-35,77-81): min 58dp, 10dp gap, 1dp outlineVariant / 3dp primary */
+.avatarGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(calc(58 * var(--dp)), 1fr));
+  gap: calc(10 * var(--dp));
+}
+
+.avatarItem {
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border-radius: calc(999 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-strong);
+  background: var(--avatar-bg, var(--surface-card));
+  overflow: hidden;
+}
+
+.avatarItemSelected {
+  border: calc(3 * var(--dp)) solid var(--accent);
+}
+
+/* ProfileBackgroundPicker (ProfileBackgroundPicker.kt:64-156): centered FlowRow, 144x81dp, r:12dp, accentBrush check */
+.bgFlow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: calc(12 * var(--dp));
+}
+
+.bgItem {
+  width: calc(144 * var(--dp));
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+}
+
+.bgPreview {
+  position: relative;
+  width: 100%;
+  height: calc(81 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-default);
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.bgPreviewSelected {
+  border: calc(3 * var(--dp)) solid var(--accent);
+}
+
+.bgNormalFill {
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--preview-color, var(--accent)) 30%, var(--surface-elevated)),
+    color-mix(in srgb, var(--preview-color, var(--accent)) 14%, var(--color-bg)),
+    var(--color-bg)
+  );
+}
+
+.bgCheck {
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  width: calc(24 * var(--dp));
+  height: calc(24 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--accent-gradient);
+  color: var(--on-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bgCheckIcon {
+  width: calc(16 * var(--dp));
+  height: calc(16 * var(--dp));
+}
+
+.bgLabel {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: calc(14 * var(--sp));
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.bgLabelSelected {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.errorText {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+}
+
+.footerActions {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+  padding-block-start: calc(8 * var(--dp));
+}
+
+/* Exact Delete button (ProfileEditScreen.kt:336-352): 52dp H, r:16dp, error@12%, borderless */
+.deleteBtn {
+  width: 100%;
+  height: calc(52 * var(--dp));
+  margin-block-start: calc(8 * var(--dp));
+  border: none;
+  border-radius: calc(16 * var(--dp));
+  background: color-mix(in srgb, var(--color-danger) 12%, transparent);
+  color: var(--color-danger);
+  font-size: calc(16 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.deleteBtn:disabled {
+  opacity: 0.4;
+}

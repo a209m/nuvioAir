@@ -1,0 +1,71 @@
+name: Phase 0 Spikes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "apps/desktop-tauri/**"
+      - ".github/workflows/phase0-spikes.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "apps/desktop-tauri/**"
+      - ".github/workflows/phase0-spikes.yml"
+  workflow_dispatch:
+
+jobs:
+  spike-check:
+    name: Spike (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ubuntu WebKitGTK and X11 dev dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libudev-dev \
+            libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop-tauri/ui/pnpm-lock.yaml
+
+      - name: Build SolidJS UI
+        run: |
+          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile || pnpm --dir apps/desktop-tauri/ui install
+          pnpm --dir apps/desktop-tauri/ui build
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Check Tauri desktop shell
+        run: cargo check --manifest-path apps/desktop-tauri/Cargo.toml

@@ -1,0 +1,60 @@
+NuvioAir — Legal & Third-Party Notice
+======================================
+
+Copyright (C) 2026 NuvioAir Contributors
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License version 3 for
+more details (https://www.gnu.org/licenses/gpl-3.0.html).
+
+Upstream Attribution
+--------------------
+NuvioAir is an independent native rebuild inspired by and maintaining protocol
+compatibility with NuvioDesktop (https://github.com/NuvioMedia/NuvioDesktop,
+baseline tag 0.1.45-beta, commit 1d282e566d35438e20906bf5e71ac8cabef03797),
+licensed under the GNU General Public License v3.0 (GPL-3.0).
+
+GPLv3 Complete Corresponding Source (CCS) Offer
+-----------------------------------------------
+NuvioAir ships custom trimmed GPLv3 builds of libmpv (0.41.0) and FFmpeg
+(8.0.4) compiled with `--enable-gpl --enable-version3` and strictly without
+`--enable-nonfree`. On macOS and Linux AppImage/Flatpak bundles, FFmpeg links
+static hidden-visibility OpenSSL 3.5.7 (Apache-2.0), which is compatible with
+GPLv3 (never GPLv2-only).
+
+In compliance with GPL-3.0 Section 6, the Complete Corresponding Source (CCS)
+— including pinned upstream source tarballs, SHA-256 digests in
+`ccs-manifest.json`, and build scripts under `scripts/libmpv/` — is published
+alongside every public release and remains available upon written request for
+at least three (3) years from the date of distribution via the project's
+release repository (https://github.com/a209m/nuvioAir/releases).
+
+Key Bundled & Optional Third-Party Components
+---------------------------------------------
+Full versions, licenses, and notice requirements are listed in
+THIRD_PARTY_LICENSES.md. Major components include:
+
+- libmpv 0.41.0 (GPL-2.0-or-later) & FFmpeg 8.0.4 (GPL-3.0-or-later)
+- libplacebo 7.360.1 (LGPL-2.1-or-later), libass 0.17.5 (ISC), dav1d 1.5.5 (BSD-2-Clause)
+- OpenSSL 3.5.7 (Apache-2.0; macOS/Linux bundles & nuvio_engine)
+- nuvio_engine v0.1.9 (GPL-3.0-or-later; optional lazy P2P pack,
+  includes libtorrent 2.0.12 BSD-3-Clause, try_signal BSD-3-Clause,
+  Boost 1.86.0 BSL-1.0, OpenSSL 3.5.7 Apache-2.0, llvm-mingw on Windows)
+- nuvio-usenet (GPL-3.0; optional lazy Usenet sidecar)
+- silero_vad_v5_16k.bin (MIT; Silero Team VAD v5 model weights)
+- sherpa-onnx v1.13.8 & Zipformer int8 ORT model (Apache-2.0; optional lazy ASR pack)
+- rquickjs / quickjs-ng (MIT; QuickJS scraper sandbox)
+- rustls (Apache-2.0 OR ISC OR MIT) & ring (ISC/OpenSSL)
+- SQLite (Public Domain; bundled via rusqlite)
+- Tauri v2 (MIT OR Apache-2.0)
+- SolidJS (MIT)
+- @tanstack/solid-virtual (MIT)
+- lottie-web (MIT)
+- JetBrains Sans (SIL OFL 1.1)

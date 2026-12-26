@@ -1,0 +1,191 @@
+/* Exact upstream 0.1.45-beta EpisodeShuffleSheet.kt parity (r:24dp, gap:14dp, IconVisibilityOff placeholder, plain titleSmall code) */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-sheet);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: calc(10 * var(--dp));
+  background: var(--overlay-scrim);
+  animation: nuvio-shuffle-fade var(--dur-fast) var(--ease-standard) both;
+}
+
+.sheet {
+  width: 100%;
+  max-width: calc(520 * var(--dp));
+  max-height: calc(100vh - calc(20 * var(--dp)));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-sheet);
+  box-shadow: none;
+  animation: nuvio-shuffle-rise var(--dur-sheet-in) var(--ease-decel) both;
+}
+
+.inlineWrap {
+  max-width: calc(620 * var(--dp));
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+  padding: calc(20 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.handle {
+  width: calc(36 * var(--dp));
+  height: calc(4 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  background: var(--border-strong);
+  margin-inline: auto;
+}
+
+.controlsRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.pickCard {
+  display: flex;
+  flex-direction: column;
+  gap: calc(14 * var(--dp));
+  animation: nuvio-shuffle-reveal var(--dur-normal) var(--ease-decel) both;
+}
+
+.thumbWrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: calc(16 * var(--dp));
+  overflow: hidden;
+  background: var(--surface-card);
+  box-shadow: none;
+}
+
+.thumbImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.thumbPlaceholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--dp));
+  color: var(--text-muted);
+  background: var(--surface-card);
+}
+
+.thumbWatchedOverlay {
+  position: absolute;
+  inset-block-end: calc(12 * var(--dp));
+  inset-inline-start: calc(12 * var(--dp));
+  z-index: 4;
+  padding: calc(5 * var(--dp)) calc(10 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+  background: rgb(0 0 0 / 0.8);
+  color: var(--color-white);
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+/* EpisodeShuffleSheet.kt:171-172: plain titleSmall episode code, no pill box */
+.epCode {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pickLabel {
+  font-size: calc(14 * var(--sp));
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.overview {
+  margin: 0;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.actionsRow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.actionsStack {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+}
+
+.errorBox {
+  padding: calc(12 * var(--dp)) calc(14 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
+  font-size: calc(13 * var(--sp));
+}
+
+@keyframes nuvio-shuffle-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes nuvio-shuffle-rise {
+  from {
+    opacity: 0;
+    transform: translateY(calc(18 * var(--dp))) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes nuvio-shuffle-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(calc(8 * var(--dp))) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay,
+  .sheet,
+  .pickCard {
+    animation-duration: 1ms;
+  }
+}

@@ -1,0 +1,1251 @@
+/* Zero-dependency Node unit check script for router, i18n, customTheme & splash colorway */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import {
+  computeCustomPalette,
+  contrastOnColor,
+  mixHex,
+  relativeLuminance,
+  safeHexColor,
+} from "../customTheme.ts";
+import {
+  cldrPluralCategory,
+  formatPrintf,
+  isRtlLocale,
+  normalizeLocaleCode,
+  setActiveLocaleBundle,
+  t,
+  tp,
+} from "../i18n.ts";
+import { parseAppDeepLinkPayload, protocolUrl, setRuntimeOsHint } from "../ipc.ts";
+import {
+  authDisplayLabel,
+  clampMdbListPollIntervalSeconds,
+  clampPollIntervalSeconds,
+  extractPolicyBool,
+  formatDeviceLinkCode,
+  formatLockoutRemaining,
+  getPinLockoutSeconds,
+  hasEntitlement,
+  isSafeDataImageUri,
+  isValidAvatarUrl,
+  isValidPin,
+  MAX_PROFILES,
+  normalizedAvatarUrl,
+  PROFILE_COLORS,
+  resolveMediaAssetUrl,
+  resolveProfileAvatarUrl,
+  safeSvgDataUri,
+  serverHostLabel,
+  validateServerUrl,
+} from "../phase2Helpers.ts";
+import { ALL_ROUTE_NAMES, createRouter, type AppRoute } from "../router.ts";
+import { applySplashColorway } from "../splashColorway.ts";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      (specifier === "./ipc" || specifier === "./router" || specifier === "./types") &&
+      (context.parentURL?.endsWith("/focus.ts") ||
+        context.parentURL?.endsWith("/discoveryIpc.ts") ||
+        context.parentURL?.endsWith("/librarySourcesIpc.ts") ||
+        context.parentURL?.endsWith("/playerIpc.ts") ||
+        context.parentURL?.endsWith("/mediaEnginesIpc.ts"))
+    ) {
+      return nextResolve(`${specifier}.ts`, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { computeAutoscrollDelta, pickSpatialCandidateIndex } = await import("../focus.ts");
+const {
+  calculateLiveAge,
+  discoveryIpc,
+  normalizeDiscoveryError,
+  resolveDiscoveryImageUrl,
+} = await import("../discoveryIpc.ts");
+const { librarySourcesIpc, resolveArtworkUrl } = await import("../librarySourcesIpc.ts");
+const {
+  ALL_PLAYER_ACTION_TYPES,
+  blitBgraToRgba,
+  buildSkipIntervalKey,
+  computeSkipPromptVisible,
+  decodeTrailerFrameHeader,
+  formatPlayerTime,
+  normalizeTrailerMode,
+  resolveSubtitleFontUrl,
+} = await import("../playerIpc.ts");
+  const {
+  clampDownloadConcurrency,
+  formatBytes,
+  formatEtaSeconds,
+  formatPairingCode,
+  formatTransferRate,
+  resolvePlexServerAddress,
+  validateServerAddress,
+} = await import("../mediaEnginesIpc.ts");
+const {
+  filterSettingsSearch,
+  formatDriftBadge,
+  formatPartyCode,
+  normalizePartyCode,
+  resolveSettingsDestination,
+  SETTINGS_ROOTS,
+  SETTINGS_SEARCH_INDEX,
+  validatePartyChatMessage,
+} = await import("../phase78Ipc.ts");
+import type {
+  AutoSyncRunResultDto,
+  AutoSyncSettingsDto,
+  FullSettingsDto,
+  LogEntryDto,
+  TrackersStatusDto,
+  UpdateCheckDto,
+  WatchPartyStateDto,
+} from "../phase78Ipc.ts";
+import type {
+  ExternalPlayerKind,
+  ExternalPlayerLaunchInput,
+  OnlineSubtitle,
+  PipState,
+  SkipIntervalsQuery,
+  SubtitleFont,
+  TrailerStartResult,
+} from "../playerIpc.ts";
+import type {
+  P2pStatus,
+  PlexPinPoll,
+  PlexPinStart,
+  UsenetProviderInput,
+  UsenetStatus,
+  UsenetTestResult,
+} from "../mediaEnginesIpc.ts";
+
+const ALL_25_ROUTES: AppRoute[] = [
+  { name: "Tabs", tab: "Home" },
+  { name: "Detail", type: "movie", id: "tt1375666", title: "Inception" },
+  { name: "Stream", launchId: 1, title: "Streams" },
+  { name: "Player", launchId: 2, title: "Player" },
+  { name: "Catalog", launchId: 3, title: "Catalog" },
+  { name: "Discover", title: "Discover" },
+  { name: "PersonDetail", personId: 525, personName: "Person" },
+  { name: "EntityBrowse", entityKind: "network", entityId: 49, entityName: "HBO" },
+  { name: "FolderDetail", collectionId: "c1", folderId: "f1", title: "Folder" },
+  { name: "Collections", title: "Collections" },
+  { name: "Calendar", title: "Calendar" },
+  { name: "Shuffle", title: "Shuffle" },
+  { name: "Downloads", title: "Downloads" },
+  { name: "Addons", title: "Addons" },
+  { name: "Plugins", title: "Plugins" },
+  { name: "MediaServers", title: "Media Servers" },
+  { name: "WatchParty", code: "ABC123", title: "Watch Party" },
+  { name: "Auth", title: "Auth" },
+  { name: "DeviceLink", title: "Device Link" },
+  { name: "ProfileSelection", title: "Profiles" },
+  { name: "ProfileEdit", profileIndex: 1, title: "Edit Profile" },
+  { name: "ServerConfig", title: "Server Config" },
+  { name: "Membership", title: "Membership" },
+  { name: "Notifications", title: "Notifications" },
+  {
+    name: "SettingsDestination",
+    preferredTabName: "Settings",
+    destination: "homescreen",
+    title: "Homescreen",
+  },
+];
+
+test("router covers all 25 concrete routes + SettingsDestinationRoute push/pop/dispose", () => {
+  assert.equal(ALL_ROUTE_NAMES.length, 25);
+  assert.equal(ALL_25_ROUTES.length, 25);
+
+  const disposed: string[] = [];
+  const r = createRouter({ onDispose: (route) => disposed.push(route.name) });
+
+  for (const route of ALL_25_ROUTES) {
+    if (route.name === "Tabs") continue;
+    r.push(route);
+    assert.equal(r.getSnapshot().current.route.name, route.name);
+    if (route.name === "Stream") {
+      assert.equal(r.getSnapshot().current.transition, "stream-fade");
+    }
+    const popped = r.pop();
+    assert.equal(popped, true);
+  }
+
+  assert.equal(disposed.length, 24);
+  assert.deepEqual(
+    new Set(disposed),
+    new Set(ALL_ROUTE_NAMES.filter((n) => n !== "Tabs")),
+  );
+
+  // launchSingleTop suppresses duplicate top entries
+  r.push({ name: "Detail", type: "movie", id: "tt1" }, { launchSingleTop: true });
+  r.push({ name: "Detail", type: "movie", id: "tt1" }, { launchSingleTop: true });
+  assert.equal(r.getSnapshot().stack.length, 2);
+
+  // popUpTo inclusive cleans intermediate routes and calls dispose
+  r.push({ name: "Catalog", launchId: 10, title: "A" });
+  r.push({ name: "Stream", launchId: 11, title: "B" });
+  const beforeLen = disposed.length;
+  r.push({ name: "Addons" }, { popUpTo: "Catalog", inclusive: true });
+  assert.equal(r.getSnapshot().current.route.name, "Addons");
+  assert.equal(disposed.length, beforeLen + 2);
+
+  // resetForProfileSwitch increments profileEpoch and unmounts non-root stack
+  const epoch0 = r.getSnapshot().profileEpoch;
+  r.resetForProfileSwitch();
+  assert.equal(r.getSnapshot().profileEpoch, epoch0 + 1);
+  assert.equal(r.getSnapshot().stack.length, 1);
+  assert.deepEqual(r.getSnapshot().visitedTabs, ["Home"]);
+});
+
+test("router LIFO Escape modal stack and 300ms debounce", () => {
+  let clock = 1000;
+  const r = createRouter({ now: () => clock });
+  const order: string[] = [];
+
+  const off1 = r.registerBackHandler(() => {
+    order.push("first");
+    return true;
+  });
+  const off2 = r.registerBackHandler(() => {
+    order.push("second");
+    return true;
+  });
+
+  // First Escape closes topmost overlay
+  assert.equal(r.handleBack("escape"), true);
+  assert.deepEqual(order, ["second"]);
+
+  // Immediate Escape within 300ms is debounced
+  clock = 1200;
+  assert.equal(r.handleBack("escape"), false);
+  assert.deepEqual(order, ["second"]);
+
+  // After 300ms, fires next handler
+  off2();
+  clock = 1350;
+  assert.equal(r.handleBack("escape"), true);
+  assert.deepEqual(order, ["second", "first"]);
+  off1();
+});
+
+test("i18n CLDR plural rules, printf formatting, fallback and RTL flags", () => {
+  assert.equal(isRtlLocale("ar"), true);
+  assert.equal(isRtlLocale("he"), true);
+  assert.equal(isRtlLocale("iw"), true);
+  assert.equal(isRtlLocale("ur"), true);
+  assert.equal(isRtlLocale("en"), false);
+  assert.equal(normalizeLocaleCode("in"), "id");
+  assert.equal(normalizeLocaleCode("zh-TW"), "zh-Hant");
+
+  assert.equal(cldrPluralCategory("ar", 0), "zero");
+  assert.equal(cldrPluralCategory("ar", 1), "one");
+  assert.equal(cldrPluralCategory("ar", 2), "two");
+  assert.equal(cldrPluralCategory("ar", 5), "few");
+  assert.equal(cldrPluralCategory("ar", 15), "many");
+  assert.equal(cldrPluralCategory("ar", 100), "other");
+  assert.equal(cldrPluralCategory("ru", 1), "one");
+  assert.equal(cldrPluralCategory("ru", 3), "few");
+  assert.equal(cldrPluralCategory("ru", 12), "many");
+  assert.equal(cldrPluralCategory("ja", 1), "other");
+  assert.equal(cldrPluralCategory("sl", 2), "two");
+  assert.equal(cldrPluralCategory("he", 20), "many");
+
+  assert.equal(formatPrintf("Play %1$s (%2$d%%)", ["Ep 1", 80]), "Play Ep 1 (80%)");
+
+  setActiveLocaleBundle({
+    locale: "ar",
+    isRtl: true,
+    strings: { action_play: "تشغيل %1$s" },
+    plurals: {
+      details_season_count: {
+        zero: "لا مواسم",
+        one: "موسم واحد",
+        two: "موسمان",
+        few: "%1$d مواسم",
+        many: "%1$d موسمًا",
+        other: "%1$d موسم",
+      },
+    },
+  });
+  assert.equal(t("action_play", "Dune"), "تشغيل Dune");
+  // Fallback to en base when key missing in ar bundle
+  assert.equal(t("action_cancel"), "Cancel");
+  assert.equal(tp("details_season_count", 2), "موسمان");
+  assert.equal(tp("details_season_count", 5), "5 مواسم");
+  setActiveLocaleBundle({ locale: "en", isRtl: false, strings: {}, plurals: {} });
+  assert.equal(tp("details_season_count", 1), "1 season");
+  assert.equal(tp("details_season_count", 3), "3 seasons");
+});
+
+test("customTheme luminance contrast and exact surface mix math", () => {
+  assert.equal(contrastOnColor("#FFFFFF"), "#000000");
+  assert.equal(contrastOnColor("#000000"), "#FFFFFF");
+  assert.ok(relativeLuminance("#FFFFFF") > 0.99);
+  assert.equal(relativeLuminance("#000000"), 0);
+  assert.equal(mixHex("#000000", "#FFFFFF", 0.5), "#808080");
+
+  const pal = computeCustomPalette(["#B75AFF", "#EC70A9", "#FFB37A"]);
+  assert.equal(pal.accent, "#EC70A9");
+  assert.equal(pal.accentVar, "#FFB37A");
+  assert.equal(pal.focusRing, "#FFB37A");
+  assert.equal(pal.onAccent, "#000000");
+  assert.equal(pal.focusBg, mixHex("#242424", "#EC70A9", 0.18));
+  assert.equal(pal.colorBg, mixHex("#0C0D0F", "#EC70A9", 0.025));
+  assert.equal(pal.surfaceElevated, mixHex("#17191D", "#EC70A9", 0.045));
+  assert.equal(pal.surfaceCard, mixHex("#20242A", "#EC70A9", 0.06));
+});
+
+test("applySplashColorway substitutes all 7 colorways into real splash.json without mutating source", () => {
+  const splashDir = path.resolve(process.cwd(), "../../../assets/splash");
+  const splash = JSON.parse(fs.readFileSync(path.join(splashDir, "splash.json"), "utf8"));
+  const colorways = JSON.parse(fs.readFileSync(path.join(splashDir, "colorways.json"), "utf8"));
+
+  const originalCopy = JSON.stringify(splash);
+  const expectedKeys = [
+    "original",
+    "gold",
+    "arctic_blue",
+    "emerald",
+    "rose_gold",
+    "copper",
+    "graphite",
+  ];
+
+  for (const key of expectedKeys) {
+    const out = applySplashColorway(splash, colorways, key);
+    for (const slot of colorways.slots) {
+      let node = out as unknown;
+      for (const seg of slot.path) {
+        node = (node as Record<string | number, unknown>)[seg];
+      }
+      const arr = node as number[];
+      const expectedRgba = colorways.colorways[key][slot.id].rgba[0];
+      assert.equal(arr[0], slot.offsets[0]);
+      assert.equal(arr[1], expectedRgba[0]);
+      assert.equal(arr[2], expectedRgba[1]);
+      assert.equal(arr[3], expectedRgba[2]);
+    }
+  }
+  assert.equal(JSON.stringify(splash), originalCopy);
+});
+
+test("protocolUrl matches Windows WebView2 vs macOS/Linux schemes", () => {
+  assert.equal(protocolUrl("nuvio-img", "/abc123", "windows"), "http://nuvio-img.localhost/abc123");
+  assert.equal(protocolUrl("nuvio-img", "abc123", "macos"), "nuvio-img://localhost/abc123");
+  assert.equal(protocolUrl("nuvio-palette", "hash", "linux"), "nuvio-palette://localhost/hash");
+});
+
+test("spatial navigation preserves physical left/right direction in RTL", () => {
+  const candidates = [
+    { left: 0, top: 0, width: 100, height: 100 },
+    { left: 120, top: 0, width: 100, height: 100 },
+    { left: 240, top: 0, width: 100, height: 100 },
+  ];
+  setActiveLocaleBundle({ locale: "ar", isRtl: true, strings: {}, plurals: {} });
+  assert.equal(pickSpatialCandidateIndex(candidates[1], "left", candidates, 1), 0);
+  assert.equal(pickSpatialCandidateIndex(candidates[1], "right", candidates, 1), 2);
+  setActiveLocaleBundle({ locale: "en", isRtl: false, strings: {}, plurals: {} });
+  assert.equal(pickSpatialCandidateIndex(candidates[1], "left", candidates, 1), 0);
+  assert.equal(pickSpatialCandidateIndex(candidates[1], "right", candidates, 1), 2);
+});
+
+test("autoscroll subtracts dead zone, scales by 1/dpr, and clamps frame dt", () => {
+  assert.deepEqual(computeAutoscrollDelta(15, -15, 0.016, 1), { vx: 0, vy: 0 });
+  const dpr1 = computeAutoscrollDelta(0, 65, 0.016, 1);
+  const dpr2 = computeAutoscrollDelta(0, 65, 0.016, 2);
+  assert.ok(dpr1.vy > 0);
+  assert.ok(Math.abs(dpr2.vy - dpr1.vy / 2) < 1e-9);
+  const clamped = computeAutoscrollDelta(0, 65, 1.0, 1);
+  const maxDt = computeAutoscrollDelta(0, 65, 0.05, 1);
+  assert.equal(clamped.vy, maxDt.vy);
+  const fastHz = computeAutoscrollDelta(0, 65, 1 / 240, 1);
+  const sixtyHz = computeAutoscrollDelta(0, 65, 1 / 60, 1);
+  assert.ok(Math.abs(fastHz.vy * 4 - sixtyHz.vy) < 1e-9);
+});
+
+test("parseAppDeepLinkPayload validates tagged Rust AppDeepLink shapes", () => {
+  assert.deepEqual(
+    parseAppDeepLinkPayload({ kind: "addon_install", manifest_url: "https://a/m.json" }),
+    { kind: "addon_install", manifest_url: "https://a/m.json" },
+  );
+  assert.deepEqual(parseAppDeepLinkPayload({ kind: "meta", media_type: "movie", id: "tt1" }), {
+    kind: "meta",
+    media_type: "movie",
+    id: "tt1",
+  });
+  assert.deepEqual(parseAppDeepLinkPayload({ kind: "downloads" }), { kind: "downloads" });
+  assert.deepEqual(parseAppDeepLinkPayload({ kind: "party", code: "ABCD" }), {
+    kind: "party",
+    code: "ABCD",
+  });
+  assert.equal(parseAppDeepLinkPayload({ kind: "meta", media_type: "movie" }), null);
+  assert.equal(parseAppDeepLinkPayload("nuvio://unknown"), null);
+});
+
+test("phase2 device link code formatting and poll interval clamping", () => {
+  assert.equal(formatDeviceLinkCode("ab12cd"), "AB1-2CD");
+  assert.equal(formatDeviceLinkCode("ab1-2cd"), "AB1-2CD");
+  assert.equal(formatDeviceLinkCode("xy"), "XY");
+  assert.equal(formatDeviceLinkCode("123456789"), "123-456-789");
+  assert.equal(clampPollIntervalSeconds(1), 2);
+  assert.equal(clampPollIntervalSeconds(5), 5);
+  assert.equal(clampPollIntervalSeconds(99), 10);
+  assert.equal(clampPollIntervalSeconds(Number.NaN), 3);
+  assert.equal(clampMdbListPollIntervalSeconds(1), 2);
+  assert.equal(clampMdbListPollIntervalSeconds(15), 15);
+  assert.equal(clampMdbListPollIntervalSeconds(99), 60);
+  assert.equal(clampMdbListPollIntervalSeconds(Number.NaN), 5);
+});
+
+test("phase2 PIN validation and lockout countdown formatting", () => {
+  assert.equal(isValidPin("1234"), true);
+  assert.equal(isValidPin("0000"), true);
+  assert.equal(isValidPin("123"), false);
+  assert.equal(isValidPin("12ab"), false);
+
+  assert.equal(formatLockoutRemaining(0), "0s");
+  assert.equal(formatLockoutRemaining(42), "42s");
+  assert.equal(formatLockoutRemaining(60), "1m");
+  assert.equal(formatLockoutRemaining(125), "2m 05s");
+
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const future = new Date(now + 45_200).toISOString();
+  const past = new Date(now - 10_000).toISOString();
+  assert.equal(getPinLockoutSeconds(future, now), 46);
+  assert.equal(getPinLockoutSeconds(past, now), 0);
+  assert.equal(getPinLockoutSeconds(null, now), 0);
+});
+
+test("phase2 avatar URL validation, nuvio-asset protocol mapping, and safe SVG QR URI", () => {
+  assert.equal(MAX_PROFILES, 6);
+  assert.equal(PROFILE_COLORS.length, 16);
+  assert.equal(isValidAvatarUrl("https://cdn.example.com/a.png"), true);
+  assert.equal(isValidAvatarUrl("http://localhost:8080/a.jpg"), true);
+  assert.equal(isValidAvatarUrl("ftp://example.com/a.png"), false);
+  assert.equal(isValidAvatarUrl("javascript:alert(1)"), false);
+  assert.equal(isValidAvatarUrl("https://example.com/has space.png"), false);
+  assert.equal(isValidAvatarUrl(`https://example.com/${"a".repeat(2050)}`), false);
+  assert.equal(normalizedAvatarUrl("  https://cdn.example.com/x.png  "), "https://cdn.example.com/x.png");
+  assert.equal(normalizedAvatarUrl("invalid"), null);
+
+  assert.equal(
+    resolveMediaAssetUrl("avatars/member-1.png", (p) => protocolUrl("nuvio-asset", p, "windows")),
+    "http://nuvio-asset.localhost/avatars/member-1.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl(
+      "nuvio-asset://localhost/avatars/member-1.png",
+      (p) => protocolUrl("nuvio-asset", p, "windows"),
+    ),
+    "http://nuvio-asset.localhost/avatars/member-1.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl(
+      "nuvio-asset://localhost/membership-profile-avatars/hero.webp",
+      (p) => protocolUrl("nuvio-asset", p, "linux"),
+    ),
+    "nuvio-asset://localhost/membership-profile-avatars/hero.webp",
+  );
+  assert.equal(
+    resolveMediaAssetUrl(
+      "http://nuvio-asset.localhost/avatars/member-1.png",
+      (p) => protocolUrl("nuvio-asset", p, "macos"),
+    ),
+    "nuvio-asset://localhost/avatars/member-1.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl(
+      "https://nuvio-asset.localhost/avatars/member-1.png",
+      (p) => protocolUrl("nuvio-asset", p, "windows"),
+    ),
+    "http://nuvio-asset.localhost/avatars/member-1.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl("/bg/ocean.png", (p) => protocolUrl("nuvio-asset", p, "macos")),
+    "nuvio-asset://localhost/bg/ocean.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl("bg/ocean.png", (p) => protocolUrl("nuvio-asset", p, "linux")),
+    "nuvio-asset://localhost/bg/ocean.png",
+  );
+  assert.equal(
+    resolveMediaAssetUrl("https://public.example.com/avatar.png", (p) => protocolUrl("nuvio-asset", p, "windows")),
+    "https://public.example.com/avatar.png",
+  );
+
+  const catalogMap = new Map([["cat-1", "membership-profile-avatars/cat-1.png"]]);
+  assert.equal(
+    resolveProfileAvatarUrl(
+      { avatar_url: null, avatar_id: "cat-1" },
+      catalogMap,
+      (p) => protocolUrl("nuvio-asset", p, "windows"),
+    ),
+    "http://nuvio-asset.localhost/membership-profile-avatars/cat-1.png",
+  );
+  assert.equal(
+    resolveProfileAvatarUrl(
+      { avatar_url: "https://cdn.example.com/override.png", avatar_id: "cat-1" },
+      catalogMap,
+      (p) => protocolUrl("nuvio-asset", p, "windows"),
+    ),
+    "https://cdn.example.com/override.png",
+  );
+
+  const rawSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#ffffff" width="10" height="10"/><path fill="#000000" d="M0 0h5v5H0z"/></svg>';
+  const qr = safeSvgDataUri(rawSvg);
+  assert.ok(qr?.startsWith("data:image/svg+xml;base64,"));
+  const decoded = atob(qr!.slice("data:image/svg+xml;base64,".length));
+  assert.ok(decoded.includes("#000000"));
+  assert.ok(decoded.includes("#ffffff"));
+  assert.equal(safeSvgDataUri("<script>alert(1)</script>"), null);
+  assert.equal(safeSvgDataUri(""), null);
+});
+
+test("phase2 server URL validation, entitlements, policy flags, and auth labels", () => {
+  assert.equal(validateServerUrl("https://nuvio.example.com"), null);
+  assert.equal(validateServerUrl("nuvio.example.com"), null);
+  assert.notEqual(validateServerUrl(""), null);
+  assert.notEqual(validateServerUrl("https://user:pass@example.com"), null);
+  assert.notEqual(validateServerUrl("https://example.com?foo=bar"), null);
+  assert.notEqual(validateServerUrl("https://example.com#hash"), null);
+
+  assert.equal(serverHostLabel("https://self.example.com:8443/api", "Fallback"), "self.example.com:8443");
+  assert.equal(serverHostLabel("", "Official"), "Official");
+
+  assert.equal(
+    hasEntitlement({ tier: "supporter", entitlements: ["PROFILE_BACKGROUNDS"] }, "PROFILE_BACKGROUNDS"),
+    true,
+  );
+  assert.equal(
+    hasEntitlement({ tier: "supporter", entitlements: ["PROFILE_AVATARS"] }, "PROFILE_BACKGROUNDS"),
+    false,
+  );
+  assert.equal(hasEntitlement(null, "PROFILE_BACKGROUNDS"), false);
+
+  assert.equal(extractPolicyBool({ account_deletion_enabled: true }, "account_deletion_enabled"), true);
+  assert.equal(extractPolicyBool({ account_deletion_enabled: false }, "account_deletion_enabled"), false);
+  assert.equal(extractPolicyBool({}, "account_deletion_enabled"), false);
+
+  assert.equal(authDisplayLabel({ status: "loading" }), "Checking session…");
+  assert.equal(
+    authDisplayLabel({ status: "unauthenticated", signed_out_notice: false, error: null }),
+    "Signed Out",
+  );
+  assert.equal(
+    authDisplayLabel({ status: "authenticated", user_id: "u1", email: null, is_anonymous: true }),
+    "Local Guest (Offline)",
+  );
+  assert.equal(
+    authDisplayLabel({ status: "authenticated", user_id: "u2", email: "a@b.com", is_anonymous: false }),
+    "a@b.com",
+  );
+});
+
+test("router phase 3+4 Stream extended metadata and route transitions", () => {
+  const disposed: AppRoute["name"][] = [];
+  const r = createRouter({ onDispose: (route) => disposed.push(route.name) });
+
+  const streamRoute: AppRoute = {
+    name: "Stream",
+    launchId: 77,
+    title: "Severance S02E01",
+    mediaType: "series",
+    contentId: "tt11280740",
+    videoId: "tt11280740:2:1",
+    season: 2,
+    episode: 1,
+    backdropUrl: "https://example.com/bg.jpg",
+    manualSelection: true,
+  };
+  r.push(streamRoute);
+  assert.equal(r.getSnapshot().current.transition, "stream-fade");
+  assert.deepEqual(r.getSnapshot().current.route, streamRoute);
+  assert.equal(r.pop(), true);
+  assert.equal(r.getSnapshot().current.route.name, "Tabs");
+
+  const transitions: Array<{ route: AppRoute; expectedTab: "Home" | "Library" | "Settings" }> = [
+    {
+      route: {
+        name: "Detail",
+        type: "series",
+        id: "tt11280740",
+        title: "Severance",
+        episodeFocus: { videoId: "tt11280740:1:2", seasonNumber: 1, episodeNumber: 2 },
+      },
+      expectedTab: "Home",
+    },
+    {
+      route: {
+        name: "PersonDetail",
+        personId: 10297,
+        personName: "Matthew McConaughey",
+        personPhoto: "abc.jpg",
+        preferCrew: true,
+      },
+      expectedTab: "Home",
+    },
+    {
+      route: {
+        name: "EntityBrowse",
+        entityKind: "network",
+        entityId: 49,
+        entityName: "HBO",
+        sourceType: "NETWORK",
+      },
+      expectedTab: "Home",
+    },
+    {
+      route: { name: "FolderDetail", collectionId: "col-1", folderId: "fld-1", title: "HBO" },
+      expectedTab: "Home",
+    },
+    {
+      route: {
+        name: "Catalog",
+        launchId: 77,
+        title: "Popular Movies",
+        subtitle: "Cinemeta",
+        target: {
+          kind: "addon",
+          manifest_url: "https://v3-cinemeta.strem.io/manifest.json",
+          content_type: "movie",
+          catalog_id: "top",
+          genre: "Sci-Fi",
+          supports_pagination: true,
+        },
+        landscape: true,
+      },
+      expectedTab: "Home",
+    },
+    { route: { name: "Collections", title: "Collections" }, expectedTab: "Settings" },
+    { route: { name: "Calendar", title: "Calendar" }, expectedTab: "Library" },
+    { route: { name: "Shuffle", contentId: "tt11280740", title: "Shuffle" }, expectedTab: "Library" },
+    { route: { name: "Addons", title: "Addons" }, expectedTab: "Settings" },
+    { route: { name: "Plugins", title: "Plugins" }, expectedTab: "Settings" },
+  ];
+
+  for (const { route, expectedTab } of transitions) {
+    r.push(route);
+    assert.deepEqual(r.getSnapshot().current.route, route);
+    assert.equal(r.getSnapshot().activeTab, expectedTab);
+    assert.equal(r.pop(), true);
+  }
+
+  assert.deepEqual(disposed, ["Stream", ...transitions.map((t) => t.route.name)]);
+});
+
+test("discoveryIpc calculateLiveAge handles living, deceased, leap-day, and live date (P1-03)", (t) => {
+  // Deceased ages depend solely on birthday/deathday.
+  assert.equal(calculateLiveAge("1930-08-25", "2020-10-31"), 90);
+  assert.equal(calculateLiveAge("1930-08-25", "2020-08-24"), 89);
+  assert.equal(calculateLiveAge("2000-02-29", "2021-02-28"), 20);
+  assert.equal(calculateLiveAge("2000-02-29", "2021-03-01"), 21);
+  assert.equal(calculateLiveAge(null), null);
+  assert.equal(calculateLiveAge("not-a-date"), null);
+
+  // Mock Date to verify live calculation (not hardcoded 2026-04-03).
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 1, 28, 12, 0, 0).getTime() });
+  assert.equal(calculateLiveAge("2000-02-29"), 25);
+
+  t.mock.timers.setTime(new Date(2026, 2, 1, 12, 0, 0).getTime());
+  assert.equal(calculateLiveAge("2000-02-29"), 26);
+
+  t.mock.timers.setTime(new Date(2028, 1, 29, 12, 0, 0).getTime());
+  assert.equal(calculateLiveAge("2000-02-29"), 28);
+
+  t.mock.timers.setTime(new Date(2030, 5, 15, 12, 0, 0).getTime());
+  assert.equal(calculateLiveAge("1990-05-01"), 40);
+  assert.equal(calculateLiveAge("2099-01-01"), null);
+});
+
+test("discoveryIpc resolveDiscoveryImageUrl, normalizeDiscoveryError, and mock homeLoad/detailsLoad", async () => {
+  const sha = "a".repeat(64);
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  try {
+    setRuntimeOsHint("windows");
+    assert.equal(resolveDiscoveryImageUrl(sha), `http://nuvio-img.localhost/${sha}`);
+    assert.equal(resolveDiscoveryImageUrl("poster.jpg"), "http://nuvio-img.localhost/poster.jpg");
+
+    setRuntimeOsHint("macos");
+    assert.equal(resolveDiscoveryImageUrl(sha), `nuvio-img://localhost/${sha}`);
+
+    setRuntimeOsHint("linux");
+    assert.equal(resolveDiscoveryImageUrl("poster.jpg"), "nuvio-img://localhost/poster.jpg");
+
+    assert.equal(resolveDiscoveryImageUrl("data:image/png;base64,AAAA"), "data:image/png;base64,AAAA");
+    assert.equal(resolveDiscoveryImageUrl("https://cdn.example.com/p.jpg"), "https://cdn.example.com/p.jpg");
+    assert.equal(resolveDiscoveryImageUrl("blob:https://app/1"), null);
+    assert.equal(resolveDiscoveryImageUrl("javascript:alert(1)"), null);
+    assert.equal(resolveDiscoveryImageUrl("file:///etc/passwd"), null);
+    assert.equal(resolveDiscoveryImageUrl("data:text/html,<script>x</script>"), null);
+    assert.equal(resolveDiscoveryImageUrl("data:image/svg+xml,<svg/>"), null);
+    assert.equal(resolveDiscoveryImageUrl("data:image/svg+xml;base64,PHN2Zz4="), null);
+    assert.equal(resolveDiscoveryImageUrl(""), null);
+    assert.equal(resolveDiscoveryImageUrl(null), null);
+
+    // Inside Tauri runtime, remote http(s) URLs route through nuvio-img fetch proxy.
+    const remote = "https://cdn.example.com/p.jpg?a=1&b=2";
+    const encoded = encodeURIComponent(remote);
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    setRuntimeOsHint("windows");
+    assert.equal(
+      resolveDiscoveryImageUrl(remote),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=640`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 2048),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=2048`,
+    );
+
+    setRuntimeOsHint("macos");
+    assert.equal(
+      resolveDiscoveryImageUrl(remote),
+      `nuvio-img://localhost/fetch?url=${encoded}&w=640`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 2048),
+      `nuvio-img://localhost/fetch?url=${encoded}&w=2048`,
+    );
+    assert.equal(resolveDiscoveryImageUrl(sha), `nuvio-img://localhost/${sha}`);
+    assert.equal(resolveDiscoveryImageUrl("nuvio-asset://localhost/logo.png"), "nuvio-asset://localhost/logo.png");
+    assert.equal(resolveDiscoveryImageUrl("javascript:alert(1)"), null);
+    assert.equal(resolveDiscoveryImageUrl("data:image/svg+xml,<svg/>"), null);
+    assert.equal(resolveDiscoveryImageUrl("file:///tmp/x.png"), null);
+  } finally {
+    setRuntimeOsHint("");
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWindow;
+  }
+
+  assert.equal(normalizeDiscoveryError("boom"), "boom");
+  assert.equal(normalizeDiscoveryError(new Error("network fail")), "network fail");
+  assert.equal(normalizeDiscoveryError({ message: "bad input" }), "bad input");
+  assert.equal(normalizeDiscoveryError(42), "Unexpected IPC error.");
+
+  const home = await discoveryIpc.homeLoad();
+  assert.ok(home.hero_items.length > 0);
+  assert.ok(home.rows.length > 0);
+  assert.equal(home.has_active_addons, true);
+
+  const details = await discoveryIpc.detailsLoad("series", "tt11280740");
+  assert.equal(details.meta.id, "tt11280740");
+  assert.equal(details.meta.type, "series");
+  assert.ok(details.meta.videos.length > 0);
+  assert.equal(details.shuffle_available, true);
+});
+
+test("librarySourcesIpc resolveArtworkUrl and non-Tauri mock security/validation contracts", async () => {
+  const sha = "b".repeat(64);
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const remoteArt = "https://cdn.example.com/art.webp";
+  const encodedArt = encodeURIComponent(remoteArt);
+  try {
+    setRuntimeOsHint("windows");
+    assert.equal(resolveArtworkUrl(sha), `http://nuvio-img.localhost/${sha}`);
+    assert.equal(
+      resolveArtworkUrl(`nuvio-img://localhost/${sha}`),
+      `http://nuvio-img.localhost/${sha}`,
+    );
+
+    setRuntimeOsHint("linux");
+    assert.equal(resolveArtworkUrl(sha), `nuvio-img://localhost/${sha}`);
+    assert.equal(resolveArtworkUrl(`nuvio-img://localhost/${sha}`), `nuvio-img://localhost/${sha}`);
+    assert.equal(resolveArtworkUrl(remoteArt), remoteArt);
+
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+    setRuntimeOsHint("windows");
+    assert.equal(
+      resolveArtworkUrl(remoteArt),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=640`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 2048),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=2048`,
+    );
+    assert.equal(
+      resolveArtworkUrl(`nuvio-img://localhost/fetch?url=${encodedArt}&w=640`),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=640`,
+    );
+
+    setRuntimeOsHint("linux");
+    assert.equal(
+      resolveArtworkUrl(remoteArt),
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=640`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 2048),
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=2048`,
+    );
+    assert.equal(
+      resolveArtworkUrl(`nuvio-img://localhost/fetch?url=${encodedArt}&w=2048`),
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=2048`,
+    );
+  } finally {
+    setRuntimeOsHint("");
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWindow;
+  }
+  assert.equal(resolveArtworkUrl("nuvio-img://localhost/not-a-hash"), null);
+  assert.equal(resolveArtworkUrl(remoteArt), remoteArt);
+  assert.equal(resolveArtworkUrl("data:image/webp;base64,AAAA"), "data:image/webp;base64,AAAA");
+  assert.equal(resolveArtworkUrl("javascript:alert(1)"), null);
+  assert.equal(resolveArtworkUrl("file:///tmp/x.png"), null);
+  assert.equal(resolveArtworkUrl("blob:https://app/1"), null);
+  assert.equal(resolveArtworkUrl("data:text/html,<script>x</script>"), null);
+  assert.equal(resolveArtworkUrl("data:image/svg+xml,<svg/>"), null);
+  assert.equal(resolveArtworkUrl("data:image/svg+xml;base64,PHN2Zz4="), null);
+  assert.equal(resolveArtworkUrl("relative/path.png"), null);
+
+  // addonsAdd tracking consent detection (mock)
+  const trackingRes = await librarySourcesIpc.addonsAdd("stremio://example.org/my-tracker");
+  assert.equal(trackingRes.needs_tracking_consent, true);
+  assert.equal(trackingRes.manifest_url, "https://example.org/my-tracker/manifest.json");
+  assert.equal(trackingRes.addon, null);
+  assert.deepEqual(trackingRes.tracking_resources, ["player", "library"]);
+
+  const normalUrl = "https://example.org/simple-streams/manifest.json";
+  try {
+    const normalRes = await librarySourcesIpc.addonsAdd(normalUrl);
+    assert.equal(normalRes.needs_tracking_consent, false);
+    assert.equal(normalRes.addon?.manifest_url, normalUrl);
+  } finally {
+    await librarySourcesIpc.addonsRemove(normalUrl);
+  }
+
+  // collectionsImportJson validation (mock)
+  const backupJson = await librarySourcesIpc.collectionsExportJson();
+  try {
+    assert.equal((await librarySourcesIpc.collectionsImportJson("   ")).ok, false);
+    assert.equal((await librarySourcesIpc.collectionsImportJson("{}")).ok, false);
+    assert.equal((await librarySourcesIpc.collectionsImportJson("{bad")).ok, false);
+    assert.equal(
+      (await librarySourcesIpc.collectionsImportJson(JSON.stringify([{ id: "", title: "Bad" }]))).ok,
+      false,
+    );
+    assert.equal(
+      (
+        await librarySourcesIpc.collectionsImportJson(
+          JSON.stringify([
+            { id: "dup", title: "A", folders: [] },
+            { id: "dup", title: "B", folders: [] },
+          ]),
+        )
+      ).ok,
+      false,
+    );
+    const okRes = await librarySourcesIpc.collectionsImportJson(
+      JSON.stringify([
+        { id: "c-unpinned", title: "Unpinned", pinToTop: false, viewMode: "ROWS", showAllTab: false, folders: [] },
+        { id: "c-pinned", title: "Pinned", pinToTop: true, viewMode: "TABBED_GRID", showAllTab: true, folders: [] },
+      ]),
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.imported_count, 2);
+    assert.ok(okRes.warnings.length >= 2);
+    assert.equal(okRes.collections[0].id, "c-pinned");
+  } finally {
+    await librarySourcesIpc.collectionsImportJson(backupJson);
+  }
+
+  // pluginsGetSettings is_password masking (P0-06)
+  const scraperId = "https://example.org/nuvio-plugins/manifest.json:demo-direct";
+  const secretToken = "sk-super-secret-9876";
+  try {
+    await librarySourcesIpc.pluginsSaveSettings({
+      scraper_id: scraperId,
+      values: { api_token: secretToken, region: "eu" },
+      allow_tmdb_key: false,
+      allow_private_network: false,
+    });
+    const settings = await librarySourcesIpc.pluginsGetSettings(scraperId);
+    const tokenItem = settings.items.find((i) => i.field.key === "api_token");
+    assert.ok(tokenItem);
+    assert.equal(tokenItem.is_password, true);
+    assert.equal(tokenItem.value, null);
+    assert.equal(tokenItem.has_value, true);
+    assert.equal(tokenItem.secret_hint, "••••9876");
+    assert.ok(!JSON.stringify(settings).includes(secretToken));
+
+    const regionItem = settings.items.find((i) => i.field.key === "region");
+    assert.equal(regionItem?.value, "eu");
+  } finally {
+    await librarySourcesIpc.pluginsSaveSettings({
+      scraper_id: scraperId,
+      values: { region: "auto" },
+      cleared_secret_keys: ["api_token"],
+      allow_tmdb_key: false,
+      allow_private_network: false,
+    });
+  }
+
+  // debridStatus hides Real-Debrid by default
+  const providers = await librarySourcesIpc.debridStatus();
+  const realDebrid = providers.find((p) => p.id === "realdebrid");
+  const torbox = providers.find((p) => p.id === "torbox");
+  const premiumize = providers.find((p) => p.id === "premiumize");
+  assert.equal(realDebrid?.visible_in_ui, false);
+  assert.equal(torbox?.visible_in_ui, true);
+  assert.equal(premiumize?.visible_in_ui, true);
+});
+
+test("phase5 playerIpc action coverage, binary frame header decode, BGRA blit & skip visibility", () => {
+  assert.ok(
+    ALL_PLAYER_ACTION_TYPES.length >= 67,
+    `expected >=67 player actions, got ${ALL_PLAYER_ACTION_TYPES.length}`,
+  );
+  assert.ok(ALL_PLAYER_ACTION_TYPES.includes("setAudioDelayMs"));
+  assert.ok(ALL_PLAYER_ACTION_TYPES.includes("selectSecondarySubtitleTrack"));
+  assert.ok(ALL_PLAYER_ACTION_TYPES.includes("toggleStatsOverlay"));
+  assert.ok(ALL_PLAYER_ACTION_TYPES.includes("pictureInPicture"));
+
+  assert.equal(formatPlayerTime(0), "00:00");
+  assert.equal(formatPlayerTime(65), "01:05");
+  assert.equal(formatPlayerTime(3661), "1:01:01");
+  assert.equal(formatPlayerTime(-5), "00:00");
+
+  assert.equal(normalizeTrailerMode("mpv_frames"), "mpv");
+  assert.equal(normalizeTrailerMode("html5_video"), "html5");
+  assert.equal(normalizeTrailerMode("unavailable"), "unavailable");
+
+  // 12-byte LE header: seq=7, w=2, h=1 + 8 bytes BGRA8 pixels
+  const buf = new Uint8Array(12 + 8);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 7, true);
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, 1, true);
+  buf.set([10, 20, 30, 0, 100, 150, 200, 128], 12);
+  const hdr = decodeTrailerFrameHeader(buf);
+  assert.ok(hdr);
+  assert.equal(hdr.seq, 7);
+  assert.equal(hdr.width, 2);
+  assert.equal(hdr.height, 1);
+  const rgba = new Uint8ClampedArray(8);
+  blitBgraToRgba(buf, 12, rgba, 2);
+  assert.deepEqual(Array.from(rgba), [30, 20, 10, 255, 200, 150, 100, 255]);
+  assert.equal(decodeTrailerFrameHeader(new Uint8Array(8)), null);
+
+  const iv = { start_time: 10, end_time: 40, type: "intro", provider: "introdb" };
+  assert.equal(computeSkipPromptVisible([iv], 5), null);
+  assert.equal(computeSkipPromptVisible([iv], 20)?.type, "intro");
+  assert.equal(computeSkipPromptVisible([iv], 20, buildSkipIntervalKey(iv)), null);
+  assert.equal(computeSkipPromptVisible([iv], 39.8), null);
+});
+
+test("phase6 mediaEnginesIpc bytes/rate/ETA formatting, concurrency clamp & server validation", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatTransferRate(2 * 1024 * 1024), "2.0 MB/s");
+  assert.equal(formatEtaSeconds(125_000, 1_000), "2m 05s");
+  assert.equal(formatEtaSeconds(0, 1_000), "0s");
+  assert.equal(clampDownloadConcurrency(0), 1);
+  assert.equal(clampDownloadConcurrency(3), 3);
+  assert.equal(clampDownloadConcurrency(99), 6);
+  assert.equal(formatPairingCode("ab12"), "AB12");
+  assert.equal(validateServerAddress("https://media.example.com:8096"), null);
+  assert.notEqual(validateServerAddress("ftp://bad.example.com"), null);
+  assert.notEqual(validateServerAddress(""), null);
+});
+
+test("r56 canonical Rust <-> TS wire contract snapshots", () => {
+  // 1. External players (mpc_hc / pot_player + ExternalPlayerLaunchInput)
+  const kinds: ExternalPlayerKind[] = ["mpv", "vlc", "iina", "infuse", "mpc_hc", "pot_player", "custom"];
+  assert.ok(kinds.includes("mpc_hc"));
+  assert.ok(kinds.includes("pot_player"));
+  const launchInput: ExternalPlayerLaunchInput = JSON.parse(
+    JSON.stringify({
+      kind: "mpc_hc",
+      source_url: "https://cdn.example.com/movie.mkv",
+      title: "Inception",
+      start_position_ms: 42_000,
+      subtitles: ["https://cdn.example.com/en.srt"],
+      headers: { "User-Agent": "Nuvio" },
+      custom_executable: null,
+      has_clear_key: true,
+      content_id: "tt1375666",
+      content_type: "movie",
+      season: null,
+      episode: null,
+    }),
+  );
+  assert.equal(launchInput.kind, "mpc_hc");
+  assert.equal(launchInput.has_clear_key, true);
+  assert.equal(launchInput.start_position_ms, 42_000);
+
+  // 2. PiP state (supported & unsupported)
+  const pipSupported: PipState = JSON.parse(
+    '{"active":true,"capability":{"status":"supported"},"aspect_ratio":1.7778,"width":480,"height":270}',
+  );
+  assert.equal(pipSupported.capability.status, "supported");
+  const pipUnsupported: PipState = JSON.parse(
+    '{"active":false,"capability":{"status":"unsupported","reason":"Wayland compositor"},"aspect_ratio":1.7778,"width":0,"height":0}',
+  );
+  assert.equal(pipUnsupported.capability.status, "unsupported");
+  assert.equal(
+    pipUnsupported.capability.status === "unsupported" ? pipUnsupported.capability.reason : null,
+    "Wayland compositor",
+  );
+
+  // 3. TrailerStartResult (html5_video + unavailable)
+  const html5Trailer: TrailerStartResult = JSON.parse(
+    '{"mode":"html5_video","video_url":"https://video.example.com/t.mp4","audio_url":null,"mime_type":"video/mp4","reason":null,"letterbox_ratio":1.78}',
+  );
+  assert.equal(normalizeTrailerMode(html5Trailer.mode), "html5");
+  assert.equal(html5Trailer.video_url, "https://video.example.com/t.mp4");
+  const unavailableTrailer: TrailerStartResult = JSON.parse(
+    '{"mode":"unavailable","video_url":null,"audio_url":null,"mime_type":null,"reason":"No stream","letterbox_ratio":1.78}',
+  );
+  assert.equal(normalizeTrailerMode(unavailableTrailer.mode), "unavailable");
+  assert.equal(unavailableTrailer.reason, "No stream");
+
+  // 4. SkipIntervalsQuery (duration_secs plural + numeric mal_id)
+  const skipQuery: SkipIntervalsQuery = JSON.parse(
+    '{"imdb_id":"tt11280740","tmdb_id":95396,"mal_id":null,"media_type":"series","season":1,"episode":2,"duration_secs":3120}',
+  );
+  assert.equal(skipQuery.duration_secs, 3120);
+  assert.equal(skipQuery.mal_id, null);
+  assert.equal(skipQuery.media_type, "series");
+
+  // 5. OnlineSubtitle & SubtitleFont (nuvio-sub URL resolution)
+  const sub: OnlineSubtitle = JSON.parse(
+    '{"id":"sub-1","url":"https://subs.example.com/1.srt","language":"en","name":"English CC","addon_name":"OpenSubtitles","is_hearing_impaired":true}',
+  );
+  assert.equal(sub.language, "en");
+  assert.equal(sub.name, "English CC");
+  assert.equal(sub.addon_name, "OpenSubtitles");
+  assert.equal(sub.is_hearing_impaired, true);
+
+  const font: SubtitleFont = JSON.parse(
+    '{"id":"font-1","family_name":"Inter","file_name":"Inter-Regular.ttf","url":"fonts/Inter-Regular.ttf"}',
+  );
+  assert.equal(font.family_name, "Inter");
+  assert.equal(
+    resolveSubtitleFontUrl(font.url, "windows"),
+    "http://nuvio-sub.localhost/fonts/Inter-Regular.ttf",
+  );
+  assert.equal(
+    resolveSubtitleFontUrl(font.url, "macos"),
+    "nuvio-sub://localhost/fonts/Inter-Regular.ttf",
+  );
+
+  // 6. Plex PIN start & poll
+  const pinStart: PlexPinStart = JSON.parse(
+    '{"pin_id":99,"code":"ABCD","auth_url":"https://app.plex.tv/auth#?code=ABCD","expires_at_ms":1766688000000}',
+  );
+  assert.equal(pinStart.auth_url, "https://app.plex.tv/auth#?code=ABCD");
+  assert.equal(pinStart.expires_at_ms, 1766688000000);
+
+  const pinPoll: PlexPinPoll = JSON.parse(
+    '{"status":"authorized","servers":[{"machine_id":"m1","name":"Home","address":"","addresses":["http://10.0.0.2:32400"],"owned":true,"local":true}]}',
+  );
+  assert.equal(pinPoll.status, "authorized");
+  assert.equal(resolvePlexServerAddress(pinPoll.servers[0]), "http://10.0.0.2:32400");
+  assert.equal(
+    resolvePlexServerAddress({ address: "http://192.168.1.9:32400", addresses: ["http://10.0.0.2:32400"] }),
+    "http://192.168.1.9:32400",
+  );
+
+  // 7. P2P & Usenet status/test/provider snapshots
+  const p2pStatusSnap: P2pStatus = JSON.parse(
+    '{"consent_accepted":true,"enabled":true,"installed":true,"running":false,"engine_version":"2.1.0","cache_mode":"disk","cache_limit_mb":2048,"upload_policy":"unlimited","disk_cache_used_bytes":524288}',
+  );
+  assert.equal(p2pStatusSnap.enabled, true);
+  assert.equal(p2pStatusSnap.engine_version, "2.1.0");
+  assert.equal(p2pStatusSnap.disk_cache_used_bytes, 524288);
+
+  const usenetStatusSnap: UsenetStatus = JSON.parse(
+    '{"installed":true,"running":true,"version":"1.4.0","port":11999,"active_sessions":1,"max_concurrency":4,"cache_bytes":1048576}',
+  );
+  assert.equal(usenetStatusSnap.version, "1.4.0");
+  assert.equal(usenetStatusSnap.port, 11999);
+
+  const usenetTest: UsenetTestResult = JSON.parse(
+    '{"result":"success","connect_ms":40,"auth_ms":25,"total_ms":65,"used_starttls":true}',
+  );
+  assert.equal(usenetTest.result, "success");
+
+  const providerInput: UsenetProviderInput = JSON.parse(
+    JSON.stringify({
+      id: "nntp-1",
+      name: "Primary",
+      host: "news.example.com",
+      port: 563,
+      tls: true,
+      connections: 20,
+      enabled: true,
+      priority: 1,
+      clear_password: true,
+    }),
+  );
+  assert.equal(providerInput.clear_password, true);
+});
+
+test("phase 7+8 party code normalization & formatting", () => {
+  assert.equal(normalizePartyCode("ab-c2 34"), "ABC234");
+  assert.equal(normalizePartyCode("  x9y-8z7 "), "X9Y8Z7");
+  // Reject ambiguous 0 / O / 1 / I and wrong lengths
+  assert.equal(normalizePartyCode("ABC012"), null);
+  assert.equal(normalizePartyCode("ABCO12"), null);
+  assert.equal(normalizePartyCode("ABCI23"), null);
+  assert.equal(normalizePartyCode("ABC123"), null);
+  assert.equal(normalizePartyCode("ABC23"), null);
+  assert.equal(normalizePartyCode("ABC2345"), null);
+  assert.equal(formatPartyCode("abc234"), "ABC-234");
+  assert.equal(formatPartyCode("AB"), "AB");
+  assert.equal(formatPartyCode("ABCD"), "ABC-D");
+});
+
+test("phase 7+8 watch party chat validation counts Unicode code points", () => {
+  assert.deepEqual(validatePartyChatMessage("   "), {
+    ok: false,
+    text: "",
+    remaining: 500,
+  });
+  const exactly500Emoji = "🎬".repeat(500);
+  const okRes = validatePartyChatMessage(`  ${exactly500Emoji}  `);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.remaining, 0);
+  assert.equal(Array.from(okRes.text).length, 500);
+
+  const over501Emoji = "🎬".repeat(501);
+  const badRes = validatePartyChatMessage(over501Emoji);
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.remaining, -1);
+});
+
+test("phase 7+8 drift badge thresholds", () => {
+  assert.deepEqual(formatDriftBadge(0), { label: "Synced", state: "synced" });
+  assert.deepEqual(formatDriftBadge(-80), { label: "Synced", state: "synced" });
+  assert.deepEqual(formatDriftBadge(81), { label: "+81ms", state: "nudge" });
+  assert.deepEqual(formatDriftBadge(-420), { label: "-420ms", state: "nudge" });
+  assert.deepEqual(formatDriftBadge(1501), { label: "Resyncing", state: "resyncing" });
+  assert.deepEqual(formatDriftBadge(-2000), { label: "Resyncing", state: "resyncing" });
+});
+
+test("phase 7+8 settings search spans all 5 canonical roots and hides Buffer/Notifications", () => {
+  assert.deepEqual(
+    SETTINGS_ROOTS.map((r) => r.label),
+    ["You", "Look", "Watch", "Services", "System"],
+  );
+  const titles = SETTINGS_SEARCH_INDEX.map((e) => e.title.toLowerCase());
+  assert.equal(
+    titles.some((title) => title.includes("buffer")),
+    false,
+  );
+  assert.equal(
+    titles.some((title) => title.includes("notifications")),
+    false,
+  );
+  assert.equal(filterSettingsSearch("buffer").length, 0);
+  assert.equal(filterSettingsSearch("notifications").length, 0);
+
+  // Matches entries from every root
+  assert.ok(filterSettingsSearch("membership").some((e) => e.root === "you"));
+  assert.ok(filterSettingsSearch("amoled").some((e) => e.root === "look"));
+  assert.ok(filterSettingsSearch("autosync").some((e) => e.root === "watch"));
+  assert.ok(filterSettingsSearch("trakt").some((e) => e.root === "services"));
+  assert.ok(filterSettingsSearch("libmpv").some((e) => e.root === "system"));
+
+  // Deep-link destinations resolve to exact sub-pages
+  assert.deepEqual(resolveSettingsDestination("homescreen"), {
+    root: "look",
+    page: "homescreen",
+  });
+  assert.deepEqual(resolveSettingsDestination("licenses_attributions"), {
+    root: "system",
+    page: "licenses_attributions",
+  });
+  assert.deepEqual(resolveSettingsDestination("supporters_contributors"), {
+    root: "system",
+    page: "supporters_contributors",
+  });
+});
+
+test("phase 7+8 Rust <-> TS frozen JSON DTO wire-contract snapshots", () => {
+  const autoSync: AutoSyncSettingsDto = JSON.parse(
+    '{"on_start":true,"aggressive":true,"tolerance_ms":300,"audio_sync_enabled":true,"audio_sampling_mode":"low","asr_installed":false,"asr_version":null}',
+  );
+  assert.equal(autoSync.audio_sampling_mode, "low");
+  assert.equal(autoSync.asr_version, null);
+
+  const runRes: AutoSyncRunResultDto = JSON.parse(
+    '{"status":"applied","mode":"audio_asr","offset_ms":-240,"fps_ratio":1.0,"confidence":0.94,"retimed_text":null,"reason":null}',
+  );
+  assert.equal(runRes.mode, "audio_asr");
+  assert.equal(runRes.offset_ms, -240);
+
+  const partySnap: WatchPartyStateDto = JSON.parse(
+    '{"active":true,"party_id":"p1","code":"NUV234","is_host":true,"host_only":true,"sharing_enabled":false,"max_members":4,"members":[{"user_id":"u1","display_name":"Alex","avatar_url":null,"is_host":true,"buffering":false,"online":true}],"messages":[{"id":"m1","client_id":"c1","user_id":"u1","display_name":"Alex","text":"hi","created_at_ms":1700000000000,"pending":false}],"playback":{"title":"Dune","content_id":"tt1160419","content_type":"movie","season":null,"episode":null,"position_ms":120000,"paused":false,"rate":1,"state_seq":3},"clock_offset_ms":12,"drift_ms":45,"buffering_peers":[],"can_use_external_player":false}',
+  );
+  assert.equal(partySnap.code, "NUV234");
+  assert.equal(partySnap.can_use_external_player, false);
+
+  const trackersSnap: TrackersStatusDto = JSON.parse(
+    '{"trakt":{"connected":true,"username":"alex","plan":"vip","last_synced_ms":1700000000000,"rate_limited":false},"simkl":{"connected":false,"username":null,"plan":"free","last_synced_ms":null,"rate_limited":false},"mdblist":{"connected":false,"username":null,"plan":null,"last_synced_ms":null,"rate_limited":false},"sync_settings":{"auto_scrobble":true,"local_completion_percent":90,"tracker_completion_percent":80,"simkl_rewatch_mode":"off","prefer_furthest_episode":true}}',
+  );
+  assert.equal(trackersSnap.sync_settings.local_completion_percent, 90);
+  assert.equal(trackersSnap.sync_settings.tracker_completion_percent, 80);
+
+  const fullSettings: FullSettingsDto = JSON.parse(
+    '{"layout":{"layout_mode":"sidebar","nav_bar_style":"adaptive","poster_shape":"poster","poster_radius":12,"show_poster_labels":true,"show_ratings_on_posters":true,"show_watched_badges":true,"hover_preview_enabled":true,"hover_preview_delay_ms":2000,"hover_preview_muted":true,"continue_watching_rows":1,"show_cw_progress_bar":true,"hero_autoplay":false,"meta_blur_unwatched_episodes":false,"meta_show_cast":true,"meta_show_trailers":true,"streams_auto_group":true,"streams_show_badges":true},"playback":{"auto_play_next_episode":true,"up_next_trigger_secs":45,"still_watching_enabled":false,"still_watching_episodes":3,"skip_intro_mode":"ask","skip_recap_mode":"ask","skip_outro_mode":"off","hw_decode":"auto","rtx_vsr_enabled":false,"rtx_hdr_enabled":false,"default_audio_lang":"en","default_sub_lang":"en","night_mode_default":false,"audio_boost_db":0,"keep_awake_during_playback":true,"os_media_controls_enabled":true},"system":{"minimize_to_tray":false,"start_on_boot":false,"renderer_backend":"gpu","discord_rpc_enabled":false,"sentry_enabled":true,"controller_enabled":true,"controller_sfx_enabled":true,"auto_check_updates":true,"is_flatpak":false}}',
+  );
+  assert.equal(fullSettings.system.discord_rpc_enabled, false);
+  assert.equal(fullSettings.system.sentry_enabled, true);
+
+  const logEntry: LogEntryDto = JSON.parse(
+    '{"timestamp":"2026-12-25T16:00:00Z","level":"INFO","target":"nuvio_app","message":"ready"}',
+  );
+  assert.equal(logEntry.level, "INFO");
+
+  const updateCheck: UpdateCheckDto = JSON.parse(
+    '{"available":true,"current_version":"0.1.0","latest_version":"0.2.0","release_notes":"Fixes","download_url":"https://github.com/example/r.msi","is_flatpak":false,"verified_signature":true}',
+  );
+  assert.equal(updateCheck.verified_signature, true);
+});
+
+test("phase2Helpers resolveMediaAssetUrl rejects CSS-injection and non-DEV SVG data URIs", () => {
+  const builder = (p: string) => `http://nuvio-asset.localhost/${p}`;
+  assert.equal(
+    resolveMediaAssetUrl("data:image/png;base64,a);background:url(https://evil)", builder),
+    null,
+  );
+  assert.equal(
+    resolveMediaAssetUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", builder),
+    null,
+  );
+  assert.equal(
+    resolveMediaAssetUrl("data:text/html;base64,PHNjcmlwdD4=", builder),
+    null,
+  );
+  assert.equal(
+    resolveMediaAssetUrl(`data:image/png;base64,${"A".repeat(512 * 1024)}`, builder),
+    null,
+  );
+  assert.equal(
+    resolveMediaAssetUrl("data:image/png;base64,iVBORw0KGgo=", builder),
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+  assert.equal(isSafeDataImageUri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", false), false);
+  assert.equal(isSafeDataImageUri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", true), true);
+  assert.equal(
+    isSafeDataImageUri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4= extra", true),
+    false,
+  );
+});
+
+test("customTheme safeHexColor validates 3/6/8-digit hex and rejects CSS injection", () => {
+  assert.equal(safeHexColor("#abc"), "#AABBCC");
+  assert.equal(safeHexColor("#12ab34"), "#12AB34");
+  assert.equal(safeHexColor("12ab34ef"), "#12AB34EF");
+  assert.equal(safeHexColor("red"), null);
+  assert.equal(safeHexColor("#12345"), null);
+  assert.equal(safeHexColor("#112233);background:url(https://evil)"), null);
+  assert.equal(safeHexColor(null), null);
+});

@@ -1,0 +1,156 @@
+/* Spatial focus visuals, keyboard :focus-visible ring, sheen & shared shimmer (a1 §1.5, §4.3) */
+
+/* Hide cursor only when navigation mode is active (gamepad / arrow keys) */
+html[data-nav-active="true"],
+html[data-nav-active="true"] * {
+  cursor: none !important;
+}
+
+/* Instant keyboard focus-visible ring (never animated; >= 3:1 contrast) */
+:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+/* Focusable element base transition (150ms scale) */
+[data-focus-id] {
+  position: relative;
+  transition:
+    transform var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard);
+}
+
+/* Spatial sibling dim to 0.82 inside active [data-focus-group] (a1 §4.3) */
+html[data-nav-active="true"] [data-focus-group]:has([data-spatial-focused="true"]) [data-focus-id]:not([data-spatial-focused="true"]) {
+  opacity: 0.82;
+}
+
+/* Spatial focused element scale 1.03 */
+[data-focus-id][data-spatial-focused="true"] {
+  z-index: 2;
+  transform: scale(1.03);
+  outline: none;
+}
+
+/* Standard ring: 5dp black@0.50 shadow + 3.5dp ring@0.45 glow + 1.6dp focusRing */
+[data-focus-id][data-spatial-focused="true"]::after {
+  content: "";
+  position: absolute;
+  inset: calc(-2 * var(--dp));
+  border-radius: inherit;
+  border: calc(1.6 * var(--dp)) solid var(--focus-ring);
+  box-shadow:
+    0 0 0 calc(3.5 * var(--dp)) color-mix(in srgb, var(--focus-ring) 45%, transparent),
+    0 0 0 calc(5 * var(--dp)) rgb(0 0 0 / 0.50);
+  pointer-events: none;
+}
+
+/* Halo ring variant (a1 §4.3): #090A10 separator + #FFFFFF + glow + shadow */
+[data-focus-id][data-halo-focus="true"][data-spatial-focused="true"]::after {
+  inset: calc(-1.5 * var(--dp));
+  border: calc(1.5 * var(--dp)) solid #090A10;
+  box-shadow:
+    0 0 0 calc(1.5 * var(--dp)) #FFFFFF,
+    0 0 0 calc(3.5 * var(--dp)) rgb(255 255 255 / 0.55),
+    0 0 0 calc(5.5 * var(--dp)) rgb(0 0 0 / 0.50);
+}
+
+/* 180ms diagonal white specular sheen on spatial focus */
+@keyframes nuvio-focus-sheen {
+  0% {
+    opacity: 0.065;
+    transform: translateX(-110%) skewX(-18deg);
+  }
+  35% {
+    opacity: 0.20;
+  }
+  70% {
+    opacity: 0.08;
+  }
+  100% {
+    opacity: 0.04;
+    transform: translateX(120%) skewX(-18deg);
+  }
+}
+
+[data-focus-id][data-spatial-focused="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 20%,
+    rgb(255 255 255 / 0.22) 50%,
+    transparent 80%
+  );
+  animation: nuvio-focus-sheen 180ms var(--ease-standard) 1 both;
+}
+
+/* Shared 2400ms linear skeleton shimmer (paused when [data-screen-active="false"]) */
+@keyframes nuvio-skeleton-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.nuvio-skeleton {
+  background-color: var(--skeleton);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--shimmer) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: nuvio-skeleton-shimmer 2400ms linear infinite;
+}
+
+/* 2000ms accent SVG loading spinner rotation */
+@keyframes nuvio-loading-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nuvio-loading-dash {
+  0% {
+    stroke-dasharray: 12 100;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 64 100;
+    stroke-dashoffset: -18;
+  }
+  100% {
+    stroke-dasharray: 12 100;
+    stroke-dashoffset: -96;
+  }
+}
+
+.nuvio-loading-arc {
+  animation: nuvio-loading-spin 2000ms linear infinite;
+}
+
+.nuvio-loading-arc circle {
+  animation: nuvio-loading-dash 2000ms cubic-bezier(0.333, 0, 0.667, 1) infinite;
+}
+
+/* Pause decorative motion on reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  [data-focus-id][data-spatial-focused="true"]::before {
+    animation: none;
+    opacity: 0;
+  }
+  .nuvio-skeleton {
+    animation: none;
+    background-image: none;
+  }
+}

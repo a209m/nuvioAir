@@ -1,0 +1,387 @@
+/* HomeStub workbench styles — all colors via locked CSS tokens, logical RTL properties */
+
+.homeWrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-section-gap);
+  width: 100%;
+  min-height: 100%;
+}
+
+/* Hero band with Perlin featherArtwork backdrop & side fade */
+.heroBand {
+  position: relative;
+  padding-inline: var(--space-screen-x);
+  padding-block-start: clamp(28px, 5vw, 56px);
+  padding-block-end: var(--space-8);
+  overflow: hidden;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.heroArt {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(68% 90% at 84% 18%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 66%),
+    radial-gradient(50% 60% at 64% 62%, color-mix(in srgb, var(--focus-ring) 14%, transparent), transparent 72%),
+    var(--grad-overlay);
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.heroFadeTop {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  height: 160px;
+  background: var(--hero-fade-top);
+  pointer-events: none;
+}
+
+.heroFadeSide {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 54%;
+  background: var(--hero-fade-side);
+  pointer-events: none;
+}
+
+.heroContent {
+  position: relative;
+  z-index: 1;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding-inline-start: var(--sidebar-bleed-inset, 0px);
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: var(--space-7);
+  align-items: end;
+}
+
+.heroLead {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.brandLine {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--accent);
+}
+
+.statusPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-default);
+  background: var(--glass-bg-popup);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--color-danger);
+}
+
+.dotOk {
+  background: var(--color-success);
+}
+
+.heroSubtitle {
+  margin: 0;
+  max-width: 56ch;
+  color: var(--text-secondary);
+}
+
+.launcherCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-card-pad);
+  border-radius: var(--radius-card);
+  background: var(--glass-bg-frosted);
+  backdrop-filter: blur(var(--glass-blur-zoom));
+  -webkit-backdrop-filter: blur(var(--glass-blur-zoom));
+  border: 1px solid var(--surface-edge-top);
+}
+
+.inputRow {
+  display: flex;
+  gap: var(--space-2);
+  align-items: stretch;
+}
+
+.textInput {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding-inline: 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--color-bg);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  user-select: text;
+}
+
+.textInput:hover {
+  border-color: var(--border-strong);
+}
+
+.selectInput {
+  min-height: 40px;
+  padding-inline: 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--color-bg);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.btnRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.runtimeStrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-3);
+  max-width: 1360px;
+  width: 100%;
+  margin-inline: auto;
+  padding-inline: var(--space-screen-x);
+  padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
+}
+
+.metricCell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.metricKey {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.metricVal {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Main 2-column workbench */
+.workbenchGrid {
+  max-width: 1360px;
+  width: 100%;
+  margin-inline: auto;
+  padding-inline: var(--space-screen-x);
+  padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
+  padding-block-end: var(--space-8);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-card-pad);
+  border-radius: var(--radius-card);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.panelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border-block-end: 1px solid var(--border-subtle);
+  padding-block-end: var(--space-3);
+}
+
+.paletteGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.paletteBtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 7px 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+}
+
+.paletteBtn:hover {
+  background: var(--overlay-hover);
+  color: var(--text-primary);
+}
+
+.paletteBtnActive {
+  border-color: var(--focus-ring);
+  background: var(--focus-bg);
+  color: var(--text-primary);
+}
+
+.paletteDot {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--surface-edge-top);
+}
+
+.customStops {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.stopField {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.colorPicker {
+  width: 100%;
+  height: 36px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--color-bg);
+  cursor: pointer;
+}
+
+.swatchRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.miniSwatch {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--surface-edge-top);
+}
+
+.iconGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px;
+}
+
+.routeGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 6px;
+}
+
+.posterRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  gap: var(--space-rail-gap);
+}
+
+.posterTile {
+  aspect-ratio: 2 / 3;
+  border-radius: var(--radius-poster);
+  border: 1px solid var(--surface-edge-top);
+  background:
+    radial-gradient(circle at 30% 24%, color-mix(in srgb, var(--focus-ring) 45%, transparent), transparent 64%),
+    var(--accent-gradient);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  color: var(--on-accent);
+  text-align: start;
+  gap: 2px;
+}
+
+.errorBox {
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--danger-surface);
+  border: 1px solid var(--danger-border);
+  color: var(--color-on-danger);
+  font-size: 0.78rem;
+  user-select: text;
+}
+
+.vaultBadge {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-bg);
+  border: 1px solid var(--border-subtle);
+}
+
+@media (max-width: 960px) {
+  .heroContent,
+  .workbenchGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .inputRow,
+  .customStops {
+    grid-template-columns: minmax(0, 1fr);
+    flex-direction: column;
+  }
+}
