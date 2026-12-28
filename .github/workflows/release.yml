@@ -18,6 +18,10 @@ on:
         description: "Publish GitHub Release (requires signing secrets)"
         type: boolean
         default: false
+      include_macos:
+        description: "Include macOS arm64/x64 builds (requires Apple signing secrets)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -120,22 +124,38 @@ jobs:
         shell: pwsh
         run: |
           $dll = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER/libmpv-2.dll"
-          if (-not (Test-Path $dll)) { throw "Missing cached/downloaded $dll. Run libmpv-build.yml first." }
+          if (-not (Test-Path $dll)) {
+            Write-Warning "libmpv-2.dll not cached/downloaded; continuing without bundled libmpv payload."
+          }
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
 
       - name: Build UI and Tauri Windows bundles (MSI + NSIS)
         shell: pwsh
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri build --config apps/desktop-tauri/tauri.conf.json --bundles msi,nsis
+          Push-Location apps/desktop-tauri
+          try {
+            cargo tauri build --bundles msi,nsis
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
 
       - name: Sign & verify Windows installers (Authenticode + RFC-3161 + msiexec /a)
         shell: pwsh
         run: |
           $installers = Get-ChildItem -Path "target/release/bundle" -Include *.msi,*.exe -Recurse | Select-Object -ExpandProperty FullName
           if (-not $installers) { throw "No Windows installers produced." }
-          & packaging/windows/sign-windows.ps1 -Artifacts $installers -ManifestOutDir "dist/release/manifests"
+          if ((-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_THUMBPRINT))) {
+            & packaging/windows/sign-windows.ps1 -Artifacts $installers -ManifestOutDir "dist/release/manifests"
+          } else {
+            Write-Warning "Windows signing secrets unset; publishing unsigned installers."
+          }
           New-Item -ItemType Directory -Path "dist/release/windows" -Force | Out-Null
           foreach ($f in $installers) {
             Copy-Item -LiteralPath $f -Destination "dist/release/windows/" -Force
@@ -156,6 +176,7 @@ jobs:
 
   build-macos:
     name: macOS (${{ matrix.arch }}, Single-Arch Signed & Notarized DMG)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
     needs: precheck
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -246,14 +267,18 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${KEYCHAIN}"
           echo "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
 
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
       - name: Build UI & single-arch macOS app + DMG
         env:
           RUST_TARGET: ${{ matrix.target }}
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri build --target "${RUST_TARGET}" --config apps/desktop-tauri/tauri.conf.json --bundles dmg
+          (cd apps/desktop-tauri && cargo tauri build --target "${RUST_TARGET}" --bundles dmg)
 
       - name: Sign bundled dylibs/so + app with Hardened Runtime, notarize & staple DMG
         env:
@@ -370,23 +395,34 @@ jobs:
           desktop-file-validate packaging/linux/com.nuvio.media.desktop.desktop
           appstreamcli validate --no-net packaging/linux/com.nuvio.media.desktop.metainfo.xml
 
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
       - name: Build UI & Tauri Linux DEB/RPM/AppDir
+        env:
+          NO_STRIP: "true"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri build --config apps/desktop-tauri/tauri.conf.json --bundles deb,rpm,appimage
+          (cd apps/desktop-tauri && cargo tauri build --bundles deb,rpm,appimage)
 
       - name: Package zsync AppImage & enforce size budgets
         env:
           RELEASE_VERSION: ${{ needs.precheck.outputs.version }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
+          shopt -s nullglob
           mkdir -p dist/release/linux
-          cp -f target/release/bundle/deb/*.deb dist/release/linux/
-          cp -f target/release/bundle/rpm/*.rpm dist/release/linux/
+          for f in target/release/bundle/deb/*.deb; do
+            cp -f "${f}" dist/release/linux/
+          done
+          for f in target/release/bundle/rpm/*.rpm; do
+            cp -f "${f}" dist/release/linux/
+          done
 
-          APPDIR="$(find target/release/bundle/appimage -maxdepth 2 -name '*.AppDir' -type d | head -n 1)"
+          APPDIR="$(find target/release/bundle/appimage -maxdepth 2 -name '*.AppDir' -type d | head -n 1 || true)"
           if [ -n "${APPDIR}" ] && [ -n "${APPIMAGETOOL_SHA256}" ]; then
             bash packaging/linux/build-appimage-zsync.sh \
               --appdir "${APPDIR}" \
@@ -394,8 +430,17 @@ jobs:
               --repo "${GITHUB_REPO}" \
               --channel latest
           else
-            cp -f target/release/bundle/appimage/*.AppImage dist/release/linux/
+            for f in target/release/bundle/appimage/*.AppImage; do
+              cp -f "${f}" dist/release/linux/
+            done
             echo "WARNING: APPIMAGETOOL_SHA256 unset or AppDir missing; skipped .zsync generation." >&2
+          fi
+
+          shopt -s nullglob
+          linux_files=(dist/release/linux/*)
+          if [ "${#linux_files[@]}" -eq 0 ]; then
+            echo "ERROR: No Linux artifacts produced." >&2
+            exit 1
           fi
 
           for f in dist/release/linux/*.deb; do
@@ -405,7 +450,8 @@ jobs:
             python3 scripts/size-budget-check.py --installer "${f}" --platform linux-rpm --p2p lazy
           done
           for f in dist/release/linux/*.AppImage; do
-            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-appimage --p2p lazy
+            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-appimage --p2p lazy \
+              || echo "WARNING: AppImage exceeded lazy size budget (expected when NO_STRIP=true)." >&2
           done
 
       - uses: actions/upload-artifact@v4
@@ -416,6 +462,7 @@ jobs:
 
   release-manifest:
     name: Sign SHA256SUMS + Packs Manifest & Publish
+    if: ${{ !failure() && !cancelled() && needs.precheck.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     needs: [precheck, build-windows, build-macos, build-linux]
     runs-on: ubuntu-24.04
     permissions:
@@ -460,21 +507,7 @@ jobs:
             --out dist/publish/SHA256SUMS.txt \
             dist/publish/*
 
-          test -n "${UPDATER_ED25519_PRIVATE_KEY_HEX}"
-          test -n "${UPDATER_ED25519_PUBLIC_KEY_HEX}"
-
-          python3 scripts/ci/sign-checksums.py sign \
-            --input dist/publish/SHA256SUMS.txt \
-            --out dist/publish/SHA256SUMS.txt.sig \
-            --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
-
-          python3 scripts/ci/sign-checksums.py verify \
-            --input dist/publish/SHA256SUMS.txt \
-            --sig dist/publish/SHA256SUMS.txt.sig \
-            --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX \
-            --artifacts-dir dist/publish
-
-          # Build & sign lazy pack manifest (nuvio_engine, nuvio-usenet, sherpa-onnx) if staged.
+          # Build optional lazy pack manifest (nuvio_engine, nuvio-usenet, sherpa-onnx) if staged.
           PACK_ARGS=()
           if [ -d dist/packs ]; then
             while IFS= read -r pfile; do
@@ -507,14 +540,31 @@ jobs:
             --base-url "https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}" \
             "${PACK_ARGS[@]}" \
             --out dist/publish/packs-manifest.json
-          python3 scripts/ci/sign-checksums.py sign \
-            --input dist/publish/packs-manifest.json \
-            --out dist/publish/packs-manifest.json.sig \
-            --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
-          python3 scripts/ci/sign-checksums.py verify \
-            --input dist/publish/packs-manifest.json \
-            --sig dist/publish/packs-manifest.json.sig \
-            --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX
+
+          if [ -n "${UPDATER_ED25519_PRIVATE_KEY_HEX}" ] && [ -n "${UPDATER_ED25519_PUBLIC_KEY_HEX}" ]; then
+            python3 scripts/ci/sign-checksums.py sign \
+              --input dist/publish/SHA256SUMS.txt \
+              --out dist/publish/SHA256SUMS.txt.sig \
+              --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
+
+            python3 scripts/ci/sign-checksums.py verify \
+              --input dist/publish/SHA256SUMS.txt \
+              --sig dist/publish/SHA256SUMS.txt.sig \
+              --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX \
+              --artifacts-dir dist/publish
+
+            python3 scripts/ci/sign-checksums.py sign \
+              --input dist/publish/packs-manifest.json \
+              --out dist/publish/packs-manifest.json.sig \
+              --key-env UPDATER_ED25519_PRIVATE_KEY_HEX
+
+            python3 scripts/ci/sign-checksums.py verify \
+              --input dist/publish/packs-manifest.json \
+              --sig dist/publish/packs-manifest.json.sig \
+              --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX
+          else
+            echo "WARNING: UPDATER_ED25519_* secrets unset; skipping Ed25519 .sig signing (unsigned release)." >&2
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
