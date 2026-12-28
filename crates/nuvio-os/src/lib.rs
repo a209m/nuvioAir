@@ -43,8 +43,8 @@ pub use mouse::{
     autoscroll_velocity, autoscroll_velocity_2d, remap_x11_button,
 };
 pub use palette::{
-    MAX_PALETTE_PIXELS, PALETTE_CACHE_CAPACITY, PaletteCache, extract_dominant_rgb,
-    sniff_safe_image_mime,
+    MAX_PALETTE_PIXELS, PALETTE_CACHE_CAPACITY, PaletteCache, downscale_image_for_width,
+    extract_dominant_rgb, sniff_safe_image_mime,
 };
 pub use sentry_crash::{
     ParsedDsn, SENTRY_IGNORED_ISSUES, SENTRY_MAX_BREADCRUMBS, SENTRY_TIMEOUT, SentryBreadcrumb,

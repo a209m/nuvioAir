@@ -4,7 +4,19 @@
 @property --mesh-color {
   syntax: "<color>";
   inherits: true;
-  initial-value: #1E88E5;
+  initial-value: #3185F5;
+}
+
+@property --mesh-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #BAE6FD;
+}
+
+@property --mesh-deep {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #1D4ED8;
 }
 
 @property --nav-label-exp {
@@ -13,9 +25,11 @@
   initial-value: 0px;
 }
 
-/* ---- ProfileMeshBackground (exact ProfileMeshBackground.kt: base=#000, secondary@32%, tertiary=#EFB8C8@28%) ---- */
+/* ---- ProfileMeshBackground (tracks active Aero Wing logo colorway; Arctic Blue default) ---- */
 .meshRoot {
-  --mesh-color: #1E88E5;
+  --mesh-color: #3185F5;
+  --mesh-accent: #BAE6FD;
+  --mesh-deep: #1D4ED8;
   position: fixed;
   inset: 0;
   z-index: var(--z-base);
@@ -24,6 +38,8 @@
   overflow: hidden;
   transition:
     --mesh-color var(--dur-mesh) var(--ease-fast-out-slow-in),
+    --mesh-accent var(--dur-mesh) var(--ease-fast-out-slow-in),
+    --mesh-deep var(--dur-mesh) var(--ease-fast-out-slow-in),
     opacity var(--dur-mesh) var(--ease-standard);
 }
 
@@ -59,8 +75,8 @@
 .meshLayer3 {
   background: radial-gradient(
     36vmax 36vmax at 90% 12%,
-    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 68%, var(--accent-var)) 16%, transparent) 0%,
-    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 68%, var(--accent-var)) 5%, transparent) 50%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 62%, var(--mesh-accent)) 16%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 62%, var(--mesh-accent)) 5%, transparent) 50%,
     transparent 100%
   );
 }
@@ -68,8 +84,8 @@
 .meshLayer4 {
   background: radial-gradient(
     28vmax 28vmax at 28% 40%,
-    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 72%, #EFB8C8) 8%, transparent) 0%,
-    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 72%, #EFB8C8) 3%, transparent) 52%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 60%, var(--mesh-deep)) 10%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--mesh-color) 60%, var(--mesh-deep)) 4%, transparent) 52%,
     transparent 100%
   );
 }
@@ -902,18 +918,21 @@
   background: var(--controller-hint-divider);
 }
 
-/* ---- SplashLottie (untouched contract) ---- */
+/* ---- Aero Slipstream Launch Intro ---- */
 .splashBackdrop {
+  --intro-c1: #BAE6FD;
+  --intro-c2: #3185F5;
+  --intro-c3: #1D4ED8;
   position: fixed;
   inset: 0;
   z-index: var(--z-splash);
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: calc(18 * var(--dp));
   background: var(--color-bg);
-  transition: opacity var(--dur-slow) var(--ease-standard);
+  overflow: hidden;
+  outline: none;
+  transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .splashExiting {
@@ -921,20 +940,251 @@
   pointer-events: none;
 }
 
-.splashStage {
-  width: calc(220 * var(--dp));
-  height: calc(220 * var(--dp));
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.splashBloom {
+  position: absolute;
+  width: min(calc(560 * var(--dp)), 92vw);
+  height: min(calc(360 * var(--dp)), 62vh);
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, var(--intro-c2) 22%, transparent) 0%,
+    color-mix(in srgb, var(--intro-c3) 9%, transparent) 46%,
+    transparent 74%
+  );
+  pointer-events: none;
+  animation: splashBloomIn 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-.splashWordmark {
-  display: flex;
+.splashHorizon {
+  position: absolute;
+  width: min(calc(440 * var(--dp)), 62vw);
+  height: calc(1 * var(--dp));
+  background: linear-gradient(
+    to right,
+    transparent 0%,
+    color-mix(in srgb, var(--intro-c1) 46%, transparent) 50%,
+    transparent 100%
+  );
+  pointer-events: none;
+  transform-origin: center;
+  animation: splashHorizonPulse 780ms 40ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashLockup {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: calc(10 * var(--dp));
-  color: var(--accent);
-  font-size: calc(24 * var(--sp));
-  font-weight: 700;
-  letter-spacing: -0.04em;
+  gap: calc(18 * var(--dp));
+  direction: ltr;
+  unicode-bidi: isolate;
+  overflow: visible;
+  transition:
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.splashExiting .splashLockup {
+  transform: scale(1.035);
+  opacity: 0;
+}
+
+.splashMarkSvg {
+  width: calc(88 * var(--dp));
+  height: calc(88 * var(--dp));
+  flex-shrink: 0;
+  display: block;
+  overflow: visible;
+}
+
+.splashTrailUpper {
+  stroke-dasharray: 0.32 1.1;
+  animation: splashTrailUpper 620ms 0ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashTrailLower {
+  stroke-dasharray: 0.28 1.1;
+  animation: splashTrailLower 620ms 65ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashUpperWing {
+  transform-origin: 32px 32px;
+  animation: splashWingUpper 480ms 80ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashLowerFin {
+  transform-origin: 32px 32px;
+  animation: splashWingLower 480ms 145ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashGlint {
+  animation: splashGlintSweep 520ms 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.splashWordmarkWrap {
+  overflow: hidden;
+  padding-inline: calc(2 * var(--dp));
+}
+
+.splashWordmarkInner {
+  display: inline-flex;
+  align-items: baseline;
+  font-family: var(--font-sans);
+  font-size: calc(44 * var(--sp));
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-style: normal;
+  white-space: nowrap;
+  animation: splashWordmarkGlide 480ms 460ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.splashWordNuvio {
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.splashWordAir {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--text-primary) 80%, var(--intro-c1));
+  letter-spacing: -0.02em;
+}
+
+@keyframes splashBloomIn {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes splashHorizonPulse {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.12);
+  }
+  38% {
+    opacity: 0.72;
+    transform: scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1.24);
+  }
+}
+
+@keyframes splashTrailUpper {
+  0% {
+    stroke-dashoffset: 0.32;
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.96;
+  }
+  78% {
+    opacity: 0.84;
+  }
+  100% {
+    stroke-dashoffset: -1.0;
+    opacity: 0;
+  }
+}
+
+@keyframes splashTrailLower {
+  0% {
+    stroke-dashoffset: 0.28;
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.82;
+  }
+  78% {
+    opacity: 0.70;
+  }
+  100% {
+    stroke-dashoffset: -1.0;
+    opacity: 0;
+  }
+}
+
+@keyframes splashWingUpper {
+  from {
+    opacity: 0;
+    transform: translate(-18px, -7px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes splashWingLower {
+  from {
+    opacity: 0;
+    transform: translate(-14px, 7px) scale(0.92);
+  }
+  to {
+    opacity: 0.80;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes splashGlintSweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-52px);
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(92px);
+  }
+}
+
+@keyframes splashWordmarkGlide {
+  from {
+    opacity: 0;
+    transform: translateX(calc(-16 * var(--dp)));
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splashBackdrop {
+    transition: opacity 100ms linear !important;
+  }
+
+  .splashBloom,
+  .splashHorizon,
+  .splashTrailUpper,
+  .splashTrailLower,
+  .splashGlint {
+    display: none;
+  }
+
+  .splashUpperWing,
+  .splashWordmarkInner {
+    animation: none !important;
+    opacity: 1;
+    transform: none;
+  }
+
+  .splashLowerFin {
+    animation: none !important;
+    opacity: 0.80;
+    transform: none;
+  }
+
+  .splashExiting .splashLockup {
+    transform: none;
+  }
 }

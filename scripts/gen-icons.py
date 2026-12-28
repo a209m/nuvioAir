@@ -107,7 +107,7 @@ def generate_icons(ref_drawables: Path, out_dir: Path, tauri_icons_dir: Path | N
         tauri_icons_dir.mkdir(parents=True, exist_ok=True)
         for ext in ("png", "ico", "icns"):
             shutil.copy2(
-                out_dir / f"app-icon-original-transparent.{ext}",
+                out_dir / f"app-icon-arctic_blue-transparent.{ext}",
                 tauri_icons_dir / f"icon.{ext}",
             )
 
@@ -231,7 +231,7 @@ def verify_outputs(out_dir: Path, tauri_icons_dir: Path | None) -> list[str]:
     if tauri_icons_dir is not None:
         for ext, validator in (("png", verify_png), ("ico", verify_ico), ("icns", verify_icns)):
             dst = tauri_icons_dir / f"icon.{ext}"
-            src = out_dir / f"app-icon-original-transparent.{ext}"
+            src = out_dir / f"app-icon-arctic_blue-transparent.{ext}"
             errors.extend(validator(dst))
             if dst.is_file() and src.is_file() and sha256_file(dst) != sha256_file(src):
                 errors.append(f"Tauri icon mismatch: {dst} != {src}")

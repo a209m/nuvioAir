@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 pub const DWMWA_BORDER_COLOR: u32 = 34;
 pub const DWMWA_CAPTION_COLOR: u32 = 35;
 pub const DWMWA_TEXT_COLOR: u32 = 36;
+
+pub const DWMWCP_DONOTROUND: i32 = 1;
+pub const DWMWCP_ROUND: i32 = 2;
 
 pub const NUVIO_CHROME_BG_RGB: u32 = 0x0D0D0D;
 pub const NUVIO_CHROME_TEXT_RGB: u32 = 0xF5F7F8;
@@ -77,24 +81,72 @@ pub struct SavedWindowRect {
     pub height: i32,
     pub style: i32,
     pub ex_style: i32,
+    pub show_cmd: u32,
+    pub flags: u32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub normal_left: i32,
+    pub normal_top: i32,
+    pub normal_right: i32,
+    pub normal_bottom: i32,
 }
 
 #[cfg(target_os = "windows")]
 mod native {
     use super::*;
     use nuvio_core::AppError;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RDW_ALLCHILDREN,
+        RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect,
-        HWND_BOTTOM, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPos, WM_SETREDRAW, WS_CAPTION,
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowPlacement,
+        GetWindowRect, HWND_BOTTOM, HWND_TOP, IsIconic, IsZoomed, SW_MAXIMIZE, SW_RESTORE,
+        SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowLongW,
+        SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_SETREDRAW, WS_CAPTION,
         WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
         WS_EX_WINDOWEDGE, WS_THICKFRAME, WS_VISIBLE,
     };
+
+    struct RedrawGuard(HWND);
+
+    impl RedrawGuard {
+        fn pause(hwnd: HWND) -> Self {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+            }
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for RedrawGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SendMessageW(self.0, WM_SETREDRAW, 1, 0);
+            }
+        }
+    }
+
+    pub fn apply_window_corner_preference(hwnd: isize, rounded: bool) {
+        let pref = if rounded {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 
     pub fn apply_dwm_dark_chrome(hwnd: isize, caption_rgb: u32, border_rgb: u32, text_rgb: u32) {
         let hwnd = hwnd as HWND;
@@ -130,54 +182,73 @@ mod native {
         }
     }
 
-    /// Toggles borderless fullscreen with `-1px` height nudge + restore so maximized insets recompute cleanly.
+    /// Toggles borderless fullscreen matching upstream `player_bridge.cpp:334-438`.
+    /// Returns `true` if window state changed, `false` if skipped (double-enter or invalid monitor).
     pub fn set_borderless_fullscreen(
         hwnd: isize,
         fullscreen: bool,
         saved: &mut Option<SavedWindowRect>,
-    ) {
+    ) -> bool {
         let hwnd = hwnd as HWND;
         unsafe {
-            let _ = SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
             if fullscreen {
-                let mut rect: RECT = std::mem::zeroed();
-                let _ = GetWindowRect(hwnd, &mut rect);
-                let style = GetWindowLongW(hwnd, GWL_STYLE);
-                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                if saved.is_none() {
-                    *saved = Some(SavedWindowRect {
-                        x: rect.left,
-                        y: rect.top,
-                        width: (rect.right - rect.left).max(800),
-                        height: (rect.bottom - rect.top).max(520),
-                        style,
-                        ex_style,
-                    });
+                // Guard double-enter so SavedWindowRect is never overwritten with borderless styles.
+                if saved.is_some() {
+                    return false;
                 }
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut info: MONITORINFO = std::mem::zeroed();
                 info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                let _ = GetMonitorInfoW(monitor, &mut info);
+                if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return false;
+                }
                 let w = info.rcMonitor.right - info.rcMonitor.left;
                 let h = info.rcMonitor.bottom - info.rcMonitor.top;
-                let new_style = style & !((WS_CAPTION | WS_THICKFRAME) as i32);
-                let new_ex_style = ex_style
+                if w <= 0 || h <= 0 {
+                    return false;
+                }
+
+                let mut rect: RECT = std::mem::zeroed();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+                placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let has_placement = GetWindowPlacement(hwnd, &mut placement) != 0;
+                *saved = Some(SavedWindowRect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: (rect.right - rect.left).max(800),
+                    height: (rect.bottom - rect.top).max(520),
+                    style,
+                    ex_style,
+                    show_cmd: if has_placement { placement.showCmd } else { SW_SHOWNORMAL as u32 },
+                    flags: if has_placement { placement.flags } else { 0 },
+                    min_x: if has_placement { placement.ptMinPosition.x } else { -1 },
+                    min_y: if has_placement { placement.ptMinPosition.y } else { -1 },
+                    max_x: if has_placement { placement.ptMaxPosition.x } else { -1 },
+                    max_y: if has_placement { placement.ptMaxPosition.y } else { -1 },
+                    normal_left: if has_placement { placement.rcNormalPosition.left } else { rect.left },
+                    normal_top: if has_placement { placement.rcNormalPosition.top } else { rect.top },
+                    normal_right: if has_placement { placement.rcNormalPosition.right } else { rect.right },
+                    normal_bottom: if has_placement { placement.rcNormalPosition.bottom } else { rect.bottom },
+                });
+
+                if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+
+                let redraw_guard = RedrawGuard::pause(hwnd);
+                let cur_style = GetWindowLongW(hwnd, GWL_STYLE);
+                let cur_ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let new_style = cur_style & !((WS_CAPTION | WS_THICKFRAME) as i32);
+                let new_ex_style = cur_ex_style
                     & !((WS_EX_DLGMODALFRAME
                         | WS_EX_WINDOWEDGE
                         | WS_EX_CLIENTEDGE
                         | WS_EX_STATICEDGE) as i32);
                 SetWindowLongW(hwnd, GWL_STYLE, new_style);
                 SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
-                // -1px height nudge forces WM_NCCALCSIZE/inset recomputation when entering from maximized.
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    info.rcMonitor.left,
-                    info.rcMonitor.top,
-                    w,
-                    (h - 1).max(1),
-                    SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                );
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -185,19 +256,68 @@ mod native {
                     info.rcMonitor.top,
                     w,
                     h,
-                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
                 );
+                // -1px height nudge forces WM_NCCALCSIZE/inset recomputation when entering from maximized.
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    (h - 1).max(1),
+                    SWP_NOMOVE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOREDRAW,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOREDRAW,
+                );
+                drop(redraw_guard);
+                apply_dwm_dark_chrome(
+                    hwnd as isize,
+                    NUVIO_CHROME_BG_RGB,
+                    NUVIO_CHROME_BG_RGB,
+                    NUVIO_CHROME_TEXT_RGB,
+                );
+                apply_window_corner_preference(hwnd as isize, false);
+                let _ = RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                );
+                true
             } else if let Some(prev) = saved.take() {
                 SetWindowLongW(hwnd, GWL_STYLE, prev.style);
                 SetWindowLongW(hwnd, GWL_EXSTYLE, prev.ex_style);
                 let _ = SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
-                    prev.x,
-                    prev.y,
-                    prev.width,
-                    prev.height,
-                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOOWNERZORDER
+                        | SWP_NOACTIVATE,
                 );
                 apply_dwm_dark_chrome(
                     hwnd as isize,
@@ -205,17 +325,38 @@ mod native {
                     NUVIO_CHROME_BG_RGB,
                     NUVIO_CHROME_TEXT_RGB,
                 );
+                let _ = RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+                );
+                let placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    flags: prev.flags,
+                    showCmd: if prev.show_cmd == SW_SHOWMAXIMIZED as u32 {
+                        SW_SHOWNORMAL as u32
+                    } else {
+                        prev.show_cmd
+                    },
+                    ptMinPosition: POINT { x: prev.min_x, y: prev.min_y },
+                    ptMaxPosition: POINT { x: prev.max_x, y: prev.max_y },
+                    rcNormalPosition: RECT {
+                        left: prev.normal_left,
+                        top: prev.normal_top,
+                        right: prev.normal_right,
+                        bottom: prev.normal_bottom,
+                    },
+                };
+                let _ = SetWindowPlacement(hwnd, &placement);
+                if prev.show_cmd == SW_SHOWMAXIMIZED as u32 {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                apply_window_corner_preference(hwnd as isize, IsZoomed(hwnd) == 0);
+                true
+            } else {
+                false
             }
-            let _ = SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
         }
     }
 
@@ -283,8 +424,8 @@ mod native {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    apply_dwm_dark_chrome, create_child_video_hwnd, destroy_child_hwnd, detect_primary_gpu,
-    resize_child_hwnd, set_borderless_fullscreen,
+    apply_dwm_dark_chrome, apply_window_corner_preference, create_child_video_hwnd,
+    destroy_child_hwnd, detect_primary_gpu, resize_child_hwnd, set_borderless_fullscreen,
 };
 
 #[cfg(test)]

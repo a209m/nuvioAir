@@ -255,8 +255,45 @@ export function DesktopHoverSidebar(props: DesktopHoverSidebarProps) {
       props.profiles[0] ?? { index: 1, name: "Main" },
   );
 
-  const avatarSrc = (entry: ProfileEntry) =>
-    resolveMediaAssetUrl(entry.avatarUrl, (path) => protocolUrl("nuvio-asset", path));
+  const [failedAvatarByProfile, setFailedAvatarByProfile] = createSignal<
+    ReadonlyMap<number, string>
+  >(new Map());
+  const markAvatarFailed = (profileIndex: number, url: string) => {
+    setFailedAvatarByProfile((prev) => {
+      if (prev.get(profileIndex) === url) return prev;
+      const next = new Map(prev);
+      next.set(profileIndex, url);
+      return next;
+    });
+  };
+  const avatarSrc = (entry: ProfileEntry) => {
+    const resolved = resolveMediaAssetUrl(entry.avatarUrl, (path) =>
+      protocolUrl("nuvio-asset", path),
+    );
+    return resolved && failedAvatarByProfile().get(entry.index) !== resolved
+      ? resolved
+      : null;
+  };
+  createEffect(() => {
+    const current = new Map(
+      props.profiles.map((p) => [
+        p.index,
+        resolveMediaAssetUrl(p.avatarUrl, (path) => protocolUrl("nuvio-asset", path)),
+      ]),
+    );
+    setFailedAvatarByProfile((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const [idx, url] of prev) {
+        if (current.get(idx) !== url) {
+          next.delete(idx);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  });
 
   // Exact AppShellComponents.kt:753-773 clamped downward nav offset when profile stack opens
   const navColumnOffsetPx = createMemo(() => {
@@ -356,7 +393,14 @@ export function DesktopHoverSidebar(props: DesktopHoverSidebarProps) {
                 when={avatarSrc(activeProfile())}
                 fallback={activeProfile().name.slice(0, 1).toUpperCase()}
               >
-                {(src) => <img src={src()} alt="" class={styles.avatarImg} />}
+                {(src) => (
+                  <img
+                    src={src()}
+                    alt=""
+                    class={styles.avatarImg}
+                    onError={() => markAvatarFailed(activeProfile().index, src())}
+                  />
+                )}
               </Show>
             </span>
           </span>
@@ -391,7 +435,14 @@ export function DesktopHoverSidebar(props: DesktopHoverSidebarProps) {
                                 when={avatarSrc(p)}
                                 fallback={p.name.slice(0, 1).toUpperCase()}
                               >
-                                {(src) => <img src={src()} alt="" class={styles.avatarImg} />}
+                                {(src) => (
+                                  <img
+                                    src={src()}
+                                    alt=""
+                                    class={styles.avatarImg}
+                                    onError={() => markAvatarFailed(p.index, src())}
+                                  />
+                                )}
                               </Show>
                             </span>
                           </span>

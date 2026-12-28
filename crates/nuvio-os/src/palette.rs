@@ -2,8 +2,11 @@ use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
 use lru::LruCache;
 use nuvio_core::AppError;
 
@@ -11,6 +14,9 @@ pub const MAX_PALETTE_PIXELS: usize = 112 * 112;
 pub const PALETTE_CACHE_CAPACITY: usize = 256;
 pub const MAX_DECODE_DIMENSION: u32 = 8192;
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MIN_RESIZE_WIDTH: u32 = 64;
+pub const MAX_RESIZE_WIDTH: u32 = 1920;
+pub const MAX_RESIZE_DECODE_ALLOC_BYTES: u64 = 160 * 1024 * 1024;
 const MEDIAN_CUT_BUCKETS: usize = 16;
 
 /// Strictly sniffs binary magic bytes and accepts ONLY safe raster image types
@@ -137,6 +143,113 @@ fn dominant_median_cut_rgb(pixels: Vec<[u8; 3]>) -> [u8; 3] {
         ((sg + count / 2) / count) as u8,
         ((sb + count / 2) / count) as u8,
     ]
+}
+
+/// Sniffs magic bytes, downscales to `<= max_width` (capped to `[MIN_RESIZE_WIDTH, MAX_RESIZE_WIDTH]`,
+/// max height `2 * max_width`), and optionally applies fast Gaussian blur + 1.12x Rec.709 saturation
+/// boost encoded as lossless PNG to avoid chroma-subsampled gradient banding when scaled up.
+pub fn downscale_image_for_width(
+    bytes: &[u8],
+    max_width: u32,
+    blur_sigma: Option<f32>,
+) -> Result<(Vec<u8>, &'static str), AppError> {
+    let mime = sniff_safe_image_mime(bytes)?;
+    if mime == "image/gif" && blur_sigma.is_none() {
+        return Ok((bytes.to_vec(), mime));
+    }
+
+    let max_w = max_width.clamp(MIN_RESIZE_WIDTH, MAX_RESIZE_WIDTH);
+    let max_h = max_w.saturating_mul(2);
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_RESIZE_DECODE_ALLOC_BYTES);
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), mime_to_format(mime));
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| AppError::InvalidArgument(format!("failed to decode {mime}: {e}")))?;
+
+    let (src_w, src_h) = decoder.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(AppError::InvalidArgument("image has zero area".into()));
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    if blur_sigma.is_none()
+        && orientation == Orientation::NoTransforms
+        && src_w <= max_w
+        && src_h <= max_h
+    {
+        return Ok((bytes.to_vec(), mime));
+    }
+
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| AppError::InvalidArgument(format!("failed to decode {mime}: {e}")))?;
+    img.apply_orientation(orientation);
+    let has_transparency = match &img {
+        DynamicImage::ImageRgba8(buf) => buf.pixels().any(|p| p[3] < 255),
+        DynamicImage::ImageLumaA8(buf) => buf.pixels().any(|p| p[1] < 255),
+        DynamicImage::ImageRgba16(buf) => buf.pixels().any(|p| p[3] < u16::MAX),
+        DynamicImage::ImageLumaA16(buf) => buf.pixels().any(|p| p[1] < u16::MAX),
+        DynamicImage::ImageRgba32F(buf) => buf.pixels().any(|p| p[3] < 1.0),
+        _ => false,
+    };
+    if img.width() > max_w || img.height() > max_h {
+        if blur_sigma.is_some() || has_transparency {
+            img = img.resize(max_w, max_h, FilterType::Triangle);
+        } else {
+            img = DynamicImage::ImageRgb8(img.into_rgb8()).resize(
+                max_w,
+                max_h,
+                FilterType::CatmullRom,
+            );
+        }
+    }
+
+    if let Some(sigma) = blur_sigma {
+        let rgb = img.to_rgb8();
+        let mut blurred = image::imageops::fast_blur(&rgb, sigma.clamp(0.5, 24.0));
+        for p in blurred.pixels_mut() {
+            let (r, g, b) = (f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (y + (r - y) * 1.12).round().clamp(0.0, 255.0) as u8;
+            p[1] = (y + (g - y) * 1.12).round().clamp(0.0, 255.0) as u8;
+            p[2] = (y + (b - y) * 1.12).round().clamp(0.0, 255.0) as u8;
+        }
+        let mut out = Vec::new();
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Adaptive)
+            .write_image(
+                blurred.as_raw(),
+                blurred.width(),
+                blurred.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| AppError::InvalidArgument(format!("failed to encode blurred PNG: {e}")))?;
+        return Ok((out, "image/png"));
+    }
+
+    if mime == "image/jpeg" || !has_transparency {
+        let rgb = img.to_rgb8();
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 92)
+            .encode_image(&rgb)
+            .map_err(|e| AppError::InvalidArgument(format!("failed to encode JPEG: {e}")))?;
+        return Ok((out, "image/jpeg"));
+    }
+
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Adaptive)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| AppError::InvalidArgument(format!("failed to encode PNG: {e}")))?;
+    Ok((out, "image/png"))
 }
 
 /// Sniffs magic bytes, downscales to `<= 12,544 px²` (`~112×112`), and extracts the
@@ -318,5 +431,118 @@ mod tests {
         fake.extend_from_slice(&[0u8; 4]);
         let err = extract_dominant_rgb(&fake).unwrap_err();
         assert!(err.to_string().contains("failed to decode image/png"));
+    }
+
+    #[test]
+    fn downscale_passthrough_resize_alpha_blur_and_gif() {
+        // Small PNG passes through byte-identical without re-encoding.
+        let small = encode_png(&image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 80, 120, 255])));
+        let (out_small, mime_small) = downscale_image_for_width(&small, 360, None).unwrap();
+        assert_eq!(mime_small, "image/png");
+        assert_eq!(out_small, small);
+
+        // Large opaque PNG downscales to JPEG at target width.
+        let large_opaque = encode_png(&image::RgbaImage::from_pixel(2000, 1000, image::Rgba([10, 120, 200, 255])));
+        let (out_jpeg, mime_jpeg) = downscale_image_for_width(&large_opaque, 640, None).unwrap();
+        assert_eq!(mime_jpeg, "image/jpeg");
+        let decoded_jpeg = image::load_from_memory(&out_jpeg).unwrap();
+        assert_eq!((decoded_jpeg.width(), decoded_jpeg.height()), (640, 320));
+
+        // Large transparent RGBA PNG stays PNG and preserves alpha=0.
+        let mut alpha_img = image::RgbaImage::from_pixel(1000, 500, image::Rgba([255, 255, 255, 255]));
+        for y in 0..500 {
+            for x in 0..500 {
+                alpha_img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        let alpha_png = encode_png(&alpha_img);
+        let (out_alpha, mime_alpha) = downscale_image_for_width(&alpha_png, 360, None).unwrap();
+        assert_eq!(mime_alpha, "image/png");
+        let decoded_alpha = image::load_from_memory(&out_alpha).unwrap().to_rgba8();
+        assert_eq!((decoded_alpha.width(), decoded_alpha.height()), (360, 180));
+        assert_eq!(decoded_alpha.get_pixel(10, 10)[3], 0);
+
+        // Pre-blurred output encodes as lossless PNG <= 160px wide.
+        let (out_blur, mime_blur) = downscale_image_for_width(&large_opaque, 160, Some(6.0)).unwrap();
+        assert_eq!(mime_blur, "image/png");
+        let decoded_blur = image::load_from_memory(&out_blur).unwrap();
+        assert!(decoded_blur.width() <= 160);
+
+        // Unblurred GIF passes through untouched.
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        let (out_gif, mime_gif) = downscale_image_for_width(&gif_bytes, 160, None).unwrap();
+        assert_eq!(mime_gif, "image/gif");
+        assert_eq!(out_gif, gif_bytes);
+
+        // Retina 1920 hero tier downscales 2400x1350 -> 1920x1080 JPEG.
+        let retina = encode_png(&image::RgbaImage::from_pixel(2400, 1350, image::Rgba([20, 60, 100, 255])));
+        let (out_1920, mime_1920) = downscale_image_for_width(&retina, 1920, None).unwrap();
+        assert_eq!(mime_1920, "image/jpeg");
+        let decoded_1920 = image::load_from_memory(&out_1920).unwrap();
+        assert_eq!((decoded_1920.width(), decoded_1920.height()), (1920, 1080));
+
+        // TMDB w500 poster passes through byte-identical without re-encoding at max_width=500.
+        let poster_500 = encode_png(&image::RgbaImage::from_pixel(500, 750, image::Rgba([30, 90, 150, 255])));
+        let (out_500, mime_500) = downscale_image_for_width(&poster_500, 500, None).unwrap();
+        assert_eq!(mime_500, "image/png");
+        assert_eq!(out_500, poster_500);
+
+        // Hero tier cap clamps requests above MAX_RESIZE_WIDTH (e.g. 2880) down to 1920x1080 JPEG.
+        let retina_hi = encode_png(&image::RgbaImage::from_pixel(3200, 1800, image::Rgba([40, 80, 140, 255])));
+        let (out_capped, mime_capped) = downscale_image_for_width(&retina_hi, 2880, None).unwrap();
+        assert_eq!(mime_capped, "image/jpeg");
+        let decoded_capped = image::load_from_memory(&out_capped).unwrap();
+        assert_eq!((decoded_capped.width(), decoded_capped.height()), (1920, 1080));
+
+        // Zero-dimension and over-limit PNGs (valid IEEE CRC-32 + IEND) are rejected cleanly.
+        let png_crc = |chunk_type: &[u8; 4], data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in chunk_type.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let build_hdr_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            out.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+            out.extend_from_slice(b"IHDR");
+            out.extend_from_slice(&ihdr);
+            out.extend_from_slice(&png_crc(b"IHDR", &ihdr).to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(b"IEND");
+            out.extend_from_slice(&png_crc(b"IEND", &[]).to_be_bytes());
+            out
+        };
+        let zero_err = downscale_image_for_width(&build_hdr_png(0, 1), 360, None).unwrap_err();
+        let zero_msg = zero_err.to_string().to_lowercase();
+        assert!(
+            zero_msg.contains("invalid image dimensions"),
+            "unexpected zero-width error: {zero_msg}"
+        );
+        let over_err = downscale_image_for_width(&build_hdr_png(10_000, 10_000), 360, None).unwrap_err();
+        assert!(over_err.to_string().contains("failed to decode image/png"));
+
+        // Malformed eXIf chunk falls back to Orientation::NoTransforms without aborting decode.
+        let exif_data = b"not-exif";
+        let chunk_type = b"eXIf";
+        let crc = png_crc(chunk_type, exif_data);
+        let mut with_bad_exif = Vec::with_capacity(small.len() + 20);
+        with_bad_exif.extend_from_slice(&small[..33]); // sig + IHDR
+        with_bad_exif.extend_from_slice(&(exif_data.len() as u32).to_be_bytes());
+        with_bad_exif.extend_from_slice(chunk_type);
+        with_bad_exif.extend_from_slice(exif_data);
+        with_bad_exif.extend_from_slice(&crc.to_be_bytes());
+        with_bad_exif.extend_from_slice(&small[33..]);
+        let (out_exif, mime_exif) = downscale_image_for_width(&with_bad_exif, 360, None).unwrap();
+        assert_eq!(mime_exif, "image/png");
+        assert_eq!(out_exif, with_bad_exif);
     }
 }

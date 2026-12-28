@@ -373,12 +373,33 @@ impl AppFacade {
                 let full_done = matches!(ev.scope, nuvio_cloud::SyncScope::Full)
                     && !ev.refreshing
                     && ev.last_ok;
+                let activity_done = matches!(ev.scope, nuvio_cloud::SyncScope::Activity)
+                    && !ev.refreshing
+                    && ev.last_ok;
+                let synced_profile = i64::from(ev.profile_id);
                 let net = network_condition_to_str(this_sync.network_status.condition());
                 let dto = sync_event_to_dto(ev, net);
                 if let Ok(mut slot) = this_sync.last_sync_status.lock() {
                     *slot = dto.clone();
                 }
+                if activity_done {
+                    this_sync.invalidate_home_cache();
+                }
                 if full_done {
+                    this_sync.addon_repo.clear_hydration_backoff();
+                    this_sync.invalidate_cw_enrichment_cache();
+                    this_sync.invalidate_home_cache();
+                    let hydrate_facade = std::sync::Arc::clone(&this_sync);
+                    tokio::spawn(async move {
+                        if hydrate_facade
+                            .addon_repo
+                            .hydrate_missing_manifests(synced_profile)
+                            .await
+                            > 0
+                        {
+                            hydrate_facade.invalidate_home_cache();
+                        }
+                    });
                     let active_idx = this_sync.active_profile_index();
                     let storage = this_sync.storage.clone();
                     if let Ok((theme, tmdb_settings)) =
@@ -969,6 +990,7 @@ impl AppFacade {
                          'app_icon',
                          'selected_app_language',
                          'desktop_tray',
+                         'launch_intro_enabled',
                          'legacy_import_v1'
                      )
                      AND key NOT LIKE 'controller_%'",
@@ -1208,6 +1230,7 @@ impl AppFacade {
             let _ = self.profile_repo.load_cached().await;
         }
 
+        let prev_uses_primary = current.uses_primary_addons;
         let payload = ProfilePushPayload {
             profile_index: input.profile_index as i32,
             name,
@@ -1223,10 +1246,15 @@ impl AppFacade {
             profile_background_id: bg_id,
             profile_background_url: bg_url,
         };
+        let next_uses_primary = payload.uses_primary_addons;
         self.profile_repo
             .update_profile(payload)
             .await
             .map_err(AppError::from)?;
+        if prev_uses_primary != next_uses_primary {
+            self.invalidate_cw_enrichment_cache();
+            self.invalidate_home_cache();
+        }
 
         let updated = self.profile_list().await?;
         let found = updated
@@ -3104,6 +3132,7 @@ mod tests {
         facade.storage().set_kv("app_icon", "\"gold\"").unwrap();
         facade.storage().set_kv("selected_app_language", "\"ar\"").unwrap();
         facade.storage().set_kv("desktop_tray", "true").unwrap();
+        facade.storage().set_kv("launch_intro_enabled", "false").unwrap();
         facade.storage().set_kv("controller_input", "false").unwrap();
         facade.storage().set_kv("controller_sound", "false").unwrap();
         facade.storage().set_kv("legacy_import_v1", "{\"done\":true}").unwrap();
@@ -3209,6 +3238,7 @@ mod tests {
             "app_icon",
             "selected_app_language",
             "desktop_tray",
+            "launch_intro_enabled",
             "controller_input",
             "controller_sound",
             "legacy_import_v1",
@@ -3371,5 +3401,92 @@ mod tests {
         assert!(settings_pushes.load(Ordering::Relaxed) > before);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_auto_enters_last_profile_and_honors_explicit_opt_out() {
+        let (_dir, _host, facade) = setup_facade("startup_auto_enter", "http://127.0.0.1:9");
+        facade.auth_sign_in_offline_guest().await.unwrap();
+        let rt = crate::state::RuntimeInfo::collect("same-hwnd".to_owned(), Some(10.0), None);
+
+        // 1. Fresh install defaults to remember_last_profile = true and enters single profile 1.
+        let boot = facade.bootstrap(10.0, rt.clone()).unwrap();
+        assert!(boot.remember_last_profile);
+        assert_eq!(
+            boot.startup_routing,
+            RememberedStartupDto::Enter { profile_index: 1 }
+        );
+
+        // 2. Legacy row written before auto-remember became default still upgrades cleanly.
+        facade
+            .storage()
+            .set_kv(
+                nuvio_cloud::PROFILE_META_KV_KEY,
+                r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":false}"#,
+            )
+            .unwrap();
+        let boot_legacy = facade.bootstrap(11.0, rt.clone()).unwrap();
+        assert!(boot_legacy.remember_last_profile);
+        assert_eq!(
+            boot_legacy.startup_routing,
+            RememberedStartupDto::Enter { profile_index: 1 }
+        );
+
+        // 3. Explicit opt-out persists remember_last_profile_explicit = true across load_cached + persist_meta.
+        facade.profile_set_remember_last(false).await.unwrap();
+        let _ = facade.profile_repo.load_cached().await;
+        facade.switch_profile_async(1).await.unwrap();
+        let boot_off = facade.bootstrap(12.0, rt.clone()).unwrap();
+        assert!(!boot_off.remember_last_profile);
+        assert_eq!(boot_off.startup_routing, RememberedStartupDto::ChooseProfile);
+
+        // 4. Multi-profile with has_ever_selected_profile = false asks once until even same index 1 is selected.
+        facade.profile_set_remember_last(true).await.unwrap();
+        facade
+            .profile_create(ProfileCreateInput {
+                name: "Second".to_owned(),
+                avatar_color_hex: "#43A047".to_owned(),
+                avatar_id: None,
+                avatar_url: None,
+                uses_primary_addons: Some(false),
+                uses_primary_plugins: Some(false),
+            })
+            .await
+            .unwrap();
+        facade
+            .storage()
+            .set_kv(
+                nuvio_cloud::PROFILE_META_KV_KEY,
+                r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":true,"remember_last_profile_explicit":true}"#,
+            )
+            .unwrap();
+        let _ = facade.profile_repo.load_cached().await;
+        let boot_multi = facade.bootstrap(13.0, rt.clone()).unwrap();
+        assert_eq!(boot_multi.startup_routing, RememberedStartupDto::ChooseProfile);
+
+        facade.switch_profile_async(1).await.unwrap();
+        let boot_after_same_select = facade.bootstrap(14.0, rt.clone()).unwrap();
+        assert!(boot_after_same_select.has_ever_selected_profile);
+        assert_eq!(
+            boot_after_same_select.startup_routing,
+            RememberedStartupDto::Enter { profile_index: 1 }
+        );
+
+        // 5. PIN-enabled profile still requires Unlock (never bypassed).
+        facade
+            .storage()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE profiles SET pin_enabled = 1 WHERE profile_index = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let boot_locked = facade.bootstrap(15.0, rt).unwrap();
+        assert_eq!(
+            boot_locked.startup_routing,
+            RememberedStartupDto::Unlock { profile_index: 1 }
+        );
     }
 }

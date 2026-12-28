@@ -4,10 +4,11 @@ import {
   normalizeDiscoveryError,
   posterFallbackHue,
   posterMonogram,
+  posterShelfWidthHint,
   resolveDiscoveryImageUrl,
   type MetaPreviewDto,
 } from "../core/discoveryIpc";
-import { subscribeFocus } from "../core/focus";
+import { getFocusState, subscribeFocus } from "../core/focus";
 import { IconBookmark, IconCheck } from "../core/icons";
 import {
   HOVER_PREVIEW_ANIM_OUT_MS,
@@ -79,7 +80,6 @@ export function PosterCard(props: {
   const [hoverClosing, setHoverClosing] = createSignal(false);
   const [anchorRect, setAnchorRect] = createSignal<DOMRect | null>(null);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = createSignal(false);
-  const [controllerActive, setControllerActive] = createSignal(false);
 
   const variant = () => props.variant ?? "shelf";
   const aspect = () => {
@@ -94,11 +94,15 @@ export function PosterCard(props: {
     if (isLandscape()) {
       return resolveDiscoveryImageUrl(
         props.item.landscape_poster ?? props.item.banner ?? props.item.poster,
+        780,
       );
     }
-    return resolveDiscoveryImageUrl(props.item.poster ?? props.item.banner);
+    return resolveDiscoveryImageUrl(
+      props.item.poster ?? props.item.banner,
+      variant() === "shelf" ? posterShelfWidthHint() : 500,
+    );
   });
-  const logoUrl = createMemo(() => resolveDiscoveryImageUrl(props.item.logo));
+  const logoUrl = createMemo(() => resolveDiscoveryImageUrl(props.item.logo, 500));
   const hue = createMemo(() => posterFallbackHue(props.item.id || props.item.name));
   const detailLine = createMemo(() => {
     const raw = props.item.release_info?.trim();
@@ -138,21 +142,21 @@ export function PosterCard(props: {
   };
 
   const scheduleHoverOpen = () => {
-    if (!props.hoverPreviewEnabled || controllerActive() || zoomOpen()) return;
+    if (!props.hoverPreviewEnabled || getFocusState().isControllerActive || zoomOpen()) return;
     clearTimers();
     const delay = Math.max(500, Math.min(5000, props.hoverDelayMs ?? 2000));
     openTimer = window.setTimeout(() => {
-      if (!rootRef || controllerActive() || zoomOpen()) return;
+      if (!rootRef || getFocusState().isControllerActive || zoomOpen()) return;
       setAnchorRect(rootRef.getBoundingClientRect());
       setHoverClosing(false);
       setHoverOpen(true);
     }, delay);
   };
 
-  // Dismiss hover preview on controller activation, scroll, or PosterZoom overlay.
+  // Subscribe to controller activation only while hover preview is actually open.
   createEffect(() => {
+    if (!hoverOpen()) return;
     const unsub = subscribeFocus((st) => {
-      setControllerActive(st.isControllerActive);
       if (st.isControllerActive) dismissHoverImmediately();
     });
     onCleanup(unsub);
@@ -291,6 +295,7 @@ export function PosterCard(props: {
               src={imageUrl()!}
               alt={props.item.name}
               loading="lazy"
+              decoding="async"
               class={`${styles.img} ${props.spoilerBlur ? styles.blurred : ""}`}
               onError={() => setImgFailed(true)}
             />
@@ -321,6 +326,8 @@ export function PosterCard(props: {
                 <img
                   src={logoUrl()!}
                   alt=""
+                  loading="lazy"
+                  decoding="async"
                   class={styles.landscapeLogo}
                   onError={() => setLogoFailed(true)}
                 />
@@ -331,7 +338,9 @@ export function PosterCard(props: {
 
         <Show when={!props.hideLabels && !isLandscape()}>
           <div class={styles.meta}>
-            <span class={styles.title}>{props.item.name}</span>
+            <span class={`${styles.title} ${variant() === "grid" ? styles.titleGrid : ""}`}>
+              {props.item.name}
+            </span>
             <Show when={detailLine()}>
               {(date) => <span class={styles.subtitle}>{date()}</span>}
             </Show>
@@ -367,47 +376,51 @@ export function PosterCard(props: {
         )}
       </Show>
 
-      <PosterZoomActionOverlay
-        open={zoomOpen()}
-        title={props.item.name}
-        subtitle={[props.item.type.toUpperCase(), props.item.release_info].filter(Boolean).join(" · ")}
-        onClose={() => setZoomOpen(false)}
-        onRemove={() => {
-          if (props.inLibrary) handleToggleLibrary();
-        }}
-      />
+      <Show when={zoomOpen()}>
+        <PosterZoomActionOverlay
+          open={zoomOpen()}
+          title={props.item.name}
+          subtitle={[props.item.type.toUpperCase(), props.item.release_info].filter(Boolean).join(" · ")}
+          onClose={() => setZoomOpen(false)}
+          onRemove={() => {
+            if (props.inLibrary) handleToggleLibrary();
+          }}
+        />
+      </Show>
 
-      <NuvioDialog
-        open={confirmRemoveOpen()}
-        title="Remove from Library?"
-        onClose={() => setConfirmRemoveOpen(false)}
-        actions={
-          <>
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              onClick={() => setConfirmRemoveOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              class={primitiveStyles.btnDanger}
-              onClick={() => {
-                setConfirmRemoveOpen(false);
-                void performLibraryToggle(false);
-              }}
-            >
-              Remove
-            </button>
-          </>
-        }
-      >
-        <p class={styles.confirmBody}>
-          This title is synced with a tracking provider. Removing it will also update your
-          connected library.
-        </p>
-      </NuvioDialog>
+      <Show when={confirmRemoveOpen()}>
+        <NuvioDialog
+          open={confirmRemoveOpen()}
+          title="Remove from Library?"
+          onClose={() => setConfirmRemoveOpen(false)}
+          actions={
+            <>
+              <button
+                type="button"
+                class={primitiveStyles.btnSecondary}
+                onClick={() => setConfirmRemoveOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class={primitiveStyles.btnDanger}
+                onClick={() => {
+                  setConfirmRemoveOpen(false);
+                  void performLibraryToggle(false);
+                }}
+              >
+                Remove
+              </button>
+            </>
+          }
+        >
+          <p class={styles.confirmBody}>
+            This title is synced with a tracking provider. Removing it will also update your
+            connected library.
+          </p>
+        </NuvioDialog>
+      </Show>
     </>
   );
 }

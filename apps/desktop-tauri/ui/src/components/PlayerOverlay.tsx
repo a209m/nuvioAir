@@ -36,11 +36,15 @@ import {
   type SubtitleStyle,
 } from "../core/playerIpc";
 import {
+  buildPartyInviteMessage,
   formatDriftBadge,
   formatPartyCode,
   onPartyChat,
   onPartyState,
   PARTY_CHAT_HISTORY_CAP,
+  partyCheckEnabled,
+  partyCreate,
+  partyEnd,
   partyGetState,
   partyKickMember,
   partyLeave,
@@ -50,6 +54,7 @@ import {
   validatePartyChatMessage,
   watchingCheckResume,
   type PartyChatMessageDto,
+  type PartyCreateMediaInput,
   type ResumePromptDto,
   type WatchPartyStateDto,
 } from "../core/phase78Ipc";
@@ -68,6 +73,7 @@ import {
   IconBuild,
   IconChapters,
   IconChat,
+  IconCheck,
   IconClose,
   IconCopy,
   IconExitFullscreen,
@@ -116,6 +122,8 @@ export interface PlayerOverlayProps {
   initialError: string | null;
   telemetry: TelemetrySnapshot;
   isFullscreen: boolean;
+  overlayTitlebarActive?: boolean;
+  onChromeVisibleChange?: (visible: boolean) => void;
   onToggleFullscreen?: () => void;
   onExit: () => void;
   // Optional Wave 2B parity props (backwards-compatible with App.tsx)
@@ -127,6 +135,8 @@ export interface PlayerOverlayProps {
   mediaType?: "movie" | "series" | string;
   season?: number;
   episode?: number;
+  filename?: string;
+  videoSizeBytes?: number;
   hasClearKey?: boolean;
   streamHeaders?: Record<string, string>;
   externalSubtitles?: string[];
@@ -141,6 +151,14 @@ export interface PlayerOverlayProps {
   stillWatchingActive?: boolean;
   bufferedPositionSecs?: number;
   blurUnwatchedEpisodes?: boolean;
+  partyAvailable?: boolean;
+  partyCanStart?: boolean;
+  partyIsCustomServer?: boolean;
+  partyProfile?: {
+    name: string;
+    avatarUrl?: string | null;
+    avatarColor?: string | null;
+  };
   onSelectSource?: (source: PlayerSourceItem) => void;
   onSelectEpisode?: (episode: PlayerEpisodeItem) => void;
   onNextEpisode?: () => void;
@@ -249,7 +267,16 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   const [partyUnreadCount, setPartyUnreadCount] = createSignal(0);
   const [partyChatDraft, setPartyChatDraft] = createSignal("");
   const [partyBusy, setPartyBusy] = createSignal(false);
+  const [remotePartyEnabled, setRemotePartyEnabled] = createSignal(true);
+  const [partyCopied, setPartyCopied] = createSignal(false);
+  const [partyAvatarErr, setPartyAvatarErr] = createSignal(false);
+  const [partyConfirm, setPartyConfirm] = createSignal<
+    null | { kind: "end" } | { kind: "remove"; userId: string; displayName: string }
+  >(null);
   const [resumePrompt, setResumePrompt] = createSignal<ResumePromptDto | null>(null);
+  let partyCopiedTimer: number | undefined;
+  let partyConfirmAcceptBtn: HTMLButtonElement | undefined;
+  let partyEnabledReqSeq = 0;
 
   // Skip / Parental / Next / P2P Consent state
   const [skipIntervals, setSkipIntervals] = createSignal<SkipInterval[]>([]);
@@ -529,6 +556,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     setTelemetry(next);
   });
   createEffect(() => {
+    props.onChromeVisibleChange?.(chromeVisible());
+  });
+  createEffect(() => {
     if (props.title !== undefined) setMediaTitle(props.title);
   });
   createEffect(() => {
@@ -551,6 +581,20 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   });
   createEffect(() => {
     if (props.bufferedPositionSecs !== undefined) setBufferedSecs(props.bufferedPositionSecs);
+  });
+  // Sync live libmpv embedded/external tracks & selection when explicit props are omitted.
+  createEffect(() => {
+    const tr = telemetry().tracks;
+    if (!tr) return;
+    if (props.audioTracks === undefined) {
+      setAudioTracks(tr.audio_tracks);
+      setActiveAudioId(tr.active_audio_id ?? null);
+    }
+    if (props.subtitleTracks === undefined) {
+      setSubtitleTracks(tr.subtitle_tracks);
+      setActiveSubId(tr.active_sub_id ?? null);
+      setSecondarySubId(tr.active_secondary_sub_id ?? null);
+    }
   });
 
   let rootRef: HTMLDivElement | undefined;
@@ -870,6 +914,10 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   };
 
   const stopHoldSpeed = () => {
+    if (holdPtrTimer !== undefined) {
+      window.clearTimeout(holdPtrTimer);
+      holdPtrTimer = undefined;
+    }
     if (holdKeyTimer !== undefined) {
       window.clearTimeout(holdKeyTimer);
       holdKeyTimer = undefined;
@@ -878,6 +926,16 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     if (!holdSpeedActive()) return;
     setHoldSpeedActive(false);
     void dispatchAction({ type: "holdSpeed", active: false, speed: 1 });
+  };
+
+  const inOverlayTopChromeZone = (clientY: number) => {
+    if (!props.overlayTitlebarActive) return false;
+    const raw =
+      typeof getComputedStyle === "function"
+        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"))
+        : 1;
+    const scale = Number.isFinite(raw) && raw > 0 ? Math.max(1, raw) : 1;
+    return clientY <= Math.round(44 * scale);
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -894,7 +952,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
 
     if (e.key === "Escape") {
       e.preventDefault();
-      if (partyDrawerOpen()) {
+      if (partyConfirm()) {
+        setPartyConfirm(null);
+      } else if (partyDrawerOpen()) {
         setPartyDrawerOpen(false);
       } else if (activeModal()) {
         setActiveModal(null);
@@ -908,7 +968,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       return;
     }
 
-    if (e.key === "Enter" && !activeModal() && visibleSkipInterval()) {
+    if (e.key === "Enter" && !activeModal() && !partyDrawerOpen() && visibleSkipInterval()) {
       e.preventDefault();
       triggerSkip(visibleSkipInterval()!);
       return;
@@ -920,7 +980,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       return;
     }
 
-    if (pipLocked() || activeModal()) return;
+    if (pipLocked() || activeModal() || partyDrawerOpen()) return;
 
     if (e.key === " " && !activeModal()) {
       e.preventDefault();
@@ -1097,13 +1157,34 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         attachParty(
           onPartyState((st) => {
             if (disposed) return;
+            const wasActive = partyState()?.active === true;
             setPartyState(st);
-            if (st.active && st.messages.length) {
-              setPartyMessages(st.messages.slice(-PARTY_CHAT_HISTORY_CAP));
-            } else if (!st.active) {
+            if (st.active) {
+              if (st.messages.length) {
+                setPartyMessages(st.messages.slice(-PARTY_CHAT_HISTORY_CAP));
+              }
+              setPartyConfirm((cur) => {
+                if (!cur) return null;
+                if (!st.is_host) return null;
+                if (
+                  cur.kind === "remove" &&
+                  !st.members.some((m) => m.user_id === cur.userId)
+                ) {
+                  return null;
+                }
+                return cur;
+              });
+            } else if (wasActive) {
               setPartyDrawerOpen(false);
+              setPartyConfirm(null);
+              if (partyCopiedTimer !== undefined) {
+                window.clearTimeout(partyCopiedTimer);
+                partyCopiedTimer = undefined;
+              }
+              setPartyCopied(false);
               setPartyMessages([]);
               setPartyUnreadCount(0);
+              setPartyTab("party");
             }
           }),
         ),
@@ -1189,6 +1270,10 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     if (holdPtrTimer !== undefined) window.clearTimeout(holdPtrTimer);
     if (skipHideTimer !== undefined) window.clearTimeout(skipHideTimer);
     if (skipTickTimer !== undefined) window.clearInterval(skipTickTimer);
+    if (partyCopiedTimer !== undefined) {
+      window.clearTimeout(partyCopiedTimer);
+      partyCopiedTimer = undefined;
+    }
     if (!exitedExplicitly && !(import.meta.env.DEV && !isTauriRuntime() && devPreviewActive)) {
       void ipc.playerCommand({ cmd: "stop" }).catch((err) => {
         console.debug("player stop on cleanup:", normalizeError(err));
@@ -1291,6 +1376,60 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     return null;
   };
 
+  const serverSupportsParty = () => props.partyAvailable ?? true;
+  const partyAvailable = () => serverSupportsParty() && remotePartyEnabled();
+  const showPartyHeaderBtn = () => partyAvailable() || Boolean(partyState()?.active);
+  const partyCanStart = () =>
+    partyAvailable() && (props.partyCanStart ?? !isTauriRuntime());
+  const partyStartNote = () =>
+    !partyAvailable()
+      ? "Watch parties aren't available right now."
+      : !partyCanStart()
+        ? "Sign in to your Nuvio account to use watch parties."
+        : "";
+
+  createEffect(() => {
+    const supported = serverSupportsParty();
+    setRemotePartyEnabled(true);
+    if (
+      !supported ||
+      !isTauriRuntime() ||
+      (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive)
+    ) {
+      return;
+    }
+    const seq = ++partyEnabledReqSeq;
+    void partyCheckEnabled()
+      .then((enabled) => {
+        if (!disposed && seq === partyEnabledReqSeq) {
+          setRemotePartyEnabled(enabled);
+        }
+      })
+      .catch((err) => console.debug("partyCheckEnabled failed:", normalizeError(err)));
+  });
+
+  createEffect(() => {
+    void props.partyProfile?.avatarUrl;
+    setPartyAvatarErr(false);
+  });
+
+  createEffect(() => {
+    if (!partyDrawerOpen()) {
+      setPartyConfirm(null);
+      if (partyCopiedTimer !== undefined) {
+        window.clearTimeout(partyCopiedTimer);
+        partyCopiedTimer = undefined;
+      }
+      setPartyCopied(false);
+    }
+  });
+
+  createEffect(() => {
+    if (partyConfirm()) {
+      queueMicrotask(() => partyConfirmAcceptBtn?.focus({ preventScroll: true }));
+    }
+  });
+
   const externalPlayerBlocked = () =>
     Boolean(partyState()?.active && !partyState()!.can_use_external_player);
   const partyDrift = createMemo(() => formatDriftBadge(partyState()?.drift_ms ?? 0));
@@ -1310,16 +1449,53 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   const copyPartyInvite = async () => {
     const raw = partyState()?.code;
     if (!raw) return;
-    const formatted = formatPartyCode(raw);
+    const message = buildPartyInviteMessage(raw, Boolean(props.partyIsCustomServer));
     try {
       if (isTauriRuntime()) {
-        await ipc.copyClipboard(formatted);
+        await ipc.copyClipboard(message);
       } else if (typeof navigator !== "undefined" && navigator.clipboard) {
-        await navigator.clipboard.writeText(formatted);
+        await navigator.clipboard.writeText(message);
       }
+      if (partyCopiedTimer !== undefined) {
+        window.clearTimeout(partyCopiedTimer);
+      }
+      setPartyCopied(true);
+      partyCopiedTimer = window.setTimeout(() => {
+        partyCopiedTimer = undefined;
+        setPartyCopied(false);
+      }, 1800);
       showToastMsg("Invite copied");
     } catch (err) {
       showToastMsg(normalizeError(err));
+    }
+  };
+
+  const handlePartyStart = async () => {
+    if (partyBusy() || !partyCanStart()) return;
+    setPartyBusy(true);
+    const inferredType =
+      props.mediaType ??
+      (props.season !== undefined || props.episode !== undefined ? "series" : "movie");
+    const media: PartyCreateMediaInput = {
+      media_type: inferredType,
+      meta_id: props.metaId ?? props.imdbId ?? null,
+      meta_type: inferredType,
+      season: props.season ?? null,
+      episode: props.episode ?? null,
+      title: displayTitle() || null,
+      filename: props.filename ?? null,
+    };
+    try {
+      const next = await partyCreate(undefined, media);
+      if (!disposed) {
+        setPartyState((cur) =>
+          cur?.active && cur.party_id === next.party_id ? cur : next,
+        );
+      }
+    } catch (err) {
+      if (!disposed) showToastMsg(normalizeError(err));
+    } finally {
+      if (!disposed) setPartyBusy(false);
     }
   };
 
@@ -1394,14 +1570,15 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     if (!cur?.active || !cur.is_host || partyBusy()) return;
     setPartyBusy(true);
     try {
-      const next = await partyLeave();
+      const next = await partyEnd();
       if (!disposed) {
         setPartyState(next);
+        setPartyConfirm(null);
         setPartyMessages([]);
         setPartyUnreadCount(0);
         setPartyDrawerOpen(false);
         setPartyTab("party");
-        showToastMsg("Ended watch party");
+        showToastMsg("The watch party has ended");
       }
     } catch (err) {
       if (!disposed) showToastMsg(normalizeError(err));
@@ -1444,7 +1621,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       data-force-ltr="true"
       onPointerMove={() => resetHideTimer()}
       onPointerDown={(e) => {
-        if (e.target !== e.currentTarget || pipLocked() || activeModal()) return;
+        if (
+          e.target !== e.currentTarget ||
+          pipLocked() ||
+          activeModal() ||
+          inOverlayTopChromeZone(e.clientY)
+        ) {
+          return;
+        }
         holdPtrTimer = window.setTimeout(() => startHoldSpeed(), HOLD_SPEED_DELAY_MS);
       }}
       onPointerUp={() => {
@@ -1462,7 +1646,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         stopHoldSpeed();
       }}
       onClick={(e) => {
-        if (e.target !== e.currentTarget || pipLocked() || activeModal()) return;
+        if (
+          e.target !== e.currentTarget ||
+          pipLocked() ||
+          activeModal() ||
+          inOverlayTopChromeZone(e.clientY)
+        ) {
+          return;
+        }
         setChromeVisible((v) => {
           const next = !v;
           if (next) resetHideTimer();
@@ -1470,7 +1661,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         });
       }}
       onDblClick={(e) => {
-        if (e.target !== e.currentTarget || pipLocked() || activeModal()) return;
+        if (
+          e.target !== e.currentTarget ||
+          pipLocked() ||
+          activeModal() ||
+          inOverlayTopChromeZone(e.clientY)
+        ) {
+          return;
+        }
         requestToggleFullscreen(false);
       }}
     >
@@ -1504,13 +1702,16 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
             </button>
           </Show>
 
-          <Show when={partyState()?.active}>
+          <Show when={showPartyHeaderBtn()}>
             <button
               type="button"
-              class={`${styles.headerBtn} ${styles.partyHeaderActive}`}
+              class={`${styles.headerBtn} ${partyState()?.active ? styles.partyHeaderActive : ""}`}
               aria-label="Watch party"
               title="Watch party"
-              onClick={() => setPartyDrawerOpen((v) => !v)}
+              onClick={() => {
+                resetHideTimer();
+                setPartyDrawerOpen((v) => !v);
+              }}
             >
               <IconParty />
             </button>
@@ -1737,30 +1938,106 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       </Show>
 
       {/* Watch Party slide-over drawer (party.css parity) */}
-      <Show when={partyDrawerOpen() && partyState()?.active ? partyState() : null}>
-        {(activeParty) => (
-          <div
-            class={styles.partyDrawerBackdrop}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Watch party"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setPartyDrawerOpen(false);
-            }}
-          >
-            <aside class={styles.partyDrawer}>
-              <div class={styles.partyDrawerHeader}>
-                <span class={styles.partyPanelTitle}>Watch party</span>
-                <button
-                  type="button"
-                  class={styles.partyCloseBtn}
-                  aria-label="Close watch party"
-                  onClick={() => setPartyDrawerOpen(false)}
-                >
-                  Close
-                </button>
-              </div>
+      <Show when={partyDrawerOpen()}>
+        <div
+          class={styles.partyDrawerBackdrop}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Watch party"
+          onClick={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (partyConfirm()) setPartyConfirm(null);
+            else setPartyDrawerOpen(false);
+          }}
+        >
+          <aside class={styles.partyDrawer}>
+            <div class={styles.partyDrawerHeader}>
+              <span class={styles.partyPanelTitle}>Watch party</span>
+              <button
+                type="button"
+                class={styles.partyCloseBtn}
+                aria-label="Close watch party"
+                onClick={() => setPartyDrawerOpen(false)}
+              >
+                Close
+              </button>
+            </div>
 
+            <Show
+              when={partyState()?.active ? partyState() : null}
+              fallback={
+                <div class={styles.partyBody}>
+                  <div class={styles.partyStart}>
+                    <div class={styles.partySeatsHero} aria-hidden="true">
+                      <span
+                        class={styles.partySeatsHeroSeat}
+                        style={{ "inset-inline-start": "calc(56px * 0.72 * 2)" }}
+                      >
+                        <IconAdd size={24} />
+                      </span>
+                      <span
+                        class={styles.partySeatsHeroSeat}
+                        style={{ "inset-inline-start": "calc(56px * 0.72 * 1)" }}
+                      >
+                        <IconAdd size={24} />
+                      </span>
+                      <span class={styles.partySeatsHeroAvatar}>
+                        <span
+                          class={styles.partySeatsHeroAvatarFace}
+                          style={
+                            props.partyProfile?.avatarColor
+                              ? { background: props.partyProfile.avatarColor }
+                              : undefined
+                          }
+                        >
+                          {memberInitial(props.partyProfile?.name || "You")}
+                          <Show
+                            when={
+                              Boolean(props.partyProfile?.avatarUrl?.trim()) &&
+                              !partyAvatarErr()
+                            }
+                          >
+                            <img
+                              src={props.partyProfile!.avatarUrl!.trim()}
+                              alt=""
+                              decoding="async"
+                              onError={() => setPartyAvatarErr(true)}
+                            />
+                          </Show>
+                        </span>
+                      </span>
+                    </div>
+                    <h2 class={styles.partyStartTitle}>Watch together</h2>
+                    <p class={styles.partyText}>
+                      Invite your friends. Everyone plays from their own sources and stays in sync.
+                    </p>
+                    <Show
+                      when={partyStartNote()}
+                      fallback={
+                        <button
+                          type="button"
+                          class={`${styles.partyActionBtn} ${styles.partyActionBtnPrimary} ${styles.partyStartAction}`}
+                          disabled={partyBusy()}
+                          onClick={() => void handlePartyStart()}
+                        >
+                          <Show when={partyBusy()}>
+                            <span class={styles.partySpinner} aria-hidden="true" />
+                          </Show>
+                          <span>Start watch party</span>
+                        </button>
+                      }
+                    >
+                      {(note) => <p class={styles.partyNote}>{note()}</p>}
+                    </Show>
+                    <p class={styles.partyExperimental}>
+                      Watch parties are experimental and may not work as expected.
+                    </p>
+                  </div>
+                </div>
+              }
+            >
+              {(activeParty) => (
+                <>
               <div class={styles.partyTabs} role="tablist">
                 <span
                   class={`${styles.partyTabIndicator} ${partyTab() === "chat" ? styles.partyTabIndicatorChat : ""}`}
@@ -1796,15 +2073,17 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                   <div class={styles.partyOverview}>
                     <div class={styles.partyCodeBlock}>
                       <div class={styles.partyRowLabel}>
-                        <span>Invite code</span>
+                        <span>Party code</span>
                         <button
                           type="button"
-                          class={styles.partyIconBtn}
-                          aria-label="Copy invite"
-                          title="Copy invite"
+                          class={`${styles.partyIconBtn} ${partyCopied() ? styles.partyIconBtnDone : ""}`}
+                          aria-label={partyCopied() ? "Invite copied" : "Copy invite"}
+                          title={partyCopied() ? "Invite copied" : "Copy invite"}
                           onClick={() => void copyPartyInvite()}
                         >
-                          <IconCopy size={22} />
+                          <Show when={partyCopied()} fallback={<IconCopy size={22} />}>
+                            <IconCheck size={22} />
+                          </Show>
                         </button>
                       </div>
                       <div class={styles.partyCodeSlots} aria-label={formatPartyCode(activeParty().code ?? "")}>
@@ -1866,7 +2145,13 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                                 class={`${styles.partyIconBtn} ${styles.partyIconBtnMuted}`}
                                 aria-label={`Remove ${m.display_name}`}
                                 disabled={partyBusy()}
-                                onClick={() => void kickPartyMember(m)}
+                                onClick={() =>
+                                  setPartyConfirm({
+                                    kind: "remove",
+                                    userId: m.user_id,
+                                    displayName: m.display_name,
+                                  })
+                                }
                               >
                                 <IconRemove size={22} />
                               </button>
@@ -1885,7 +2170,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                           <span class={styles.partyOpenSeatCircle}>
                             <IconAdd size={18} />
                           </span>
-                          <span>Open seat</span>
+                          <span>Invite a friend</span>
                         </button>
                       </Show>
                     </div>
@@ -1902,9 +2187,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                         onClick={() => void togglePartyHostOnly()}
                       >
                         <span class={styles.partySwitchCopy}>
-                          <span class={styles.partySwitchTitle}>Host controls only</span>
+                          <span class={styles.partySwitchTitle}>Only I can control playback</span>
                           <span class={styles.partySwitchDesc}>
-                            Only the host can pause, seek, or switch episodes.
+                            Others can still pause or rewind for themselves.
                           </span>
                         </span>
                         <span class={styles.partySwitch} aria-hidden="true" />
@@ -1918,9 +2203,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                         onClick={() => void togglePartyStreamSync()}
                       >
                         <span class={styles.partySwitchCopy}>
-                          <span class={styles.partySwitchTitle}>Stream sync</span>
+                          <span class={styles.partySwitchTitle}>Share my stream</span>
                           <span class={styles.partySwitchDesc}>
-                            Share your selected source with members.
+                            Friends can play your link instead of picking their own. It can include your debrid key.
                           </span>
                         </span>
                         <span class={styles.partySwitch} aria-hidden="true" />
@@ -1931,20 +2216,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                   <Show when={!activeParty().is_host && activeParty().host_only}>
                     <div class={styles.partyHostNote}>
                       <IconLock size={15} />
-                      <span>Host-only playback controls enabled</span>
+                      <span>Only the host can control playback</span>
                     </div>
                   </Show>
-
-                  <div class={styles.partySection}>
-                    <p class={styles.partyNowWatching}>{activeParty().playback?.title || displayTitle()}</p>
-                    <button
-                      type="button"
-                      class={`${styles.partyActionBtn} ${styles.partyActionBtnPrimary}`}
-                      onClick={() => setPartyDrawerOpen(false)}
-                    >
-                      Watch party
-                    </button>
-                  </div>
 
                   <div class={styles.partyActionsStack}>
                     <button
@@ -1955,15 +2229,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                     >
                       Leave party
                     </button>
-                    <Show when={activeParty().is_host}>
+                    <Show when={activeParty().is_host && activeParty().members.length > 1}>
                       <button
                         type="button"
-                        class={styles.partyActionBtn}
-                        style={{ background: "var(--theme-danger, #e36a8a)", color: "#fff" }}
+                        class={`${styles.partyActionBtn} ${styles.partyActionBtnDanger}`}
                         disabled={partyBusy()}
-                        onClick={() => void handlePartyEnd()}
+                        onClick={() => setPartyConfirm({ kind: "end" })}
                       >
-                        End party
+                        End for everyone
                       </button>
                     </Show>
                   </div>
@@ -2057,9 +2330,67 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                   </div>
                 </div>
               </Show>
-            </aside>
-          </div>
-        )}
+                </>
+              )}
+            </Show>
+
+            <Show when={partyConfirm()}>
+              {(confirm) => (
+                <div
+                  class={styles.partyConfirm}
+                  role="alertdialog"
+                  aria-modal="true"
+                  aria-labelledby="party-confirm-title"
+                  onClick={(e) => {
+                    if (e.target === e.currentTarget) setPartyConfirm(null);
+                  }}
+                >
+                  <div class={styles.partyConfirmCard}>
+                    <h3 id="party-confirm-title" class={styles.partyConfirmTitle}>
+                      {confirm().kind === "end"
+                        ? "End the watch party?"
+                        : `Remove ${(confirm() as { kind: "remove"; displayName: string }).displayName}?`}
+                    </h3>
+                    <p class={styles.partyConfirmMessage}>
+                      {confirm().kind === "end"
+                        ? "Everyone will be disconnected from the party."
+                        : "They won't be able to join this party again."}
+                    </p>
+                    <div class={styles.partyConfirmActions}>
+                      <button
+                        type="button"
+                        class={styles.partyActionBtn}
+                        onClick={() => setPartyConfirm(null)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        ref={partyConfirmAcceptBtn}
+                        type="button"
+                        class={`${styles.partyActionBtn} ${styles.partyActionBtnDanger}`}
+                        disabled={partyBusy()}
+                        onClick={() => {
+                          const c = confirm();
+                          setPartyConfirm(null);
+                          if (c.kind === "end") {
+                            void handlePartyEnd();
+                          } else {
+                            void kickPartyMember({
+                              user_id: c.userId,
+                              display_name: c.displayName,
+                            });
+                          }
+                        }}
+                      >
+                        {confirm().kind === "end" ? "End for everyone" : "Remove"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Show>
+          </aside>
+        </div>
       </Show>
 
       {/* Pinned Stats HUD Overlay (I key) */}
@@ -2509,6 +2840,8 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           videoUrl={props.mediaPath}
           season={props.season}
           episode={props.episode}
+          filename={props.filename}
+          videoSizeBytes={props.videoSizeBytes}
           initialStyle={subtitleStyleSeed()}
           onSelectPrimary={(id) => {
             setActiveSubId(id);

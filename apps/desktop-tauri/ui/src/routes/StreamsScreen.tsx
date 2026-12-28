@@ -14,7 +14,9 @@ import {
   type StreamBadgeDto,
   type StreamItemDto,
 } from "../core/librarySourcesIpc";
+import { P2pConsentModal } from "../components/player/SkipNextOverlays";
 import { showToast } from "../components/Primitives";
+import { extractP2pTrackers, mediaEnginesIpc } from "../core/mediaEnginesIpc";
 import { router } from "../core/router";
 import styles from "./StreamsScreen.module.css";
 
@@ -32,7 +34,11 @@ export interface StreamsScreenProps {
   resumePositionMs?: number | null;
   resumeProgressFraction?: number | null;
   manualSelection?: boolean;
-  onPlayStream?: (stream: StreamItemDto, resolvedUrl: string) => void;
+  onPlayStream?: (
+    stream: StreamItemDto,
+    resolvedUrl: string,
+    opts?: { p2pStreamId?: string | null },
+  ) => void;
   onToggleFullscreen?: () => void;
 }
 
@@ -115,6 +121,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
   const [autoPlayCancelled, setAutoPlayCancelled] = createSignal(false);
   const [countdown, setCountdown] = createSignal(0);
   const [resolvingKey, setResolvingKey] = createSignal<string | null>(null);
+  const [pendingP2pStream, setPendingP2pStream] = createSignal<StreamItemDto | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
   const [logoFailed, setLogoFailed] = createSignal(false);
@@ -434,9 +441,13 @@ export function StreamsScreen(props: StreamsScreenProps) {
     overscan: 8,
   });
 
-  const launchPlayback = (stream: StreamItemDto, resolvedUrl: string) => {
+  const launchPlayback = (
+    stream: StreamItemDto,
+    resolvedUrl: string,
+    opts?: { p2pStreamId?: string | null },
+  ) => {
     if (props.onPlayStream) {
-      props.onPlayStream(stream, resolvedUrl);
+      props.onPlayStream(stream, resolvedUrl, opts);
       return;
     }
     router.push({
@@ -533,10 +544,45 @@ export function StreamsScreen(props: StreamsScreenProps) {
         return;
       }
 
-      if (stream.url) {
-        launchPlayback(stream, stream.url);
-      } else if (stream.info_hash) {
-        launchPlayback(stream, `magnet:?xt=urn:btih:${encodeURIComponent(stream.info_hash)}`);
+      const directUrl = stream.url?.trim() ?? "";
+      const hasDirectUrl = directUrl.length > 0 && !/^magnet:/i.test(directUrl);
+      const trimmedHash = stream.info_hash?.trim() ?? "";
+      const magnetHashMatch =
+        !trimmedHash && directUrl
+          ? directUrl.match(/[?&]xt=urn:btih:([a-zA-Z0-9]{32,40})/i)
+          : null;
+      const p2pInfoHash = trimmedHash || magnetHashMatch?.[1] || null;
+
+      if (hasDirectUrl) {
+        launchPlayback(stream, directUrl);
+      } else if (p2pInfoHash) {
+        const key = stream.id ?? `${stream.addon_id}:${p2pInfoHash}`;
+        setResolvingKey(key);
+        try {
+          const handle = await mediaEnginesIpc.p2pOpenStream({
+            info_hash: p2pInfoHash,
+            file_idx: stream.file_idx ?? null,
+            filename: stream.filename ?? null,
+            trackers: extractP2pTrackers(stream.sources),
+          });
+          if (!mounted) {
+            void mediaEnginesIpc.p2pCloseStream(handle.stream_id).catch((err) => {
+              console.debug("p2p_close_stream failed after unmount:", normalizeError(err));
+            });
+            return;
+          }
+          launchPlayback(stream, handle.url, { p2pStreamId: handle.stream_id });
+        } catch (err) {
+          if (!mounted) return;
+          const msg = normalizeError(err);
+          if (msg.includes("p2p_consent_required") || msg.includes("p2p_disabled")) {
+            setPendingP2pStream(stream);
+            return;
+          }
+          setError(msg);
+        } finally {
+          if (mounted) setResolvingKey(null);
+        }
       } else {
         showToast("Stream source requires external resolution.");
       }
@@ -545,8 +591,8 @@ export function StreamsScreen(props: StreamsScreenProps) {
     }
   };
 
-  const backdropSrc = () => resolveArtworkUrl(backdrop(), 2048);
-  const logoSrc = () => resolveArtworkUrl(props.logoUrl, 1200);
+  const backdropSrc = () => resolveArtworkUrl(backdrop(), 1280);
+  const logoSrc = () => resolveArtworkUrl(props.logoUrl, 640);
   const isEpisode = () => props.season != null && props.episode != null;
 
   const resumeText = createMemo(() => {
@@ -954,6 +1000,27 @@ export function StreamsScreen(props: StreamsScreenProps) {
           </div>
         </div>
       </div>
+
+      <Show when={pendingP2pStream()}>
+        {(stream) => (
+          <P2pConsentModal
+            onCancel={() => setPendingP2pStream(null)}
+            onEnable={() => {
+              const target = stream();
+              setPendingP2pStream(null);
+              void (async () => {
+                try {
+                  await mediaEnginesIpc.p2pSetConsent(true);
+                  if (!mounted) return;
+                  await activateStream(target);
+                } catch (err) {
+                  if (mounted) setError(normalizeError(err));
+                }
+              })();
+            }}
+          />
+        )}
+      </Show>
     </div>
   );
 }

@@ -209,7 +209,10 @@ fn parse_subtitle_array(arr: &[Value]) -> Vec<StreamSubtitle> {
             let language = subtitle_text(sub.get("lang"))
                 .or_else(|| subtitle_text(sub.get("language")))
                 .unwrap_or_else(|| "und".to_owned());
-            let name = subtitle_text(sub.get("label")).or_else(|| subtitle_text(sub.get("name")));
+            let name = subtitle_text(sub.get("label"))
+                .or_else(|| subtitle_text(sub.get("name")))
+                .or_else(|| subtitle_text(sub.get("subtitleFileName")))
+                .or_else(|| subtitle_text(sub.get("movieReleaseName")));
             Some(StreamSubtitle {
                 url,
                 language,
@@ -576,4 +579,25 @@ fn json_str_map(obj: &serde_json::Map<String, Value>) -> BTreeMap<String, String
             Some((kt.to_owned(), vs))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod subtitle_parse_tests {
+    use super::parse_subtitles_response;
+
+    #[test]
+    fn parses_opensubtitles_v3_filename_and_release_fallbacks() {
+        let payload = r#"{
+            "subtitles": [
+                {"url": "https://subs5.strem.io/file/1", "lang": "eng", "subtitleFileName": "Movie.2025.1080p.srt", "movieReleaseName": "Rel1"},
+                {"url": "https://subs5.strem.io/file/2", "lang": "ara", "movieReleaseName": "Movie.2025.BluRay"},
+                {"url": "https://subs5.strem.io/file/3", "lang": "fra", "name": "French Retail", "subtitleFileName": "Ignored.srt"}
+            ]
+        }"#;
+        let items = parse_subtitles_response(payload).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name.as_deref(), Some("Movie.2025.1080p.srt"));
+        assert_eq!(items[1].name.as_deref(), Some("Movie.2025.BluRay"));
+        assert_eq!(items[2].name.as_deref(), Some("French Retail"));
+    }
 }

@@ -1,49 +1,27 @@
-import { createSignal, onCleanup, onMount } from "solid-js";
+import { createUniqueId } from "solid-js";
+import {
+  activeBrandIcon,
+  AERO_WING_LOWER_PATH,
+  AERO_WING_UPPER_PATH,
+  resolveAeroWingPalette,
+} from "../core/brandLogo";
+import type { AppIconOption } from "../core/types";
 import styles from "./BrandWordmark.module.css";
-
-function resolveWordmarkSrc(): string {
-  if (typeof document === "undefined") return "/brand/app_logo_wordmark_original.png";
-  const theme = document.documentElement.getAttribute("data-theme") ?? "";
-  switch (theme) {
-    case "gold":
-      return "/brand/app_logo_wordmark_gold.png";
-    case "jade":
-      return "/brand/app_logo_wordmark_emerald.png";
-    case "rose_gold":
-      return "/brand/app_logo_wordmark_rose_gold.png";
-    case "arctic_blue":
-      return "/brand/app_logo_wordmark_arctic_blue.png";
-    case "graphite":
-      return "/brand/app_logo_wordmark_graphite.png";
-    default:
-      return "/brand/app_logo_wordmark_original.png";
-  }
-}
 
 export interface BrandWordmarkProps {
   class?: string;
   themeReactive?: boolean;
+  colorway?: AppIconOption;
 }
 
 export function BrandWordmark(props: BrandWordmarkProps) {
-  const isThemeReactive = () => props.themeReactive !== false;
-  const [src, setSrc] = createSignal(
-    isThemeReactive() ? resolveWordmarkSrc() : "/brand/app_logo_wordmark.png",
-  );
-
-  onMount(() => {
-    if (!isThemeReactive()) {
-      setSrc("/brand/app_logo_wordmark.png");
-      return;
-    }
-    setSrc(resolveWordmarkSrc());
-    const observer = new MutationObserver(() => setSrc(resolveWordmarkSrc()));
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    onCleanup(() => observer.disconnect());
-  });
+  const uid = createUniqueId();
+  const upperGradId = `aero-u-${uid}`;
+  const lowerGradId = `aero-l-${uid}`;
+  const palette = () =>
+    resolveAeroWingPalette(
+      props.colorway ?? (props.themeReactive === false ? "arctic_blue" : activeBrandIcon()),
+    );
 
   return (
     <span
@@ -52,7 +30,27 @@ export function BrandWordmark(props: BrandWordmarkProps) {
       role="img"
       aria-label="nuvioAir"
     >
-      <img src={src()} alt="" aria-hidden="true" class={styles.mark} />
+      <svg
+        viewBox="0 0 64 64"
+        fill="none"
+        aria-hidden="true"
+        class={styles.mark}
+      >
+        <defs>
+          <linearGradient id={upperGradId} x1="10%" y1="10%" x2="92%" y2="90%">
+            <stop offset="0%" stop-color={palette().c1} />
+            <stop offset="52%" stop-color={palette().c2} />
+            <stop offset="100%" stop-color={palette().c3} />
+          </linearGradient>
+          <linearGradient id={lowerGradId} x1="0%" y1="35%" x2="100%" y2="65%">
+            <stop offset="0%" stop-color={palette().c3} />
+            <stop offset="55%" stop-color={palette().c2} />
+            <stop offset="100%" stop-color={palette().c1} />
+          </linearGradient>
+        </defs>
+        <path d={AERO_WING_LOWER_PATH} fill={`url(#${lowerGradId})`} opacity="0.80" />
+        <path d={AERO_WING_UPPER_PATH} fill={`url(#${upperGradId})`} />
+      </svg>
       <span class={styles.word}>
         <span class={styles.nuvio}>nuvio</span>
         <span class={styles.air}>Air</span>

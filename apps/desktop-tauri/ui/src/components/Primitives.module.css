@@ -9,7 +9,7 @@
   width: 100%;
   padding-inline: var(--space-screen-x);
   padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
-  padding-block-start: var(--space-screen-top);
+  padding-block-start: max(var(--space-screen-top), var(--window-controls-inset-top, 0px));
   padding-block-end: calc(18 * var(--dp));
 }
 
@@ -465,6 +465,134 @@
   align-items: center;
   justify-content: center;
   background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+
+/* ---- NuvioDropdownChip (DropdownChip.kt + Menu.kt: portal popover, 44dp rows, accent check) ---- */
+.dropdownChip {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6 * var(--dp));
+  padding: calc(8 * var(--dp)) calc(12 * var(--dp));
+  border-radius: calc(12 * var(--dp));
+  border: none;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 600;
+  white-space: nowrap;
+  outline: none;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.dropdownChip:hover:not(:disabled) {
+  background: var(--overlay-hover);
+}
+
+.dropdownChip:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--focus-ring);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.dropdownChip:disabled {
+  color: var(--text-disabled);
+}
+
+.dropdownChipBackdrop {
+  padding: calc(6 * var(--dp)) calc(12 * var(--dp));
+  border-radius: calc(20 * var(--dp));
+  background: rgb(255 255 255 / 0.12);
+}
+
+.dropdownChipBackdrop:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.18);
+}
+
+:global(html[data-bp-1200="1"]) .dropdownChipBackdrop {
+  padding: calc(8 * var(--dp)) calc(14 * var(--dp));
+}
+
+.dropdownChipText {
+  max-width: calc(220 * var(--dp));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dropdownChevron {
+  display: inline-flex;
+  transform: rotate(90deg);
+  color: var(--text-muted);
+}
+
+.dropdownChipBackdrop .dropdownChevron {
+  color: rgb(255 255 255 / 0.72);
+}
+
+.dropdownChip:disabled .dropdownChevron {
+  color: var(--border-default);
+}
+
+.dropdownPortalMenu {
+  position: fixed;
+  z-index: calc(var(--z-dialog) + 2);
+  min-width: calc(188 * var(--dp));
+  max-width: min(calc(360 * var(--dp)), calc(100vw - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(8 * var(--dp));
+  border-radius: calc(16 * var(--dp));
+  background-color: var(--surface-popover);
+  box-shadow: 0 calc(12 * var(--dp)) calc(28 * var(--dp)) rgb(0 0 0 / 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+}
+
+.dropdownPortalItem {
+  flex-shrink: 0;
+  width: 100%;
+  min-height: calc(44 * var(--dp));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12 * var(--dp));
+  padding: calc(10 * var(--dp)) calc(12 * var(--dp));
+  border: none;
+  border-radius: calc(10 * var(--dp));
+  background: transparent;
+  color: var(--text-primary);
+  font-size: calc(14 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 500;
+  text-align: start;
+  outline: none;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.dropdownPortalItem:hover:not(:disabled),
+.dropdownPortalItem:focus-visible:not(:disabled) {
+  background: var(--overlay-hover);
+}
+
+.dropdownPortalItem:disabled {
+  color: var(--text-disabled);
+}
+
+.dropdownPortalItemSelected {
+  font-weight: 600;
+}
+
+.dropdownPortalLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdownCheck {
+  flex-shrink: 0;
   color: var(--accent);
 }
 

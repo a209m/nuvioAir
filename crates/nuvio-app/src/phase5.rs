@@ -684,6 +684,32 @@ fn load_custom_player_path(facade: &AppFacade) -> Option<PathBuf> {
 
 // ---- `AppFacade` Phase 5 methods ----
 
+fn is_loopback_or_unspecified_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => {
+            let lower = d.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        None => false,
+    }
+}
+
+fn is_remote_http_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        && !is_loopback_or_unspecified_url(raw)
+}
+
 impl AppFacade {
     pub fn subtitle_fonts_dir(&self) -> PathBuf {
         self.storage.paths().cache_dir.join(SUBTITLE_FONTS_DIR_NAME)
@@ -914,7 +940,9 @@ impl AppFacade {
                 ),
             )?;
             Ok(())
-        })
+        })?;
+        self.invalidate_home_cache();
+        Ok(())
     }
 
     pub async fn trailer_resolve(
@@ -1090,6 +1118,7 @@ impl AppFacade {
         if video_id.is_empty() {
             return Ok(Vec::new());
         }
+        let _ = self.addon_repo.hydrate_missing_manifests(profile_index).await;
         let addons = self.addon_repo.list(profile_index)?;
         let sub_addons: Vec<_> = addons
             .into_iter()
@@ -1109,10 +1138,7 @@ impl AppFacade {
             video_size: req.video_size_bytes,
             filename: req.filename.clone(),
         };
-        if let Some(url) = req
-            .video_url
-            .as_deref()
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        if let Some(url) = req.video_url.as_deref().filter(|u| is_remote_http_url(u))
             && let Ok(Some((hash, size))) =
                 nuvio_streams::subtitles::compute_opensubtitles_hash_http(
                     self.addon_client.http_client(),
@@ -1734,5 +1760,33 @@ mod tests {
             assert!(parse_sub_uri(bad).is_none(), "expected reject: {bad}");
         }
         assert!(parse_sub_uri("nuvio-sub://localhost/downloads/abc123/manifest.json").is_some());
+    }
+
+    #[test]
+    fn loopback_or_unspecified_url_skips_p2p_range_hash() {
+        for local in [
+            "http://127.0.0.1:56293/stream/abc",
+            "http://127.0.0.2:8080/video.mkv",
+            "http://localhost:9000/video.mkv",
+            "http://sub.localhost/video.mkv",
+            "http://[::1]:56293/stream/abc",
+            "http://[::ffff:127.0.0.1]:56293/stream/abc",
+            "http://[::ffff:0.0.0.0]:8080/stream/abc",
+            "http://0.0.0.0:8080/stream/abc",
+            "http://[::]:8080/stream/abc",
+            "HTTP://127.0.0.1:8080/stream/abc",
+        ] {
+            assert!(is_loopback_or_unspecified_url(local), "expected local: {local}");
+            assert!(!is_remote_http_url(local), "expected skip hash: {local}");
+        }
+        for remote in [
+            "https://cdn.example.com/movie.mkv",
+            "HTTPS://1.1.1.1/movie.mkv",
+        ] {
+            assert!(!is_loopback_or_unspecified_url(remote), "expected remote: {remote}");
+            assert!(is_remote_http_url(remote), "expected allow hash: {remote}");
+        }
+        assert!(!is_loopback_or_unspecified_url("not-a-url"));
+        assert!(!is_remote_http_url("not-a-url"));
     }
 }

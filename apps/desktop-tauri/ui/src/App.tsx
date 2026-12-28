@@ -1,4 +1,5 @@
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -15,14 +16,18 @@ import {
   type ProfileEntry,
 } from "./components/DesktopHoverSidebar";
 import { DesktopTopBar } from "./components/DesktopTopBar";
-import { LoadingArc, showToast, ToastHost } from "./components/Primitives";
-import { ProfileMeshBackground } from "./components/ProfileMeshBackground";
+import { OverlayScrollbar } from "./components/OverlayScrollbar";
+import { WindowTitlebar } from "./components/WindowTitlebar";
+import { listen } from "@tauri-apps/api/event";
+import { LoadingArc, setAppFullscreen, showToast, ToastHost } from "./components/Primitives";
 import { SplashLottie } from "./components/SplashLottie";
+import { setActiveBrandIcon, shouldShowLaunchIntro } from "./core/brandLogo";
 import {
   applyCardDepthVars,
   applyCustomThemeVars,
   DEFAULT_CARD_DEPTH_STYLE,
   DEFAULT_CUSTOM_GRADIENT,
+  resolveCustomGradientForTier,
 } from "./core/customTheme";
 import type { CatalogTargetDto } from "./core/discoveryIpc";
 import {
@@ -43,12 +48,15 @@ import {
   setActiveLocaleBundle,
 } from "./core/i18n";
 import {
+  createShellPrefsTracker,
   ipc,
   isTauriRuntime,
   normalizeError,
   parseAppDeepLinkPayload,
   setRuntimeOsHint,
 } from "./core/ipc";
+import { mediaEnginesIpc } from "./core/mediaEnginesIpc";
+import type { P2pStatsSnapshot as PlayerP2pStats } from "./core/playerIpc";
 import {
   createDefaultProfileSummaries,
   DEFAULT_AUTH_STATE,
@@ -198,9 +206,9 @@ function applyViewportScale(width: number, height: number): number {
 }
 
 const DEFAULT_ICONS: readonly AppIconMetadata[] = [
-  { option: "original", key: "original", display_name: "Original", requires_gold_theme: false, png_filename: "app-icon-original-transparent.png", ico_filename: "app-icon-original-transparent.ico", icns_filename: "app-icon-original-transparent.icns" },
-  { option: "gold", key: "gold", display_name: "Gold", requires_gold_theme: true, png_filename: "app-icon-gold-transparent.png", ico_filename: "app-icon-gold-transparent.ico", icns_filename: "app-icon-gold-transparent.icns" },
   { option: "arctic_blue", key: "arctic_blue", display_name: "Arctic Blue", requires_gold_theme: false, png_filename: "app-icon-arctic_blue-transparent.png", ico_filename: "app-icon-arctic_blue-transparent.ico", icns_filename: "app-icon-arctic_blue-transparent.icns" },
+  { option: "original", key: "original", display_name: "Sky Blue", requires_gold_theme: false, png_filename: "app-icon-original-transparent.png", ico_filename: "app-icon-original-transparent.ico", icns_filename: "app-icon-original-transparent.icns" },
+  { option: "gold", key: "gold", display_name: "Gold", requires_gold_theme: false, png_filename: "app-icon-gold-transparent.png", ico_filename: "app-icon-gold-transparent.ico", icns_filename: "app-icon-gold-transparent.icns" },
   { option: "emerald", key: "emerald", display_name: "Emerald", requires_gold_theme: false, png_filename: "app-icon-emerald-transparent.png", ico_filename: "app-icon-emerald-transparent.ico", icns_filename: "app-icon-emerald-transparent.icns" },
   { option: "rose_gold", key: "rose_gold", display_name: "Rose Gold", requires_gold_theme: false, png_filename: "app-icon-rose_gold-transparent.png", ico_filename: "app-icon-rose_gold-transparent.ico", icns_filename: "app-icon-rose_gold-transparent.icns" },
   { option: "copper", key: "copper", display_name: "Copper", requires_gold_theme: false, png_filename: "app-icon-copper-transparent.png", ico_filename: "app-icon-copper-transparent.ico", icns_filename: "app-icon-copper-transparent.icns" },
@@ -225,6 +233,13 @@ const EMPTY_TELEMETRY: TelemetrySnapshot = {
   rtx_vsr: false,
   rtx_hdr: false,
   end_error: null,
+  tracks: {
+    audio_tracks: [],
+    subtitle_tracks: [],
+    active_audio_id: null,
+    active_sub_id: null,
+    active_secondary_sub_id: null,
+  },
 };
 
 export function App() {
@@ -257,9 +272,13 @@ export function App() {
     close_to_tray: false,
     controller_enabled: true,
     controller_sound: true,
+    launch_intro_enabled: true,
   });
-  const [activeIcon, setActiveIcon] = createSignal<AppIconOption>("original");
+  const [activeIcon, setActiveIcon] = createSignal<AppIconOption>("arctic_blue");
   const [icons, setIcons] = createSignal<readonly AppIconMetadata[]>(DEFAULT_ICONS);
+  createEffect(() => {
+    setActiveBrandIcon(activeIcon());
+  });
   const [profileSummaries, setProfileSummaries] = createSignal<readonly ProfileSummary[]>(
     DEFAULT_PROFILE_SUMMARIES,
   );
@@ -270,11 +289,31 @@ export function App() {
   );
   const [server, setServer] = createSignal<ServerStatusDto>(DEFAULT_SERVER_STATUS);
   const [networkCondition, setNetworkCondition] = createSignal<NetworkConditionDto>("unknown");
-  const [rememberLastProfile, setRememberLastProfile] = createSignal(false);
+  const [rememberLastProfile, setRememberLastProfile] = createSignal(true);
+  const [hasEverSelectedProfile, setHasEverSelectedProfile] = createSignal(false);
   const [memberAccess, setMemberAccess] = createSignal<MemberAccessDto>(DEFAULT_MEMBER_ACCESS);
   const [avatarCatalog, setAvatarCatalog] = createSignal<readonly AvatarCatalogItemDto[]>([]);
   const [signedOutNotice, setSignedOutNotice] = createSignal(false);
   const [syncStatus, setSyncStatus] = createSignal<SyncStatusDto | null>(null);
+  const [homeSyncRevision, setHomeSyncRevision] = createSignal(0);
+  let lastFullSyncKey: string | null = null;
+  const handleSyncStatusUpdate = (status: SyncStatusDto) => {
+    setSyncStatus(status);
+    if (status.network_condition) {
+      setNetworkCondition(status.network_condition);
+    }
+    if ((status.scope === "full" || status.scope === "activity") && !status.refreshing && status.last_ok) {
+      if (status.last_synced_ms == null) {
+        setHomeSyncRevision((n) => n + 1);
+      } else {
+        const key = `${status.profile_index}:${status.last_synced_ms}`;
+        if (key !== lastFullSyncKey) {
+          lastFullSyncKey = key;
+          setHomeSyncRevision((n) => n + 1);
+        }
+      }
+    }
+  };
   const [policy, setPolicy] = createSignal<Record<string, unknown>>({});
   const [startupUnlockProfileIndex, setStartupUnlockProfileIndex] = createSignal<number | null>(null);
   const [startupLockedProfileIndex, setStartupLockedProfileIndex] = createSignal<number | null>(null);
@@ -315,13 +354,18 @@ export function App() {
   const [playerError, setPlayerError] = createSignal<string | null>(null);
   const [homeError, setHomeError] = createSignal<string | null>(null);
   const [telemetry, setTelemetry] = createSignal<TelemetrySnapshot>(EMPTY_TELEMETRY);
+  const [p2pStats, setP2pStats] = createSignal<PlayerP2pStats | null>(null);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
+  const [pipActive, setPipActive] = createSignal(false);
+  const [playerChromeVisible, setPlayerChromeVisible] = createSignal(true);
 
   let openSeq = 0;
+  let activeP2pStreamId: string | null = null;
   let memberAccessSeq = 0;
   let avatarCatalogSeq = 0;
   let appDisposed = false;
   let sidebarEl: HTMLElement | undefined;
+  const [mainEl, setMainEl] = createSignal<HTMLElement | undefined>(undefined);
 
   onCleanup(() => {
     appDisposed = true;
@@ -361,6 +405,35 @@ export function App() {
 
   const currentRoute = createMemo(() => navSnap().current.route);
   const playerActive = createMemo(() => currentRoute().name === "Player");
+  const isWindowsHost = createMemo(() => {
+    const os = runtime()?.os;
+    if (os) return os.toLowerCase().includes("win");
+    return (
+      typeof navigator !== "undefined" &&
+      /win/i.test(navigator.userAgent || navigator.platform || "")
+    );
+  });
+  const showWindowTitlebar = createMemo(
+    () => isTauriRuntime() && isWindowsHost() && !isFullscreen() && !pipActive(),
+  );
+
+  createEffect(() => {
+    if (!playerActive()) setPlayerChromeVisible(true);
+  });
+
+  createEffect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    const visible = showWindowTitlebar();
+    root.style.setProperty(
+      "--window-controls-inset-end",
+      visible ? "calc(140 * var(--dp))" : "0px",
+    );
+    root.style.setProperty(
+      "--window-controls-inset-top",
+      visible ? "calc(34 * var(--dp))" : "0px",
+    );
+  });
   const hidesNav = createMemo(() => routeHidesNav(currentRoute()));
   const useSidebar = createMemo(
     () =>
@@ -373,17 +446,23 @@ export function App() {
     () => currentRoute().name === "Tabs" && navSnap().activeTab === "Home",
   );
   const isSettingsTab = createMemo(
-    () => currentRoute().name === "Tabs" && navSnap().activeTab === "Settings",
+    () =>
+      (currentRoute().name === "Tabs" && navSnap().activeTab === "Settings") ||
+      currentRoute().name === "SettingsDestination" ||
+      currentRoute().name === "Membership",
   );
   const drawsUnderBar = createMemo(() =>
     routeDrawsUnderVerticalBar(currentRoute(), navSnap().activeTab),
   );
 
-  // Sync root theme / AMOLED / custom palette vars reactively
+  // Sync root theme / AMOLED / custom palette vars reactively (never persist tier-flattened fallback)
   createEffect(() => {
     const tId = theme();
     const am = amoled();
-    const grad = customGradient();
+    const grad = resolveCustomGradientForTier(
+      customGradient(),
+      Boolean(memberAccess().tier),
+    );
     document.documentElement.setAttribute("data-theme", tId);
     document.documentElement.setAttribute("data-amoled", am ? "true" : "false");
     applyCustomThemeVars(grad, tId === "custom", am);
@@ -398,34 +477,109 @@ export function App() {
     }
   };
 
-  const launchPlayer = async (targetPath: string) => {
+  const launchPlayer = async (
+    targetPath: string,
+    opts?: {
+      title?: string;
+      p2pStreamId?: string | null;
+      mediaType?: string;
+      metaId?: string;
+      imdbId?: string;
+      season?: number;
+      episode?: number;
+      filename?: string;
+      videoSizeBytes?: number;
+    },
+  ) => {
     const trimmed = targetPath.trim();
     if (!trimmed) {
       setHomeError("Enter a local media path or pick a file first.");
       return;
     }
     const seq = ++openSeq;
+    if (splashVisible()) setSplashVisible(false);
+    const p2pId = opts?.p2pStreamId ?? null;
+    const isHttpUrl = /^https?:\/\//i.test(trimmed);
+    const displayTitle = opts?.title?.trim() || (isHttpUrl ? "nuvioAir" : trimmed);
+    activeP2pStreamId = p2pId;
     setHomeError(null);
     setPlayerError(null);
     setMediaPath(trimmed);
     setTelemetry(EMPTY_TELEMETRY);
-    router.push({ name: "Player", launchId: seq, title: trimmed, path: trimmed }, { launchSingleTop: true });
+    setP2pStats(null);
+    router.push(
+      {
+        name: "Player",
+        launchId: seq,
+        title: displayTitle,
+        path: trimmed,
+        mediaType: opts?.mediaType,
+        metaId: opts?.metaId,
+        imdbId: opts?.imdbId,
+        season: opts?.season,
+        episode: opts?.episode,
+        filename: opts?.filename,
+        videoSizeBytes: opts?.videoSizeBytes,
+      },
+      { launchSingleTop: true },
+    );
     let receivedLive = false;
     try {
-      const initial = await ipc.playerOpen(trimmed, (snap) => {
-        if (seq === openSeq) {
-          receivedLive = true;
-          setTelemetry(snap);
-        }
-      });
-      if (seq === openSeq && !receivedLive) setTelemetry(initial);
+      const initial = await ipc.playerOpen(
+        trimmed,
+        (snap) => {
+          if (seq === openSeq) {
+            receivedLive = true;
+            setTelemetry((prev) =>
+              snap.tracks == null ? { ...snap, tracks: prev.tracks } : snap,
+            );
+          }
+        },
+        { title: displayTitle, p2pStreamId: p2pId },
+      );
+      if (seq === openSeq && !receivedLive) {
+        setTelemetry((prev) =>
+          initial.tracks == null ? { ...initial, tracks: prev.tracks } : initial,
+        );
+      }
+      if (seq === openSeq && p2pId && activeP2pStreamId === p2pId) {
+        void mediaEnginesIpc
+          .p2pSubscribeStats((stats) => {
+            if (seq === openSeq && activeP2pStreamId === p2pId) {
+              setP2pStats({
+                downloadSpeedBps: stats.download_bps,
+                uploadSpeedBps: stats.upload_bps,
+                peers: stats.peers,
+                seeders: stats.seeds,
+                progress: stats.buffer_pct,
+              });
+            }
+          })
+          .catch((err) => {
+            console.debug("p2p_subscribe_stats failed:", normalizeError(err));
+          });
+      }
     } catch (err) {
-      if (seq === openSeq) setPlayerError(normalizeError(err));
+      if (p2pId) {
+        void mediaEnginesIpc.p2pCloseStream(p2pId).catch((closeErr) => {
+          console.debug("p2p_close_stream failed after open error:", normalizeError(closeErr));
+        });
+      }
+      if (seq === openSeq) {
+        if (activeP2pStreamId === p2pId) {
+          activeP2pStreamId = null;
+          setP2pStats(null);
+        }
+        setPlayerError(normalizeError(err));
+      }
     }
   };
 
   const exitPlayer = async () => {
     openSeq++;
+    activeP2pStreamId = null;
+    setP2pStats(null);
+    setPipActive(false);
     try {
       await ipc.playerCommand({ cmd: "stop" });
     } catch {
@@ -438,12 +592,94 @@ export function App() {
     }
   };
 
+  let fullscreenInFlight = false;
+  let activeFsAnim: Animation | null = null;
+  let pendingFsResize: (() => void) | null = null;
+  let pendingFsTimer = 0;
+
+  const clearPendingFsZoom = () => {
+    if (pendingFsResize) {
+      window.removeEventListener("resize", pendingFsResize);
+      pendingFsResize = null;
+    }
+    if (pendingFsTimer) {
+      window.clearTimeout(pendingFsTimer);
+      pendingFsTimer = 0;
+    }
+  };
+
+  const triggerFullscreenZoom = (entering: boolean) => {
+    clearPendingFsZoom();
+    activeFsAnim?.cancel();
+    activeFsAnim = null;
+    if (
+      playerActive() ||
+      (typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    ) {
+      return;
+    }
+    let fired = false;
+    const runZoom = () => {
+      if (fired) return;
+      fired = true;
+      clearPendingFsZoom();
+      const target = mainEl();
+      if (!target || playerActive() || typeof target.animate !== "function") return;
+      const atTop = window.scrollY <= 4;
+      const duration = entering ? 420 : 165;
+      const easing = entering
+        ? "cubic-bezier(0.22, 1, 0.36, 1)"
+        : "cubic-bezier(0.2, 0, 0, 1)";
+      const keyframes: Keyframe[] = atTop
+        ? entering
+          ? [
+              { transform: "scale(0.955)", opacity: 0.92 },
+              { transform: "scale(1)", opacity: 1 },
+            ]
+          : [
+              { transform: "scale(1.035)", opacity: 0.96 },
+              { transform: "scale(1)", opacity: 1 },
+            ]
+        : [{ opacity: entering ? 0.92 : 0.96 }, { opacity: 1 }];
+      if (atTop) {
+        target.style.transformOrigin = `50% ${Math.round(window.innerHeight * 0.5)}px`;
+      }
+      const anim = target.animate(keyframes, { duration, easing, fill: "none" });
+      activeFsAnim = anim;
+      const cleanup = () => {
+        if (activeFsAnim === anim) {
+          activeFsAnim = null;
+          target.style.transformOrigin = "";
+        }
+      };
+      anim.onfinish = cleanup;
+      anim.oncancel = cleanup;
+    };
+    pendingFsResize = runZoom;
+    window.addEventListener("resize", runZoom, { once: true });
+    pendingFsTimer = window.setTimeout(runZoom, 75);
+  };
+
+  const applyFullscreenState = (next: boolean, animate = false) => {
+    const prev = isFullscreen();
+    setIsFullscreen(next);
+    setAppFullscreen(next);
+    if (animate && next !== prev) {
+      triggerFullscreenZoom(next);
+    }
+  };
+
   const toggleFullscreen = async () => {
+    if (fullscreenInFlight) return;
+    fullscreenInFlight = true;
     try {
       const next = await ipc.toggleFullscreen();
-      setIsFullscreen(next);
+      applyFullscreenState(next, true);
     } catch (err) {
       setHomeError(normalizeError(err));
+    } finally {
+      fullscreenInFlight = false;
     }
   };
 
@@ -497,37 +733,79 @@ export function App() {
     }
   };
 
+  const shellPrefsTracker = createShellPrefsTracker();
   const updateShellPrefs = async (patch: Partial<ShellPrefs>) => {
-    const next: ShellPrefs = { ...shellPrefs(), ...patch };
+    const keys = Object.keys(patch) as Array<keyof ShellPrefs>;
+    if (!keys.length) return;
+    const prev = shellPrefs();
+    const mySeqs = shellPrefsTracker.begin(prev, patch);
+    const next: ShellPrefs = { ...prev, ...patch };
     setShellPrefs(next);
     setFocusPreferences({
       controllerEnabled: next.controller_enabled,
       soundEnabled: next.controller_sound,
     });
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      shellPrefsTracker.invalidate(keys);
+      return;
+    }
     try {
-      const saved = await ipc.setShellPrefs(next);
-      setShellPrefs(saved);
+      const saved = await ipc.setShellPrefs(patch);
+      const merged = shellPrefsTracker.resolve(shellPrefs(), mySeqs, saved);
+      setShellPrefs(merged);
+      setFocusPreferences({
+        controllerEnabled: merged.controller_enabled,
+        soundEnabled: merged.controller_sound,
+      });
     } catch (err) {
+      const restored = shellPrefsTracker.reject(shellPrefs(), prev, mySeqs);
+      setShellPrefs(restored);
+      setFocusPreferences({
+        controllerEnabled: restored.controller_enabled,
+        soundEnabled: restored.controller_sound,
+      });
       setHomeError(normalizeError(err));
     }
   };
 
+  const replayIntro = () => {
+    if (playerActive() || splashVisible()) return;
+    setSplashVisible(true);
+  };
+
+  let iconSeq = 0;
+  let iconRollback: AppIconOption | null = null;
   const selectIcon = async (key: AppIconOption) => {
+    const seq = ++iconSeq;
+    const prev = activeIcon();
+    if (iconRollback === null) iconRollback = prev;
+    const label = icons().find((i) => i.key === key)?.display_name ?? key;
     setActiveIcon(key);
     if (!isTauriRuntime()) {
-      showToast(`Icon selected: ${key}`);
+      iconRollback = null;
+      showToast(`Icon selected: ${label}`);
       return;
     }
     try {
       const res = await ipc.setAppIcon(key);
-      showToast(
-        res.requires_relaunch
-          ? `Icon set to ${res.icon} (${res.updated_entries} updated — relaunch to refresh)`
-          : `Icon applied: ${res.icon}`,
-      );
+      if (seq === iconSeq) {
+        iconRollback = null;
+        setActiveIcon(res.icon);
+        const appliedLabel = icons().find((i) => i.key === res.icon)?.display_name ?? res.icon;
+        showToast(
+          res.requires_relaunch
+            ? `Icon set to ${appliedLabel} (${res.updated_entries} updated — relaunch to refresh)`
+            : `Icon applied: ${appliedLabel}`,
+        );
+      } else {
+        iconRollback = res.icon;
+      }
     } catch (err) {
-      setHomeError(normalizeError(err));
+      if (seq === iconSeq) {
+        setActiveIcon(iconRollback ?? prev);
+        iconRollback = null;
+        setHomeError(normalizeError(err));
+      }
     }
   };
 
@@ -579,7 +857,11 @@ export function App() {
     }
   };
 
-  const switchProfile = async (index: number, pinVerified = false): Promise<boolean> => {
+  const switchProfile = async (
+    index: number,
+    pinVerified = false,
+    confirmSelection = false,
+  ): Promise<boolean> => {
     setProfileStackOpen(false);
     const target = profileSummaries().find((p) => p.profile_index === index);
     if (target?.pin_enabled && !pinVerified) {
@@ -588,7 +870,8 @@ export function App() {
       router.push({ name: "ProfileSelection" }, { launchSingleTop: true });
       return false;
     }
-    if (index === activeProfileIndex()) {
+    const sameProfile = index === activeProfileIndex();
+    if (sameProfile && !confirmSelection) {
       if (pinVerified || !target?.pin_enabled) {
         setStartupLockedProfileIndex(null);
       }
@@ -596,26 +879,35 @@ export function App() {
     }
     if (!isTauriRuntime()) {
       setActiveProfileIndex(index);
+      setHasEverSelectedProfile(true);
       setStartupLockedProfileIndex(null);
-      router.resetForProfileSwitch();
-      showToast(`Switched to ${target?.name || `profile #${index}`}`);
+      if (!sameProfile) {
+        router.resetForProfileSwitch();
+        showToast(`Switched to ${target?.name || `profile #${index}`}`);
+      }
       return true;
     }
     try {
       const res = await ipc.switchProfile(index);
       setActiveProfileIndex(res.active_profile_index);
+      setHasEverSelectedProfile(true);
       setStartupLockedProfileIndex(null);
       applyThemeSettings(res.theme);
+      shellPrefsTracker.invalidate(["nav_bar_style", "layout_mode"]);
       setShellPrefs((prev) => ({
         ...prev,
         nav_bar_style: res.nav_bar_style,
         layout_mode: res.layout_mode,
       }));
-      router.resetForProfileSwitch();
-      showToast(`Switched to ${target?.name || `profile #${index}`}`);
+      if (!sameProfile) {
+        router.resetForProfileSwitch();
+        showToast(`Switched to ${target?.name || `profile #${index}`}`);
+      }
       return true;
     } catch (err) {
-      setHomeError(normalizeError(err));
+      const msg = normalizeError(err);
+      setHomeError(msg);
+      showToast(msg);
       return false;
     }
   };
@@ -638,6 +930,11 @@ export function App() {
     }
     if (playerActive()) {
       openSeq++;
+      activeP2pStreamId = null;
+      setP2pStats(null);
+      void ipc.playerCommand({ cmd: "stop" }).catch((err) => {
+        console.debug("player_command stop failed on deep link:", normalizeError(err));
+      });
       setPlayerError(null);
       setTelemetry(EMPTY_TELEMETRY);
       while (router.getSnapshot().current.route.name === "Player") {
@@ -677,7 +974,16 @@ export function App() {
       close_to_tray: res.close_to_tray,
       controller_enabled: res.controller_enabled,
       controller_sound: res.controller_sound,
+      launch_intro_enabled: res.launch_intro_enabled ?? true,
     };
+    shellPrefsTracker.invalidate([
+      "nav_bar_style",
+      "layout_mode",
+      "close_to_tray",
+      "controller_enabled",
+      "controller_sound",
+      "launch_intro_enabled",
+    ]);
     setShellPrefs(nextPrefs);
     setFocusPreferences({
       controllerEnabled: nextPrefs.controller_enabled,
@@ -691,6 +997,9 @@ export function App() {
     if (res.network_condition) setNetworkCondition(res.network_condition);
     if (typeof res.remember_last_profile === "boolean") {
       setRememberLastProfile(res.remember_last_profile);
+    }
+    if (typeof res.has_ever_selected_profile === "boolean") {
+      setHasEverSelectedProfile(res.has_ever_selected_profile);
     }
     if (res.member_access) setMemberAccess(res.member_access);
     setSignedOutNotice(Boolean(res.signed_out_notice));
@@ -735,6 +1044,8 @@ export function App() {
     }
     try {
       await ipc.wipeLocalData();
+      activeP2pStreamId = null;
+      setP2pStats(null);
       setHomeError(null);
       setPlayerError(null);
       setMediaPath("");
@@ -870,10 +1181,7 @@ export function App() {
         ),
         attach(
           ipc.onSyncStatus((status) => {
-            setSyncStatus(status);
-            if (status.network_condition) {
-              setNetworkCondition(status.network_condition);
-            }
+            handleSyncStatusUpdate(status);
           }),
         ),
         attach(
@@ -885,6 +1193,20 @@ export function App() {
             if (cond) setNetworkCondition(cond);
           }),
         ),
+        attach(
+          listen<boolean>("window:fullscreen-changed", (event) => {
+            if (typeof event.payload === "boolean") {
+              applyFullscreenState(event.payload, true);
+            }
+          }),
+        ),
+        attach(
+          listen<boolean>("window:pip-changed", (event) => {
+            if (typeof event.payload === "boolean") {
+              setPipActive(event.payload);
+            }
+          }),
+        ),
       ]).then(() => {
         if (disposed) return;
 
@@ -892,11 +1214,21 @@ export function App() {
           .appReady()
           .then((res) => {
             if (disposed) return;
-            applyBootstrapState(res);
+            batch(() => {
+              applyBootstrapState(res);
+              if (
+                !shouldShowLaunchIntro({
+                  enabled: res.launch_intro_enabled,
+                  autoPlayPath: res.runtime.auto_play_path,
+                })
+              ) {
+                setSplashVisible(false);
+              }
+              setBootstrapped(true);
+            });
             if (res.runtime.auto_play_path) {
               void launchPlayer(res.runtime.auto_play_path);
             }
-            setBootstrapped(true);
           })
           .catch((err) => {
             if (disposed) return;
@@ -1017,6 +1349,9 @@ export function App() {
       uninstallFocus();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll);
+      clearPendingFsZoom();
+      activeFsAnim?.cancel();
+      activeFsAnim = null;
       for (const fn of unlisteners.splice(0)) fn();
     });
   });
@@ -1035,7 +1370,7 @@ export function App() {
         void refreshProfilesFromBackend();
       }
     },
-    onSyncStatusChange: setSyncStatus,
+    onSyncStatusChange: handleSyncStatusUpdate,
     onRefreshNetwork: () => refreshNetworkStatus(),
   }));
 
@@ -1095,26 +1430,60 @@ export function App() {
   });
 
   return (
-    <Show
-      when={!playerActive()}
-      fallback={
-        <Suspense fallback={null}>
-          <PlayerOverlay
-            mediaPath={mediaPath()}
-            title={currentRoute().name === "Player" ? (currentRoute() as Extract<AppRoute, { name: "Player" }>).title : undefined}
-            initialError={playerError()}
-            telemetry={telemetry()}
-            isFullscreen={isFullscreen()}
-            onToggleFullscreen={() => void toggleFullscreen()}
-            onExit={() => void exitPlayer()}
-          />
-        </Suspense>
-      }
-    >
-      <Show when={currentRoute().name === "ProfileSelection"}>
-        <ProfileMeshBackground paused={focusState().overlayActive} />
-      </Show>
-
+    <>
+      <Show
+        when={!playerActive()}
+        fallback={
+          <Suspense fallback={null}>
+            {(() => {
+              const pr = () =>
+                currentRoute().name === "Player"
+                  ? (currentRoute() as Extract<AppRoute, { name: "Player" }>)
+                  : undefined;
+              return (
+                <PlayerOverlay
+                  mediaPath={mediaPath()}
+                  title={pr()?.title}
+                  mediaType={pr()?.mediaType}
+                  metaId={pr()?.metaId}
+                  imdbId={pr()?.imdbId}
+                  season={pr()?.season}
+                  episode={pr()?.episode}
+                  filename={pr()?.filename}
+                  videoSizeBytes={pr()?.videoSizeBytes}
+                  partyAvailable={server().capabilities.watch_party}
+                  partyCanStart={(() => {
+                    const a = auth();
+                    return a.status === "authenticated" && !a.is_anonymous;
+                  })()}
+                  partyIsCustomServer={server().is_custom}
+                  partyProfile={(() => {
+                    const p =
+                      profileSummaries().find(
+                        (item) => item.profile_index === activeProfileIndex(),
+                      ) ?? profileSummaries()[0];
+                    return p
+                      ? {
+                          name: p.name,
+                          avatarUrl: p.avatar_url,
+                          avatarColor: p.avatar_color_hex,
+                        }
+                      : undefined;
+                  })()}
+                  initialError={playerError()}
+                  telemetry={telemetry()}
+                  p2pStats={p2pStats()}
+                  isFullscreen={isFullscreen()}
+                  overlayTitlebarActive={showWindowTitlebar()}
+                  onChromeVisibleChange={setPlayerChromeVisible}
+                  onToggleFullscreen={() => void toggleFullscreen()}
+                  onExit={() => void exitPlayer()}
+                />
+              );
+            })()}
+          </Suspense>
+        }
+      >
       <Show when={useSidebar()}>
         <DesktopHoverSidebar
           sidebarRef={(el) => (sidebarEl = el)}
@@ -1143,7 +1512,7 @@ export function App() {
         />
       </Show>
 
-      <main style={mainStyle()}>
+      <main ref={(el) => setMainEl(el)} style={mainStyle()}>
         {/* Retained 4 tabs keyed by profileEpoch (unmounts cleanly on profile switch!) */}
         <For each={[navSnap().profileEpoch]}>
           {() => (
@@ -1165,11 +1534,16 @@ export function App() {
                           onPickMedia={() => void openPicker()}
                           onLaunchPlayer={(p) => void launchPlayer(p)}
                           onToggleFullscreen={() => void toggleFullscreen()}
+                          overlayTitlebarActive={showWindowTitlebar()}
+                          syncRevision={homeSyncRevision()}
                         />
                       </Show>
                       <Show when={tab === "Search"}>
                         <Suspense fallback={<RouteFallback />}>
-                          <SearchScreen />
+                          <SearchScreen
+                            active={active()}
+                            onToggleFullscreen={() => void toggleFullscreen()}
+                          />
                         </Suspense>
                       </Show>
                       <Show when={tab === "Library"}>
@@ -1203,6 +1577,7 @@ export function App() {
                             onSelectLocale={(code) => void selectLocale(code)}
                             onUpdateShellPrefs={(patch) => void updateShellPrefs(patch)}
                             onSelectIcon={(key) => void selectIcon(key)}
+                            onReplayIntro={replayIntro}
                             onRememberLastChange={(enabled) => void handleRememberLastChange(enabled)}
                             onWipeData={() => void wipeData()}
                           />
@@ -1256,6 +1631,7 @@ export function App() {
             server={server()}
             onServerChanged={(next) => {
               setServer(next);
+              lastFullSyncKey = null;
               setSyncStatus(null);
               setMemberAccess(DEFAULT_MEMBER_ACCESS);
               setAvatarCatalog([]);
@@ -1284,8 +1660,9 @@ export function App() {
             auth={auth()}
             startupUnlockProfileIndex={startupUnlockProfileIndex()}
             avatarUrlsById={avatarUrlsById()}
+            meshPaused={focusState().overlayActive}
             onSelectProfile={(profile) => {
-              void switchProfile(profile.profile_index, true).then((ok) => {
+              void switchProfile(profile.profile_index, true, !hasEverSelectedProfile()).then((ok) => {
                 if (ok) {
                   router.selectTab("Home");
                   drainDeferredStartupIntents();
@@ -1335,6 +1712,7 @@ export function App() {
                     title: payload.title,
                     mediaType: r().type,
                     contentId: r().id,
+                    imdbId: payload.imdbId,
                     videoId: payload.videoId,
                     season: payload.season,
                     episode: payload.episode,
@@ -1364,7 +1742,10 @@ export function App() {
         </Show>
 
         <Show when={currentRoute().name === "Discover"}>
-          <SearchScreen />
+          <SearchScreen
+            active
+            onToggleFullscreen={() => void toggleFullscreen()}
+          />
         </Show>
 
         <Show when={currentRoute().name === "PersonDetail"}>
@@ -1446,7 +1827,17 @@ export function App() {
                 showId={r().showId}
                 onToggleFullscreen={() => void toggleFullscreen()}
                 onPlayLocal={(item) => {
-                  if (item.local_path) void launchPlayer(item.local_path);
+                  if (item.local_path) {
+                    const parentId = item.meta.parent_meta_id;
+                    void launchPlayer(item.local_path, {
+                      title: item.meta.title || undefined,
+                      mediaType: item.meta.parent_meta_type || item.meta.content_type,
+                      metaId: parentId,
+                      imdbId: /^tt\d+/i.test(parentId) ? parentId : undefined,
+                      season: item.meta.season_number ?? undefined,
+                      episode: item.meta.episode_number ?? undefined,
+                    });
+                  }
                 }}
               />
             );
@@ -1471,8 +1862,29 @@ export function App() {
                 episode={r().episode}
                 backdropUrl={r().backdropUrl}
                 manualSelection={r().manualSelection}
-                onPlayStream={(_stream, resolvedUrl) => {
-                  if (resolvedUrl) void launchPlayer(resolvedUrl);
+                onPlayStream={(stream, resolvedUrl, opts) => {
+                  if (!resolvedUrl) return;
+                  const epTag =
+                    r().season != null && r().episode != null
+                      ? `S${r().season} E${r().episode}`
+                      : null;
+                  const displayTitle = epTag
+                    ? `${r().title} · ${epTag}`
+                    : r().title || stream.filename || undefined;
+                  const cid = r().contentId ?? r().videoId;
+                  const resolvedImdbId =
+                    r().imdbId ?? (cid && /^tt\d+/i.test(cid) ? cid : undefined);
+                  void launchPlayer(resolvedUrl, {
+                    title: displayTitle,
+                    p2pStreamId: opts?.p2pStreamId ?? null,
+                    mediaType: r().mediaType,
+                    metaId: cid,
+                    imdbId: resolvedImdbId,
+                    season: r().season,
+                    episode: r().episode,
+                    filename: stream.filename ?? undefined,
+                    videoSizeBytes: stream.video_size ?? undefined,
+                  });
                 }}
                 onToggleFullscreen={() => void toggleFullscreen()}
               />
@@ -1509,7 +1921,6 @@ export function App() {
             rememberLastProfile={rememberLastProfile()}
             accountPanel={accountPanelProps()}
             initialSubPage="membership"
-            onBack={() => router.pop()}
             onToggleFullscreen={() => void toggleFullscreen()}
             onSelectTheme={(next) => void selectTheme(next)}
             onToggleAmoled={() => void toggleAmoled()}
@@ -1517,6 +1928,7 @@ export function App() {
             onSelectLocale={(code) => void selectLocale(code)}
             onUpdateShellPrefs={(patch) => void updateShellPrefs(patch)}
             onSelectIcon={(key) => void selectIcon(key)}
+            onReplayIntro={replayIntro}
             onRememberLastChange={(enabled) => void handleRememberLastChange(enabled)}
             onWipeData={() => void wipeData()}
           />
@@ -1542,7 +1954,6 @@ export function App() {
                 accountPanel={accountPanelProps()}
                 initialDestination={r().destination}
                 initialPageName={r().pageName}
-                onBack={() => router.pop()}
                 onToggleFullscreen={() => void toggleFullscreen()}
                 onSelectTheme={(next) => void selectTheme(next)}
                 onToggleAmoled={() => void toggleAmoled()}
@@ -1550,6 +1961,7 @@ export function App() {
                 onSelectLocale={(code) => void selectLocale(code)}
                 onUpdateShellPrefs={(patch) => void updateShellPrefs(patch)}
                 onSelectIcon={(key) => void selectIcon(key)}
+                onReplayIntro={replayIntro}
                 onRememberLastChange={(enabled) => void handleRememberLastChange(enabled)}
                 onWipeData={() => void wipeData()}
               />
@@ -1594,6 +2006,11 @@ export function App() {
         </Suspense>
       </main>
 
+      <OverlayScrollbar
+        contentEl={mainEl}
+        routeKey={`${navSnap().current.key}:${navSnap().activeTab}`}
+      />
+
       <ToastHost />
 
       <ControllerHintToolbar
@@ -1611,5 +2028,14 @@ export function App() {
         </Show>
       </Show>
     </Show>
+
+    <Show when={showWindowTitlebar()}>
+      <WindowTitlebar
+        playerActive={playerActive()}
+        playerChromeVisible={playerChromeVisible()}
+        uiScale={uiScale()}
+      />
+    </Show>
+    </>
   );
 }

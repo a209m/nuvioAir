@@ -42,6 +42,8 @@ html[dir="rtl"] .dirPrev {
 }
 
 .cinematicPageBackdropImg {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -49,6 +51,10 @@ html[dir="rtl"] .dirPrev {
   filter: blur(calc(48 * var(--dp))) saturate(1.12);
   transform: scale(1.14);
   display: block;
+}
+
+.cinematicPageBackdropImg[data-preblurred="true"] {
+  filter: none;
 }
 
 .cinematicPageScrim {
@@ -61,20 +67,24 @@ html[dir="rtl"] .dirPrev {
 .hero {
   position: relative;
   width: 100%;
-  height: var(--hero-h, clamp(calc(460 * var(--dp)), 56vw, calc(640 * var(--dp))));
-  overflow: hidden;
+  height: var(--hero-h, clamp(calc(460 * var(--dp)), 52vw, calc(600 * var(--dp))));
+  overflow: visible;
   display: flex;
   align-items: flex-end;
   isolation: isolate;
   touch-action: pan-y;
+  user-select: none;
   z-index: 1;
 }
 
 .heroBackdropContainer {
   position: absolute;
-  inset: 0;
+  inset-block-start: 0;
+  inset-inline: 0;
+  height: var(--hero-backdrop-h, 100vh);
   z-index: 0;
   overflow: hidden;
+  pointer-events: none;
 }
 
 .heroBackdropLayer {
@@ -82,36 +92,20 @@ html[dir="rtl"] .dirPrev {
   inset: 0;
   z-index: 0;
   transform-origin: center top;
-  will-change: transform;
 }
 
-.heroStretchLayer {
+.heroBackdropSlide {
   position: absolute;
   inset: 0;
   transform-origin: center top;
-  transition: transform 220ms var(--ease-standard);
-}
-
-.heroSlideFade {
-  position: absolute;
-  inset: 0;
-  animation: hero-fade-in 380ms var(--ease-fast-out-slow-in) both;
-}
-
-@keyframes hero-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+  will-change: transform, opacity;
 }
 
 .heroBackdropImg {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 20%;
+  object-position: center 32%;
   display: block;
 }
 
@@ -140,12 +134,12 @@ html[dir="rtl"] .dirPrev {
   inset: 0;
   background: linear-gradient(
     to right,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 96%, transparent) 0%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 90%, transparent) 8%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 76%, transparent) 16%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 54%, transparent) 26%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 30%, transparent) 36%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 12%, transparent) 46%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 92%, transparent) 0%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 84%, transparent) 8%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 68%, transparent) 16%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 46%, transparent) 26%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 24%, transparent) 36%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 8%, transparent) 46%,
     transparent 54%,
     transparent 100%
   );
@@ -156,26 +150,29 @@ html[dir="rtl"] .dirPrev {
 html[dir="rtl"] .heroFadeSide {
   background: linear-gradient(
     to left,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 96%, transparent) 0%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 90%, transparent) 8%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 76%, transparent) 16%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 54%, transparent) 26%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 30%, transparent) 36%,
-    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 12%, transparent) 46%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 92%, transparent) 0%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 84%, transparent) 8%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 68%, transparent) 16%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 46%, transparent) 26%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 24%, transparent) 36%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 8%, transparent) 46%,
     transparent 54%,
     transparent 100%
   );
 }
 
-/* Normal & Dominant modes: solid 300dp bottom fade + scrollFade^2 veil */
+/* Normal & Dominant modes: smooth multi-stop bottom fade over bleeding backdrop */
 .heroFadeBottom {
   position: absolute;
   inset-block-end: 0;
   inset-inline: 0;
-  height: calc(300 * var(--dp));
+  height: min(44%, calc(300 * var(--dp)));
   background: linear-gradient(
     to top,
     var(--hero-bg-color, var(--color-bg)) 0%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 82%, transparent) 24%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 44%, transparent) 56%,
+    color-mix(in srgb, var(--hero-bg-color, var(--color-bg)) 14%, transparent) 82%,
     transparent 100%
   );
   pointer-events: none;
@@ -193,6 +190,7 @@ html[dir="rtl"] .heroFadeSide {
 .heroTrailerSlot {
   position: absolute;
   inset: 0;
+  overflow: hidden;
   z-index: 1;
   pointer-events: none;
 }
@@ -205,12 +203,16 @@ html[dir="rtl"] .heroFadeSide {
 /* Exact HomeHeroSection.kt:860-893 top-end 48dp opaque surfaceVariant@0.82 circles (zero blur, zero border) */
 .heroTopActions {
   position: absolute;
-  inset-block-start: calc(32 * var(--dp));
+  inset-block-start: max(calc(32 * var(--dp)), calc(var(--window-controls-inset-top, 0px) + 12 * var(--dp)));
   inset-inline-end: var(--hero-pad-x, var(--space-screen-x));
   z-index: 5;
   display: flex;
   align-items: center;
   gap: calc(12 * var(--dp));
+}
+
+:global(html[dir="rtl"]) .heroTopActions {
+  inset-block-start: calc(32 * var(--dp));
 }
 
 .heroCircleBtn {
@@ -236,16 +238,25 @@ html[dir="rtl"] .heroFadeSide {
   outline-offset: calc(2 * var(--dp));
 }
 
-/* Content box: 58% width capped at 760dp; bottom=40dp (lerp 192dp ultrawide) */
+/* Content box: stacked absolute layers so concurrent slides never jump hero height */
 .heroContent {
   position: relative;
   z-index: 3;
   width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.heroContentLayer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--hero-pad-x, var(--space-screen-x)));
   padding-inline-end: calc(32 * var(--dp));
   padding-block-end: var(--hero-pad-bottom, calc(40 * var(--dp)));
-  will-change: transform;
-  transition: transform 280ms var(--ease-standard);
+  will-change: transform, opacity;
 }
 
 .heroContentInner {
@@ -255,21 +266,6 @@ html[dir="rtl"] .heroFadeSide {
   flex-direction: column;
   align-items: flex-start;
   cursor: pointer;
-}
-
-.heroContentAnimated {
-  animation: hero-content-in 360ms var(--ease-standard) both;
-}
-
-@keyframes hero-content-in {
-  from {
-    opacity: 0;
-    transform: translateY(calc(8 * var(--dp)));
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 .heroLogoSlot {
@@ -438,14 +434,15 @@ html[dir="rtl"] .heroLogo {
   outline-offset: calc(2 * var(--dp));
 }
 
-/* Pager dots (HomeHeroSection.kt:895-937): bottom=40dp, gap=8dp, 0.35 / 0.92 alpha */
+/* Pager dots aligned vertically with 48dp View Details button (0.35..0.92 alpha, 8..32dp width) */
 .heroNavControls {
   position: absolute;
   inset-inline-end: var(--hero-pad-x, var(--space-screen-x));
-  inset-block-end: calc(40 * var(--dp));
+  inset-block-end: calc(var(--hero-pad-bottom, calc(40 * var(--dp))) + calc(20 * var(--dp)));
   z-index: 4;
   display: flex;
   align-items: center;
+  contain: layout style;
 }
 
 .dots {
@@ -462,14 +459,6 @@ html[dir="rtl"] .heroLogo {
   border-radius: calc(999 * var(--dp));
   background: var(--text-primary);
   opacity: 0.35;
-  transition:
-    width var(--dur-normal) var(--ease-standard),
-    opacity var(--dur-normal) var(--ease-standard);
-}
-
-.dotActive {
-  width: calc(32 * var(--dp));
-  opacity: 0.92;
 }
 
 .dot:focus-visible {
@@ -484,7 +473,7 @@ html[dir="rtl"] .heroLogo {
   display: flex;
   flex-direction: column;
   gap: calc(24 * var(--dp));
-  padding-block-start: calc(12 * var(--dp));
+  padding-block-start: 0;
 }
 
 .section {
@@ -572,6 +561,14 @@ html[dir="rtl"] .heroLogo {
 .shelfWrap {
   position: relative;
   min-width: 0;
+}
+
+.shelfPlaceholderPoster {
+  height: calc(326 * var(--dp));
+}
+
+.shelfPlaceholderLandscape {
+  height: calc(184 * var(--dp));
 }
 
 /* Exact 10dp catalog card gap; vertical padding prevents scale(1.045) hover clipping */

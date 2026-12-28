@@ -61,7 +61,7 @@ use nuvio_core::{
 use nuvio_os::{
     AppIconMetadata, AppIconOption, IconApplyResult, KeepAwakeGuard, KeepAwakeManager,
     LogRingBuffer, OsMediaControls, PaletteCache, SentryConfig, SfxKind, SfxPlayer, WindowBounds,
-    sniff_safe_image_mime, sync_crash_hook,
+    downscale_image_for_width, sniff_safe_image_mime, sync_crash_hook,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,6 +93,7 @@ const KV_APP_ICON: &str = "app_icon";
 const KV_CONTROLLER_INPUT: &str = "controller_input";
 const KV_CONTROLLER_SOUND: &str = "controller_sound";
 const KV_DESKTOP_TRAY: &str = "desktop_tray";
+const KV_LAUNCH_INTRO: &str = "launch_intro_enabled";
 const KV_SELECTED_APP_LANGUAGE: &str = "selected_app_language";
 const KV_WINDOW_STATE: &str = "window_state";
 
@@ -103,9 +104,18 @@ const MAX_PENDING_DEEP_LINKS: usize = 64;
 const REMOTE_IMAGE_ALLOWED_HOSTS: &[&str] = &["", "localhost", "nuvio-img.localhost"];
 const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
-const MAX_IMAGE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMAGE_CACHE_FILES: usize = 2000;
+const REMOTE_IMG_RESIZE_CONCURRENCY: usize = 2;
+const REMOTE_IMG_BLUR_SIGMA: f32 = 6.0;
 static REMOTE_IMG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteImageFetchRequest {
+    pub url: String,
+    pub width: u32,
+    pub blur: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteImageError {
@@ -115,7 +125,22 @@ pub enum RemoteImageError {
     Io(String),
 }
 
-pub fn parse_remote_image_fetch_uri(raw_uri: &str) -> Result<(String, u32), AppError> {
+pub fn normalize_remote_image_width(raw: Option<u32>, blur: bool) -> u32 {
+    if blur {
+        return 160;
+    }
+    match raw {
+        None => 780,
+        Some(w) if w <= 200 => 160,
+        Some(w) if w <= 360 => 342,
+        Some(w) if w <= 560 => 500,
+        Some(w) if w <= 900 => 780,
+        Some(w) if w <= 1400 => 1280,
+        Some(_) => 1920,
+    }
+}
+
+pub fn parse_remote_image_fetch_uri(raw_uri: &str) -> Result<RemoteImageFetchRequest, AppError> {
     if raw_uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AppError::InvalidArgument("control character in image URI".to_owned()));
     }
@@ -140,10 +165,12 @@ pub fn parse_remote_image_fetch_uri(raw_uri: &str) -> Result<(String, u32), AppE
     }
     let mut target_url: Option<String> = None;
     let mut width_raw: Option<String> = None;
+    let mut blur_raw: Option<String> = None;
     for (k, v) in parsed.query_pairs() {
         match k.as_ref() {
             "url" if target_url.is_none() => target_url = Some(v.into_owned()),
             "w" if width_raw.is_none() => width_raw = Some(v.into_owned()),
+            "blur" if blur_raw.is_none() => blur_raw = Some(v.into_owned()),
             _ => {}
         }
     }
@@ -152,35 +179,82 @@ pub fn parse_remote_image_fetch_uri(raw_uri: &str) -> Result<(String, u32), AppE
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::InvalidArgument("missing url query parameter".to_owned()))?;
     validate_url_for_ssrf(&target, false)?;
-    let width = match width_raw.and_then(|s| s.trim().parse::<u32>().ok()) {
-        Some(w) if w > 640 => 2048,
-        _ => 640,
-    };
-    Ok((target, width))
+    let blur = blur_raw
+        .as_deref()
+        .is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"));
+    let width = normalize_remote_image_width(width_raw.and_then(|s| s.trim().parse::<u32>().ok()), blur);
+    Ok(RemoteImageFetchRequest {
+        url: target,
+        width,
+        blur,
+    })
 }
 
-pub fn remote_image_cache_key(width: u32, target_url: &str) -> String {
+pub fn remote_image_cache_key(width: u32, blur: bool, target_url: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(format!("v1:{width}:{target_url}").as_bytes());
+    hasher.update(format!("v3:{width}:{}:{target_url}", u8::from(blur)).as_bytes());
     hex::encode(hasher.finalize())
 }
 
-async fn fetch_remote_image_with_client(
-    client: &reqwest::Client,
-    images_dir: &Path,
-    target_url: &str,
-    width: u32,
-    allow_private_network: bool,
-) -> Result<(Vec<u8>, &'static str), RemoteImageError> {
-    let initial = validate_url_for_ssrf(target_url, allow_private_network)
-        .map_err(|e| RemoteImageError::BadRequest(e.to_string()))?;
-    let initial_scheme = initial.scheme().to_owned();
-    let clamped_w = if width > 640 { 2048 } else { 640 };
-    let key = remote_image_cache_key(clamped_w, initial.as_str());
-    let cache_path = images_dir.join(format!("{key}.bin"));
+fn tmdb_downsized_candidate_url(initial: &url::Url, width: u32) -> Option<url::Url> {
+    if initial.scheme() != "https"
+        || initial.query().is_some()
+        || initial.port().is_some()
+        || initial.fragment().is_some()
+    {
+        return None;
+    }
+    if !initial
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("image.tmdb.org"))
+    {
+        return None;
+    }
+    let path = initial.path();
+    let (rest, allow_w1280) = if let Some(r) = path.strip_prefix("/t/p/original/") {
+        (r, true)
+    } else if let Some(r) = path.strip_prefix("/t/p/w1280/") {
+        (r, false)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let tier = if width <= 360 {
+        "w342"
+    } else if width <= 560 {
+        "w500"
+    } else if width <= 900 {
+        "w780"
+    } else if allow_w1280 && width <= 1400 {
+        "w1280"
+    } else {
+        return None;
+    };
+    url::Url::parse(&format!("https://image.tmdb.org/t/p/{tier}/{rest}")).ok()
+}
 
+struct RemoteImgInflightGuard {
+    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    key: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RemoteImgInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock()
+            && map.get(&self.key).is_some_and(|e| Arc::ptr_eq(e, &self.notify))
+        {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+async fn read_cached_remote_image(cache_path: &Path) -> Result<Option<(Vec<u8>, &'static str)>, RemoteImageError> {
     if let Ok(Some(bytes)) = tokio::task::spawn_blocking({
-        let p = cache_path.clone();
+        let p = cache_path.to_path_buf();
         move || match std::fs::read(&p) {
             Ok(b) => Ok(Some(b)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -191,52 +265,132 @@ async fn fetch_remote_image_with_client(
     .map_err(|e| RemoteImageError::Io(e.to_string()))?
     {
         if let Ok(mime) = sniff_safe_image_mime(&bytes) {
-            return Ok((bytes, mime));
+            return Ok(Some((bytes, mime)));
         }
         let _ = tokio::task::spawn_blocking({
-            let p = cache_path.clone();
+            let p = cache_path.to_path_buf();
             move || std::fs::remove_file(p)
         })
         .await;
     }
+    Ok(None)
+}
 
-    let mut current = initial;
-    let resp = {
-        let mut final_resp = None;
-        for hop in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
-            let r = client
-                .get(current.clone())
-                .send()
-                .await
-                .map_err(|e| RemoteImageError::Upstream(e.to_string()))?;
-            if r.status().is_redirection() {
-                if hop == MAX_REMOTE_IMAGE_REDIRECTS {
-                    return Err(RemoteImageError::Upstream("too many redirects".to_owned()));
-                }
-                let loc = r
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| {
-                        RemoteImageError::Upstream("redirect missing Location header".to_owned())
-                    })?;
-                let next = current
-                    .join(loc.trim())
-                    .map_err(|e| RemoteImageError::BadRequest(format!("invalid redirect URL: {e}")))?;
-                if next.scheme() != initial_scheme {
-                    return Err(RemoteImageError::BadRequest(
-                        "cross-scheme image redirect blocked".to_owned(),
-                    ));
-                }
-                current = validate_url_for_ssrf(next.as_str(), allow_private_network)
-                    .map_err(|e| RemoteImageError::BadRequest(e.to_string()))?;
-                continue;
+async fn fetch_remote_image_response(
+    client: &reqwest::Client,
+    start_url: url::Url,
+    allow_private_network: bool,
+) -> Result<reqwest::Response, RemoteImageError> {
+    let initial_scheme = start_url.scheme().to_owned();
+    let mut current = start_url;
+    for hop in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
+        let r = client
+            .get(current.clone())
+            .send()
+            .await
+            .map_err(|e| RemoteImageError::Upstream(e.to_string()))?;
+        if r.status().is_redirection() {
+            if hop == MAX_REMOTE_IMAGE_REDIRECTS {
+                return Err(RemoteImageError::Upstream("too many redirects".to_owned()));
             }
-            final_resp = Some(r);
-            break;
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    RemoteImageError::Upstream("redirect missing Location header".to_owned())
+                })?;
+            let next = current
+                .join(loc.trim())
+                .map_err(|e| RemoteImageError::BadRequest(format!("invalid redirect URL: {e}")))?;
+            if next.scheme() != initial_scheme {
+                return Err(RemoteImageError::BadRequest(
+                    "cross-scheme image redirect blocked".to_owned(),
+                ));
+            }
+            current = validate_url_for_ssrf(next.as_str(), allow_private_network)
+                .map_err(|e| RemoteImageError::BadRequest(e.to_string()))?;
+            continue;
         }
-        final_resp.ok_or_else(|| RemoteImageError::Upstream("too many redirects".to_owned()))?
-    };
+        return Ok(r);
+    }
+    Err(RemoteImageError::Upstream("too many redirects".to_owned()))
+}
+
+async fn fetch_response_with_candidate_fallback(
+    client: &reqwest::Client,
+    candidate: Option<url::Url>,
+    initial: &url::Url,
+    allow_private_network: bool,
+) -> Result<reqwest::Response, RemoteImageError> {
+    if let Some(cand) = candidate
+        .and_then(|u| validate_url_for_ssrf(u.as_str(), allow_private_network).ok())
+    {
+        let r = fetch_remote_image_response(client, cand, allow_private_network).await?;
+        let code = r.status().as_u16();
+        if code == 400 || code == 404 {
+            return fetch_remote_image_response(client, initial.clone(), allow_private_network).await;
+        }
+        return Ok(r);
+    }
+    fetch_remote_image_response(client, initial.clone(), allow_private_network).await
+}
+
+pub(crate) async fn fetch_remote_image_with_client(
+    client: &reqwest::Client,
+    images_dir: &Path,
+    resize_sem: &Arc<tokio::sync::Semaphore>,
+    inflight: &Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    req: &RemoteImageFetchRequest,
+    allow_private_network: bool,
+) -> Result<(Vec<u8>, &'static str), RemoteImageError> {
+    let initial = validate_url_for_ssrf(&req.url, allow_private_network)
+        .map_err(|e| RemoteImageError::BadRequest(e.to_string()))?;
+    let clamped_w = normalize_remote_image_width(Some(req.width), req.blur);
+    let blur = req.blur;
+    let key = remote_image_cache_key(clamped_w, blur, initial.as_str());
+    let cache_path = images_dir.join(format!("{key}.bin"));
+
+    let mut _inflight_guard = None;
+    for attempt in 0..=2 {
+        if let Some(hit) = read_cached_remote_image(&cache_path).await? {
+            return Ok(hit);
+        }
+        let waiter = {
+            let mut map = inflight
+                .lock()
+                .map_err(|_| RemoteImageError::Io("image inflight mutex poisoned".to_owned()))?;
+            if let Some(existing) = map.get(&key).cloned() {
+                if attempt < 2 {
+                    Some(existing.notified_owned())
+                } else {
+                    None
+                }
+            } else {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                map.insert(key.clone(), Arc::clone(&notify));
+                _inflight_guard = Some(RemoteImgInflightGuard {
+                    inflight: Arc::clone(inflight),
+                    key: key.clone(),
+                    notify,
+                });
+                None
+            }
+        };
+        if let Some(notified) = waiter {
+            notified.await;
+            continue;
+        }
+        break;
+    }
+
+    let resp = fetch_response_with_candidate_fallback(
+        client,
+        tmdb_downsized_candidate_url(&initial, clamped_w),
+        &initial,
+        allow_private_network,
+    )
+    .await?;
 
     if !resp.status().is_success() {
         return Err(RemoteImageError::Upstream(format!(
@@ -244,10 +398,23 @@ async fn fetch_remote_image_with_client(
             resp.status().as_u16()
         )));
     }
-    let bytes = read_bounded_bytes(resp, MAX_REMOTE_IMAGE_BYTES)
+    let raw_bytes = read_bounded_bytes(resp, MAX_REMOTE_IMAGE_BYTES)
         .await
         .map_err(|e| RemoteImageError::Upstream(e.to_string()))?;
-    let mime = sniff_safe_image_mime(&bytes).map_err(|_| RemoteImageError::UnsupportedMedia)?;
+    sniff_safe_image_mime(&raw_bytes).map_err(|_| RemoteImageError::UnsupportedMedia)?;
+
+    let permit = Arc::clone(resize_sem)
+        .acquire_owned()
+        .await
+        .map_err(|e| RemoteImageError::Io(e.to_string()))?;
+    let blur_sigma = if blur { Some(REMOTE_IMG_BLUR_SIGMA) } else { None };
+    let (bytes, mime) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        downscale_image_for_width(&raw_bytes, clamped_w, blur_sigma)
+    })
+    .await
+    .map_err(|e| RemoteImageError::Io(e.to_string()))?
+    .map_err(|_| RemoteImageError::UnsupportedMedia)?;
 
     let dir = images_dir.to_path_buf();
     let to_write = bytes.clone();
@@ -259,7 +426,10 @@ async fn fetch_remote_image_with_client(
         std::fs::write(&tmp, &to_write)?;
         if let Err(err) = std::fs::rename(&tmp, &cache_path) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
+            // Ignore benign Windows race when another reader/writer already populated the key.
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                tracing::debug!(%err, "image cache rename skipped");
+            }
         }
         prune_image_cache_best_effort(&dir);
         Ok(())
@@ -377,6 +547,8 @@ pub struct AppFacade {
     pub(crate) profile_preload: ProfilePreload<ProfileWarmData>,
     pub(crate) asset_http: reqwest::Client,
     pub(crate) remote_img_http: reqwest::Client,
+    pub(crate) remote_img_resize_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) remote_img_inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pub(crate) tmdb_caches: Arc<TmdbCaches>,
     pub(crate) tmdb_client: Arc<TmdbClient>,
     pub(crate) mdblist_http: Arc<MdbListHttpClient>,
@@ -397,6 +569,9 @@ pub struct AppFacade {
     pub(crate) catalog_scroll_cache: Mutex<CatalogScrollCache>,
     pub(crate) catalog_launches: Mutex<HashMap<i64, CatalogLaunchSlot>>,
     pub(crate) home_cache: Mutex<HashMap<i64, HomeCacheSlot>>,
+    pub(crate) home_cache_epoch: AtomicU64,
+    pub(crate) cw_enrich_failures: Mutex<HashMap<(i64, String), Instant>>,
+    pub(crate) cw_cache_epoch: AtomicU64,
     pub(crate) next_launch_id: AtomicI64,
     pub(crate) next_search_req_id: AtomicU64,
     pub(crate) active_search_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
@@ -418,7 +593,8 @@ pub struct AppFacade {
     pub(crate) current_stream_has_clear_key: AtomicBool,
     pub(crate) p2p_pack_manager: Arc<NuvioEnginePackManager>,
     pub(crate) p2p_backend: Arc<NuvioEngineBackend>,
-    pub(crate) p2p_active_stream_id: Mutex<Option<String>>,
+    pub(crate) p2p_active_stream: Mutex<(u64, Option<String>)>,
+    pub(crate) p2p_import_lock: Arc<Mutex<()>>,
     pub(crate) usenet_pack_manager: Arc<SidecarPackInstaller>,
     pub(crate) usenet_sidecar: Arc<UsenetSidecar>,
     pub(crate) usenet_unplayable: Arc<UnplayableReleases>,
@@ -893,6 +1069,8 @@ impl AppFacade {
             profile_preload: ProfilePreload::new(),
             asset_http,
             remote_img_http,
+            remote_img_resize_sem: Arc::new(tokio::sync::Semaphore::new(REMOTE_IMG_RESIZE_CONCURRENCY)),
+            remote_img_inflight: Arc::new(Mutex::new(HashMap::new())),
             tmdb_caches,
             tmdb_client,
             mdblist_http,
@@ -913,6 +1091,9 @@ impl AppFacade {
             catalog_scroll_cache: Mutex::new(CatalogScrollCache::default()),
             catalog_launches: Mutex::new(HashMap::new()),
             home_cache: Mutex::new(HashMap::new()),
+            home_cache_epoch: AtomicU64::new(0),
+            cw_enrich_failures: Mutex::new(HashMap::new()),
+            cw_cache_epoch: AtomicU64::new(0),
             next_launch_id: AtomicI64::new(1),
             next_search_req_id: AtomicU64::new(1),
             active_search_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -934,7 +1115,8 @@ impl AppFacade {
             current_stream_has_clear_key: AtomicBool::new(false),
             p2p_pack_manager,
             p2p_backend,
-            p2p_active_stream_id: Mutex::new(None),
+            p2p_active_stream: Mutex::new((0, None)),
+            p2p_import_lock: Arc::new(Mutex::new(())),
             usenet_pack_manager,
             usenet_sidecar,
             usenet_unplayable,
@@ -1043,13 +1225,41 @@ impl AppFacade {
         &self,
         target_url: &str,
         width: u32,
+        blur: bool,
     ) -> Result<(Vec<u8>, &'static str), RemoteImageError> {
         let dir = self.images_cache_dir();
-        fetch_remote_image_with_client(&self.remote_img_http, &dir, target_url, width, false).await
+        let req = RemoteImageFetchRequest {
+            url: target_url.to_owned(),
+            width,
+            blur,
+        };
+        fetch_remote_image_with_client(
+            &self.remote_img_http,
+            &dir,
+            &self.remote_img_resize_sem,
+            &self.remote_img_inflight,
+            &req,
+            false,
+        )
+        .await
     }
 
     pub fn member_assets_cache_dir(&self) -> PathBuf {
         self.storage.paths().cache_dir.join("member_assets")
+    }
+
+    pub(crate) fn invalidate_home_cache(&self) {
+        if let Ok(mut cache) = self.home_cache.lock() {
+            self.home_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            cache.clear();
+        }
+    }
+
+    pub(crate) fn invalidate_cw_enrichment_cache(&self) {
+        if let Ok(mut failures) = self.cw_enrich_failures.lock() {
+            self.cw_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            failures.clear();
+        }
     }
 
     pub fn active_profile_index(&self) -> i64 {
@@ -1083,9 +1293,10 @@ impl AppFacade {
         let server = server_status_dto(&server_cfg, self.server_store.official());
         let network_condition = network_condition_to_str(self.network_status.condition()).to_owned();
         let meta = load_profile_meta_sync(&self.storage);
+        let remember_last_profile = meta.effective_remember_last_profile();
         let startup_routing = compute_startup_routing(
             &profiles,
-            meta.remember_last_profile_enabled,
+            remember_last_profile,
             meta.has_ever_selected_profile,
             active_profile_index,
         );
@@ -1103,6 +1314,7 @@ impl AppFacade {
             close_to_tray: prefs.close_to_tray,
             controller_enabled: prefs.controller_enabled,
             controller_sound: prefs.controller_sound,
+            launch_intro_enabled: prefs.launch_intro_enabled,
             active_icon: active_icon.key().to_owned(),
             icons: self.list_app_icons(),
             active_profile_index,
@@ -1110,7 +1322,7 @@ impl AppFacade {
             auth,
             server,
             network_condition,
-            remember_last_profile: meta.remember_last_profile_enabled,
+            remember_last_profile,
             has_ever_selected_profile: meta.has_ever_selected_profile,
             startup_routing,
             member_access,
@@ -1286,15 +1498,22 @@ impl AppFacade {
                 sfx.set_enabled(controller_sound);
             }
         }
+        if let Some(launch_intro_enabled) = patch.launch_intro_enabled {
+            prefs.launch_intro_enabled = launch_intro_enabled;
+            self.storage.set_kv(
+                KV_LAUNCH_INTRO,
+                &serde_json::to_string(&launch_intro_enabled)?,
+            )?;
+        }
         Ok(prefs)
     }
 
     pub fn get_active_icon(&self) -> AppIconOption {
         let Ok(Some(raw)) = self.storage.get_kv(KV_APP_ICON) else {
-            return AppIconOption::Original;
+            return AppIconOption::default();
         };
         if let Ok(Value::String(key)) = serde_json::from_str::<Value>(&raw) {
-            return AppIconOption::from_key(&key).unwrap_or(AppIconOption::Original);
+            return AppIconOption::from_key(&key).unwrap_or_default();
         }
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
             for field in ["icon", "key", "app_icon"] {
@@ -1305,7 +1524,7 @@ impl AppFacade {
                 }
             }
         }
-        AppIconOption::from_key(raw.trim()).unwrap_or(AppIconOption::Original)
+        AppIconOption::from_key(raw.trim()).unwrap_or_default()
     }
 
     /// Validates, applies OS integration, and persists the selected icon colorway.
@@ -1456,9 +1675,9 @@ impl AppFacade {
         if let Ok(mut l) = self.catalog_launches.lock() {
             l.clear();
         }
-        if let Ok(mut h) = self.home_cache.lock() {
-            h.clear();
-        }
+        self.invalidate_home_cache();
+        self.addon_repo.clear_hydration_backoff();
+        self.invalidate_cw_enrichment_cache();
         if let Ok(mut map) = self.active_search_cancels.lock() {
             for (_, tok) in map.drain() {
                 tok.cancel();
@@ -1487,6 +1706,7 @@ impl AppFacade {
         self.clear_phase34_caches();
         self.clear_phase56_caches_on_profile_switch();
         self.clear_phase78_caches_on_wipe();
+        let _ = self.cancel_and_take_p2p_stream();
         self.parental_client.clear_cache();
         let _ = self.usenet_unplayable.reload();
         for slot in 1..=6 {
@@ -1669,6 +1889,7 @@ pub(crate) fn load_shell_prefs_for_profile_sync(
         close_to_tray: read_bool_kv(storage, KV_DESKTOP_TRAY, "close_to_tray", false),
         controller_enabled: read_bool_kv(storage, KV_CONTROLLER_INPUT, "enabled", true),
         controller_sound: read_bool_kv(storage, KV_CONTROLLER_SOUND, "enabled", true),
+        launch_intro_enabled: read_bool_kv(storage, KV_LAUNCH_INTRO, "enabled", true),
     })
 }
 
@@ -1788,7 +2009,10 @@ fn compute_startup_routing(
     has_ever_selected_profile: bool,
     active_profile_index: i64,
 ) -> RememberedStartupDto {
-    if !remember_last_profile || !has_ever_selected_profile {
+    if !remember_last_profile {
+        return RememberedStartupDto::ChooseProfile;
+    }
+    if !has_ever_selected_profile && profiles.len() > 1 {
         return RememberedStartupDto::ChooseProfile;
     }
     let Some(profile) = profiles
@@ -2033,7 +2257,7 @@ mod tests {
         assert!(!boot.close_to_tray);
         assert!(boot.controller_enabled);
         assert!(boot.controller_sound);
-        assert_eq!(boot.active_icon, "original");
+        assert_eq!(boot.active_icon, "arctic_blue");
         assert_eq!(boot.icons.len(), 7);
         assert_eq!(boot.active_profile_index, 1);
         assert_eq!(boot.profiles.len(), 1);
@@ -2267,16 +2491,44 @@ mod tests {
         assert!(splash.get("colorways").is_some());
     }
 
+    #[test]
+    fn launch_intro_defaults_true_persists_and_resets_on_wipe() {
+        let (_dir, _host, facade) = setup("launch_intro");
+        let rt = RuntimeInfo::collect("embedded_hwnd".into(), Some(12.0), None);
+        let initial = facade.bootstrap(12.0, rt.clone()).unwrap();
+        assert!(initial.launch_intro_enabled);
+        assert!(facade.get_shell_prefs().unwrap().launch_intro_enabled);
+
+        let updated = facade
+            .set_shell_prefs(ShellPrefsPatch {
+                launch_intro_enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated.launch_intro_enabled);
+        assert!(!facade.get_shell_prefs().unwrap().launch_intro_enabled);
+        assert!(!facade.bootstrap(12.0, rt.clone()).unwrap().launch_intro_enabled);
+
+        facade.wipe_local_data().unwrap();
+        assert!(facade.get_shell_prefs().unwrap().launch_intro_enabled);
+        assert!(facade.bootstrap(12.0, rt).unwrap().launch_intro_enabled);
+    }
+
     #[tokio::test]
     async fn remote_image_fetch_caches_png_blocks_svg_and_rejects_bad_redirects() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let png_bytes: &'static [u8] = &[
-            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
-            b'D', b'R',
+        // Minimal valid 1x1 PNG (header + IHDR + IDAT + IEND with valid CRCs).
+        const SMALL_PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
+        let png_bytes: &'static [u8] = SMALL_PNG;
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2302,6 +2554,13 @@ mod tests {
                             hits_inner.fetch_add(1, Ordering::SeqCst);
                             ("200 OK", "image/png", png_bytes.to_vec())
                         }
+                        "/slow.png" => {
+                            hits_inner.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            ("200 OK", "image/png", png_bytes.to_vec())
+                        }
+                        "/cand-404" => ("404 Not Found", "text/plain", b"missing".to_vec()),
+                        "/cand-500" => ("500 Internal Server Error", "text/plain", b"boom".to_vec()),
                         "/bad.svg" => (
                             "200 OK",
                             "image/svg+xml",
@@ -2341,43 +2600,184 @@ mod tests {
         let (_dir, _host, facade) = setup("remote-img");
         let dir = facade.images_cache_dir();
         let test_client = build_ssrf_http_client(true, true, Duration::from_secs(5)).unwrap();
+        let sem = Arc::new(tokio::sync::Semaphore::new(REMOTE_IMG_RESIZE_CONCURRENCY));
+        let inflight = Arc::new(Mutex::new(HashMap::new()));
 
         // Public fetch_remote_image strictly rejects loopback.
         assert!(matches!(
-            facade.fetch_remote_image(&format!("{base}/ok.png"), 640).await,
+            facade.fetch_remote_image(&format!("{base}/ok.png"), 640, false).await,
             Err(RemoteImageError::BadRequest(_))
         ));
 
-        // Cache miss -> fetch -> disk .bin write -> cache hit without second HTTP hit.
-        let (b1, m1) = fetch_remote_image_with_client(&test_client, &dir, &format!("{base}/ok.png"), 640, true)
-            .await
-            .unwrap();
+        let ok_req = RemoteImageFetchRequest {
+            url: format!("{base}/ok.png"),
+            width: 640,
+            blur: false,
+        };
+        let blur_req = RemoteImageFetchRequest {
+            url: format!("{base}/ok.png"),
+            width: 1280,
+            blur: true,
+        };
+        let svg_req = RemoteImageFetchRequest {
+            url: format!("{base}/bad.svg"),
+            width: 640,
+            blur: false,
+        };
+        let cross_req = RemoteImageFetchRequest {
+            url: format!("{base}/cross-scheme"),
+            width: 640,
+            blur: false,
+        };
+        let loop_req = RemoteImageFetchRequest {
+            url: format!("{base}/loop/0"),
+            width: 640,
+            blur: false,
+        };
+
+        // Cache miss -> fetch -> disk v3 .bin write -> cache hit without second HTTP hit.
+        let (b1, m1) =
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &ok_req, true)
+                .await
+                .unwrap();
         assert_eq!(m1, "image/png");
         assert_eq!(b1, png_bytes);
-        let key = remote_image_cache_key(640, &format!("{base}/ok.png"));
+        let key = remote_image_cache_key(780, false, &ok_req.url);
         assert!(dir.join(format!("{key}.bin")).is_file());
-        let (b2, m2) = fetch_remote_image_with_client(&test_client, &dir, &format!("{base}/ok.png"), 640, true)
-            .await
-            .unwrap();
+        let (b2, m2) =
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &ok_req, true)
+                .await
+                .unwrap();
         assert_eq!(m2, "image/png");
         assert_eq!(b2, png_bytes);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+        // Pre-blurred fetch produces PNG cached under distinct v2 blur key.
+        let (b_blur, m_blur) =
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &blur_req, true)
+                .await
+                .unwrap();
+        assert_eq!(m_blur, "image/png");
+        assert_eq!(sniff_safe_image_mime(&b_blur).unwrap(), "image/png");
+        let blur_key = remote_image_cache_key(160, true, &blur_req.url);
+        assert_ne!(blur_key, key);
+        assert!(dir.join(format!("{blur_key}.bin")).is_file());
+
         // Rejects SVG payloads with UnsupportedMedia.
         assert!(matches!(
-            fetch_remote_image_with_client(&test_client, &dir, &format!("{base}/bad.svg"), 640, true).await,
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &svg_req, true).await,
             Err(RemoteImageError::UnsupportedMedia)
         ));
 
         // Rejects cross-scheme redirects and redirect loops (>5 hops).
         assert!(matches!(
-            fetch_remote_image_with_client(&test_client, &dir, &format!("{base}/cross-scheme"), 640, true).await,
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &cross_req, true).await,
             Err(RemoteImageError::BadRequest(_))
         ));
         assert!(matches!(
-            fetch_remote_image_with_client(&test_client, &dir, &format!("{base}/loop/0"), 640, true).await,
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &loop_req, true).await,
             Err(RemoteImageError::Upstream(_))
         ));
+
+        // TMDB original/w1280 URL downsize candidate rewrites strictly for https://image.tmdb.org.
+        let tmdb_orig = url::Url::parse("https://image.tmdb.org/t/p/original/abc.jpg").unwrap();
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_orig, 342).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w342/abc.jpg".to_owned())
+        );
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_orig, 500).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w500/abc.jpg".to_owned())
+        );
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_orig, 780).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w780/abc.jpg".to_owned())
+        );
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_orig, 1280).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w1280/abc.jpg".to_owned())
+        );
+        // TMDB has no w1920 tier, so 1920 requests fetch /original and downscale locally.
+        assert_eq!(normalize_remote_image_width(Some(2880), false), 1920);
+        assert!(tmdb_downsized_candidate_url(&tmdb_orig, 1920).is_none());
+        let tmdb_1280 = url::Url::parse("https://image.tmdb.org/t/p/w1280/abc.jpg").unwrap();
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_1280, 342).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w342/abc.jpg".to_owned())
+        );
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_1280, 500).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w500/abc.jpg".to_owned())
+        );
+        assert_eq!(
+            tmdb_downsized_candidate_url(&tmdb_1280, 780).map(|u| u.to_string()),
+            Some("https://image.tmdb.org/t/p/w780/abc.jpg".to_owned())
+        );
+        assert!(tmdb_downsized_candidate_url(&tmdb_1280, 1280).is_none());
+        let non_tmdb = url::Url::parse("https://example.com/t/p/original/abc.jpg").unwrap();
+        assert!(tmdb_downsized_candidate_url(&non_tmdb, 640).is_none());
+        let with_query = url::Url::parse("https://image.tmdb.org/t/p/original/abc.jpg?x=1").unwrap();
+        assert!(tmdb_downsized_candidate_url(&with_query, 640).is_none());
+        let with_port = url::Url::parse("https://image.tmdb.org:8443/t/p/original/abc.jpg").unwrap();
+        assert!(tmdb_downsized_candidate_url(&with_port, 640).is_none());
+        let with_frag = url::Url::parse("https://image.tmdb.org/t/p/original/abc.jpg#v").unwrap();
+        assert!(tmdb_downsized_candidate_url(&with_frag, 640).is_none());
+
+        // Candidate fallback: 404 falls back to original; 500 does not fall back.
+        let orig_ok = url::Url::parse(&format!("{base}/ok.png")).unwrap();
+        let cand_404 = url::Url::parse(&format!("{base}/cand-404")).unwrap();
+        let r_fb = fetch_response_with_candidate_fallback(&test_client, Some(cand_404), &orig_ok, true)
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status().as_u16(), 200);
+        let cand_500 = url::Url::parse(&format!("{base}/cand-500")).unwrap();
+        let r_no_fb = fetch_response_with_candidate_fallback(&test_client, Some(cand_500), &orig_ok, true)
+            .await
+            .unwrap();
+        assert_eq!(r_no_fb.status().as_u16(), 500);
+
+        // Single-flight coalescing: two concurrent misses hit upstream exactly once.
+        let hits_before = hits.load(Ordering::SeqCst);
+        let slow_req = RemoteImageFetchRequest {
+            url: format!("{base}/slow.png"),
+            width: 640,
+            blur: false,
+        };
+        let (c1, c2) = tokio::join!(
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &slow_req, true),
+            fetch_remote_image_with_client(&test_client, &dir, &sem, &inflight, &slow_req, true),
+        );
+        assert_eq!(c1.unwrap().1, "image/png");
+        assert_eq!(c2.unwrap().1, "image/png");
+        assert_eq!(hits.load(Ordering::SeqCst) - hits_before, 1);
+
+        // Cancelled leader wakes waiting follower cleanly.
+        let cancel_req = RemoteImageFetchRequest {
+            url: format!("{base}/slow.png"),
+            width: 360,
+            blur: false,
+        };
+        let c_client = test_client.clone();
+        let c_dir = dir.clone();
+        let c_sem = Arc::clone(&sem);
+        let c_inf = Arc::clone(&inflight);
+        let c_req = cancel_req.clone();
+        let leader = tokio::spawn(async move {
+            fetch_remote_image_with_client(&c_client, &c_dir, &c_sem, &c_inf, &c_req, true).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let f_client = test_client.clone();
+        let f_dir = dir.clone();
+        let f_sem = Arc::clone(&sem);
+        let f_inf = Arc::clone(&inflight);
+        let f_req = cancel_req.clone();
+        let follower = tokio::spawn(async move {
+            fetch_remote_image_with_client(&f_client, &f_dir, &f_sem, &f_inf, &f_req, true).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        leader.abort();
+        let follower_res = follower.await.unwrap().unwrap();
+        assert_eq!(follower_res.1, "image/png");
 
         server.abort();
     }

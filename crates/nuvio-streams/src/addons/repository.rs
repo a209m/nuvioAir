@@ -1,13 +1,21 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nuvio_core::{AppError, AppStorage, DEFAULT_PROFILE_INDEX};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
+use tokio::task::JoinSet;
 
 use crate::addons::client::AddonClient;
 use crate::addons::manifest::{AddonManifest, ManagedAddon, normalize_manifest_url};
 use crate::addons::tracking::TrackingAddonConsent;
 use crate::models::now_unix_ms;
+
+const HYDRATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(8);
+const HYDRATE_FAILURE_COOLDOWN: Duration = Duration::from_secs(120);
+const HYDRATE_MAX_CONCURRENCY: usize = 4;
+const INFLIGHT_DROPPED_ERR: &str = "in-flight addon refresh dropped";
 
 pub enum AddAddonResult {
     Success(AddonManifest),
@@ -84,7 +92,7 @@ impl AddonRefreshJobs {
             return match rx.recv().await {
                 Ok(Ok(manifest)) => Ok(manifest),
                 Ok(Err(msg)) => Err(AppError::Network(msg)),
-                Err(_) => Err(AppError::Network("in-flight addon refresh dropped".to_owned())),
+                Err(_) => Err(AppError::Network(INFLIGHT_DROPPED_ERR.to_owned())),
             };
         }
 
@@ -107,6 +115,8 @@ pub struct AddonRepository {
     client: AddonClient,
     consent: Arc<TrackingAddonConsent>,
     refresh_jobs: Arc<AddonRefreshJobs>,
+    failed_hydrations: Arc<Mutex<HashMap<String, Instant>>>,
+    backoff_epoch: Arc<AtomicU64>,
 }
 
 impl AddonRepository {
@@ -121,6 +131,22 @@ impl AddonRepository {
             client,
             consent,
             refresh_jobs: Arc::new(AddonRefreshJobs::new()),
+            failed_hydrations: Arc::new(Mutex::new(HashMap::new())),
+            backoff_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn clear_hydration_backoff(&self) {
+        self.backoff_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = self.failed_hydrations.lock() {
+            map.clear();
+        }
+    }
+
+    fn reset_backoff_for(&self, normalized_url: &str) {
+        self.backoff_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = self.failed_hydrations.lock() {
+            map.remove(normalized_url);
         }
     }
 
@@ -230,6 +256,7 @@ impl AddonRepository {
         }
 
         self.insert_manifest(profile_index, &manifest)?;
+        self.reset_backoff_for(&manifest_url);
         Ok(AddAddonResult::Success(manifest))
     }
 
@@ -242,7 +269,11 @@ impl AddonRepository {
         self.ensure_writable(profile_index)?;
         self.consent
             .grant_consent(profile_index, &manifest.transport_url);
-        self.insert_manifest(profile_index, manifest)
+        self.insert_manifest(profile_index, manifest)?;
+        if let Ok(norm) = normalize_manifest_url(&manifest.transport_url) {
+            self.reset_backoff_for(&norm);
+        }
+        Ok(())
     }
 
     fn insert_manifest(&self, profile_index: i64, manifest: &AddonManifest) -> Result<(), AppError> {
@@ -287,6 +318,7 @@ impl AddonRepository {
         if removed {
             self.compact_sort_order(profile_index)?;
         }
+        self.reset_backoff_for(&normalized);
         Ok(removed)
     }
 
@@ -355,15 +387,124 @@ impl AddonRepository {
 
         let now = now_unix_ms();
         let manifest_json = serde_json::to_string(&manifest)?;
+        let raw_trimmed = manifest_url.trim();
         self.storage.with_conn(|conn| {
             conn.execute(
-                "UPDATE addons SET name = COALESCE(name, ?1), manifest_json = ?2, refreshed_at = ?3
-                 WHERE profile_index = ?4 AND manifest_url = ?5",
-                (&manifest.name, &manifest_json, now, profile_index, &normalized),
+                "UPDATE addons SET name = COALESCE(NULLIF(name, ''), ?1), manifest_json = ?2, refreshed_at = ?3
+                 WHERE profile_index = ?4 AND (manifest_url = ?5 OR manifest_url = ?6)",
+                (&manifest.name, &manifest_json, now, profile_index, &normalized, raw_trimmed),
             )?;
             Ok(())
         })?;
+        self.reset_backoff_for(&normalized);
         Ok(manifest)
+    }
+
+    /// Concurrently hydrates enabled addons missing `manifest_json` for the effective profile.
+    /// Uses single-flight deduplication, bounded concurrency, per-addon timeout, and failure backoff.
+    pub async fn hydrate_missing_manifests(&self, profile_index: i64) -> usize {
+        let effective = match self.effective_profile_index(profile_index) {
+            Ok(id) => id,
+            Err(_) => return 0,
+        };
+        let addons = match self.list(effective) {
+            Ok(list) => list,
+            Err(_) => return 0,
+        };
+        let start_epoch = self.backoff_epoch.load(Ordering::Acquire);
+        let pending: Vec<(String, String)> = {
+            let mut failed = self.failed_hydrations.lock().ok();
+            if let Some(map) = failed.as_mut() {
+                map.retain(|_, ts| ts.elapsed() < HYDRATE_FAILURE_COOLDOWN);
+            }
+            addons
+                .into_iter()
+                .filter(|a| a.enabled && a.manifest.is_none())
+                .filter_map(|a| {
+                    let normalized = normalize_manifest_url(&a.manifest_url).ok()?;
+                    if failed
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(&normalized))
+                    {
+                        return None;
+                    }
+                    Some((a.manifest_url, normalized))
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+
+        let sem = Arc::new(Semaphore::new(HYDRATE_MAX_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+        for (raw_url, normalized) in pending {
+            let sem = Arc::clone(&sem);
+            let client = self.client.clone();
+            let jobs = Arc::clone(&self.refresh_jobs);
+            let storage = Arc::clone(&self.storage);
+            let failed_hydrations = Arc::clone(&self.failed_hydrations);
+            let backoff_epoch = Arc::clone(&self.backoff_epoch);
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return false;
+                };
+                let fetch_url = normalized.clone();
+                let res = jobs
+                    .run_single_flight(&normalized, || async move {
+                        tokio::time::timeout(
+                            HYDRATE_MANIFEST_TIMEOUT,
+                            client.fetch_manifest(&fetch_url, false),
+                        )
+                        .await
+                        .map_err(|_| {
+                            AppError::Network("addon manifest hydration timed out".to_owned())
+                        })?
+                    })
+                    .await;
+                match res {
+                    Ok(manifest) => {
+                        let Ok(manifest_json) = serde_json::to_string(&manifest) else {
+                            return false;
+                        };
+                        let now = now_unix_ms();
+                        let updated = storage.with_conn(|conn| {
+                            let n = conn.execute(
+                                "UPDATE addons SET name = COALESCE(NULLIF(name, ''), ?1), manifest_json = ?2, refreshed_at = ?3
+                                 WHERE profile_index = ?4 AND (manifest_url = ?5 OR manifest_url = ?6)",
+                                (&manifest.name, &manifest_json, now, effective, &raw_url, &normalized),
+                            )?;
+                            Ok(n)
+                        });
+                        if matches!(updated, Ok(n) if n > 0) {
+                            if let Ok(mut map) = failed_hydrations.lock() {
+                                map.remove(&normalized);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(AppError::Network(msg)) if msg == INFLIGHT_DROPPED_ERR => false,
+                    Err(_) => {
+                        if backoff_epoch.load(Ordering::Acquire) == start_epoch
+                            && let Ok(mut map) = failed_hydrations.lock()
+                        {
+                            map.insert(normalized, Instant::now());
+                        }
+                        false
+                    }
+                }
+            });
+        }
+
+        let mut hydrated = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if matches!(res, Ok(true)) {
+                hydrated += 1;
+            }
+        }
+        hydrated
     }
 
     /// Refreshes all installed addons with `force_refresh = true` (`Cache-Control: no-cache`).
@@ -392,5 +533,201 @@ impl AddonRepository {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuvio_core::{AppPaths, MasterKeyProvider};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MemKeyProvider;
+
+    impl MasterKeyProvider for MemKeyProvider {
+        fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+            Ok(Some([0x11u8; 32]))
+        }
+        fn set_key(&self, _key: &[u8; 32]) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn delete_key(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "nuvio_streams_repo_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn open_storage(&self) -> Arc<AppStorage> {
+            let paths = AppPaths::from_roots(self.0.join("data"), self.0.join("cache"), None);
+            Arc::new(AppStorage::open_with_key_provider(paths, Arc::new(MemKeyProvider)).unwrap())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_manifest_server(hits: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = match path {
+                        "/a/manifest.json" => (
+                            "200 OK",
+                            r#"{"id":"addon.a","name":"Addon A","version":"1.0.0","resources":["catalog"],"types":["movie"],"catalogs":[]}"#,
+                        ),
+                        "/b/manifest.json" => (
+                            "200 OK",
+                            r#"{"id":"addon.b","name":"Addon B","version":"1.0.0","resources":["stream"],"types":["movie"],"catalogs":[]}"#,
+                        ),
+                        "/c/manifest.json" => (
+                            "200 OK",
+                            r#"{"id":"addon.c","name":"Addon C","version":"1.0.0","resources":["catalog"],"types":["movie"],"catalogs":[]}"#,
+                        ),
+                        _ => ("404 Not Found", "not found"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_manifests_handles_names_secondary_profiles_and_backoff() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = spawn_manifest_server(Arc::clone(&hits)).await;
+        let tmp = TempDir::new("hydrate");
+        let storage = tmp.open_storage();
+        let repo = AddonRepository::new(
+            Arc::clone(&storage),
+            AddonClient::new().unwrap(),
+            Arc::new(TrackingAddonConsent::new()),
+        );
+
+        let url_a = format!("{base}/a/manifest.json");
+        let url_b_unnorm = format!("{base}/b");
+        let url_c_disabled = format!("{base}/c/manifest.json");
+        let url_fail = format!("{base}/missing/manifest.json");
+        let url_hydrated = format!("{base}/already/manifest.json");
+        let parsed_cached = serde_json::to_string(
+            &crate::addons::manifest::parse_manifest(
+                &url_hydrated,
+                r#"{"id":"addon.ok","name":"Already Ok","version":"1.0.0","resources":[],"types":[],"catalogs":[]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO profiles (profile_index, id, name, avatar_color_hex, uses_primary_addons, created_at, updated_at)
+                     VALUES (2, 'p2', 'Kids', '#1E88E5', 1, '0', '0')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, 'Custom Name', 1, 0, NULL, 1)",
+                    [&url_a],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 1, NULL, 1)",
+                    [&url_b_unnorm],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 0, 2, NULL, 1)",
+                    [&url_c_disabled],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 3, NULL, 1)",
+                    [&url_fail],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, 'Already Ok', 1, 4, ?2, 1)",
+                    (&url_hydrated, &parsed_cached),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Hydrating via secondary profile (uses_primary_addons = 1) hydrates primary profile rows.
+        let hydrated_count = repo.hydrate_missing_manifests(2).await;
+        assert_eq!(hydrated_count, 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 3); // a, b, missing (not disabled c, not already-hydrated)
+
+        let list = repo.list(1).unwrap();
+        let a = list.iter().find(|x| x.manifest_url == url_a).unwrap();
+        assert_eq!(a.user_set_name.as_deref(), Some("Custom Name"));
+        assert!(a.manifest.is_some());
+        let b = list.iter().find(|x| x.manifest_url == url_b_unnorm).unwrap();
+        assert_eq!(b.user_set_name.as_deref(), Some("Addon B"));
+        assert!(b.manifest.is_some());
+        let c = list.iter().find(|x| x.manifest_url == url_c_disabled).unwrap();
+        assert!(c.manifest.is_none());
+        let fail = list.iter().find(|x| x.manifest_url == url_fail).unwrap();
+        assert!(fail.manifest.is_none());
+
+        // Failure backoff skips immediate retry for failing URL.
+        assert_eq!(repo.hydrate_missing_manifests(1).await, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        // Clearing backoff retries failing URL.
+        repo.clear_hydration_backoff();
+        assert_eq!(repo.hydrate_missing_manifests(1).await, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+        // Removing an addon clears backoff epoch and allows re-attempt after re-insert.
+        assert!(repo.remove(1, &url_fail).unwrap());
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 5, NULL, 1)",
+                    [&url_fail],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(repo.hydrate_missing_manifests(1).await, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
     }
 }

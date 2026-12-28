@@ -100,6 +100,38 @@ export function formatPairingCode(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
 }
 
+const MAX_P2P_TRACKERS = 64;
+const MAX_P2P_TRACKER_LEN = 512;
+
+/** Extracts, sanitizes, dedupes, and caps tracker URLs from Stremio stream `sources`. */
+export function extractP2pTrackers(sources?: readonly string[] | null): string[] {
+  if (!sources || sources.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of sources) {
+    if (out.length >= MAX_P2P_TRACKERS) break;
+    if (typeof raw !== "string") continue;
+    let s = raw.trim();
+    if (/^tracker:/i.test(s)) s = s.slice(8).trim();
+    if (!s || s.length > MAX_P2P_TRACKER_LEN) continue;
+    let hasControl = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        hasControl = true;
+        break;
+      }
+    }
+    if (hasControl) continue;
+    if (!/^(udp|https?|wss?):\/\/.+/i.test(s)) continue;
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 /** Normalizes a provider ID strictly to the 4 supported servers. */
 export type MediaServerProviderId = "jellyfin" | "emby" | "plex" | "silo";
 
@@ -171,6 +203,22 @@ export type P2pStreamingState =
   | { kind: "connecting"; phase: string }
   | { kind: "streaming"; local_url: string }
   | { kind: "error"; message: string };
+
+export interface P2pStreamRequest {
+  info_hash: string;
+  file_idx?: number | null;
+  filename?: string | null;
+  trackers?: string[];
+}
+
+export interface P2pStreamHandle {
+  stream_id: string;
+  torrent_id: string;
+  url: string;
+  file_index: number;
+  file_size: number;
+  mode: "streaming" | "download" | string;
+}
 
 export interface P2pStatsSnapshot {
   download_bps: number;
@@ -491,6 +539,10 @@ export const p2pSetConsent = (accepted: boolean) =>
 export const p2pSetSettings = (settings: P2pSettingsDto) =>
   invoke<P2pStatus>("p2p_set_settings", { settings });
 export const p2pClearCache = () => invoke<P2pCacheClearResult>("p2p_clear_cache");
+export const p2pOpenStream = (request: P2pStreamRequest) =>
+  invoke<P2pStreamHandle>("p2p_open_stream", { request });
+export const p2pCloseStream = (streamId?: string | null) =>
+  invoke<void>("p2p_close_stream", { streamId: streamId ?? null });
 export const p2pSubscribeStats = (onStats: (snap: P2pStatsSnapshot) => void) => {
   const channel = new Channel<P2pStatsSnapshot>();
   channel.onmessage = onStats;
@@ -566,6 +618,8 @@ export const mediaEnginesIpc = {
   p2pSetConsent,
   p2pSetSettings,
   p2pClearCache,
+  p2pOpenStream,
+  p2pCloseStream,
   p2pSubscribeStats,
   usenetStatus,
   usenetInstallSidecar,

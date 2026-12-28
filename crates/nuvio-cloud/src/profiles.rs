@@ -149,8 +149,16 @@ pub struct StoredProfileMeta {
     pub active_profile_index: i32,
     #[serde(default)]
     pub has_ever_selected_profile: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub remember_last_profile_enabled: bool,
+    #[serde(default)]
+    pub remember_last_profile_explicit: bool,
+}
+
+impl StoredProfileMeta {
+    pub fn effective_remember_last_profile(&self) -> bool {
+        self.remember_last_profile_enabled || !self.remember_last_profile_explicit
+    }
 }
 
 impl Default for StoredProfileMeta {
@@ -159,18 +167,33 @@ impl Default for StoredProfileMeta {
             user_id: String::new(),
             active_profile_index: 1,
             has_ever_selected_profile: false,
-            remember_last_profile_enabled: false,
+            remember_last_profile_enabled: true,
+            remember_last_profile_explicit: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProfileState {
     pub profiles: Vec<NuvioProfile>,
     pub active_profile: Option<NuvioProfile>,
     pub is_loaded: bool,
     pub has_ever_selected_profile: bool,
     pub remember_last_profile_enabled: bool,
+    pub remember_last_profile_explicit: bool,
+}
+
+impl Default for ProfileState {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            active_profile: None,
+            is_loaded: false,
+            has_ever_selected_profile: false,
+            remember_last_profile_enabled: true,
+            remember_last_profile_explicit: false,
+        }
+    }
 }
 
 // ---- Avatar catalog DTOs & URL helpers ----
@@ -317,7 +340,10 @@ pub fn remembered_startup(
     has_ever_selected_profile: bool,
     active_profile_index: i32,
 ) -> RememberedStartup {
-    if !remember_last_profile_enabled || !has_ever_selected_profile {
+    if !remember_last_profile_enabled {
+        return RememberedStartup::ChooseProfile;
+    }
+    if !has_ever_selected_profile && profiles.len() > 1 {
         return RememberedStartup::ChooseProfile;
     }
     let Some(profile) = profiles.iter().find(|p| p.profile_index == active_profile_index) else {
@@ -747,21 +773,36 @@ impl ProfileRepository {
             active_profile,
             profiles: profiles.clone(),
             has_ever_selected_profile: meta.has_ever_selected_profile,
-            remember_last_profile_enabled: meta.remember_last_profile_enabled,
+            remember_last_profile_enabled: meta.effective_remember_last_profile(),
+            remember_last_profile_explicit: meta.remember_last_profile_explicit,
         };
         self.sync_pin_cache(&profiles).await;
         Ok(!profiles.is_empty())
     }
 
     pub async fn set_remember_last_profile_enabled(&self, enabled: bool) -> Result<(), AppError> {
-        {
+        let _switch_guard = self.profile_switch_mutex.lock().await;
+        let prev = {
             let mut guard = self.state.write().await;
-            if guard.remember_last_profile_enabled == enabled {
+            if guard.remember_last_profile_enabled == enabled && guard.remember_last_profile_explicit
+            {
                 return Ok(());
             }
+            let prev = (
+                guard.remember_last_profile_enabled,
+                guard.remember_last_profile_explicit,
+            );
             guard.remember_last_profile_enabled = enabled;
+            guard.remember_last_profile_explicit = true;
+            prev
+        };
+        if let Err(err) = self.persist_meta_inner().await {
+            let mut guard = self.state.write().await;
+            guard.remember_last_profile_enabled = prev.0;
+            guard.remember_last_profile_explicit = prev.1;
+            return Err(err);
         }
-        self.persist_meta().await
+        Ok(())
     }
 
     pub async fn pull_profiles(&self) -> Result<Option<Vec<NuvioProfile>>, SupabaseError> {
@@ -1028,7 +1069,7 @@ impl ProfileRepository {
             }
             g.active_profile = selected;
         }
-        self.persist_meta().await?;
+        self.persist_meta_inner().await?;
         Ok(epoch)
     }
 
@@ -1408,6 +1449,11 @@ impl ProfileRepository {
     }
 
     async fn persist_meta(&self) -> Result<(), AppError> {
+        let _switch_guard = self.profile_switch_mutex.lock().await;
+        self.persist_meta_inner().await
+    }
+
+    async fn persist_meta_inner(&self) -> Result<(), AppError> {
         let user_id = self.auth_repo.state().user_id().unwrap_or("").to_owned();
         let state = self.state.read().await;
         let meta = StoredProfileMeta {
@@ -1415,6 +1461,7 @@ impl ProfileRepository {
             active_profile_index: self.active_profile_index(),
             has_ever_selected_profile: state.has_ever_selected_profile,
             remember_last_profile_enabled: state.remember_last_profile_enabled,
+            remember_last_profile_explicit: state.remember_last_profile_explicit,
         };
         drop(state);
         let serialized = serde_json::to_string(&meta)?;
@@ -1460,5 +1507,73 @@ mod tests {
         assert_eq!(preload.take(2), None); // consumed on mismatch per ref atomic getAndSet(null)
         preload.put(3, "ok");
         assert_eq!(preload.take(3), Some("ok"));
+    }
+
+    #[test]
+    fn remembered_last_profile_defaults_on_and_upgrades_legacy_rows() {
+        assert!(StoredProfileMeta::default().effective_remember_last_profile());
+
+        let legacy: StoredProfileMeta = serde_json::from_str(
+            r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.effective_remember_last_profile());
+
+        let explicit_off: StoredProfileMeta = serde_json::from_str(
+            r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":true,"remember_last_profile_enabled":false,"remember_last_profile_explicit":true}"#,
+        )
+        .unwrap();
+        assert!(!explicit_off.effective_remember_last_profile());
+
+        let p1 = NuvioProfile {
+            id: "p1".to_owned(),
+            user_id: "u1".to_owned(),
+            profile_index: 1,
+            name: "One".to_owned(),
+            avatar_color_hex: "#1E88E5".to_owned(),
+            avatar_id: None,
+            avatar_url: None,
+            profile_background_id: None,
+            profile_background_url: None,
+            uses_primary_addons: false,
+            uses_primary_plugins: false,
+            pin_enabled: false,
+            pin_locked_until: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut p1_locked = p1.clone();
+        p1_locked.pin_enabled = true;
+        let mut p2 = p1.clone();
+        p2.id = "p2".to_owned();
+        p2.profile_index = 2;
+
+        // Single profile + never selected -> Enter (or Unlock if PIN enabled)
+        assert_eq!(
+            remembered_startup(std::slice::from_ref(&p1), true, false, 1),
+            RememberedStartup::Enter(p1.clone())
+        );
+        assert_eq!(
+            remembered_startup(std::slice::from_ref(&p1_locked), true, false, 1),
+            RememberedStartup::Unlock(p1_locked.clone())
+        );
+        // Multi-profile + never selected -> ChooseProfile until chosen
+        assert_eq!(
+            remembered_startup(&[p1.clone(), p2.clone()], true, false, 1),
+            RememberedStartup::ChooseProfile
+        );
+        assert_eq!(
+            remembered_startup(&[p1.clone(), p2.clone()], true, true, 1),
+            RememberedStartup::Enter(p1.clone())
+        );
+        // Explicit remember_last = false -> always ChooseProfile
+        assert_eq!(
+            remembered_startup(std::slice::from_ref(&p1), false, true, 1),
+            RememberedStartup::ChooseProfile
+        );
+        assert_eq!(
+            remembered_startup(&[p1, p2], false, false, 1),
+            RememberedStartup::ChooseProfile
+        );
     }
 }

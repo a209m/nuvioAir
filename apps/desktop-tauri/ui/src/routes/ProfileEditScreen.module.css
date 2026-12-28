@@ -14,7 +14,7 @@
   z-index: var(--z-sticky);
   background: var(--color-bg);
   padding-inline: calc(16 * var(--dp));
-  padding-block-start: var(--space-screen-top);
+  padding-block-start: max(var(--space-screen-top), var(--window-controls-inset-top, 0px));
 }
 
 .content {

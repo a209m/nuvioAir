@@ -1,14 +1,18 @@
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
   For,
+  on,
   onCleanup,
   onMount,
   Show,
 } from "solid-js";
 import { PosterCard } from "../components/PosterCard";
 import {
+  appFullscreen,
+  FullscreenIcon,
   primitiveStyles,
   showToast,
   Skeleton,
@@ -19,11 +23,20 @@ import { IconVolume, IconVolumeMuted } from "../components/player/PlayerIcons";
 import { safeHexColor } from "../core/customTheme";
 import {
   discoveryIpc,
+  evalCriticallyDampedSpring,
   formatEpisodeCode,
   formatRemainingTime,
+  HERO_BACKGROUND_PARALLAX,
+  HERO_CONTENT_PARALLAX,
+  heroImageWidthHint,
+  heroPageForItem,
+  heroPageVisibility,
+  isPreblurredImageUrl,
+  modIndex,
   normalizeDiscoveryError,
   posterFallbackHue,
   resolveDiscoveryImageUrl,
+  resolveHeroTargetPage,
   stableMetaKey,
   type ContinueWatchingCardStyle,
   type ContinueWatchingItemDto,
@@ -36,7 +49,6 @@ import {
 import {
   IconCheckCircle,
   IconChevronRight,
-  IconFullscreen,
   IconRefresh,
   IconShuffle,
   IconTrash,
@@ -50,10 +62,17 @@ export interface HomeScreenProps {
   onPickMedia?: () => void;
   onLaunchPlayer?: (path: string) => void;
   onToggleFullscreen?: () => void;
+  overlayTitlebarActive?: boolean;
+  syncRevision?: number;
 }
 
+const INITIAL_EAGER_SHELVES = 3;
+const SHELF_INITIAL_SLICE = 14;
+const SHELF_SLICE_STEP = 14;
 const HERO_AUTO_ROTATE_MS = 8000;
 const HERO_MAX_ITEMS = 8;
+const HERO_TOUCH_SLOP_PX = 8;
+const HERO_VELOCITY_WINDOW_MS = 100;
 const HERO_TRAILER_START_DELAY_MS = 800;
 const HERO_TRAILER_VISIBLE_SCROLL_FRACTION = 0.35;
 const HERO_TRAILER_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -68,6 +87,7 @@ const CW_DISINTEGRATION_MS = 1500;
 
 interface HeroLayoutMetrics {
   uiScale: number;
+  widthPx: number;
   heroHeightDp: number;
   backdropHeightDp: number;
   contentPadXDp: number;
@@ -133,7 +153,7 @@ function computeHeroLayout(containerWidthPx?: number): HeroLayoutMetrics {
   const widthDp = widthPx / uiScale;
   const viewportHeightDp = vh / uiScale;
 
-  const baselineHeightDp = clamp(widthDp * 0.56, 460, 640);
+  const baselineHeightDp = clamp(widthDp * 0.52, 460, 600);
   const aspectRatio = viewportHeightDp > 0 ? widthDp / viewportHeightDp : HERO_STANDARD_ASPECT;
   const ultrawideProgress = clamp(
     (aspectRatio - HERO_STANDARD_ASPECT) / (HERO_ULTRAWIDE_ASPECT - HERO_STANDARD_ASPECT),
@@ -147,6 +167,7 @@ function computeHeroLayout(containerWidthPx?: number): HeroLayoutMetrics {
 
   return {
     uiScale,
+    widthPx,
     heroHeightDp,
     backdropHeightDp,
     contentPadXDp: lerp(standardPadX, 120, ultrawideProgress),
@@ -192,6 +213,24 @@ function formatMediaTypeLabel(rawType: string): string {
   return norm ? norm.charAt(0).toUpperCase() + norm.slice(1) : "";
 }
 
+function formatHeroStatus(raw: string | null | undefined, typeNorm: string): string {
+  const norm = raw?.trim().toLowerCase() ?? "";
+  if (!norm) return "";
+  if (
+    norm === "returning series" ||
+    norm === "continuing" ||
+    norm === "in production" ||
+    norm === "airing" ||
+    norm === "ongoing"
+  ) {
+    return "ONGOING";
+  }
+  if (norm === "ended") return "ENDED";
+  if (norm === "canceled" || norm === "cancelled") return "CANCELED";
+  if (norm === "released") return typeNorm === "movie" || typeNorm === "film" ? "" : "RELEASED";
+  return norm.toUpperCase();
+}
+
 function formatOneDecimalImdb(raw: string | null | undefined): string | null {
   const parsed = Number.parseFloat(raw?.trim() ?? "");
   if (!Number.isFinite(parsed) || parsed <= 0) return null;
@@ -235,7 +274,10 @@ function scrollTrack(el: HTMLDivElement | undefined, dir: -1 | 1) {
   el.scrollBy({ left: dir * (isRtl ? -step : step), behavior: "smooth" });
 }
 
-function useShelfScrollBounds(getTrack: () => HTMLDivElement | undefined) {
+function useShelfScrollBounds(
+  getTrack: () => HTMLDivElement | undefined,
+  getKey?: () => unknown,
+) {
   const [canPrev, setCanPrev] = createSignal(false);
   const [canNext, setCanNext] = createSignal(false);
 
@@ -253,7 +295,8 @@ function useShelfScrollBounds(getTrack: () => HTMLDivElement | undefined) {
     setCanNext(maxScroll > 2 && offset < maxScroll - 2);
   };
 
-  onMount(() => {
+  createEffect(() => {
+    void getKey?.();
     const el = getTrack();
     update();
     if (!el) return;
@@ -290,6 +333,9 @@ function InfoCircleIcon(props: { size?: number }) {
 
 function ShelfRow(props: {
   row: HomeRowDto;
+  rowIndex: number;
+  eager: boolean;
+  onRequestNearbyRows: (rowIndex: number) => void;
   landscape: boolean;
   hideLabels: boolean;
   hoverEnabled: boolean;
@@ -302,11 +348,52 @@ function ShelfRow(props: {
   onWatchedChange: (item: MetaPreviewDto, watched: boolean) => void;
   onLibraryChange: (item: MetaPreviewDto, inLibrary: boolean) => void;
 }) {
+  let sectionRef: HTMLElement | undefined;
   let trackRef: HTMLDivElement | undefined;
-  const bounds = useShelfScrollBounds(() => trackRef);
+  const [intersected, setIntersected] = createSignal(typeof IntersectionObserver === "undefined");
+  const [visibleCount, setVisibleCount] = createSignal(SHELF_INITIAL_SLICE);
+  const isMounted = () => props.eager || intersected();
+  const visibleItems = createMemo(() => props.row.items.slice(0, visibleCount()));
+  const bounds = useShelfScrollBounds(() => trackRef, () => isMounted());
+
+  const expandHorizontal = () => {
+    setVisibleCount((c) =>
+      c >= props.row.items.length ? c : Math.min(props.row.items.length, c + SHELF_SLICE_STEP),
+    );
+  };
 
   createEffect(() => {
+    if (isMounted() || !sectionRef || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIntersected(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "450px 0px" },
+    );
+    io.observe(sectionRef);
+    onCleanup(() => io.disconnect());
+  });
+
+  createEffect(() => {
+    if (!isMounted() || !trackRef) return;
+    const el = trackRef;
+    const onScrollExpand = () => {
+      const offset = Math.abs(el.scrollLeft);
+      if (el.scrollWidth - el.clientWidth - offset < 700) {
+        expandHorizontal();
+      }
+    };
+    el.addEventListener("scroll", onScrollExpand, { passive: true });
+    onCleanup(() => el.removeEventListener("scroll", onScrollExpand));
+  });
+
+  createEffect(() => {
+    const _mounted = isMounted();
     const _len = props.row.items.length;
+    const _vis = visibleItems().length;
     queueMicrotask(bounds.refresh);
   });
 
@@ -316,7 +403,12 @@ function ShelfRow(props: {
     props.row.items.length > 0;
 
   return (
-    <section class={styles.section} aria-label={props.row.title}>
+    <section
+      ref={sectionRef}
+      class={styles.section}
+      aria-label={props.row.title}
+      onFocusIn={() => props.onRequestNearbyRows(props.rowIndex)}
+    >
       <div class={styles.sectionHead}>
         <button
           type="button"
@@ -340,53 +432,83 @@ function ShelfRow(props: {
       </div>
 
       <div class={styles.shelfWrap} data-focus-group={`home-row-${props.row.key}`}>
-        <Show when={bounds.canPrev()}>
-          <button
-            type="button"
-            class={`${styles.shelfArrow} ${styles.shelfArrowPrev}`}
-            aria-label={`Scroll ${props.row.title} back`}
-            tabindex={-1}
-            onClick={() => scrollTrack(trackRef, -1)}
-          >
-            <IconChevronRight class={`${styles.shelfArrowIcon} ${styles.dirPrev}`} size={20} />
-          </button>
-        </Show>
-        <div ref={trackRef} class={styles.shelfTrack}>
-          <For each={props.row.items}>
-            {(item, idx) => {
-              const key = stableMetaKey(item.type, item.id);
-              const trailerKey = (item as MetaPreviewWithTrailer).trailer_key ?? null;
-              return (
-                <PosterCard
-                  item={item}
-                  variant="shelf"
-                  aspect={props.landscape ? "landscape" : undefined}
-                  watched={props.watchedSet.has(key)}
-                  inLibrary={props.librarySet.has(key)}
-                  hideLabels={props.hideLabels}
-                  hoverPreviewEnabled={props.hoverEnabled}
-                  hoverDelayMs={props.hoverDelayMs}
-                  hoverTrailerEnabled={props.hoverTrailerEnabled}
-                  trailerKey={trailerKey}
-                  focusId={`home-${props.row.key}-${idx()}`}
-                  onOpenDetails={props.onOpenDetails}
-                  onWatchedChange={props.onWatchedChange}
-                  onLibraryChange={props.onLibraryChange}
-                />
-              );
+        <Show
+          when={isMounted()}
+          fallback={
+            <div
+              class={
+                props.landscape
+                  ? styles.shelfPlaceholderLandscape
+                  : styles.shelfPlaceholderPoster
+              }
+              aria-hidden="true"
+            />
+          }
+        >
+          <Show when={bounds.canPrev()}>
+            <button
+              type="button"
+              class={`${styles.shelfArrow} ${styles.shelfArrowPrev}`}
+              aria-label={`Scroll ${props.row.title} back`}
+              tabindex={-1}
+              onClick={() => scrollTrack(trackRef, -1)}
+            >
+              <IconChevronRight class={`${styles.shelfArrowIcon} ${styles.dirPrev}`} size={20} />
+            </button>
+          </Show>
+          <div
+            ref={trackRef}
+            class={styles.shelfTrack}
+            onFocusIn={(e) => {
+              const target = (e.target as HTMLElement | null)?.closest?.("[data-focus-id]") as HTMLElement | null;
+              const fid = target?.getAttribute("data-focus-id");
+              const prefix = `home-${props.row.key}-`;
+              if (!fid || !fid.startsWith(prefix)) return;
+              const cardIdx = Number(fid.slice(prefix.length));
+              if (Number.isFinite(cardIdx) && cardIdx >= visibleCount() - 4) {
+                expandHorizontal();
+              }
             }}
-          </For>
-        </div>
-        <Show when={bounds.canNext()}>
-          <button
-            type="button"
-            class={`${styles.shelfArrow} ${styles.shelfArrowNext}`}
-            aria-label={`Scroll ${props.row.title} forward`}
-            tabindex={-1}
-            onClick={() => scrollTrack(trackRef, 1)}
           >
-            <IconChevronRight class={`${styles.shelfArrowIcon} ${styles.dirMirror}`} size={20} />
-          </button>
+            <For each={visibleItems()}>
+              {(item, idx) => {
+                const key = stableMetaKey(item.type, item.id);
+                const trailerKey = (item as MetaPreviewWithTrailer).trailer_key ?? null;
+                return (
+                  <PosterCard
+                    item={item}
+                    variant="shelf"
+                    aspect={props.landscape ? "landscape" : undefined}
+                    watched={props.watchedSet.has(key)}
+                    inLibrary={props.librarySet.has(key)}
+                    hideLabels={props.hideLabels}
+                    hoverPreviewEnabled={props.hoverEnabled}
+                    hoverDelayMs={props.hoverDelayMs}
+                    hoverTrailerEnabled={props.hoverTrailerEnabled}
+                    trailerKey={trailerKey}
+                    focusId={`home-${props.row.key}-${idx()}`}
+                    onOpenDetails={props.onOpenDetails}
+                    onWatchedChange={props.onWatchedChange}
+                    onLibraryChange={props.onLibraryChange}
+                  />
+                );
+              }}
+            </For>
+          </div>
+          <Show when={bounds.canNext() || visibleCount() < props.row.items.length}>
+            <button
+              type="button"
+              class={`${styles.shelfArrow} ${styles.shelfArrowNext}`}
+              aria-label={`Scroll ${props.row.title} forward`}
+              tabindex={-1}
+              onClick={() => {
+                expandHorizontal();
+                scrollTrack(trackRef, 1);
+              }}
+            >
+              <IconChevronRight class={`${styles.shelfArrowIcon} ${styles.dirMirror}`} size={20} />
+            </button>
+          </Show>
         </Show>
       </div>
     </section>
@@ -403,7 +525,7 @@ function ContinueWatchingShelf(props: {
   onContextMenu: (item: ContinueWatchingItemDto, x: number, y: number) => void;
 }) {
   let trackRef: HTMLDivElement | undefined;
-  const bounds = useShelfScrollBounds(() => trackRef);
+  const bounds = useShelfScrollBounds(() => trackRef, () => props.items.length > 0);
 
   createEffect(() => {
     const _len = props.items.length;
@@ -442,26 +564,26 @@ function ContinueWatchingShelf(props: {
                 const pctLabel = () =>
                   `${computeProgressPercent(item.resume_position_ms, item.duration_ms)}% watched`;
                 const isUnwatchedEpisode = () => item.is_next_up || pct() < 95;
-                const imgUrl = () => {
+                const rawImgUrl = () => {
                   if (props.cardStyle === "poster") {
-                    return resolveDiscoveryImageUrl(
-                      item.poster ?? item.background ?? item.image_url ?? item.episode_thumbnail,
-                    );
+                    return item.poster ?? item.background ?? item.image_url ?? item.episode_thumbnail;
                   }
                   if (props.cardStyle === "wide") {
-                    return resolveDiscoveryImageUrl(
-                      item.episode_thumbnail ?? item.poster ?? item.background ?? item.image_url,
-                    );
+                    return item.episode_thumbnail ?? item.poster ?? item.background ?? item.image_url;
                   }
-                  return resolveDiscoveryImageUrl(
-                    item.episode_thumbnail ?? item.background ?? item.poster ?? item.image_url,
-                  );
+                  return item.episode_thumbnail ?? item.background ?? item.poster ?? item.image_url;
                 };
+                const imgUrl = () =>
+                  resolveDiscoveryImageUrl(rawImgUrl(), props.cardStyle === "poster" ? 500 : 1280);
+                createEffect(() => {
+                  imgUrl();
+                  setImgFailed(false);
+                });
                 const applyBlur = () =>
                   props.spoilerBlur &&
                   isUnwatchedEpisode() &&
                   Boolean(item.episode_thumbnail) &&
-                  imgUrl() === resolveDiscoveryImageUrl(item.episode_thumbnail);
+                  rawImgUrl() === item.episode_thumbnail;
                 const hue = () => posterFallbackHue(item.parent_meta_id || item.title);
                 const epCode = () => formatEpisodeCode(item.season_number, item.episode_number);
                 const epTitle = () => item.episode_title ?? item.released ?? null;
@@ -532,6 +654,8 @@ function ContinueWatchingShelf(props: {
                         <img
                           src={imgUrl()!}
                           alt={item.title}
+                          loading="lazy"
+                          decoding="async"
                           class={`${styles.cwArt} ${applyBlur() ? styles.cwSpoiler : ""}`}
                           onError={() => setImgFailed(true)}
                         />
@@ -572,6 +696,8 @@ function ContinueWatchingShelf(props: {
                           <img
                             src={imgUrl()!}
                             alt=""
+                            loading="lazy"
+                            decoding="async"
                             class={`${styles.cwArt} ${applyBlur() ? styles.cwSpoiler : ""}`}
                             onError={() => setImgFailed(true)}
                           />
@@ -617,6 +743,8 @@ function ContinueWatchingShelf(props: {
                           <img
                             src={imgUrl()!}
                             alt={item.title}
+                            loading="lazy"
+                            decoding="async"
                             class={`${styles.cwArt} ${applyBlur() ? styles.cwSpoiler : ""}`}
                             onError={() => setImgFailed(true)}
                           />
@@ -677,12 +805,25 @@ function ContinueWatchingShelf(props: {
 export function HomeScreen(props: HomeScreenProps) {
   let loadSeq = 0;
   let alive = true;
-  let dragStartX: number | null = null;
+  let springRafId = 0;
+  let activePointerId: number | null = null;
+  let pointerStartX = 0;
+  let pointerStartY = 0;
+  let dragAxis: "x" | null = null;
+  let dragStartPos = 0;
+  let dragStartPage = 0;
+  let dragAnchorX = 0;
+  let dragLastDx = 0;
+  let dragSamples: Array<{ x: number; t: number }> = [];
+  let suppressHeroClickUntil = 0;
+  let suppressClickTimer = 0;
+  let detachWindowDragListeners: (() => void) | null = null;
   let catalogLaunchSeq = 1000;
   let pageRef: HTMLDivElement | undefined;
   let heroSectionRef: HTMLElement | undefined;
   let parallaxRef: HTMLDivElement | undefined;
   let stretchResetTimer = 0;
+  let prevHeroCount = -1;
 
   const [data, setData] = createSignal<HomeLoadDto | null>(null);
   const [rows, setRows] = createSignal<HomeRowDto[]>([]);
@@ -693,12 +834,16 @@ export function HomeScreen(props: HomeScreenProps) {
   const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(new Set());
   const [dismissingCw, setDismissingCw] = createSignal<Set<string>>(new Set());
   const [cwContextMenu, setCwContextMenu] = createSignal<CwContextMenuState | null>(null);
+  const [maxEagerRow, setMaxEagerRow] = createSignal(INITIAL_EAGER_SHELVES);
+  const [docHidden, setDocHidden] = createSignal(
+    typeof document !== "undefined" ? document.hidden : false,
+  );
 
   const [heroLayout, setHeroLayout] = createSignal<HeroLayoutMetrics>(computeHeroLayout());
-  const [heroIndex, setHeroIndex] = createSignal(0);
-  const [heroHasRotated, setHeroHasRotated] = createSignal(false);
+  const [pagerPos, setPagerPos] = createSignal(0);
+  const [settledPage, setSettledPage] = createSignal(0);
   const [heroDragging, setHeroDragging] = createSignal(false);
-  const [dragOffsetPx, setDragOffsetPx] = createSignal(0);
+  const [heroAnimating, setHeroAnimating] = createSignal(false);
   const [scrollY, setScrollY] = createSignal(0);
   const [stretchPx, setStretchPx] = createSignal(0);
   const [heroTrailerKey, setHeroTrailerKey] = createSignal<string | null>(null);
@@ -706,21 +851,119 @@ export function HomeScreen(props: HomeScreenProps) {
   const [heroTrailerPlaying, setHeroTrailerPlaying] = createSignal(false);
   const [heroTrailerFinished, setHeroTrailerFinished] = createSignal(false);
   const [heroMuted, setHeroMuted] = createSignal(true);
-  const [heroImgFailed, setHeroImgFailed] = createSignal(false);
-  const [heroLogoFailed, setHeroLogoFailed] = createSignal(false);
+  const [failedBackdropKeys, setFailedBackdropKeys] = createSignal<ReadonlySet<string>>(new Set());
+  const [failedLogoKeys, setFailedLogoKeys] = createSignal<ReadonlySet<string>>(new Set());
+
+  const stopHeroSpringRaf = () => {
+    if (springRafId !== 0) {
+      window.cancelAnimationFrame(springRafId);
+      springRafId = 0;
+    }
+  };
+
+  const cancelHeroSpring = () => {
+    stopHeroSpringRaf();
+    setHeroAnimating(false);
+  };
+
+  const resetHeroGesture = () => {
+    const ptrId = activePointerId;
+    activePointerId = null;
+    dragAxis = null;
+    dragSamples = [];
+    window.clearTimeout(suppressClickTimer);
+    suppressClickTimer = 0;
+    suppressHeroClickUntil = 0;
+    if (detachWindowDragListeners) {
+      detachWindowDragListeners();
+      detachWindowDragListeners = null;
+    }
+    if (ptrId !== null && heroSectionRef) {
+      try {
+        if (heroSectionRef.hasPointerCapture(ptrId)) {
+          heroSectionRef.releasePointerCapture(ptrId);
+        }
+      } catch {
+        // Ignore synthetic release errors.
+      }
+    }
+    setHeroDragging(false);
+  };
+
+  const prefersReducedMotion = () =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const heroDirSign = () =>
+    typeof document !== "undefined" && document.documentElement.dir === "rtl" ? -1 : 1;
+
+  const heroMeasureWidthPx = () => {
+    const w = heroSectionRef?.clientWidth || heroLayout().widthPx || 1280;
+    return w > 0 ? w : 1280;
+  };
+
+  const animateToPage = (targetPage: number, initialVelocityPagesPerSec = 0) => {
+    stopHeroSpringRaf();
+    const count = heroItems().length;
+    if (count <= 1 || prefersReducedMotion()) {
+      const snapped = count <= 1 ? 0 : targetPage;
+      batch(() => {
+        setHeroAnimating(false);
+        setPagerPos(snapped);
+        setSettledPage(snapped);
+      });
+      return;
+    }
+    const startPos = pagerPos();
+    const x0 = startPos - targetPage;
+    if (Math.abs(x0) < 0.0005 && Math.abs(initialVelocityPagesPerSec) < 0.005) {
+      batch(() => {
+        setHeroAnimating(false);
+        setPagerPos(targetPage);
+        setSettledPage(targetPage);
+      });
+      return;
+    }
+    const v0 = clamp(initialVelocityPagesPerSec, -6, 6);
+    const startTime = performance.now();
+    setHeroAnimating(true);
+
+    const tick = (now: number) => {
+      if (!alive) {
+        springRafId = 0;
+        return;
+      }
+      const res = evalCriticallyDampedSpring(x0, v0, (now - startTime) / 1000);
+      if (res.settled) {
+        springRafId = 0;
+        batch(() => {
+          setPagerPos(targetPage);
+          setSettledPage(targetPage);
+          setHeroAnimating(false);
+        });
+        return;
+      }
+      setPagerPos(targetPage + res.x);
+      springRafId = window.requestAnimationFrame(tick);
+    };
+
+    springRafId = window.requestAnimationFrame(tick);
+  };
 
   const fetchHome = async (force = false) => {
     const seq = ++loadSeq;
-    setLoading(true);
+    if (!data()) setLoading(true);
     setError(null);
     try {
       const res = await discoveryIpc.homeLoad(force);
       if (!alive || seq !== loadSeq) return;
-      setData(res);
-      setRows(res.rows);
-      setWatchedSet(new Set(res.watched_keys ?? []));
-      setLibrarySet(new Set(res.library_keys ?? []));
-      setLoading(false);
+      batch(() => {
+        setData(res);
+        setRows(res.rows);
+        setWatchedSet(new Set(res.watched_keys ?? []));
+        setLibrarySet(new Set(res.library_keys ?? []));
+        setLoading(false);
+      });
 
       if (!res.is_complete) {
         void discoveryIpc
@@ -739,6 +982,16 @@ export function HomeScreen(props: HomeScreenProps) {
       setLoading(false);
     }
   };
+
+  createEffect(
+    on(
+      () => props.syncRevision,
+      (rev) => {
+        if (rev && rev > 0) void fetchHome(true);
+      },
+      { defer: true },
+    ),
+  );
 
   onMount(() => {
     void fetchHome(false);
@@ -793,14 +1046,18 @@ export function HomeScreen(props: HomeScreenProps) {
     };
 
     const onDocClick = () => setCwContextMenu(null);
+    const onVisibilityChange = () => setDocHidden(document.hidden);
 
     window.addEventListener("resize", updateLayout, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("wheel", onWheel, { passive: true });
     window.addEventListener("keydown", onKey);
     window.addEventListener("click", onDocClick);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     onCleanup(() => {
       alive = false;
+      cancelHeroSpring();
+      resetHeroGesture();
       window.clearTimeout(stretchResetTimer);
       ro?.disconnect();
       window.removeEventListener("resize", updateLayout);
@@ -808,13 +1065,17 @@ export function HomeScreen(props: HomeScreenProps) {
       window.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("click", onDocClick);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     });
   });
 
   const heroItems = createMemo<HeroEnrichedItemDto[]>(() =>
     (data()?.hero_items ?? []).slice(0, HERO_MAX_ITEMS),
   );
-  const currentHero = createMemo(() => heroItems()[heroIndex()] ?? heroItems()[0] ?? null);
+  const activeHeroIndex = createMemo(() => modIndex(Math.round(pagerPos()), heroItems().length));
+  const settledHero = createMemo(
+    () => heroItems()[modIndex(settledPage(), heroItems().length)] ?? heroItems()[0] ?? null,
+  );
   const settings = createMemo<HomeSettingsWithOrder | undefined>(() => data()?.settings);
   const backgroundMode = createMemo(() => settings()?.home_background_mode ?? "normal");
   const isCinematic = createMemo(() => backgroundMode() === "cinematic");
@@ -823,6 +1084,56 @@ export function HomeScreen(props: HomeScreenProps) {
   );
   const spoilerBlur = createMemo(() => settings()?.blur_unwatched_episodes ?? false);
   const heroTrailerEnabled = createMemo(() => Boolean(settings()?.hero_trailer_enabled));
+
+  // Re-anchor virtual pager cleanly if hero list length changes across refreshes.
+  createEffect(() => {
+    const count = heroItems().length;
+    if (prevHeroCount === -1) {
+      prevHeroCount = count;
+      return;
+    }
+    if (count !== prevHeroCount) {
+      prevHeroCount = count;
+      batch(() => {
+        cancelHeroSpring();
+        resetHeroGesture();
+        if (count <= 1) {
+          setPagerPos(0);
+          setSettledPage(0);
+        } else {
+          const clampedIdx = modIndex(settledPage(), count);
+          setPagerPos(clampedIdx);
+          setSettledPage(clampedIdx);
+        }
+        setFailedBackdropKeys(new Set<string>());
+        setFailedLogoKeys(new Set<string>());
+      });
+    }
+  });
+
+  // Stable ascending virtual pages so Solid <For> never reorders DOM nodes mid-drag/spring.
+  const visiblePages = createMemo<number[]>(
+    () => {
+      const count = heroItems().length;
+      if (count <= 0) return [];
+      if (count === 1) return [0];
+      if (!heroDragging() && !heroAnimating()) {
+        return [settledPage()];
+      }
+      const pos = pagerPos();
+      const set = new Set<number>([Math.floor(pos), Math.ceil(pos)]);
+      if (heroDragging()) {
+        set.add(dragStartPage - 1);
+        set.add(dragStartPage);
+        set.add(dragStartPage + 1);
+      }
+      return [...set].sort((a, b) => a - b);
+    },
+    [],
+    {
+      equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+    },
+  );
 
   const heroHeightPx = createMemo(() => heroLayout().heroHeightDp * heroLayout().uiScale);
   const scrollFade = createMemo(() => {
@@ -836,6 +1147,7 @@ export function HomeScreen(props: HomeScreenProps) {
     return (
       heroTrailerEnabled() &&
       !heroDragging() &&
+      !heroAnimating() &&
       !heroTrailerFinished() &&
       scrollY() < h * HERO_TRAILER_VISIBLE_SCROLL_FRACTION
     );
@@ -844,11 +1156,9 @@ export function HomeScreen(props: HomeScreenProps) {
     () => canAutoTrailer() && (heroTrailerResolving() || Boolean(heroTrailerKey())),
   );
 
-  // Reset per-slide transient states when active hero changes.
+  // Reset per-slide trailer state when settled hero changes.
   createEffect(() => {
-    const hero = currentHero();
-    setHeroImgFailed(false);
-    setHeroLogoFailed(false);
+    const hero = settledHero();
     setHeroTrailerFinished(false);
     setHeroTrailerPlaying(false);
     setHeroTrailerResolving(false);
@@ -863,7 +1173,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
   // Auto-trailer: 800ms debounce + next-slide prefetch when hero_trailer_enabled is true.
   createEffect(() => {
-    const hero = currentHero();
+    const hero = settledHero();
     const list = heroItems();
     const active = canAutoTrailer();
     if (!hero || !active) {
@@ -874,7 +1184,7 @@ export function HomeScreen(props: HomeScreenProps) {
     }
 
     let cancelled = false;
-    const nextIdx = list.length > 1 ? (heroIndex() + 1) % list.length : -1;
+    const nextIdx = list.length > 1 ? modIndex(settledPage() + 1, list.length) : -1;
     const nextItem = nextIdx >= 0 ? list[nextIdx] : null;
     const metaKey = stableMetaKey(hero.preview.type, hero.preview.id);
     const cached = getCachedHeroTrailerKey(metaKey);
@@ -924,40 +1234,99 @@ export function HomeScreen(props: HomeScreenProps) {
     });
   });
 
-  // 8,000ms auto-rotate: pauses when hero_auto_scroll=false, drag, scroll (scrollY > 0), or trailer active.
+  // 8,000ms auto-rotate: pauses while dragging, animating, scrolled, trailer active, or hidden.
   createEffect(() => {
     const count = heroItems().length;
     const autoScrollEnabled =
       (settings() as { hero_auto_scroll?: boolean } | null | undefined)?.hero_auto_scroll ?? true;
     const paused =
-      !autoScrollEnabled || count <= 1 || heroDragging() || scrollY() > 0 || heroTrailerActive();
+      !autoScrollEnabled ||
+      count <= 1 ||
+      heroDragging() ||
+      heroAnimating() ||
+      scrollY() > 0 ||
+      heroTrailerActive() ||
+      docHidden();
     if (paused) return;
     const tid = window.setInterval(() => {
-      setHeroHasRotated(true);
-      setHeroIndex((idx) => (idx + 1) % count);
+      animateToPage(settledPage() + 1, 0);
     }, HERO_AUTO_ROTATE_MS);
     onCleanup(() => window.clearInterval(tid));
   });
 
-  // Exact ThemeColors.kt dominantBackdropBlendColor: 42% blend over --color-bg.
-  const effectiveBgColor = createMemo(() => {
-    if (backgroundMode() === "normal") return "var(--color-bg)";
-    const item = currentHero();
-    const domHex = safeHexColor(item?.dominant_color_hex);
-    if (!domHex) return "var(--color-bg)";
-    return `color-mix(in srgb, ${domHex} 42%, var(--color-bg))`;
-  });
+  const itemForPage = (page: number): HeroEnrichedItemDto | null => {
+    const list = heroItems();
+    if (list.length === 0) return null;
+    return list[modIndex(page, list.length)] ?? null;
+  };
 
-  const heroBackdropUrl = createMemo(() => {
-    const item = currentHero();
+  const heroKeyOf = (item: HeroEnrichedItemDto) =>
+    stableMetaKey(item.preview.type, item.preview.id);
+
+  const heroBackdropUrlFor = (item: HeroEnrichedItemDto | null) => {
     if (!item) return null;
     return resolveDiscoveryImageUrl(
       item.backdrop_original_url ?? item.preview.banner ?? item.preview.poster,
-      2048,
+      heroImageWidthHint(heroLayout().widthPx),
     );
+  };
+
+  const heroBlurredBackdropUrlFor = (item: HeroEnrichedItemDto | null) => {
+    if (!item) return null;
+    return resolveDiscoveryImageUrl(
+      item.backdrop_original_url ?? item.preview.banner ?? item.preview.poster,
+      160,
+      true,
+    );
+  };
+
+  const heroLogoUrlFor = (item: HeroEnrichedItemDto | null) =>
+    resolveDiscoveryImageUrl(item?.preview.logo, 1280);
+
+  // Exact ThemeColors.kt dominantBackdropBlendColor: 42% blend over --color-bg.
+  const dominantBlendFor = (item: HeroEnrichedItemDto | null) => {
+    const domHex = safeHexColor(item?.dominant_color_hex);
+    if (!domHex) return "var(--color-bg)";
+    return `color-mix(in srgb, ${domHex} 42%, var(--color-bg))`;
+  };
+
+  const backdropTransition = createMemo(() => {
+    const pos = pagerPos();
+    const firstPage = Math.floor(pos);
+    const progress = clamp(pos - firstPage, 0, 1);
+    const first = itemForPage(firstPage);
+    const second = progress > 0.001 ? itemForPage(firstPage + 1) : null;
+    return { first, second, progress };
   });
 
-  const heroLogoUrl = createMemo(() => resolveDiscoveryImageUrl(currentHero()?.preview.logo));
+  const effectiveBgColor = createMemo(() => {
+    if (backgroundMode() === "normal") return "var(--color-bg)";
+    const { first, second, progress } = backdropTransition();
+    const fromExpr = dominantBlendFor(first);
+    if (!second || progress <= 0.001) return fromExpr;
+    const toExpr = dominantBlendFor(second);
+    if (fromExpr === toExpr) return fromExpr;
+    if (progress >= 0.999) return toExpr;
+    return `color-mix(in srgb, ${toExpr} ${(progress * 100).toFixed(1)}%, ${fromExpr})`;
+  });
+
+  const markBackdropFailed = (key: string) => {
+    setFailedBackdropKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  };
+
+  const markLogoFailed = (key: string) => {
+    setFailedLogoKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  };
 
   const heroCssVars = createMemo(() => {
     const m = heroLayout();
@@ -1050,31 +1419,152 @@ export function HomeScreen(props: HomeScreenProps) {
     (data()?.upcoming ?? []).filter((i) => !dismissedCw().has(i.video_id)),
   );
 
+  const recordDragSample = (x: number, t: number) => {
+    const cutoff = t - HERO_VELOCITY_WINDOW_MS;
+    dragSamples.push({ x, t });
+    while (dragSamples.length > 1 && dragSamples[0].t < cutoff) {
+      dragSamples.shift();
+    }
+  };
+
+  const computeDragVelocity = (releaseTime: number): number => {
+    const cutoff = releaseTime - HERO_VELOCITY_WINDOW_MS;
+    const recent = dragSamples.filter((s) => s.t >= cutoff);
+    if (recent.length < 2) return 0;
+    const first = recent[0];
+    const last = recent[recent.length - 1];
+    const dt = (last.t - first.t) / 1000;
+    if (dt <= 0) return 0;
+    return (last.x - first.x) / dt;
+  };
+
   const handleHeroPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    dragStartX = e.clientX;
-    setHeroDragging(true);
-    setDragOffsetPx(0);
+    if (!e.isPrimary || e.button !== 0 || heroItems().length <= 1) return;
+    if (props.overlayTitlebarActive && e.clientY <= 44 * heroLayout().uiScale) return;
+    activePointerId = e.pointerId;
+    pointerStartX = e.clientX;
+    pointerStartY = e.clientY;
+    dragAxis = null;
+    dragLastDx = 0;
+    dragSamples = [];
   };
 
   const handleHeroPointerMove = (e: PointerEvent) => {
-    if (dragStartX == null) return;
-    setDragOffsetPx(e.clientX - dragStartX);
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    const rawDx = e.clientX - pointerStartX;
+    const rawDy = e.clientY - pointerStartY;
+    if (dragAxis === null) {
+      if (Math.abs(rawDy) > HERO_TOUCH_SLOP_PX && Math.abs(rawDy) > Math.abs(rawDx)) {
+        activePointerId = null;
+        return;
+      }
+      if (Math.abs(rawDx) > HERO_TOUCH_SLOP_PX && Math.abs(rawDx) > Math.abs(rawDy)) {
+        dragAxis = "x";
+        stopHeroSpringRaf();
+        dragStartPos = pagerPos();
+        dragStartPage = Math.round(dragStartPos);
+        dragAnchorX = e.clientX;
+        dragLastDx = 0;
+        dragSamples = [{ x: e.clientX, t: e.timeStamp || performance.now() }];
+        window.clearTimeout(suppressClickTimer);
+        suppressClickTimer = 0;
+        suppressHeroClickUntil = Number.POSITIVE_INFINITY;
+        batch(() => {
+          setHeroAnimating(false);
+          setHeroDragging(true);
+        });
+        let captured = false;
+        try {
+          heroSectionRef?.setPointerCapture(e.pointerId);
+          captured = Boolean(heroSectionRef?.hasPointerCapture(e.pointerId));
+        } catch {
+          captured = false;
+        }
+        if (!captured) {
+          const onWinMove = (ev: PointerEvent) => handleHeroPointerMove(ev);
+          const onWinUp = (ev: PointerEvent) => finishHeroPointer(ev, false);
+          const onWinCancel = (ev: PointerEvent) => finishHeroPointer(ev, true);
+          window.addEventListener("pointermove", onWinMove);
+          window.addEventListener("pointerup", onWinUp);
+          window.addEventListener("pointercancel", onWinCancel);
+          detachWindowDragListeners = () => {
+            window.removeEventListener("pointermove", onWinMove);
+            window.removeEventListener("pointerup", onWinUp);
+            window.removeEventListener("pointercancel", onWinCancel);
+          };
+        }
+      } else {
+        return;
+      }
+    }
+    e.preventDefault();
+    const now = e.timeStamp || performance.now();
+    recordDragSample(e.clientX, now);
+    const widthPx = heroMeasureWidthPx();
+    const dirSign = heroDirSign();
+    const dx = e.clientX - dragAnchorX;
+    dragLastDx = dx;
+    const nextPos = clamp(
+      dragStartPos - (dx / widthPx) * dirSign,
+      dragStartPage - 1,
+      dragStartPage + 1,
+    );
+    setPagerPos(nextPos);
   };
 
-  const handleHeroPointerEnd = () => {
-    if (dragStartX == null) return;
-    const dx = dragOffsetPx();
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const threshold = Math.max(70, vw * 0.16);
-    const count = heroItems().length;
-    if (count > 1 && Math.abs(dx) >= threshold) {
-      setHeroHasRotated(true);
-      setHeroIndex((idx) => (dx < 0 ? (idx + 1) % count : (idx - 1 + count) % count));
+  const finishHeroPointer = (e: PointerEvent, cancelled: boolean) => {
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    const ptrId = activePointerId;
+    activePointerId = null;
+    if (detachWindowDragListeners) {
+      detachWindowDragListeners();
+      detachWindowDragListeners = null;
     }
-    dragStartX = null;
-    setDragOffsetPx(0);
-    setHeroDragging(false);
+    if (heroSectionRef) {
+      try {
+        if (heroSectionRef.hasPointerCapture(ptrId)) {
+          heroSectionRef.releasePointerCapture(ptrId);
+        }
+      } catch {
+        // Ignore synthetic release errors.
+      }
+    }
+    if (dragAxis !== "x") {
+      dragAxis = null;
+      return;
+    }
+    dragAxis = null;
+    const widthPx = heroMeasureWidthPx();
+    const dirSign = heroDirSign();
+    const releaseTime = e.timeStamp || performance.now();
+    const vx = cancelled ? 0 : computeDragVelocity(releaseTime);
+    const dx = cancelled ? 0 : dragLastDx;
+    dragSamples = [];
+    suppressHeroClickUntil = performance.now() + 80;
+    window.clearTimeout(suppressClickTimer);
+    suppressClickTimer = window.setTimeout(() => {
+      suppressClickTimer = 0;
+      suppressHeroClickUntil = 0;
+    }, 80);
+
+    batch(() => {
+      setHeroDragging(false);
+      if (cancelled) {
+        animateToPage(dragStartPage, 0);
+        return;
+      }
+      const targetPage = resolveHeroTargetPage(dragStartPage, dx * dirSign, vx * dirSign, widthPx);
+      const initialVelocity = clamp((-vx * dirSign) / widthPx, -6, 6);
+      animateToPage(targetPage, initialVelocity);
+    });
+  };
+
+  const handleHeroContentClick = (item: HeroEnrichedItemDto) => {
+    if (performance.now() < suppressHeroClickUntil) {
+      suppressHeroClickUntil = 0;
+      return;
+    }
+    openDetails(item.preview);
   };
 
   const stopDrag = (e: PointerEvent) => e.stopPropagation();
@@ -1085,9 +1575,10 @@ export function HomeScreen(props: HomeScreenProps) {
     const typeLabel = formatMediaTypeLabel(hero.preview.type);
     const genre = hero.genres[0]?.trim() || "";
     const runtime = hero.runtime?.trim() || "";
-    const release = formatReleaseDateForDisplay(hero.preview.release_info);
+    const rawRelease = hero.preview.release_info?.trim().replace(/[-–—]\s*$/, "").trim();
+    const release = formatReleaseDateForDisplay(rawRelease);
     const ageRating = hero.age_rating?.trim() || "";
-    const status = hero.status?.trim().toUpperCase() || "";
+    const status = formatHeroStatus(hero.status, typeNorm);
     const badges = [ageRating, status].filter(Boolean);
     const language = hero.language?.trim().toUpperCase() || "";
     const showMdbRatings = Boolean(settings()?.show_ratings_on_hero);
@@ -1189,19 +1680,56 @@ export function HomeScreen(props: HomeScreenProps) {
       class={styles.page}
       style={{
         ...heroCssVars(),
-        background: isCinematic() ? "var(--color-bg)" : effectiveBgColor(),
+        background: loading() || isCinematic() ? "var(--color-bg)" : effectiveBgColor(),
       }}
     >
       {/* Full-page blurred backdrop strictly for cinematic mode (ArtworkBackdrop.kt + 34/48/64% scrim) */}
-      <Show when={isCinematic() && heroBackdropUrl() && !heroImgFailed()}>
-        <div class={styles.cinematicPageBackdrop} aria-hidden="true">
-          <img
-            src={heroBackdropUrl()!}
-            alt=""
-            class={styles.cinematicPageBackdropImg}
-          />
-          <div class={styles.cinematicPageScrim} />
-        </div>
+      <Show when={isCinematic()}>
+        {(() => {
+          const firstUrl = () => {
+            const first = backdropTransition().first;
+            if (!first || failedBackdropKeys().has(heroKeyOf(first))) return null;
+            return heroBlurredBackdropUrlFor(first);
+          };
+          const secondUrl = () => {
+            const { second, progress } = backdropTransition();
+            if (!second || progress <= 0.001 || failedBackdropKeys().has(heroKeyOf(second))) {
+              return null;
+            }
+            const url = heroBlurredBackdropUrlFor(second);
+            return url && url !== firstUrl() ? url : null;
+          };
+          return (
+            <Show when={firstUrl() || secondUrl()}>
+              <div class={styles.cinematicPageBackdrop} aria-hidden="true">
+                <Show when={firstUrl()}>
+                  {(url) => (
+                    <img
+                      src={url()}
+                      data-preblurred={isPreblurredImageUrl(url()) ? "true" : undefined}
+                      alt=""
+                      decoding="async"
+                      class={styles.cinematicPageBackdropImg}
+                    />
+                  )}
+                </Show>
+                <Show when={secondUrl()}>
+                  {(url) => (
+                    <img
+                      src={url()}
+                      data-preblurred={isPreblurredImageUrl(url()) ? "true" : undefined}
+                      alt=""
+                      decoding="async"
+                      class={styles.cinematicPageBackdropImg}
+                      style={{ opacity: String(backdropTransition().progress) }}
+                    />
+                  )}
+                </Show>
+                <div class={styles.cinematicPageScrim} />
+              </div>
+            </Show>
+          );
+        })()}
       </Show>
 
       <Show when={error()}>
@@ -1257,93 +1785,107 @@ export function HomeScreen(props: HomeScreenProps) {
           </>
         }
       >
-        <Show when={(settings()?.hero_enabled ?? true) && currentHero()}>
-          {(hero) => (
-            <section
-              ref={heroSectionRef}
-              class={styles.hero}
-              onPointerLeave={handleHeroPointerEnd}
-              onPointerDown={handleHeroPointerDown}
-              onPointerMove={handleHeroPointerMove}
-              onPointerUp={handleHeroPointerEnd}
+        <Show when={(settings()?.hero_enabled ?? true) && heroItems().length > 0}>
+          <section
+            ref={heroSectionRef}
+            class={styles.hero}
+            onPointerDown={handleHeroPointerDown}
+            onPointerMove={handleHeroPointerMove}
+            onPointerUp={(e) => finishHeroPointer(e, false)}
+            onPointerCancel={(e) => finishHeroPointer(e, true)}
+            onLostPointerCapture={(e) => finishHeroPointer(e, true)}
+          >
+            {/* Artwork layer: .feather-artwork applied ONLY in cinematic mode */}
+            <div
+              class={`${styles.heroBackdropContainer} ${
+                isCinematic() ? "feather-artwork" : ""
+              }`}
+              style={{
+                opacity: isCinematic() ? String(1 - scrollFade()) : "1",
+                background: isCinematic() ? "transparent" : effectiveBgColor(),
+              }}
             >
-              {/* Artwork layer: .feather-artwork applied ONLY in cinematic mode */}
-              <div
-                class={`${styles.heroBackdropContainer} ${
-                  isCinematic() ? "feather-artwork" : ""
-                }`}
-                style={{
-                  opacity: isCinematic() ? String(1 - scrollFade()) : "1",
-                  background: isCinematic() ? "transparent" : effectiveBgColor(),
-                }}
-              >
-                <div ref={parallaxRef} class={styles.heroBackdropLayer}>
-                  <div
-                    class={styles.heroStretchLayer}
-                    style={{
-                      transform: dragOffsetPx()
-                        ? `translate3d(${(-dragOffsetPx() * 0.055).toFixed(1)}px, 0, 0) scale(var(--hero-stretch-zoom, 1))`
-                        : "scale(var(--hero-stretch-zoom, 1))",
-                    }}
-                  >
-                    <For each={[`${hero().preview.type}:${hero().preview.id}`]}>
-                      {() => (
-                        <div class={styles.heroSlideFade}>
-                          <Show
-                            when={heroBackdropUrl() && !heroImgFailed()}
-                            fallback={
-                              <div
-                                class={styles.heroBackdropFallback}
-                                style={{ background: effectiveBgColor() }}
-                              />
-                            }
+              <div ref={parallaxRef} class={styles.heroBackdropLayer}>
+                <For each={visiblePages()}>
+                  {(page) => {
+                    const slide = () => itemForPage(page);
+                    const slideKey = () => {
+                      const s = slide();
+                      return s ? heroKeyOf(s) : "";
+                    };
+                    const backdropUrl = () => heroBackdropUrlFor(slide());
+                    const pageOffset = () => pagerPos() - page;
+                    const vis = () => heroPageVisibility(pageOffset());
+                    const tx = () =>
+                      -pageOffset() * heroMeasureWidthPx() * HERO_BACKGROUND_PARALLAX * heroDirSign();
+                    return (
+                      <Show when={slide()}>
+                        {(item) => (
+                          <div
+                            class={styles.heroBackdropSlide}
+                            style={{
+                              opacity: vis().toFixed(4),
+                              "z-index": Math.abs(pageOffset()) < 0.5 ? "2" : "1",
+                              transform: `translate3d(${tx().toFixed(2)}px, 0, 0) scale(var(--hero-stretch-zoom, 1))`,
+                            }}
                           >
-                            <img
-                              src={heroBackdropUrl()!}
-                              alt={hero().preview.name}
-                              draggable={false}
-                              class={styles.heroBackdropImg}
-                              onError={() => setHeroImgFailed(true)}
-                            />
-                          </Show>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </div>
-
-                <Show when={canAutoTrailer() && heroTrailerKey()}>
-                  {(key) => (
-                    <div
-                      class={styles.heroTrailerSlot}
-                      data-trailer-slot="hero"
-                      data-muted={heroMuted() ? "true" : "false"}
-                    >
-                      <TrailerPlayer
-                        youtubeKeyOrUrl={key()}
-                        muted={heroMuted()}
-                        onMutedChange={setHeroMuted}
-                        onPlaying={() => setHeroTrailerPlaying(true)}
-                        onEnded={() => {
-                          setHeroTrailerPlaying(false);
-                          setHeroTrailerFinished(true);
-                          setHeroTrailerKey(null);
-                        }}
-                        onError={() => {
-                          setHeroTrailerPlaying(false);
-                          setHeroTrailerFinished(true);
-                          setHeroTrailerKey(null);
-                        }}
-                      />
-                    </div>
-                  )}
-                </Show>
-
-                <div class={styles.heroFadeTop} aria-hidden="true" />
-                <div class={styles.heroFadeSide} aria-hidden="true" />
+                            <Show
+                              when={backdropUrl() && !failedBackdropKeys().has(slideKey())}
+                              fallback={
+                                <div
+                                  class={styles.heroBackdropFallback}
+                                  style={{ background: dominantBlendFor(item()) }}
+                                />
+                              }
+                            >
+                              <img
+                                src={backdropUrl()!}
+                                alt={item().preview.name}
+                                draggable={false}
+                                decoding="async"
+                                class={styles.heroBackdropImg}
+                                onError={() => markBackdropFailed(slideKey())}
+                              />
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+                    );
+                  }}
+                </For>
               </div>
 
-              {/* Normal / Dominant mode: solid 300dp bottom fade + scrollFade^2 veil */}
+              <Show when={canAutoTrailer() && heroTrailerKey()}>
+                {(key) => (
+                  <div
+                    class={styles.heroTrailerSlot}
+                    data-trailer-slot="hero"
+                    data-muted={heroMuted() ? "true" : "false"}
+                  >
+                    <TrailerPlayer
+                      youtubeKeyOrUrl={key()}
+                      muted={heroMuted()}
+                      onMutedChange={setHeroMuted}
+                      onPlaying={() => setHeroTrailerPlaying(true)}
+                      onEnded={() => {
+                        setHeroTrailerPlaying(false);
+                        setHeroTrailerFinished(true);
+                        setHeroTrailerKey(null);
+                      }}
+                      onError={() => {
+                        setHeroTrailerPlaying(false);
+                        setHeroTrailerFinished(true);
+                        setHeroTrailerKey(null);
+                      }}
+                    />
+                  </div>
+                )}
+              </Show>
+
+              <div class={styles.heroFadeTop} aria-hidden="true" />
+              <div class={styles.heroFadeSide} aria-hidden="true" />
+
+              {/* Normal / Dominant mode: multi-stop bottom fade + scrollFade^2 veil over full bleed backdrop */}
               <Show when={!isCinematic()}>
                 <div class={styles.heroFadeBottom} aria-hidden="true" />
                 <Show when={scrollFade() > 0}>
@@ -1354,113 +1896,152 @@ export function HomeScreen(props: HomeScreenProps) {
                   />
                 </Show>
               </Show>
+            </div>
 
-              {/* Top-end 48dp opaque surfaceVariant@0.82 action circles (zero blur, zero border) */}
-              <div class={styles.heroTopActions} onPointerDown={stopDrag}>
-                <Show when={heroTrailerPlaying()}>
-                  <button
-                    type="button"
-                    class={styles.heroCircleBtn}
-                    aria-label={heroMuted() ? "Unmute trailer" : "Mute trailer"}
-                    onClick={() => setHeroMuted((m) => !m)}
-                  >
-                    <Show when={heroMuted()} fallback={<IconVolume size={24} />}>
-                      <IconVolumeMuted size={24} />
-                    </Show>
-                  </button>
-                </Show>
-                <Show when={props.onToggleFullscreen}>
-                  <button
-                    type="button"
-                    class={styles.heroCircleBtn}
-                    aria-label="Toggle fullscreen"
-                    onClick={props.onToggleFullscreen}
-                  >
-                    <IconFullscreen size={24} />
-                  </button>
-                </Show>
-              </div>
+            {/* Top-end 48dp opaque surfaceVariant@0.82 action circles (zero blur, zero border) */}
+            <div class={styles.heroTopActions} onPointerDown={stopDrag}>
+              <Show when={heroTrailerPlaying()}>
+                <button
+                  type="button"
+                  class={styles.heroCircleBtn}
+                  aria-label={heroMuted() ? "Unmute trailer" : "Mute trailer"}
+                  onClick={() => setHeroMuted((m) => !m)}
+                >
+                  <Show when={heroMuted()} fallback={<IconVolume size={24} />}>
+                    <IconVolumeMuted size={24} />
+                  </Show>
+                </button>
+              </Show>
+              <Show when={props.onToggleFullscreen}>
+                <button
+                  type="button"
+                  class={styles.heroCircleBtn}
+                  aria-label={appFullscreen() ? "Exit fullscreen" : "Fullscreen"}
+                  onClick={props.onToggleFullscreen}
+                >
+                  <FullscreenIcon size={24} />
+                </button>
+              </Show>
+            </div>
 
-              <div
-                class={styles.heroContent}
-                style={{
-                  transform: dragOffsetPx()
-                    ? `translate3d(${(-dragOffsetPx() * 0.18).toFixed(1)}px, 0, 0)`
-                    : undefined,
-                }}
-              >
-                <For each={[`${hero().preview.type}:${hero().preview.id}`]}>
-                  {() => (
-                    <div
-                      class={`${styles.heroContentInner} ${heroHasRotated() ? styles.heroContentAnimated : ""}`}
-                      onClick={() => openDetails(hero().preview)}
-                    >
-                      <Show
-                        when={heroLogoUrl() && !heroLogoFailed()}
-                        fallback={
-                          <h1 class={styles.heroTitle}>{hero().preview.name}</h1>
-                        }
-                      >
-                        <div class={styles.heroLogoSlot}>
-                          <img
-                            src={heroLogoUrl()!}
-                            alt={hero().preview.name}
-                            draggable={false}
-                            class={styles.heroLogo}
-                            onError={() => setHeroLogoFailed(true)}
-                          />
-                        </div>
-                      </Show>
-
-                      {renderHeroMeta(hero())}
-
-                      <Show when={hero().preview.description}>
-                        <p class={styles.heroDescription}>{hero().preview.description}</p>
-                      </Show>
-
-                      <div class={styles.heroCtaRow} onPointerDown={stopDrag}>
-                        <button
-                          type="button"
-                          class={styles.heroPrimaryBtn}
-                          data-focus-id="home_hero_view_details"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openDetails(hero().preview);
+            <div class={styles.heroContent}>
+              <For each={visiblePages()}>
+                {(page) => {
+                  const slide = () => itemForPage(page);
+                  const slideKey = () => {
+                    const s = slide();
+                    return s ? heroKeyOf(s) : "";
+                  };
+                  const logoUrl = () => heroLogoUrlFor(slide());
+                  const pageOffset = () => pagerPos() - page;
+                  const vis = () => heroPageVisibility(pageOffset());
+                  const isDominant = () => Math.abs(pageOffset()) < 0.5;
+                  const tx = () =>
+                    -pageOffset() * heroMeasureWidthPx() * HERO_CONTENT_PARALLAX * heroDirSign();
+                  return (
+                    <Show when={slide()}>
+                      {(item) => (
+                        <div
+                          class={styles.heroContentLayer}
+                          style={{
+                            opacity: vis().toFixed(4),
+                            "z-index": isDominant() ? "2" : "1",
+                            "pointer-events": isDominant() ? "auto" : "none",
+                            transform: `translate3d(${tx().toFixed(2)}px, 0, 0)`,
                           }}
                         >
-                          View Details
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </For>
-              </div>
+                          <div
+                            class={styles.heroContentInner}
+                            onClick={() => handleHeroContentClick(item())}
+                          >
+                            <Show
+                              when={logoUrl() && !failedLogoKeys().has(slideKey())}
+                              fallback={
+                                <h1 class={styles.heroTitle}>{item().preview.name}</h1>
+                              }
+                            >
+                              <div class={styles.heroLogoSlot}>
+                                <img
+                                  src={logoUrl()!}
+                                  alt={item().preview.name}
+                                  draggable={false}
+                                  class={styles.heroLogo}
+                                  onError={() => markLogoFailed(slideKey())}
+                                />
+                              </div>
+                            </Show>
 
-              <Show when={heroItems().length > 1}>
-                <div class={styles.heroNavControls} onPointerDown={stopDrag}>
-                  <div class={styles.dots} role="tablist" aria-label="Hero slides">
-                    <For each={heroItems()}>
-                      {(slide, idx) => (
+                            {renderHeroMeta(item())}
+
+                            <Show when={item().preview.description}>
+                              <p class={styles.heroDescription}>{item().preview.description}</p>
+                            </Show>
+
+                            <div class={styles.heroCtaRow} onPointerDown={stopDrag}>
+                              <button
+                                type="button"
+                                class={styles.heroPrimaryBtn}
+                                data-focus-id={isDominant() ? "home_hero_view_details" : undefined}
+                                tabindex={isDominant() ? 0 : -1}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDetails(item().preview);
+                                }}
+                              >
+                                View Details
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </Show>
+                  );
+                }}
+              </For>
+            </div>
+
+            <Show when={heroItems().length > 1}>
+              <div class={styles.heroNavControls} onPointerDown={stopDrag}>
+                <div class={styles.dots} role="tablist" aria-label="Hero slides">
+                  <For each={heroItems()}>
+                    {(slide, idx) => {
+                      const activeFraction = () => {
+                        const target = heroPageForItem(
+                          pagerPos(),
+                          idx(),
+                          heroItems().length,
+                        );
+                        return heroPageVisibility(pagerPos() - target);
+                      };
+                      return (
                         <button
                           type="button"
                           role="tab"
-                          aria-selected={heroIndex() === idx()}
+                          aria-selected={activeHeroIndex() === idx()}
                           aria-label={slide.preview.name}
-                          class={`${styles.dot} ${heroIndex() === idx() ? styles.dotActive : ""}`}
+                          class={styles.dot}
+                          style={{
+                            width: `calc(${(8 + 24 * activeFraction()).toFixed(2)} * var(--dp))`,
+                            opacity: (0.35 + 0.57 * activeFraction()).toFixed(3),
+                          }}
                           onClick={() => {
-                            if (idx() !== heroIndex()) {
-                              setHeroHasRotated(true);
-                              setHeroIndex(idx());
+                            const target = heroPageForItem(
+                              Math.round(pagerPos()),
+                              idx(),
+                              heroItems().length,
+                            );
+                            if (Math.abs(target - pagerPos()) > 0.001) {
+                              animateToPage(target, 0);
                             }
                           }}
                         />
-                      )}
-                    </For>
-                  </div>
+                      );
+                    }}
+                  </For>
                 </div>
-              </Show>
-            </section>
-          )}
+              </div>
+            </Show>
+          </section>
         </Show>
 
         <div class={styles.rowsStack}>
@@ -1540,9 +2121,12 @@ export function HomeScreen(props: HomeScreenProps) {
             }
           >
             <For each={rows()}>
-              {(row) => (
+              {(row, idx) => (
                 <ShelfRow
                   row={row}
+                  rowIndex={idx()}
+                  eager={idx() < maxEagerRow()}
+                  onRequestNearbyRows={(i) => setMaxEagerRow((prev) => Math.max(prev, i + 3))}
                   landscape={Boolean(settings()?.landscape_cards)}
                   hideLabels={Boolean(settings()?.hide_labels)}
                   hoverEnabled={settings()?.hover_preview_enabled ?? true}

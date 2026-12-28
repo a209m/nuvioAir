@@ -408,6 +408,7 @@ export interface MetaDetailsDto {
   shuffle_enabled: boolean;
   shuffle_include_watched: boolean;
   dominant_color_hex?: string | null;
+  rating_available?: boolean;
   stream_autoplay_enabled?: boolean;
   has_library_tracking_removal_warning?: boolean;
 }
@@ -503,14 +504,68 @@ const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i;
 const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
+ * Returns the width bucket for full-width hero backdrops, capped at `1920`.
+ * The optional viewport parameter is retained for caller compatibility.
+ */
+export function heroImageWidthHint(_viewportWidthPx?: number): number {
+  return 1920;
+}
+
+/**
+ * Returns the DPR- and `--ui-scale`-aware width bucket for `.shelfPoster` cards (176dp base,
+ * `.card:hover` 1.045 zoom): `342` when physical width fits within 342px, else `500`.
+ */
+export function posterShelfWidthHint(dprOverride?: number, uiScaleOverride?: number): number {
+  const dpr =
+    typeof dprOverride === "number" && Number.isFinite(dprOverride) && dprOverride > 0
+      ? dprOverride
+      : typeof window !== "undefined" &&
+          Number.isFinite(window.devicePixelRatio) &&
+          window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+  let uiScale = 1;
+  if (
+    typeof uiScaleOverride === "number" &&
+    Number.isFinite(uiScaleOverride) &&
+    uiScaleOverride > 0
+  ) {
+    uiScale = Math.max(1, uiScaleOverride);
+  } else if (typeof document !== "undefined" && typeof window !== "undefined") {
+    const parsed = Number.parseFloat(
+      window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"),
+    );
+    if (Number.isFinite(parsed) && parsed > 0) {
+      uiScale = Math.max(1, parsed);
+    }
+  }
+  return Math.ceil(176 * uiScale * 1.045 * dpr) <= 342 ? 342 : 500;
+}
+
+/**
  * Resolves poster/backdrop/logo values safely against Tauri CSP (`nuvio-img:`).
  * Cache keys (64-hex SHA-256) wrap via `protocolUrl("nuvio-img", key)`.
- * In Tauri runtime, remote `http(s)` URLs route through `nuvio-img` fetch proxy (`w=640|2048`).
+ * In Tauri runtime, remote `http(s)` URLs route through `nuvio-img` fetch proxy (`w=160|342|500|780|1280|1920`, optional `&blur=1`).
  * In non-Tauri browser preview, `https://` URLs pass through directly.
  */
+const YOUTUBE_TRAILER_KEY_RE = /^[A-Za-z0-9_-]{6,32}$/;
+
+/** Resolves YouTube trailer thumbnail URL even when `url` is populated by backend DTO mapping. */
+export function resolveTrailerThumbnailUrl(
+  tr: Pick<MetaTrailerDto, "site" | "key" | "url">,
+  fallbackBackdrop: string | null,
+): string | null {
+  const key = tr.key.trim();
+  if (tr.site.toLowerCase() === "youtube" && YOUTUBE_TRAILER_KEY_RE.test(key)) {
+    return resolveDiscoveryImageUrl(`https://img.youtube.com/vi/${key}/hqdefault.jpg`);
+  }
+  return fallbackBackdrop;
+}
+
 export function resolveDiscoveryImageUrl(
   raw: string | null | undefined,
-  widthHint = 640,
+  widthHint = 780,
+  blur = false,
 ): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -532,13 +587,44 @@ export function resolveDiscoveryImageUrl(
   }
   if (/^https?:\/\//i.test(trimmed)) {
     if (!isTauriRuntime()) return trimmed;
-    const w = widthHint >= 1200 ? 2048 : 640;
-    return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=${w}`);
+    const w = blur
+      ? 160
+      : widthHint <= 200
+        ? 160
+        : widthHint <= 360
+          ? 342
+          : widthHint <= 560
+            ? 500
+            : widthHint <= 900
+              ? 780
+              : widthHint <= 1400
+                ? 1280
+                : 1920;
+    const suffix = blur ? "&blur=1" : "";
+    return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=${w}${suffix}`);
   }
   if (CUSTOM_SCHEME_RE.test(trimmed)) {
     return null;
   }
   return protocolUrl("nuvio-img", trimmed);
+}
+
+/** Returns true only for `nuvio-img` `/fetch?` proxy URLs explicitly requesting `blur=1|true`. */
+export function isPreblurredImageUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  if (
+    !lower.startsWith("nuvio-img://localhost/fetch?") &&
+    !lower.startsWith("http://nuvio-img.localhost/fetch?")
+  ) {
+    return false;
+  }
+  try {
+    const blur = new URL(raw).searchParams.get("blur")?.trim().toLowerCase();
+    return blur === "1" || blur === "true";
+  } catch {
+    return false;
+  }
 }
 
 /** Deterministic monogram hue from title so fallback posters look cohesive and intentional. */
@@ -573,7 +659,7 @@ export function formatEpisodeCode(season: number | null | undefined, episode: nu
 export function formatRemainingTime(resumeMs: number, durationMs: number): string {
   if (durationMs <= 0) return "";
   const pct = Math.round(Math.max(0, Math.min(100, (resumeMs / durationMs) * 100)));
-  const remainingMin = Math.max(1, Math.round((durationMs - resumeMs) / 60_000));
+  const remainingMin = Math.max(1, Math.floor((durationMs - resumeMs) / 60_000));
   if (durationMs - resumeMs <= 0) return `${pct}% watched`;
   const hours = Math.floor(remainingMin / 60);
   const mins = remainingMin % 60;
@@ -1681,3 +1767,115 @@ export const discoveryIpc = {
     });
   },
 };
+
+/* ── Hero Carousel Pager & Spring Math (exact HomeHeroSection.kt 0.1.45-beta parity) ── */
+export const HERO_BACKGROUND_PARALLAX = 0.055;
+export const HERO_CONTENT_PARALLAX = 0.18;
+export const HERO_SWIPE_THRESHOLD_FRACTION = 0.16;
+export const HERO_SWIPE_VELOCITY_THRESHOLD = 300;
+export const HERO_SPRING_OMEGA = 20;
+
+export function modIndex(page: number, count: number): number {
+  if (count <= 0) return 0;
+  return ((page % count) + count) % count;
+}
+
+export function heroPageVisibility(pageOffset: number): number {
+  return Math.max(0, Math.min(1, 1 - Math.abs(pageOffset)));
+}
+
+export function heroPageForItem(
+  currentPage: number,
+  itemIndex: number,
+  itemCount: number,
+): number {
+  if (itemCount <= 1) return 0;
+  const targetIdx = modIndex(itemIndex, itemCount);
+  const base = currentPage - modIndex(currentPage, itemCount) + targetIdx;
+  const candidates = [base - itemCount, base, base + itemCount];
+  let best = candidates[1];
+  let bestDist = Math.abs(best - currentPage);
+  for (const c of candidates) {
+    const dist = Math.abs(c - currentPage);
+    if (dist < bestDist) {
+      best = c;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+export function resolveHeroTargetPage(
+  startPage: number,
+  totalDx: number,
+  velocityX: number,
+  widthPx: number,
+): number {
+  if (widthPx <= 0) return startPage;
+  if (Math.abs(velocityX) > HERO_SWIPE_VELOCITY_THRESHOLD) {
+    return velocityX < 0 ? startPage + 1 : startPage - 1;
+  }
+  if (Math.abs(totalDx) > widthPx * HERO_SWIPE_THRESHOLD_FRACTION) {
+    return totalDx < 0 ? startPage + 1 : startPage - 1;
+  }
+  return startPage;
+}
+
+export const BACKDROP_LIGHT_SCROLLBAR_LUMINANCE = 0.179;
+
+/**
+ * Computes WCAG 2.x relative luminance (`0..1`) for a `#RRGGBB` hex string,
+ * matching Compose `Color.luminance()` used by `DesktopScrollbar.desktop.kt`.
+ */
+export function computeHexRelativeLuminance(hex: string | null | undefined): number | null {
+  if (!hex) return null;
+  const trimmed = hex.trim();
+  const match = /^#([0-9a-fA-F]{6})$/.exec(trimmed);
+  if (!match) return null;
+  const raw = match[1];
+  const lin = (byte: number): number => {
+    const c = byte / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const r = lin(parseInt(raw.slice(0, 2), 16));
+  const g = lin(parseInt(raw.slice(2, 4), 16));
+  const b = lin(parseInt(raw.slice(4, 6), 16));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Exact port of upstream `MetaDetailsScreen.kt` `detailScrolledBackgroundAlpha`:
+ * fades `scrolledBackgroundColor` from `0` to `0.86` across `0..0.75 * heroHeightPx`.
+ */
+export function detailScrolledBackgroundAlpha(
+  scrollOffsetPx: number,
+  heroHeightPx: number,
+  maxAlpha = 0.86,
+): number {
+  if (
+    !Number.isFinite(scrollOffsetPx) ||
+    !Number.isFinite(heroHeightPx) ||
+    scrollOffsetPx <= 0 ||
+    heroHeightPx <= 0
+  ) {
+    return 0;
+  }
+  const fadeDistancePx = heroHeightPx * 0.75;
+  const progress = Math.min(1, Math.max(0, scrollOffsetPx / fadeDistancePx));
+  return progress * Math.min(1, Math.max(0, maxAlpha));
+}
+
+export function evalCriticallyDampedSpring(
+  x0: number,
+  v0: number,
+  elapsedSec: number,
+  omega = HERO_SPRING_OMEGA,
+): { x: number; v: number; settled: boolean } {
+  const t = Math.max(0, elapsedSec);
+  const exp = Math.exp(-omega * t);
+  const c2 = v0 + omega * x0;
+  const x = (x0 + c2 * t) * exp;
+  const v = (v0 - omega * c2 * t) * exp;
+  const settled = t >= 1.2 || (Math.abs(x) < 0.0005 && Math.abs(v) < 0.005);
+  return { x, v, settled };
+}

@@ -1,15 +1,11 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
 import {
-  IconBrandMdbList,
-  IconCheck,
-  IconCloud,
   IconCopy,
   IconExternalLink,
   IconEye,
   IconEyeOff,
   IconLogOut,
   IconRefresh,
-  IconServer,
   IconTrash,
   IconUser,
 } from "../core/icons";
@@ -38,7 +34,10 @@ import type {
   TmdbSettingsPatch,
 } from "../core/types";
 import { LoadingArc, NuvioDialog, primitiveStyles, showToast, Switch } from "./Primitives";
+import panelStyles from "./settings/SettingsPanels.module.css";
 import styles from "./AccountSyncPanel.module.css";
+
+export type AccountSyncSection = "all" | "account" | "tmdb" | "mdblist";
 
 export interface AccountSyncPanelProps {
   auth: AuthStateDto;
@@ -47,6 +46,7 @@ export interface AccountSyncPanelProps {
   syncStatus: SyncStatusDto | null;
   policy: Record<string, unknown>;
   activeProfileIndex: number;
+  section?: AccountSyncSection;
   onAuthChange: (next: AuthStateDto) => void;
   onSyncStatusChange: (next: SyncStatusDto) => void;
   onRefreshNetwork: () => Promise<void>;
@@ -114,6 +114,7 @@ const TMDB_MODULES: readonly {
 
 function PillSwitch(props: {
   label: string;
+  labelledBy?: string;
   checked: boolean;
   disabled?: boolean;
   focusId?: string;
@@ -123,7 +124,8 @@ function PillSwitch(props: {
     <Switch
       checked={props.checked}
       disabled={props.disabled}
-      ariaLabel={props.label}
+      ariaLabel={props.labelledBy ? undefined : props.label}
+      ariaLabelledBy={props.labelledBy}
       focusId={props.focusId}
       onChange={props.onToggle}
     />
@@ -131,12 +133,29 @@ function PillSwitch(props: {
 }
 
 export function AccountSyncPanel(props: AccountSyncPanelProps) {
+  const uid = createUniqueId();
+  const tmdbEnabledLabelId = `${uid}-tmdb-enabled-label`;
+  const tmdbLangSelectId = `${uid}-tmdb-lang-select`;
+  const mdbEnabledLabelId = `${uid}-mdblist-enabled-label`;
+  const mdbHeroLabelId = `${uid}-mdblist-hero-label`;
+
+  const activeSection = () => props.section ?? "all";
+  const showAccount = () => activeSection() === "all" || activeSection() === "account";
+  const showTmdb = () => activeSection() === "all" || activeSection() === "tmdb";
+  const showMdbList = () => activeSection() === "all" || activeSection() === "mdblist";
+
   const [tmdb, setTmdb] = createSignal<TmdbSettingsDto>(DEFAULT_TMDB);
   const [mdblist, setMdbList] = createSignal<MdbListSettingsDto>(DEFAULT_MDBLIST);
+  const [tmdbKeyDialogOpen, setTmdbKeyDialogOpen] = createSignal(false);
   const [tmdbKeyDraft, setTmdbKeyDraft] = createSignal("");
   const [tmdbKeyVisible, setTmdbKeyVisible] = createSignal(false);
+  const [tmdbKeyBusy, setTmdbKeyBusy] = createSignal(false);
+  const [tmdbKeyError, setTmdbKeyError] = createSignal<string | null>(null);
+  const [mdbKeyDialogOpen, setMdbKeyDialogOpen] = createSignal(false);
   const [mdbKeyDraft, setMdbKeyDraft] = createSignal("");
   const [mdbKeyVisible, setMdbKeyVisible] = createSignal(false);
+  const [mdbKeyBusy, setMdbKeyBusy] = createSignal(false);
+  const [mdbKeyError, setMdbKeyError] = createSignal<string | null>(null);
   const [syncBusy, setSyncBusy] = createSignal(false);
   const [authBusy, setAuthBusy] = createSignal(false);
   const [deleteOpen, setDeleteOpen] = createSignal(false);
@@ -146,6 +165,12 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   const [oauthSession, setOauthSession] = createSignal<MdbListDeviceAuthDto | null>(null);
   const [oauthStatus, setOauthStatus] = createSignal<string | null>(null);
   let oauthTimer: number | undefined;
+  let oauthGen = 0;
+  let tmdbKeySeq = 0;
+  let mdbKeySeq = 0;
+  let lastTmdbTriggerEl: HTMLElement | null = null;
+  let lastMdbTriggerEl: HTMLElement | null = null;
+  let didLoadSyncStatus = false;
   let disposed = false;
   let metadataLoadSeq = 0;
 
@@ -161,26 +186,72 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   const oauthQrUri = createMemo(() => safeSvgDataUri(oauthSession()?.qr_svg));
 
   const stopOauthPoll = () => {
+    oauthGen += 1;
     if (oauthTimer !== undefined) {
       window.clearTimeout(oauthTimer);
       oauthTimer = undefined;
     }
   };
 
-  onMount(() => {
-    if (!isTauriRuntime()) return;
+  const closeTmdbKeyDialog = () => {
+    tmdbKeySeq += 1;
+    const trigger = lastTmdbTriggerEl;
+    lastTmdbTriggerEl = null;
+    setTmdbKeyDialogOpen(false);
+    setTmdbKeyDraft("");
+    setTmdbKeyVisible(false);
+    setTmdbKeyError(null);
+    setTmdbKeyBusy(false);
+    trigger?.focus();
+  };
+
+  const closeMdbKeyDialog = () => {
+    mdbKeySeq += 1;
+    const trigger = lastMdbTriggerEl;
+    lastMdbTriggerEl = null;
+    setMdbKeyDialogOpen(false);
+    setMdbKeyDraft("");
+    setMdbKeyVisible(false);
+    setMdbKeyError(null);
+    setMdbKeyBusy(false);
+    trigger?.focus();
+  };
+
+  // Close transient dialogs and stop OAuth polling when section switches on a reused instance.
+  let prevSection = activeSection();
+  createEffect(() => {
+    const sec = activeSection();
+    if (sec === prevSection) return;
+    prevSection = sec;
+    setPanelError(null);
+    setDeleteOpen(false);
+    closeTmdbKeyDialog();
+    closeMdbKeyDialog();
+    if (sec !== "all" && sec !== "mdblist") {
+      stopOauthPoll();
+      setOauthSession(null);
+      setOauthStatus(null);
+    }
+  });
+
+  createEffect(() => {
+    if (!isTauriRuntime() || !showAccount() || didLoadSyncStatus) return;
+    didLoadSyncStatus = true;
     void ipc
       .syncGetStatus()
       .then((status) => {
         if (!disposed) props.onSyncStatusChange(status);
       })
       .catch(() => {
-        // Ignore transient status fetch failure.
+        didLoadSyncStatus = false;
       });
   });
 
-  // Reload profile-scoped TMDB/MDBList settings across auth, profile, and sync transitions.
+  // Reload profile-scoped TMDB/MDBList settings across auth, profile, sync, and section transitions.
   createEffect(() => {
+    const sec = activeSection();
+    const wantTmdb = sec === "all" || sec === "tmdb";
+    const wantMdb = sec === "all" || sec === "mdblist";
     const _authKey =
       props.auth.status === "authenticated"
         ? `auth:${props.auth.user_id}:${props.auth.is_anonymous}`
@@ -190,15 +261,15 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
     void _authKey;
     void _profileIdx;
     void _lastSynced;
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || (!wantTmdb && !wantMdb)) return;
     const seq = ++metadataLoadSeq;
     void Promise.allSettled([
-      ipc.metadataGetTmdbSettings(),
-      ipc.metadataGetMdbListSettings(),
+      wantTmdb ? ipc.metadataGetTmdbSettings() : Promise.resolve(null),
+      wantMdb ? ipc.metadataGetMdbListSettings() : Promise.resolve(null),
     ]).then(([tmdbRes, mdbRes]) => {
       if (disposed || seq !== metadataLoadSeq) return;
-      if (tmdbRes.status === "fulfilled") setTmdb(tmdbRes.value);
-      if (mdbRes.status === "fulfilled") setMdbList(mdbRes.value);
+      if (tmdbRes.status === "fulfilled" && tmdbRes.value) setTmdb(tmdbRes.value);
+      if (mdbRes.status === "fulfilled" && mdbRes.value) setMdbList(mdbRes.value);
     });
   });
 
@@ -274,25 +345,35 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   };
 
   const saveTmdbKey = async (apiKey: string) => {
+    const trimmed = apiKey.trim();
     if (!isTauriRuntime()) {
       setTmdb((prev) => ({
         ...prev,
-        has_custom_api_key: apiKey.trim().length > 0,
-        custom_api_key_hint: apiKey.trim() ? "••••" : null,
+        has_custom_api_key: trimmed.length > 0,
+        custom_api_key_hint: trimmed ? "••••" : null,
       }));
-      setTmdbKeyDraft("");
-      setTmdbKeyVisible(false);
+      closeTmdbKeyDialog();
       return;
     }
+    const seq = ++tmdbKeySeq;
+    setTmdbKeyBusy(true);
+    setTmdbKeyError(null);
     try {
-      const updated = await ipc.metadataSetTmdbApiKey(apiKey.trim());
+      const updated = await ipc.metadataSetTmdbApiKey(trimmed);
       if (disposed) return;
       setTmdb(updated);
-      setTmdbKeyDraft("");
-      setTmdbKeyVisible(false);
-      showToast(apiKey.trim() ? "TMDB API key saved" : "TMDB API key cleared");
+      if (seq === tmdbKeySeq && tmdbKeyDialogOpen()) {
+        closeTmdbKeyDialog();
+      }
+      showToast(trimmed ? "TMDB API key saved" : "TMDB API key cleared");
     } catch (err) {
-      if (!disposed) setPanelError(normalizeError(err));
+      if (!disposed && seq === tmdbKeySeq) {
+        setTmdbKeyError(normalizeError(err));
+      }
+    } finally {
+      if (!disposed && seq === tmdbKeySeq) {
+        setTmdbKeyBusy(false);
+      }
     }
   };
 
@@ -308,25 +389,35 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   };
 
   const saveMdbKey = async (apiKey: string) => {
+    const trimmed = apiKey.trim();
     if (!isTauriRuntime()) {
       setMdbList((prev) => ({
         ...prev,
-        has_api_key: apiKey.trim().length > 0,
-        api_key_hint: apiKey.trim() ? "••••" : null,
+        has_api_key: trimmed.length > 0,
+        api_key_hint: trimmed ? "••••" : null,
       }));
-      setMdbKeyDraft("");
-      setMdbKeyVisible(false);
+      closeMdbKeyDialog();
       return;
     }
+    const seq = ++mdbKeySeq;
+    setMdbKeyBusy(true);
+    setMdbKeyError(null);
     try {
-      const updated = await ipc.metadataSetMdbListApiKey(apiKey.trim());
+      const updated = await ipc.metadataSetMdbListApiKey(trimmed);
       if (disposed) return;
       setMdbList(updated);
-      setMdbKeyDraft("");
-      setMdbKeyVisible(false);
-      showToast(apiKey.trim() ? "MDBList API key saved" : "MDBList API key cleared");
+      if (seq === mdbKeySeq && mdbKeyDialogOpen()) {
+        closeMdbKeyDialog();
+      }
+      showToast(trimmed ? "MDBList API key saved" : "MDBList API key cleared");
     } catch (err) {
-      if (!disposed) setPanelError(normalizeError(err));
+      if (!disposed && seq === mdbKeySeq) {
+        setMdbKeyError(normalizeError(err));
+      }
+    } finally {
+      if (!disposed && seq === mdbKeySeq) {
+        setMdbKeyBusy(false);
+      }
     }
   };
 
@@ -338,19 +429,22 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
     void patchMdbList({ enabled_providers: next });
   };
 
-  const scheduleOauthPoll = (deviceCode: string, intervalSec: number) => {
-    stopOauthPoll();
+  const scheduleOauthPoll = (deviceCode: string, intervalSec: number, gen: number) => {
+    if (oauthTimer !== undefined) {
+      window.clearTimeout(oauthTimer);
+      oauthTimer = undefined;
+    }
     const delayMs = clampMdbListPollIntervalSeconds(intervalSec) * 1000;
     oauthTimer = window.setTimeout(() => {
-      void pollMdbOauth(deviceCode, intervalSec);
+      void pollMdbOauth(deviceCode, intervalSec, gen);
     }, delayMs);
   };
 
-  const pollMdbOauth = async (deviceCode: string, currentInterval: number) => {
-    if (disposed || oauthSession()?.device_code !== deviceCode) return;
+  const pollMdbOauth = async (deviceCode: string, currentInterval: number, gen: number) => {
+    if (disposed || gen !== oauthGen || oauthSession()?.device_code !== deviceCode) return;
     try {
       const res = await ipc.metadataMdbListOauthPoll(deviceCode);
-      if (disposed || oauthSession()?.device_code !== deviceCode) return;
+      if (disposed || gen !== oauthGen || oauthSession()?.device_code !== deviceCode) return;
       if (res.status === "authorized") {
         stopOauthPoll();
         setOauthSession(null);
@@ -373,9 +467,9 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
       setOauthStatus(
         res.status === "slow_down" ? "Waiting (slowing down poll)…" : "Waiting for approval…",
       );
-      scheduleOauthPoll(deviceCode, nextInterval);
+      scheduleOauthPoll(deviceCode, nextInterval, gen);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || gen !== oauthGen) return;
       stopOauthPoll();
       setOauthStatus(normalizeError(err));
     }
@@ -387,15 +481,16 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
       return;
     }
     stopOauthPoll();
+    const gen = oauthGen;
     setOauthStatus("Starting MDBList authorization…");
     try {
       const started = await ipc.metadataMdbListOauthStart();
-      if (disposed) return;
+      if (disposed || gen !== oauthGen) return;
       setOauthSession(started);
       setOauthStatus("Waiting for approval…");
-      scheduleOauthPoll(started.device_code, started.interval || 5);
+      scheduleOauthPoll(started.device_code, started.interval || 5, gen);
     } catch (err) {
-      if (!disposed) setOauthStatus(normalizeError(err));
+      if (!disposed && gen === oauthGen) setOauthStatus(normalizeError(err));
     }
   };
 
@@ -414,554 +509,696 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   };
 
   return (
-    <div class={styles.wrap} data-focus-group="account-sync">
+    <div class={panelStyles.panelStack} data-focus-group="account-sync">
       <Show when={panelError()}>
         {(msg) => (
-          <p class={styles.errorText} role="alert">
+          <p class={panelStyles.errorBox} role="alert" style={{ margin: 0 }}>
             {msg()}
           </p>
         )}
       </Show>
 
-      {/* Account Card */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.cardTitleGroup}>
-            <span class={styles.iconBadge}>
-              <IconUser size={18} />
-            </span>
-            <h2 class="type-title-large">Account</h2>
-          </div>
-          <span class={`${styles.badge} ${isSignedInAccount() ? styles.badgeOk : ""}`}>
-            {props.auth.status === "loading"
-              ? "Checking…"
-              : props.auth.status === "authenticated"
-                ? props.auth.is_anonymous
-                  ? "Guest (Offline)"
-                  : "Signed In"
-                : "Signed Out"}
-          </span>
-        </div>
-
-        <div class={styles.metaGrid}>
-          <div class={styles.metaItem}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Session
-            </span>
-            <span class={styles.metaValue}>{authDisplayLabel(props.auth)}</span>
-          </div>
-          <div class={styles.metaItem}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Server
-            </span>
-            <span class={styles.metaValue}>
-              {props.server.is_custom
-                ? `Custom · ${serverHostLabel(props.server.backend_url, props.server.label)}`
-                : "Official"}
-            </span>
-          </div>
-        </div>
-
-        <div class={styles.actionsRow}>
-          <Show
-            when={props.auth.status === "authenticated"}
-            fallback={
-              <button
-                type="button"
-                class={primitiveStyles.btnPrimary}
-                data-focus-id="acct-sign-in"
-                onClick={() => router.push({ name: "Auth" })}
-              >
-                Sign In
-              </button>
-            }
-          >
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              data-focus-id="acct-sign-out"
-              disabled={authBusy()}
-              onClick={() => void handleSignOut()}
-            >
-              <IconLogOut size={16} />
-              <span>Sign Out</span>
-            </button>
-          </Show>
-
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            data-focus-id="acct-switch-server"
-            onClick={() => router.push({ name: "ServerConfig" })}
-          >
-            <IconServer size={16} />
-            <span>Switch Server</span>
-          </button>
-
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            data-focus-id="acct-switch-profile"
-            onClick={() => router.push({ name: "ProfileSelection" })}
-          >
-            <IconUser size={16} />
-            <span>Switch Profile</span>
-          </button>
-
-          <Show when={accountDeletionEnabled() && isSignedInAccount()}>
-            <button
-              type="button"
-              class={primitiveStyles.btnDanger}
-              data-focus-id="acct-delete"
-              disabled={authBusy()}
-              onClick={() => setDeleteOpen(true)}
-            >
-              <IconTrash size={16} />
-              <span>Delete Account</span>
-            </button>
-          </Show>
-        </div>
-      </section>
-
-      {/* Cloud Sync Card */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.cardTitleGroup}>
-            <span class={styles.iconBadge}>
-              <IconCloud size={18} />
-            </span>
-            <h2 class="type-title-large">Cloud Sync</h2>
-          </div>
-          <span
-            class={`${styles.badge} ${
-              props.networkCondition === "online"
-                ? styles.badgeOk
-                : props.networkCondition === "no_internet" ||
-                    props.networkCondition === "servers_unreachable"
-                  ? styles.badgeWarn
-                  : ""
-            }`}
-          >
-            {networkText()}
-          </span>
-        </div>
-
-        <div class={styles.metaGrid}>
-          <div class={styles.metaItem}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Last synced
-            </span>
-            <span class={styles.metaValue}>
-              {formatSyncTimestamp(props.syncStatus?.last_synced_ms)}
-            </span>
-          </div>
-          <div class={styles.metaItem}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Status
-            </span>
-            <span class={styles.metaValue}>
-              {syncBusy() || props.syncStatus?.refreshing
-                ? "Refreshing…"
-                : props.syncStatus?.error
-                  ? props.syncStatus.error
-                  : props.syncStatus?.last_ok
-                    ? "Up to date"
-                    : "Idle"}
-            </span>
-          </div>
-        </div>
-
-        <div class={styles.actionsRow}>
-          <button
-            type="button"
-            class={primitiveStyles.btnPrimary}
-            data-focus-id="sync-full-now"
-            disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
-            onClick={() => void triggerSync("full")}
-          >
-            <Show when={syncBusy() || props.syncStatus?.refreshing} fallback={<IconRefresh size={16} />}>
-              <LoadingArc size={16} />
-            </Show>
-            <span>Sync Now (Full)</span>
-          </button>
-
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            data-focus-id="sync-activity-now"
-            disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
-            onClick={() => void triggerSync("activity")}
-          >
-            Sync Activity
-          </button>
-
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            data-focus-id="sync-network-refresh"
-            onClick={() => void props.onRefreshNetwork()}
-          >
-            Check Connection
-          </button>
-        </div>
-      </section>
-
-      {/* TMDB Metadata Provider Card */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.cardTitleGroup}>
-            <span class={styles.iconBadge}>
-              <span class="nuvio-label-xs" style={{ "font-weight": 700, "letter-spacing": "0.02em" }}>
-                TM
-              </span>
-            </span>
-            <h2 class="type-title-large">TMDB Enrichment</h2>
-          </div>
-          <PillSwitch
-            label="Enable TMDB enrichment"
-            focusId="tmdb-enabled"
-            checked={tmdb().enabled}
-            onToggle={(next) => void patchTmdb({ enabled: next })}
-          />
-        </div>
-
-        <div class={styles.fieldRow}>
-          <label class="nuvio-label-sm" for="tmdb-lang-select" style={{ color: "var(--text-secondary)" }}>
-            Language
-          </label>
-          <select
-            id="tmdb-lang-select"
-            class={styles.select}
-            data-focus-id="tmdb-language"
-            value={tmdb().language}
-            onChange={(e) => void patchTmdb({ language: e.currentTarget.value })}
-          >
-            <For each={TMDB_LANGUAGES}>
-              {(lang) => <option value={lang.code}>{lang.label}</option>}
-            </For>
-          </select>
-        </div>
-
-        <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "flex-wrap": "wrap", gap: "8px" }}>
-            <span class="nuvio-label-sm" style={{ color: "var(--text-secondary)" }}>
-              Custom API Key
-            </span>
-            <span class="nuvio-label-xs type-mono" style={{ color: tmdb().has_custom_api_key ? "var(--color-success)" : "var(--text-muted)" }}>
-              {tmdb().has_custom_api_key
-                ? `Configured (${tmdb().custom_api_key_hint ?? "hidden"})`
-                : "Using default key"}
-            </span>
-          </div>
-          <div class={styles.fieldRow}>
-            <div class={styles.secretWrap}>
-              <input
-                type={tmdbKeyVisible() ? "text" : "password"}
-                autocomplete="off"
-                class={`${styles.input} ${styles.secretInput}`}
-                data-focus-id="tmdb-api-key-input"
-                placeholder="Enter new TMDB API key"
-                value={tmdbKeyDraft()}
-                onInput={(e) => setTmdbKeyDraft(e.currentTarget.value)}
-              />
-              <button
-                type="button"
-                class={styles.secretEyeBtn}
-                aria-label={tmdbKeyVisible() ? "Hide TMDB API key" : "Show TMDB API key"}
-                onClick={() => setTmdbKeyVisible((v) => !v)}
-              >
-                <Show when={tmdbKeyVisible()} fallback={<IconEye size={16} />}>
-                  <IconEyeOff size={16} />
-                </Show>
-              </button>
+      {/* Account & Cloud Sync */}
+      <Show when={showAccount()}>
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>ACCOUNT</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Session</span>
+                <span class={panelStyles.rowDesc}>{authDisplayLabel(props.auth)}</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <span class={styles.rowValueText}>
+                  {props.auth.status === "loading"
+                    ? "Checking…"
+                    : props.auth.status === "authenticated"
+                      ? props.auth.is_anonymous
+                        ? "Guest (Offline)"
+                        : "Signed In"
+                      : "Signed Out"}
+                </span>
+              </div>
             </div>
+
             <button
               type="button"
-              class={primitiveStyles.btnPrimary}
-              data-focus-id="tmdb-api-key-save"
-              disabled={!tmdbKeyDraft().trim()}
-              onClick={() => void saveTmdbKey(tmdbKeyDraft())}
+              class={`${panelStyles.row} ${styles.actionRowBtn}`}
+              data-focus-id="acct-switch-server"
+              onClick={() => router.push({ name: "ServerConfig" })}
             >
-              Save Key
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Server</span>
+                <span class={panelStyles.rowDesc}>Choose official or custom backend server.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <span class={styles.rowValueText}>
+                  {props.server.is_custom
+                    ? `Custom · ${serverHostLabel(props.server.backend_url, props.server.label)}`
+                    : "Official"}
+                </span>
+              </div>
             </button>
+
+            <button
+              type="button"
+              class={`${panelStyles.row} ${styles.actionRowBtn}`}
+              data-focus-id="acct-switch-profile"
+              onClick={() => router.push({ name: "ProfileSelection" })}
+            >
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Switch Profile</span>
+                <span class={panelStyles.rowDesc}>Change to a different profile.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <IconUser size={16} />
+              </div>
+            </button>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>
+                  {props.auth.status === "authenticated" ? "Sign out" : "Sign in"}
+                </span>
+                <span class={panelStyles.rowDesc}>
+                  {props.auth.status === "authenticated"
+                    ? "Disconnect this session from your account."
+                    : "Sign in to sync library, progress, and settings."}
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <div class={styles.actionsRow}>
+                  <Show
+                    when={props.auth.status === "authenticated"}
+                    fallback={
+                      <button
+                        type="button"
+                        class={primitiveStyles.btnPrimary}
+                        data-focus-id="acct-sign-in"
+                        onClick={() => router.push({ name: "Auth" })}
+                      >
+                        Sign In
+                      </button>
+                    }
+                  >
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnSecondary}
+                      data-focus-id="acct-sign-out"
+                      disabled={authBusy()}
+                      onClick={() => void handleSignOut()}
+                    >
+                      <IconLogOut size={16} />
+                      <span>Sign Out</span>
+                    </button>
+                  </Show>
+                </div>
+              </div>
+            </div>
+
+            <Show when={accountDeletionEnabled() && isSignedInAccount()}>
+              <div class={panelStyles.row}>
+                <div class={panelStyles.rowInfo}>
+                  <span class={panelStyles.rowLabel}>Delete Account</span>
+                  <span class={panelStyles.rowDesc}>
+                    Permanently delete your account and wipe local data.
+                  </span>
+                </div>
+                <div class={panelStyles.rowControl}>
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnDanger}
+                    data-focus-id="acct-delete"
+                    disabled={authBusy()}
+                    onClick={() => setDeleteOpen(true)}
+                  >
+                    <IconTrash size={16} />
+                    <span>Delete Account</span>
+                  </button>
+                </div>
+              </div>
+            </Show>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>CLOUD SYNC</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Connection</span>
+                <span class={panelStyles.rowDesc}>
+                  {syncBusy() || props.syncStatus?.refreshing
+                    ? "Refreshing…"
+                    : props.syncStatus?.error
+                      ? props.syncStatus.error
+                      : props.syncStatus?.last_ok
+                        ? "Up to date"
+                        : "Idle"}
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <span class={styles.rowValueText}>{networkText()}</span>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  data-focus-id="sync-network-refresh"
+                  onClick={() => void props.onRefreshNetwork()}
+                >
+                  Check Connection
+                </button>
+              </div>
+            </div>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Last synced</span>
+                <span class={panelStyles.rowDesc}>
+                  {formatSyncTimestamp(props.syncStatus?.last_synced_ms)}
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <div class={styles.actionsRow}>
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnSecondary}
+                    data-focus-id="sync-activity-now"
+                    disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
+                    onClick={() => void triggerSync("activity")}
+                  >
+                    Sync Activity
+                  </button>
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnPrimary}
+                    data-focus-id="sync-full-now"
+                    disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
+                    onClick={() => void triggerSync("full")}
+                  >
+                    <Show
+                      when={syncBusy() || props.syncStatus?.refreshing}
+                      fallback={<IconRefresh size={16} />}
+                    >
+                      <LoadingArc size={16} />
+                    </Show>
+                    <span>Sync Now (Full)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </Show>
+
+      {/* TMDB Metadata Provider */}
+      <Show when={showTmdb()}>
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>TMDB ENRICHMENT</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+              <div class={panelStyles.rowInfo}>
+                <span id={tmdbEnabledLabelId} class={panelStyles.rowLabel}>
+                  Enable TMDB enrichment
+                </span>
+                <span class={panelStyles.rowDesc}>
+                  Fetch artwork, metadata, credits, and episode details from TMDB.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <PillSwitch
+                  label="Enable TMDB enrichment"
+                  labelledBy={tmdbEnabledLabelId}
+                  focusId="tmdb-enabled"
+                  checked={tmdb().enabled}
+                  onToggle={(next) => void patchTmdb({ enabled: next })}
+                />
+              </div>
+            </div>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <label class={panelStyles.rowLabel} for={tmdbLangSelectId}>
+                  Language
+                </label>
+                <span class={panelStyles.rowDesc}>Preferred language for titles and synopses.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <select
+                  id={tmdbLangSelectId}
+                  class={panelStyles.select}
+                  data-focus-id="tmdb-language"
+                  value={tmdb().language}
+                  onChange={(e) => void patchTmdb({ language: e.currentTarget.value })}
+                >
+                  <For each={TMDB_LANGUAGES}>
+                    {(lang) => <option value={lang.code}>{lang.label}</option>}
+                  </For>
+                </select>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class={`${panelStyles.row} ${styles.actionRowBtn}`}
+              data-focus-id="tmdb-api-key-open"
+              onClick={(e) => {
+                lastTmdbTriggerEl = e.currentTarget;
+                setTmdbKeyDraft("");
+                setTmdbKeyVisible(false);
+                setTmdbKeyError(null);
+                setTmdbKeyDialogOpen(true);
+              }}
+            >
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Custom API Key</span>
+                <span class={panelStyles.rowDesc}>
+                  Optional personal TMDB API key override stored locally.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <span class={styles.rowValueText}>
+                  {tmdb().has_custom_api_key
+                    ? `Configured (${tmdb().custom_api_key_hint ?? "hidden"})`
+                    : "Default key"}
+                </span>
+              </div>
+            </button>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>METADATA MODULES</span>
+          <section class={panelStyles.cardGrouped}>
+            <For each={TMDB_MODULES}>
+              {(mod) => {
+                const labelId = `${uid}-tmdb-mod-${mod.key}`;
+                return (
+                  <div
+                    class={`${panelStyles.row} ${panelStyles.switchRow} ${
+                      !tmdb().enabled ? styles.rowDisabled : ""
+                    }`}
+                  >
+                    <div class={panelStyles.rowInfo}>
+                      <span id={labelId} class={panelStyles.rowLabel}>
+                        {mod.label}
+                      </span>
+                    </div>
+                    <div class={panelStyles.rowControl}>
+                      <PillSwitch
+                        label={mod.label}
+                        labelledBy={labelId}
+                        disabled={!tmdb().enabled}
+                        checked={tmdb()[mod.key]}
+                        onToggle={(next) =>
+                          void patchTmdb({ [mod.key]: next } as TmdbSettingsPatch)
+                        }
+                      />
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </section>
+        </div>
+      </Show>
+
+      {/* MDBList Ratings & OAuth */}
+      <Show when={showMdbList()}>
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>MDBLIST RATINGS</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+              <div class={panelStyles.rowInfo}>
+                <span id={mdbEnabledLabelId} class={panelStyles.rowLabel}>
+                  Enable MDBList ratings
+                </span>
+                <span class={panelStyles.rowDesc}>
+                  Fetch external ratings from IMDb, Rotten Tomatoes, Metacritic, and more.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <PillSwitch
+                  label="Enable MDBList ratings"
+                  labelledBy={mdbEnabledLabelId}
+                  focusId="mdblist-enabled"
+                  checked={mdblist().enabled}
+                  onToggle={(next) => void patchMdbList({ enabled: next })}
+                />
+              </div>
+            </div>
+
+            <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+              <div class={panelStyles.rowInfo}>
+                <span id={mdbHeroLabelId} class={panelStyles.rowLabel}>
+                  Show ratings on Hero
+                </span>
+                <span class={panelStyles.rowDesc}>
+                  Display enabled external scores above the title synopsis.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <PillSwitch
+                  label="Show ratings on Hero"
+                  labelledBy={mdbHeroLabelId}
+                  focusId="mdblist-hero"
+                  checked={mdblist().show_on_hero}
+                  onToggle={(next) => void patchMdbList({ show_on_hero: next })}
+                />
+              </div>
+            </div>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Watched threshold</span>
+                <span class={panelStyles.rowDesc}>
+                  Completion percentage used when syncing watched status.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <div class={panelStyles.sliderWrap}>
+                  <input
+                    type="range"
+                    min={80}
+                    max={100}
+                    step={1}
+                    class={panelStyles.slider}
+                    aria-label="MDBList watched threshold"
+                    value={mdblist().watched_threshold_percent}
+                    onInput={(e) =>
+                      void patchMdbList({ watched_threshold_percent: Number(e.currentTarget.value) })
+                    }
+                  />
+                  <span class={panelStyles.monoVal}>
+                    {mdblist().watched_threshold_percent}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>ACCOUNT &amp; API KEY</span>
+          <section class={panelStyles.cardGrouped}>
+            <button
+              type="button"
+              class={`${panelStyles.row} ${styles.actionRowBtn}`}
+              data-focus-id="mdblist-api-key-open"
+              onClick={(e) => {
+                lastMdbTriggerEl = e.currentTarget;
+                setMdbKeyDraft("");
+                setMdbKeyVisible(false);
+                setMdbKeyError(null);
+                setMdbKeyDialogOpen(true);
+              }}
+            >
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>API Key</span>
+                <span class={panelStyles.rowDesc}>Stored locally on this device.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <span class={styles.rowValueText}>
+                  {mdblist().has_api_key
+                    ? `Configured (${mdblist().api_key_hint ?? "hidden"})`
+                    : "Not set"}
+                </span>
+              </div>
+            </button>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>MDBList Account (OAuth)</span>
+                <span class={panelStyles.rowDesc}>
+                  {oauthStatus() ||
+                    (mdblist().oauth_connected
+                      ? `Connected as ${mdblist().oauth_username || "MDBList user"}`
+                      : "Connect your MDBList account in the browser.")}
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <Show when={!oauthSession()}>
+                  <Show
+                    when={mdblist().oauth_connected}
+                    fallback={
+                      <button
+                        type="button"
+                        class={primitiveStyles.btnPrimary}
+                        data-focus-id="mdblist-oauth-start"
+                        onClick={() => void startMdbOauth()}
+                      >
+                        Connect
+                      </button>
+                    }
+                  >
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnDanger}
+                      data-focus-id="mdblist-oauth-disconnect"
+                      onClick={() => void disconnectMdbOauth()}
+                    >
+                      Disconnect
+                    </button>
+                  </Show>
+                </Show>
+              </div>
+            </div>
+
+            <Show when={oauthSession()}>
+              {(s) => (
+                <div class={panelStyles.row}>
+                  <div class={`${styles.oauthPanel} ${styles.oauthPanelReady}`} style={{ width: "100%" }}>
+                    <Show when={oauthQrUri()}>
+                      {(uri) => (
+                        <div class={styles.oauthQrFrame}>
+                          <img src={uri()} alt="MDBList OAuth QR code" class={styles.oauthQrImg} />
+                        </div>
+                      )}
+                    </Show>
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+                      <div class={styles.actionsRow}>
+                        <span class={styles.codeMono}>{s().user_code}</span>
+                        <button
+                          type="button"
+                          class={primitiveStyles.btnSecondary}
+                          onClick={() => {
+                            void ipc
+                              .copyClipboard(s().user_code)
+                              .then(() => showToast(`Copied ${s().user_code}`))
+                              .catch((err) => showToast(normalizeError(err)));
+                          }}
+                        >
+                          <IconCopy size={15} />
+                          <span>Copy</span>
+                        </button>
+                      </div>
+                      <div class={styles.actionsRow}>
+                        <button
+                          type="button"
+                          class={primitiveStyles.btnPrimary}
+                          onClick={() =>
+                            void ipc.openExternalUrl(
+                              s().verification_uri_complete || s().verification_uri,
+                            )
+                          }
+                        >
+                          <IconExternalLink size={16} />
+                          <span>Open mdblist.com</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={primitiveStyles.btnSecondary}
+                          onClick={() => {
+                            stopOauthPoll();
+                            setOauthSession(null);
+                            setOauthStatus(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Show>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>RATING PROVIDERS</span>
+          <section class={panelStyles.cardGrouped}>
+            <For each={MDBLIST_PROVIDERS}>
+              {(prov) => {
+                const checked = () => mdblist().enabled_providers.includes(prov.id);
+                const labelId = `${uid}-mdblist-prov-${prov.id}`;
+                return (
+                  <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+                    <div class={panelStyles.rowInfo}>
+                      <span id={labelId} class={panelStyles.rowLabel}>
+                        {prov.label}
+                      </span>
+                    </div>
+                    <div class={panelStyles.rowControl}>
+                      <PillSwitch
+                        label={prov.label}
+                        labelledBy={labelId}
+                        checked={checked()}
+                        onToggle={() => toggleMdbProvider(prov.id)}
+                      />
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </section>
+        </div>
+      </Show>
+
+      {/* TMDB API Key Dialog */}
+      <NuvioDialog
+        open={tmdbKeyDialogOpen()}
+        title="TMDB API Key"
+        onClose={closeTmdbKeyDialog}
+        actions={
+          <>
             <Show when={tmdb().has_custom_api_key}>
               <button
                 type="button"
                 class={primitiveStyles.btnSecondary}
                 data-focus-id="tmdb-api-key-clear"
+                disabled={tmdbKeyBusy()}
                 onClick={() => void saveTmdbKey("")}
               >
                 Clear
               </button>
             </Show>
-          </div>
-        </div>
-
-        <div class={styles.moduleGrid}>
-          <For each={TMDB_MODULES}>
-            {(mod) => (
-              <div
-                class={`${styles.moduleTile} ${!tmdb().enabled ? styles.toggleRowDisabled : ""}`}
-              >
-                <span>{mod.label}</span>
-                <PillSwitch
-                  label={mod.label}
-                  disabled={!tmdb().enabled}
-                  checked={tmdb()[mod.key]}
-                  onToggle={(next) =>
-                    void patchTmdb({ [mod.key]: next } as TmdbSettingsPatch)
-                  }
-                />
-              </div>
-            )}
-          </For>
-        </div>
-      </section>
-
-      {/* MDBList Ratings & OAuth Card */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.cardTitleGroup}>
-            <span class={styles.brandBadge}>
-              <IconBrandMdbList size={28} />
-            </span>
-            <h2 class="type-title-large">MDBList Ratings</h2>
-          </div>
-          <PillSwitch
-            label="Enable MDBList ratings"
-            focusId="mdblist-enabled"
-            checked={mdblist().enabled}
-            onToggle={(next) => void patchMdbList({ enabled: next })}
-          />
-        </div>
-
-        <div class={styles.toggleList}>
-          <div class={styles.toggleRow}>
-            <div>
-              <div class="type-body-medium" style={{ "font-weight": 600 }}>
-                Show ratings on Hero
-              </div>
-              <div class="nuvio-body-sm" style={{ color: "var(--text-muted)" }}>
-                Display enabled external scores above the title synopsis.
-              </div>
-            </div>
-            <PillSwitch
-              label="Show ratings on Hero"
-              focusId="mdblist-hero"
-              checked={mdblist().show_on_hero}
-              onToggle={(next) => void patchMdbList({ show_on_hero: next })}
-            />
-          </div>
-
-          <div class={styles.toggleRow}>
-            <div style={{ flex: 1 }}>
-              <div class="type-body-medium" style={{ "font-weight": 600 }}>
-                Watched threshold
-              </div>
-              <div class={styles.rangeRow} style={{ "margin-top": "8px" }}>
-                <input
-                  type="range"
-                  min={80}
-                  max={100}
-                  step={1}
-                  class={styles.range}
-                  aria-label="MDBList watched threshold"
-                  value={mdblist().watched_threshold_percent}
-                  onInput={(e) =>
-                    void patchMdbList({ watched_threshold_percent: Number(e.currentTarget.value) })
-                  }
-                />
-                <span class="type-mono nuvio-label-sm">
-                  {mdblist().watched_threshold_percent}%
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class={styles.moduleGrid}>
-          <For each={MDBLIST_PROVIDERS}>
-            {(prov) => {
-              const checked = () => mdblist().enabled_providers.includes(prov.id);
-              return (
-                <div class={styles.moduleTile}>
-                  <span>{prov.label}</span>
-                  <PillSwitch
-                    label={prov.label}
-                    checked={checked()}
-                    onToggle={() => toggleMdbProvider(prov.id)}
-                  />
-                </div>
-              );
-            }}
-          </For>
-        </div>
-
-        <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "flex-wrap": "wrap", gap: "8px" }}>
-            <span class="nuvio-label-sm" style={{ color: "var(--text-secondary)" }}>
-              API Key
-            </span>
-            <span class="nuvio-label-xs type-mono" style={{ color: mdblist().has_api_key ? "var(--color-success)" : "var(--text-muted)" }}>
-              {mdblist().has_api_key
-                ? `Configured (${mdblist().api_key_hint ?? "hidden"})`
-                : "Not set"}
-            </span>
-          </div>
-          <div class={styles.fieldRow}>
-            <div class={styles.secretWrap}>
-              <input
-                type={mdbKeyVisible() ? "text" : "password"}
-                autocomplete="off"
-                class={`${styles.input} ${styles.secretInput}`}
-                data-focus-id="mdblist-api-key-input"
-                placeholder="Enter new MDBList API key"
-                value={mdbKeyDraft()}
-                onInput={(e) => setMdbKeyDraft(e.currentTarget.value)}
-              />
-              <button
-                type="button"
-                class={styles.secretEyeBtn}
-                aria-label={mdbKeyVisible() ? "Hide MDBList API key" : "Show MDBList API key"}
-                onClick={() => setMdbKeyVisible((v) => !v)}
-              >
-                <Show when={mdbKeyVisible()} fallback={<IconEye size={16} />}>
-                  <IconEyeOff size={16} />
-                </Show>
-              </button>
-            </div>
+            <button
+              type="button"
+              class={primitiveStyles.btnSecondary}
+              disabled={tmdbKeyBusy()}
+              onClick={closeTmdbKeyDialog}
+            >
+              Cancel
+            </button>
             <button
               type="button"
               class={primitiveStyles.btnPrimary}
-              data-focus-id="mdblist-api-key-save"
-              disabled={!mdbKeyDraft().trim()}
-              onClick={() => void saveMdbKey(mdbKeyDraft())}
+              data-focus-id="tmdb-api-key-save"
+              disabled={tmdbKeyBusy() || !tmdbKeyDraft().trim()}
+              onClick={() => void saveTmdbKey(tmdbKeyDraft())}
             >
-              Save Key
+              {tmdbKeyBusy() ? "Saving…" : "Save Key"}
             </button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+          <Show when={tmdbKeyError()}>
+            {(msg) => (
+              <p class={panelStyles.errorBox} role="alert" style={{ margin: 0 }}>
+                {msg()}
+              </p>
+            )}
+          </Show>
+          <div class={styles.secretWrap}>
+            <input
+              type={tmdbKeyVisible() ? "text" : "password"}
+              autocomplete="off"
+              spellcheck={false}
+              class={`${styles.input} ${styles.secretInput}`}
+              data-focus-id="tmdb-api-key-input"
+              aria-label="TMDB API key"
+              placeholder="Enter new TMDB API key"
+              value={tmdbKeyDraft()}
+              onInput={(e) => setTmdbKeyDraft(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class={styles.secretEyeBtn}
+              aria-label={tmdbKeyVisible() ? "Hide TMDB API key" : "Show TMDB API key"}
+              aria-pressed={tmdbKeyVisible()}
+              onClick={() => setTmdbKeyVisible((v) => !v)}
+            >
+              <Show when={tmdbKeyVisible()} fallback={<IconEye size={16} />}>
+                <IconEyeOff size={16} />
+              </Show>
+            </button>
+          </div>
+        </div>
+      </NuvioDialog>
+
+      {/* MDBList API Key Dialog */}
+      <NuvioDialog
+        open={mdbKeyDialogOpen()}
+        title="MDBList API Key"
+        onClose={closeMdbKeyDialog}
+        actions={
+          <>
             <Show when={mdblist().has_api_key}>
               <button
                 type="button"
                 class={primitiveStyles.btnSecondary}
                 data-focus-id="mdblist-api-key-clear"
+                disabled={mdbKeyBusy()}
                 onClick={() => void saveMdbKey("")}
               >
                 Clear
               </button>
             </Show>
-          </div>
-        </div>
-
-        {/* MDBList OAuth Device Flow */}
-        <div
-          class={`${styles.oauthPanel} ${oauthSession() ? styles.oauthPanelReady : ""}`}
-        >
-          <Show when={oauthSession()}>
-            <Show when={oauthQrUri()}>
-              {(uri) => (
-                <div class={styles.oauthQrFrame}>
-                  <img src={uri()} alt="MDBList OAuth QR code" class={styles.oauthQrImg} />
-                </div>
-              )}
-            </Show>
+            <button
+              type="button"
+              class={primitiveStyles.btnSecondary}
+              disabled={mdbKeyBusy()}
+              onClick={closeMdbKeyDialog}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class={primitiveStyles.btnPrimary}
+              data-focus-id="mdblist-api-key-save"
+              disabled={mdbKeyBusy() || !mdbKeyDraft().trim()}
+              onClick={() => void saveMdbKey(mdbKeyDraft())}
+            >
+              {mdbKeyBusy() ? "Saving…" : "Save Key"}
+            </button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+          <Show when={mdbKeyError()}>
+            {(msg) => (
+              <p class={panelStyles.errorBox} role="alert" style={{ margin: 0 }}>
+                {msg()}
+              </p>
+            )}
           </Show>
-
-          <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
-            <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "10px", "flex-wrap": "wrap" }}>
-              <span class="type-title-medium">MDBList Account (OAuth)</span>
-              <Show when={mdblist().oauth_connected}>
-                <span class={`${styles.badge} ${styles.badgeOk}`}>
-                  <IconCheck size={13} />
-                  <span>{mdblist().oauth_username || "Connected"}</span>
-                </span>
+          <div class={styles.secretWrap}>
+            <input
+              type={mdbKeyVisible() ? "text" : "password"}
+              autocomplete="off"
+              spellcheck={false}
+              class={`${styles.input} ${styles.secretInput}`}
+              data-focus-id="mdblist-api-key-input"
+              aria-label="MDBList API key"
+              placeholder="Enter new MDBList API key"
+              value={mdbKeyDraft()}
+              onInput={(e) => setMdbKeyDraft(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class={styles.secretEyeBtn}
+              aria-label={mdbKeyVisible() ? "Hide MDBList API key" : "Show MDBList API key"}
+              aria-pressed={mdbKeyVisible()}
+              onClick={() => setMdbKeyVisible((v) => !v)}
+            >
+              <Show when={mdbKeyVisible()} fallback={<IconEye size={16} />}>
+                <IconEyeOff size={16} />
               </Show>
-            </div>
-
-            <Show when={oauthSession()}>
-              {(s) => (
-                <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-                  <div class={styles.actionsRow}>
-                    <span class={styles.codeMono}>{s().user_code}</span>
-                    <button
-                      type="button"
-                      class={primitiveStyles.btnSecondary}
-                      onClick={() => {
-                        void ipc
-                          .copyClipboard(s().user_code)
-                          .then(() => showToast(`Copied ${s().user_code}`))
-                          .catch((err) => showToast(normalizeError(err)));
-                      }}
-                    >
-                      <IconCopy size={15} />
-                      <span>Copy</span>
-                    </button>
-                  </div>
-                  <div class={styles.actionsRow}>
-                    <button
-                      type="button"
-                      class={primitiveStyles.btnPrimary}
-                      onClick={() =>
-                        void ipc.openExternalUrl(
-                          s().verification_uri_complete || s().verification_uri,
-                        )
-                      }
-                    >
-                      <IconExternalLink size={16} />
-                      <span>Open mdblist.com</span>
-                    </button>
-                    <button
-                      type="button"
-                      class={primitiveStyles.btnSecondary}
-                      onClick={() => {
-                        stopOauthPoll();
-                        setOauthSession(null);
-                        setOauthStatus(null);
-                      }}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-            </Show>
-
-            <Show when={oauthStatus()}>
-              {(msg) => (
-                <span class="nuvio-body-sm" style={{ color: "var(--text-secondary)" }}>
-                  {msg()}
-                </span>
-              )}
-            </Show>
-
-            <Show when={!oauthSession()}>
-              <div class={styles.actionsRow}>
-                <Show
-                  when={mdblist().oauth_connected}
-                  fallback={
-                    <button
-                      type="button"
-                      class={primitiveStyles.btnPrimary}
-                      data-focus-id="mdblist-oauth-start"
-                      onClick={() => void startMdbOauth()}
-                    >
-                      Connect MDBList via OAuth
-                    </button>
-                  }
-                >
-                  <button
-                    type="button"
-                    class={primitiveStyles.btnDanger}
-                    data-focus-id="mdblist-oauth-disconnect"
-                    onClick={() => void disconnectMdbOauth()}
-                  >
-                    Disconnect
-                  </button>
-                </Show>
-              </div>
-            </Show>
+            </button>
           </div>
         </div>
-      </section>
+      </NuvioDialog>
 
       <NuvioDialog
         open={deleteOpen()}

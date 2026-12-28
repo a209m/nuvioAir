@@ -6,10 +6,21 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import {
+  AERO_WING_PALETTES,
+  resolveAeroWingPalette,
+  shouldShowLaunchIntro,
+} from "../brandLogo.ts";
+import {
   computeCustomPalette,
   contrastOnColor,
+  CUSTOM_COLOR_SWATCHES,
+  hsvToHex,
+  isSolidCustomGradient,
   mixHex,
+  parseStrictHex6,
   relativeLuminance,
+  resolveCustomGradientForTier,
+  rgbToHsv,
   safeHexColor,
 } from "../customTheme.ts";
 import {
@@ -21,8 +32,34 @@ import {
   t,
   tp,
 } from "../i18n.ts";
-import { parseAppDeepLinkPayload, protocolUrl, setRuntimeOsHint } from "../ipc.ts";
 import {
+  createShellPrefsTracker,
+  isTopBandDoubleClick,
+  isWindowDragCandidate,
+  parseAppDeepLinkPayload,
+  protocolUrl,
+  setRuntimeOsHint,
+} from "../ipc.ts";
+import { ALL_ROUTE_NAMES, createRouter, routeHidesNav, type AppRoute } from "../router.ts";
+import { applySplashColorway } from "../splashColorway.ts";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      (specifier === "./ipc" || specifier === "./router" || specifier === "./types") &&
+      (context.parentURL?.endsWith("/focus.ts") ||
+        context.parentURL?.endsWith("/phase2Helpers.ts") ||
+        context.parentURL?.endsWith("/discoveryIpc.ts") ||
+        context.parentURL?.endsWith("/librarySourcesIpc.ts") ||
+        context.parentURL?.endsWith("/playerIpc.ts") ||
+        context.parentURL?.endsWith("/mediaEnginesIpc.ts"))
+    ) {
+      return nextResolve(`${specifier}.ts`, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const {
   authDisplayLabel,
   clampMdbListPollIntervalSeconds,
   clampPollIntervalSeconds,
@@ -42,31 +79,27 @@ import {
   safeSvgDataUri,
   serverHostLabel,
   validateServerUrl,
-} from "../phase2Helpers.ts";
-import { ALL_ROUTE_NAMES, createRouter, type AppRoute } from "../router.ts";
-import { applySplashColorway } from "../splashColorway.ts";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier === "./ipc" || specifier === "./router" || specifier === "./types") &&
-      (context.parentURL?.endsWith("/focus.ts") ||
-        context.parentURL?.endsWith("/discoveryIpc.ts") ||
-        context.parentURL?.endsWith("/librarySourcesIpc.ts") ||
-        context.parentURL?.endsWith("/playerIpc.ts") ||
-        context.parentURL?.endsWith("/mediaEnginesIpc.ts"))
-    ) {
-      return nextResolve(`${specifier}.ts`, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
+} = await import("../phase2Helpers.ts");
 const { computeAutoscrollDelta, pickSpatialCandidateIndex } = await import("../focus.ts");
 const {
+  BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
   calculateLiveAge,
+  computeHexRelativeLuminance,
+  detailScrolledBackgroundAlpha,
   discoveryIpc,
+  evalCriticallyDampedSpring,
+  formatRemainingTime,
+  HERO_SWIPE_THRESHOLD_FRACTION,
+  heroImageWidthHint,
+  heroPageForItem,
+  heroPageVisibility,
+  isPreblurredImageUrl,
+  modIndex,
   normalizeDiscoveryError,
+  posterShelfWidthHint,
   resolveDiscoveryImageUrl,
+  resolveTrailerThumbnailUrl,
+  resolveHeroTargetPage,
 } = await import("../discoveryIpc.ts");
 const { librarySourcesIpc, resolveArtworkUrl } = await import("../librarySourcesIpc.ts");
 const {
@@ -81,6 +114,7 @@ const {
 } = await import("../playerIpc.ts");
   const {
   clampDownloadConcurrency,
+  extractP2pTrackers,
   formatBytes,
   formatEtaSeconds,
   formatPairingCode,
@@ -89,6 +123,7 @@ const {
   validateServerAddress,
 } = await import("../mediaEnginesIpc.ts");
 const {
+  buildPartyInviteMessage,
   filterSettingsSearch,
   formatDriftBadge,
   formatPartyCode,
@@ -201,6 +236,25 @@ test("router covers all 25 concrete routes + SettingsDestinationRoute push/pop/d
   assert.equal(r.getSnapshot().profileEpoch, epoch0 + 1);
   assert.equal(r.getSnapshot().stack.length, 1);
   assert.deepEqual(r.getSnapshot().visitedTabs, ["Home"]);
+
+  // routeHidesNav keeps left app rail visible on Tabs, SettingsDestination & Membership
+  assert.equal(routeHidesNav({ name: "Tabs", tab: "Settings" }), false);
+  assert.equal(
+    routeHidesNav({
+      name: "SettingsDestination",
+      preferredTabName: "Settings",
+      destination: "page",
+      pageName: "debrid",
+      title: "Connected Services",
+    }),
+    false,
+  );
+  assert.equal(routeHidesNav({ name: "Membership", title: "Membership" }), false);
+  assert.equal(
+    routeHidesNav({ name: "Detail", type: "movie", id: "tt1375666", title: "Inception" }),
+    true,
+  );
+  assert.equal(routeHidesNav({ name: "Player", launchId: 1, title: "Player" }), true);
 });
 
 test("router LIFO Escape modal stack and 300ms debounce", () => {
@@ -306,10 +360,11 @@ test("applySplashColorway substitutes all 7 colorways into real splash.json with
   const splash = JSON.parse(fs.readFileSync(path.join(splashDir, "splash.json"), "utf8"));
   const colorways = JSON.parse(fs.readFileSync(path.join(splashDir, "colorways.json"), "utf8"));
 
+  assert.equal(colorways.master, "arctic_blue");
   const originalCopy = JSON.stringify(splash);
   const expectedKeys = [
-    "original",
     "gold",
+    "original",
     "arctic_blue",
     "emerald",
     "rose_gold",
@@ -325,14 +380,109 @@ test("applySplashColorway substitutes all 7 colorways into real splash.json with
         node = (node as Record<string | number, unknown>)[seg];
       }
       const arr = node as number[];
-      const expectedRgba = colorways.colorways[key][slot.id].rgba[0];
-      assert.equal(arr[0], slot.offsets[0]);
-      assert.equal(arr[1], expectedRgba[0]);
-      assert.equal(arr[2], expectedRgba[1]);
-      assert.equal(arr[3], expectedRgba[2]);
+      const stops = colorways.colorways[key][slot.id].rgba as number[][];
+      assert.equal(stops.length, slot.stops);
+      for (let s = 0; s < stops.length; s++) {
+        const base = s * 4;
+        assert.equal(arr[base], slot.offsets[s]);
+        assert.equal(arr[base + 1], stops[s][0]);
+        assert.equal(arr[base + 2], stops[s][1]);
+        assert.equal(arr[base + 3], stops[s][2]);
+      }
     }
   }
   assert.equal(JSON.stringify(splash), originalCopy);
+
+  // Prototype keys must fall back cleanly to master ("arctic_blue") instead of Object.prototype members.
+  const protoOut = applySplashColorway(splash, colorways, "toString");
+  for (const slot of colorways.slots) {
+    let node = protoOut as unknown;
+    for (const seg of slot.path) {
+      node = (node as Record<string | number, unknown>)[seg];
+    }
+    const arr = node as number[];
+    const defaultStops = colorways.colorways.arctic_blue[slot.id].rgba as number[][];
+    assert.equal(arr[1], defaultStops[0][0]);
+    assert.equal(arr[2], defaultStops[0][1]);
+    assert.equal(arr[3], defaultStops[0][2]);
+  }
+});
+
+test("AERO_WING_PALETTES covers all 7 colorways and defaults unknown keys to Arctic Blue", () => {
+  const expectedKeys = [
+    "gold",
+    "original",
+    "arctic_blue",
+    "emerald",
+    "rose_gold",
+    "copper",
+    "graphite",
+  ] as const;
+  assert.deepEqual(Object.keys(AERO_WING_PALETTES).sort(), [...expectedKeys].sort());
+  for (const key of expectedKeys) {
+    const pal = resolveAeroWingPalette(key);
+    assert.match(pal.c1, /^#[0-9A-F]{6}$/i);
+    assert.match(pal.c2, /^#[0-9A-F]{6}$/i);
+    assert.match(pal.c3, /^#[0-9A-F]{6}$/i);
+  }
+  assert.deepEqual(resolveAeroWingPalette(undefined), AERO_WING_PALETTES.arctic_blue);
+  assert.deepEqual(resolveAeroWingPalette("unknown"), AERO_WING_PALETTES.arctic_blue);
+  assert.deepEqual(resolveAeroWingPalette("toString"), AERO_WING_PALETTES.arctic_blue);
+});
+
+test("shouldShowLaunchIntro honors toggle and autoPlayPath startup gating", () => {
+  assert.equal(shouldShowLaunchIntro({ enabled: true, autoPlayPath: null }), true);
+  assert.equal(shouldShowLaunchIntro({ enabled: undefined, autoPlayPath: "" }), true);
+  assert.equal(shouldShowLaunchIntro({ enabled: true, autoPlayPath: "   " }), true);
+  assert.equal(shouldShowLaunchIntro({ enabled: false, autoPlayPath: null }), false);
+  assert.equal(shouldShowLaunchIntro({ enabled: true, autoPlayPath: "C:\\movie.mkv" }), false);
+  assert.equal(shouldShowLaunchIntro({ enabled: false, autoPlayPath: "C:\\movie.mkv" }), false);
+});
+
+test("createShellPrefsTracker keeps rollback aligned across interleaved saves and invalidations", () => {
+  const base = {
+    nav_bar_style: "adaptive" as const,
+    layout_mode: "sidebar" as const,
+    close_to_tray: false,
+    controller_enabled: true,
+    controller_sound: true,
+    launch_intro_enabled: true,
+  };
+  const tracker = createShellPrefsTracker();
+
+  // Call A (true -> false) starts, Call B (false -> true) starts; A succeeds (DB=false), B fails -> rollback to false.
+  const seqA = tracker.begin(base, { launch_intro_enabled: false });
+  let state = { ...base, launch_intro_enabled: false };
+  const afterA = state;
+  const seqB = tracker.begin(afterA, { launch_intro_enabled: true });
+  state = { ...afterA, launch_intro_enabled: true };
+  state = tracker.resolve(state, seqA, { ...base, launch_intro_enabled: false });
+  assert.equal(state.launch_intro_enabled, true);
+  state = tracker.reject(state, afterA, seqB);
+  assert.equal(state.launch_intro_enabled, false);
+
+  // Concurrent edit to close_to_tray rolls back independently without clobbering launch_intro_enabled.
+  const seqIntro = tracker.begin(state, { launch_intro_enabled: true });
+  state = { ...state, launch_intro_enabled: true };
+  const prevTray = state;
+  const seqTray = tracker.begin(prevTray, { close_to_tray: true });
+  state = { ...prevTray, close_to_tray: true };
+  state = tracker.reject(state, prevTray, seqTray);
+  assert.equal(state.close_to_tray, false);
+  assert.equal(state.launch_intro_enabled, true);
+  state = tracker.resolve(state, seqIntro, { ...state, launch_intro_enabled: true });
+  assert.equal(state.launch_intro_enabled, true);
+
+  // External invalidate (wipe/bootstrap/profile switch) prevents late resolve/reject overwrite.
+  const prevWipe = state;
+  const seqStale = tracker.begin(prevWipe, { launch_intro_enabled: false });
+  state = { ...prevWipe, launch_intro_enabled: false };
+  tracker.invalidate(["launch_intro_enabled"]);
+  state = { ...state, launch_intro_enabled: true };
+  state = tracker.resolve(state, seqStale, { ...state, launch_intro_enabled: false });
+  assert.equal(state.launch_intro_enabled, true);
+  state = tracker.reject(state, prevWipe, seqStale);
+  assert.equal(state.launch_intro_enabled, true);
 });
 
 test("protocolUrl matches Windows WebView2 vs macOS/Linux schemes", () => {
@@ -506,6 +656,65 @@ test("phase2 avatar URL validation, nuvio-asset protocol mapping, and safe SVG Q
   assert.ok(decoded.includes("#ffffff"));
   assert.equal(safeSvgDataUri("<script>alert(1)</script>"), null);
   assert.equal(safeSvgDataUri(""), null);
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const githubAvatar = "https://avatars.githubusercontent.com/u/175155518?v=4";
+    const encodedAvatar = encodeURIComponent(githubAvatar);
+    (globalThis as { window?: unknown }).window = { __TAURI_INTERNALS__: {} };
+
+    setRuntimeOsHint("windows");
+    assert.equal(
+      resolveMediaAssetUrl(githubAvatar, (p) => protocolUrl("nuvio-asset", p, "windows")),
+      `http://nuvio-img.localhost/fetch?url=${encodedAvatar}&w=640`,
+    );
+    assert.equal(
+      resolveProfileAvatarUrl(
+        { avatar_url: githubAvatar, avatar_id: null },
+        undefined,
+        (p) => protocolUrl("nuvio-asset", p, "windows"),
+      ),
+      `http://nuvio-img.localhost/fetch?url=${encodedAvatar}&w=640`,
+    );
+
+    setRuntimeOsHint("macos");
+    assert.equal(
+      resolveMediaAssetUrl(githubAvatar, (p) => protocolUrl("nuvio-asset", p, "macos")),
+      `nuvio-img://localhost/fetch?url=${encodedAvatar}&w=640`,
+    );
+    setRuntimeOsHint("linux");
+    assert.equal(
+      resolveProfileAvatarUrl(
+        { avatar_url: githubAvatar, avatar_id: null },
+        undefined,
+        (p) => protocolUrl("nuvio-asset", p, "linux"),
+      ),
+      `nuvio-img://localhost/fetch?url=${encodedAvatar}&w=640`,
+    );
+
+    const proxied = `nuvio-img://localhost/fetch?url=${encodedAvatar}&w=640`;
+    assert.equal(
+      resolveMediaAssetUrl(proxied, (p) => protocolUrl("nuvio-asset", p, "linux")),
+      proxied,
+    );
+    assert.equal(
+      resolveMediaAssetUrl(
+        `https://nuvio-img.localhost/fetch?url=${encodedAvatar}&w=640`,
+        (p) => protocolUrl("nuvio-asset", p, "windows"),
+      ),
+      `http://nuvio-img.localhost/fetch?url=${encodedAvatar}&w=640`,
+    );
+    setRuntimeOsHint("windows");
+    const httpAvatar = "http://cdn.example.com/a.png";
+    assert.equal(
+      resolveMediaAssetUrl(httpAvatar, (p) => protocolUrl("nuvio-asset", p, "windows")),
+      `http://nuvio-img.localhost/fetch?url=${encodeURIComponent(httpAvatar)}&w=640`,
+    );
+  } finally {
+    setRuntimeOsHint("");
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWindow;
+  }
 });
 
 test("phase2 server URL validation, entitlements, policy flags, and auth labels", () => {
@@ -698,21 +907,66 @@ test("discoveryIpc resolveDiscoveryImageUrl, normalizeDiscoveryError, and mock h
     setRuntimeOsHint("windows");
     assert.equal(
       resolveDiscoveryImageUrl(remote),
-      `http://nuvio-img.localhost/fetch?url=${encoded}&w=640`,
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=780`,
     );
     assert.equal(
       resolveDiscoveryImageUrl(remote, 2048),
-      `http://nuvio-img.localhost/fetch?url=${encoded}&w=2048`,
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=1920`,
     );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 2880),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=1920`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 1280),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=1280`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 500),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=500`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 361),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=500`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 360),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=342`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 342),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=342`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 160),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=160`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 1280, true),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=160&blur=1`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remote, 160, true),
+      `http://nuvio-img.localhost/fetch?url=${encoded}&w=160&blur=1`,
+    );
+    assert.equal(isPreblurredImageUrl(`http://nuvio-img.localhost/fetch?url=${encoded}&w=160&blur=1`), true);
+    assert.equal(isPreblurredImageUrl(`nuvio-img://localhost/fetch?url=${encoded}&w=160&blur=true`), true);
+    assert.equal(isPreblurredImageUrl(`http://nuvio-img.localhost/fetch?url=${encoded}&w=1280`), false);
+    assert.equal(isPreblurredImageUrl("https://cdn.example.com/a.jpg?foo=1&blur=1"), false);
+    assert.equal(formatRemainingTime(0, (96 * 60 + 40) * 1000), "1h 36m left");
 
     setRuntimeOsHint("macos");
     assert.equal(
       resolveDiscoveryImageUrl(remote),
-      `nuvio-img://localhost/fetch?url=${encoded}&w=640`,
+      `nuvio-img://localhost/fetch?url=${encoded}&w=780`,
     );
     assert.equal(
       resolveDiscoveryImageUrl(remote, 2048),
-      `nuvio-img://localhost/fetch?url=${encoded}&w=2048`,
+      `nuvio-img://localhost/fetch?url=${encoded}&w=1920`,
+    );
+    assert.equal(
+      resolveDiscoveryImageUrl(remote, 2880),
+      `nuvio-img://localhost/fetch?url=${encoded}&w=1920`,
     );
     assert.equal(resolveDiscoveryImageUrl(sha), `nuvio-img://localhost/${sha}`);
     assert.equal(resolveDiscoveryImageUrl("nuvio-asset://localhost/logo.png"), "nuvio-asset://localhost/logo.png");
@@ -764,11 +1018,27 @@ test("librarySourcesIpc resolveArtworkUrl and non-Tauri mock security/validation
     setRuntimeOsHint("windows");
     assert.equal(
       resolveArtworkUrl(remoteArt),
-      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=640`,
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=780`,
     );
     assert.equal(
       resolveArtworkUrl(remoteArt, 2048),
-      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=2048`,
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=1920`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 2880),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=1920`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 361),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=500`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 360),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=342`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 342),
+      `http://nuvio-img.localhost/fetch?url=${encodedArt}&w=342`,
     );
     assert.equal(
       resolveArtworkUrl(`nuvio-img://localhost/fetch?url=${encodedArt}&w=640`),
@@ -778,11 +1048,15 @@ test("librarySourcesIpc resolveArtworkUrl and non-Tauri mock security/validation
     setRuntimeOsHint("linux");
     assert.equal(
       resolveArtworkUrl(remoteArt),
-      `nuvio-img://localhost/fetch?url=${encodedArt}&w=640`,
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=780`,
     );
     assert.equal(
       resolveArtworkUrl(remoteArt, 2048),
-      `nuvio-img://localhost/fetch?url=${encodedArt}&w=2048`,
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=1920`,
+    );
+    assert.equal(
+      resolveArtworkUrl(remoteArt, 2880),
+      `nuvio-img://localhost/fetch?url=${encodedArt}&w=1920`,
     );
     assert.equal(
       resolveArtworkUrl(`nuvio-img://localhost/fetch?url=${encodedArt}&w=2048`),
@@ -792,6 +1066,66 @@ test("librarySourcesIpc resolveArtworkUrl and non-Tauri mock security/validation
     setRuntimeOsHint("");
     if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = origWindow;
+  }
+
+  // heroImageWidthHint is capped at 1920 regardless of viewport or DPR.
+  try {
+    delete (globalThis as { window?: unknown }).window;
+    assert.equal(heroImageWidthHint(), 1920);
+    (globalThis as { window?: unknown }).window = { innerWidth: 1920, devicePixelRatio: 1 };
+    assert.equal(heroImageWidthHint(), 1920);
+    (globalThis as { window?: unknown }).window = { innerWidth: 1440, devicePixelRatio: 2 };
+    assert.equal(heroImageWidthHint(), 1920);
+    assert.equal(heroImageWidthHint(900), 1920);
+    // Physical px above 2048 (e.g. 2400px CSS at dpr=1) stays capped at 1920.
+    (globalThis as { window?: unknown }).window = { innerWidth: 2400, devicePixelRatio: 1 };
+    assert.equal(heroImageWidthHint(2400), 1920);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWindow;
+  }
+
+  // posterShelfWidthHint DPR and --ui-scale bucket selection (176dp * uiScale * 1.045 * dpr).
+  assert.equal(posterShelfWidthHint(1, 1), 342);
+  assert.equal(posterShelfWidthHint(1, 1.18), 342);
+  assert.equal(posterShelfWidthHint(1.25, 1.18), 342);
+  assert.equal(posterShelfWidthHint(1.5, 1.18), 342);
+  assert.equal(posterShelfWidthHint(1.75, 1.18), 500);
+  assert.equal(posterShelfWidthHint(2, 1.18), 500);
+  assert.equal(posterShelfWidthHint(2, 1), 500);
+
+  // Zero-arg posterShelfWidthHint() production path reading window.devicePixelRatio + --ui-scale.
+  const origDocument = (globalThis as { document?: unknown }).document;
+  try {
+    let fakeUiScale = "1.18";
+    const docEl = {};
+    (globalThis as { document?: unknown }).document = { documentElement: docEl };
+    (globalThis as { window?: unknown }).window = {
+      devicePixelRatio: 1.5,
+      getComputedStyle: (el: unknown) => {
+        assert.equal(el, docEl);
+        return { getPropertyValue: (prop: string) => (prop === "--ui-scale" ? fakeUiScale : "") };
+      },
+    };
+    assert.equal(posterShelfWidthHint(), 342);
+    (globalThis as { window?: unknown }).window = {
+      devicePixelRatio: 2,
+      getComputedStyle: () => ({ getPropertyValue: () => fakeUiScale }),
+    };
+    assert.equal(posterShelfWidthHint(), 500);
+    fakeUiScale = "";
+    (globalThis as { window?: unknown }).window = {
+      devicePixelRatio: 1,
+      getComputedStyle: () => ({ getPropertyValue: () => fakeUiScale }),
+    };
+    assert.equal(posterShelfWidthHint(), 342);
+    fakeUiScale = "invalid";
+    assert.equal(posterShelfWidthHint(), 342);
+  } finally {
+    if (origWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWindow;
+    if (origDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = origDocument;
   }
   assert.equal(resolveArtworkUrl("nuvio-img://localhost/not-a-hash"), null);
   assert.equal(resolveArtworkUrl(remoteArt), remoteArt);
@@ -1100,6 +1434,14 @@ test("phase 7+8 party code normalization & formatting", () => {
   assert.equal(formatPartyCode("abc234"), "ABC-234");
   assert.equal(formatPartyCode("AB"), "AB");
   assert.equal(formatPartyCode("ABCD"), "ABC-D");
+  assert.equal(
+    buildPartyInviteMessage("nuv234", false),
+    "Join my Nuvio watch party with code NUV 234\nhttps://nuvio.tv/party/NUV234",
+  );
+  assert.equal(
+    buildPartyInviteMessage("nuv-234", true),
+    "Join my Nuvio watch party with code NUV 234\nnuvio://party/NUV234",
+  );
 });
 
 test("phase 7+8 watch party chat validation counts Unicode code points", () => {
@@ -1165,6 +1507,14 @@ test("phase 7+8 settings search spans all 5 canonical roots and hides Buffer/Not
   assert.deepEqual(resolveSettingsDestination("supporters_contributors"), {
     root: "system",
     page: "supporters_contributors",
+  });
+  assert.deepEqual(resolveSettingsDestination("page", "debrid"), {
+    root: "services",
+    page: "debrid",
+  });
+  assert.deepEqual(resolveSettingsDestination("page", "Connected Services"), {
+    root: "services",
+    page: "debrid",
   });
 });
 
@@ -1248,4 +1598,209 @@ test("customTheme safeHexColor validates 3/6/8-digit hex and rejects CSS injecti
   assert.equal(safeHexColor("#12345"), null);
   assert.equal(safeHexColor("#112233);background:url(https://evil)"), null);
   assert.equal(safeHexColor(null), null);
+});
+
+test("mediaEnginesIpc extractP2pTrackers strips prefix, filters dht/invalid, dedupes, and caps at 64", () => {
+  const raw = [
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "TRACKER:https://tracker.example/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "dht:f8fbe0647f697440692205118faf01c179686427",
+    "ftp://bad.example/announce",
+    "udp://bad\nline/announce",
+    "udp://",
+    `https://example.com/${"x".repeat(520)}`,
+    "wss://tracker.openwebtorrent.com",
+  ];
+  for (let i = 0; i < 80; i += 1) {
+    raw.push(`http://t${i}.example.com/announce`);
+  }
+  const got = extractP2pTrackers(raw);
+  assert.equal(got.length, 64);
+  assert.equal(got[0], "udp://tracker.opentrackr.org:1337/announce");
+  assert.equal(got[1], "https://tracker.example/announce");
+  assert.equal(got[2], "wss://tracker.openwebtorrent.com");
+  assert.equal(got.some((t) => t.startsWith("dht:") || t.includes("\n")), false);
+  assert.deepEqual(extractP2pTrackers(null), []);
+});
+
+test("hero carousel pager math matches HomeHeroSection.kt", () => {
+  // modIndex wraps negative and positive virtual pages
+  assert.equal(modIndex(-1, 8), 7);
+  assert.equal(modIndex(-9, 8), 7);
+  assert.equal(modIndex(0, 8), 0);
+  assert.equal(modIndex(8, 8), 0);
+  assert.equal(modIndex(11, 8), 3);
+  assert.equal(modIndex(5, 0), 0);
+
+  // heroPageForItem selects shortest wrap-around path (including count===2 continuous float)
+  assert.equal(heroPageForItem(7, 0, 8), 8);
+  assert.equal(heroPageForItem(0, 7, 8), -1);
+  assert.equal(heroPageForItem(2, 5, 8), 5);
+  assert.equal(heroPageForItem(16, 1, 8), 17);
+  assert.equal(heroPageForItem(5, 0, 1), 0);
+  assert.equal(heroPageForItem(-0.3, 1, 2), -1);
+  assert.equal(heroPageForItem(1.3, 0, 2), 2);
+  assert.ok(Math.abs(heroPageVisibility(-0.3 - heroPageForItem(-0.3, 1, 2)) - 0.3) < 1e-6);
+  assert.ok(Math.abs(heroPageVisibility(1.3 - heroPageForItem(1.3, 0, 2)) - 0.3) < 1e-6);
+
+  // heroPageVisibility clamps linearly into [0, 1]
+  assert.equal(heroPageVisibility(0), 1);
+  assert.equal(heroPageVisibility(0.5), 0.5);
+  assert.equal(heroPageVisibility(-0.25), 0.75);
+  assert.equal(heroPageVisibility(1), 0);
+  assert.equal(heroPageVisibility(-1.5), 0);
+
+  // resolveHeroTargetPage handles distance, velocity, flick reversal, and width guard
+  const w = 1000;
+  assert.equal(resolveHeroTargetPage(4, -(w * HERO_SWIPE_THRESHOLD_FRACTION + 1), 0, w), 5);
+  assert.equal(resolveHeroTargetPage(4, w * HERO_SWIPE_THRESHOLD_FRACTION + 1, 0, w), 3);
+  assert.equal(resolveHeroTargetPage(4, -50, 0, w), 4);
+  assert.equal(resolveHeroTargetPage(4, -10, -450, w), 5);
+  // Flick-reversal: small drag left (-10) followed by strong flick right (+600) follows flick (-1)
+  assert.equal(resolveHeroTargetPage(4, -10, 600, w), 3);
+  assert.equal(resolveHeroTargetPage(4, -500, -500, 0), 4);
+
+  // evalCriticallyDampedSpring converges smoothly without overshoot on v0=0
+  const s0 = evalCriticallyDampedSpring(-1, 0, 0);
+  assert.equal(s0.x, -1);
+  assert.equal(s0.settled, false);
+  const sMid = evalCriticallyDampedSpring(-1, 0, 0.1);
+  assert.ok(sMid.x > -1 && sMid.x < 0);
+  const sEnd = evalCriticallyDampedSpring(-1, 0, 0.6);
+  assert.equal(sEnd.settled, true);
+  assert.ok(Math.abs(sEnd.x) < 0.001);
+  // Momentum carry moves further toward target immediately when v0 points toward 0
+  const sMom = evalCriticallyDampedSpring(-1, 3, 0.05);
+  const sNoMom = evalCriticallyDampedSpring(-1, 0, 0.05);
+  assert.ok(Math.abs(sMom.x) < Math.abs(sNoMom.x));
+});
+
+test("meta details luminance and scrolled backdrop alpha match upstream", () => {
+  assert.equal(computeHexRelativeLuminance("#000000"), 0);
+  assert.equal(computeHexRelativeLuminance("#FFFFFF"), 1);
+  assert.equal(computeHexRelativeLuminance("bad"), null);
+  const duneGold = computeHexRelativeLuminance("#C8BA8A");
+  assert.ok(duneGold !== null && duneGold > BACKDROP_LIGHT_SCROLLBAR_LUMINANCE);
+  const darkHex = computeHexRelativeLuminance("#1E1818");
+  assert.ok(darkHex !== null && darkHex < BACKDROP_LIGHT_SCROLLBAR_LUMINANCE);
+
+  assert.equal(detailScrolledBackgroundAlpha(0, 660), 0);
+  assert.equal(detailScrolledBackgroundAlpha(120, 0), 0);
+  assert.equal(detailScrolledBackgroundAlpha(Number.NaN, 660), 0);
+  assert.ok(Math.abs(detailScrolledBackgroundAlpha(660 * 0.375, 660) - 0.43) < 1e-6);
+  assert.equal(detailScrolledBackgroundAlpha(660 * 0.75, 660), 0.86);
+  assert.equal(detailScrolledBackgroundAlpha(1200, 660), 0.86);
+});
+
+test("resolveTrailerThumbnailUrl returns YouTube thumbnail even when url is set", () => {
+  const fallback = "https://img.example/backdrop.jpg";
+  assert.equal(
+    resolveTrailerThumbnailUrl(
+      { site: "YouTube", key: "Way9Dexny3w", url: "https://www.youtube.com/watch?v=Way9Dexny3w" },
+      fallback,
+    ),
+    resolveDiscoveryImageUrl("https://img.youtube.com/vi/Way9Dexny3w/hqdefault.jpg"),
+  );
+  assert.equal(
+    resolveTrailerThumbnailUrl(
+      { site: "youtube", key: "  abc_123-XYZ  ", url: null },
+      fallback,
+    ),
+    resolveDiscoveryImageUrl("https://img.youtube.com/vi/abc_123-XYZ/hqdefault.jpg"),
+  );
+  assert.equal(
+    resolveTrailerThumbnailUrl(
+      { site: "YouTube", key: "../bad", url: "https://www.youtube.com/watch?v=x" },
+      fallback,
+    ),
+    fallback,
+  );
+  assert.equal(
+    resolveTrailerThumbnailUrl(
+      { site: "Vimeo", key: "123456789", url: "https://vimeo.com/123456789" },
+      fallback,
+    ),
+    fallback,
+  );
+});
+
+test("isWindowDragCandidate respects top drag band, resize edge, modifiers, and blockers", () => {
+  const base = {
+    button: 0,
+    hasModifier: false,
+    clientY: 20,
+    uiScale: 1,
+    isInteractiveTarget: false,
+    modalOpen: false,
+  };
+  assert.equal(isWindowDragCandidate(base), true);
+  assert.equal(isWindowDragCandidate({ ...base, clientY: 6 }), true);
+  assert.equal(isWindowDragCandidate({ ...base, clientY: 5 }), false);
+  assert.equal(isWindowDragCandidate({ ...base, clientY: 44 }), true);
+  assert.equal(isWindowDragCandidate({ ...base, clientY: 45 }), false);
+  assert.equal(isWindowDragCandidate({ ...base, uiScale: 1.18, clientY: 52 }), true);
+  assert.equal(isWindowDragCandidate({ ...base, uiScale: 1.18, clientY: 53 }), false);
+  assert.equal(isWindowDragCandidate({ ...base, uiScale: 0.5, clientY: 44 }), true);
+  assert.equal(isWindowDragCandidate({ ...base, uiScale: 0.5, clientY: 45 }), false);
+  assert.equal(isWindowDragCandidate({ ...base, button: 2 }), false);
+  assert.equal(isWindowDragCandidate({ ...base, hasModifier: true }), false);
+  assert.equal(isWindowDragCandidate({ ...base, isInteractiveTarget: true }), false);
+  assert.equal(isWindowDragCandidate({ ...base, modalOpen: true }), false);
+});
+
+test("isTopBandDoubleClick matches quick nearby taps and rejects slow, distant, or backwards taps", () => {
+  const first = { timeMs: 1000, x: 200, y: 20 };
+  assert.equal(isTopBandDoubleClick(null, first), false);
+  assert.equal(isTopBandDoubleClick(first, { timeMs: 1250, x: 203, y: 24 }), true);
+  assert.equal(isTopBandDoubleClick(first, { timeMs: 1400, x: 206, y: 20 }), true);
+  assert.equal(isTopBandDoubleClick(first, { timeMs: 1401, x: 200, y: 20 }), false);
+  assert.equal(isTopBandDoubleClick(first, { timeMs: 1100, x: 207, y: 20 }), false);
+  assert.equal(isTopBandDoubleClick(first, { timeMs: 999, x: 200, y: 20 }), false);
+});
+
+test("customTheme HSV round-trip, strict 6-hex parsing, and tier resolution", () => {
+  const pink = rgbToHsv("#EC70A9");
+  assert.equal(Math.round(pink.h), 332);
+  assert.equal(Math.round(pink.s * 100), 53);
+  assert.equal(Math.round(pink.v * 100), 93);
+  assert.equal(hsvToHex(pink.h, pink.s, pink.v), "#EC70A9");
+
+  for (const hex of [...CUSTOM_COLOR_SWATCHES, "#000000", "#FF0000", "#00FF00", "#0000FF"]) {
+    const hsv = rgbToHsv(hex);
+    assert.equal(hsvToHex(hsv.h, hsv.s, hsv.v), hex);
+  }
+  assert.equal(Math.round(rgbToHsv("#FF0001").h) % 360, 0);
+  assert.equal(Math.round(rgbToHsv("#FF0002").h) % 360, 0);
+  assert.equal(hsvToHex(360, 1, 1), "#FF0000");
+  assert.equal(hsvToHex(-60, 1, 1), "#FF00FF");
+  assert.equal(hsvToHex(120, 0, 1), "#FFFFFF");
+  assert.equal(hsvToHex(240, 1, 0), "#000000");
+  assert.equal(hsvToHex(Number.NaN, Number.POSITIVE_INFINITY, -1), "#000000");
+  assert.equal(hsvToHex(0, 2, 2), "#FF0000");
+
+  assert.equal(parseStrictHex6("#EC70A9"), "#EC70A9");
+  assert.equal(parseStrictHex6("ec70a9"), "#EC70A9");
+  assert.equal(parseStrictHex6(" #3185f5 "), "#3185F5");
+  assert.equal(parseStrictHex6("##EC70A9"), null);
+  assert.equal(parseStrictHex6("#FFF"), null);
+  assert.equal(parseStrictHex6("#EC70A9FF"), null);
+  assert.equal(parseStrictHex6("#GGGGGG"), null);
+  assert.equal(parseStrictHex6(""), null);
+
+  const grad: [string, string, string] = ["#B75AFF", "#EC70A9", "#FFB37A"];
+  assert.equal(isSolidCustomGradient(grad), false);
+  assert.equal(isSolidCustomGradient(["#ec70a9", "#EC70A9", "#Ec70a9"]), true);
+  assert.deepEqual(resolveCustomGradientForTier(grad, false), ["#EC70A9", "#EC70A9", "#EC70A9"]);
+  assert.deepEqual(resolveCustomGradientForTier(grad, true), ["#B75AFF", "#EC70A9", "#FFB37A"]);
+  assert.deepEqual(resolveCustomGradientForTier(["nothex", "#ec70a9", "xyz"], false), [
+    "#EC70A9",
+    "#EC70A9",
+    "#EC70A9",
+  ]);
+  assert.deepEqual(resolveCustomGradientForTier(["nothex", "#ec70a9", "xyz"], true), [
+    "#B75AFF",
+    "#EC70A9",
+    "#FFB37A",
+  ]);
 });

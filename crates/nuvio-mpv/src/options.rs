@@ -272,6 +272,247 @@ pub fn build_audio_filter_chain(amp_db: f64, night_mode: NightMode, center_mix: 
     filters.join(",")
 }
 
+const MAX_PARSED_TRACKS: usize = 128;
+const MAX_EXTERNAL_FILENAME_CHARS: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MpvTrackInfo {
+    pub id: i64,
+    pub index: usize,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub forced: bool,
+    pub external: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MpvTrackState {
+    pub audio_tracks: Vec<MpvTrackInfo>,
+    pub subtitle_tracks: Vec<MpvTrackInfo>,
+    pub active_audio_id: Option<i64>,
+    pub active_sub_id: Option<i64>,
+    pub active_secondary_sub_id: Option<i64>,
+}
+
+fn format_track_channels(channels: Option<i64>) -> Option<&'static str> {
+    match channels {
+        Some(1) => Some("Mono"),
+        Some(2) => Some("Stereo"),
+        Some(6) => Some("5.1"),
+        Some(8) => Some("7.1"),
+        _ => None,
+    }
+}
+
+fn external_sub_basename(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let without_q = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let seg = without_q.rsplit('/').next().unwrap_or("").trim();
+        if seg.is_empty() || seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(seg.to_owned());
+    }
+    let seg = trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    (!seg.is_empty()).then(|| seg.to_owned())
+}
+
+fn build_track_label(
+    kind: &str,
+    id: i64,
+    title: Option<&str>,
+    language: Option<&str>,
+    codec: Option<&str>,
+    channels: Option<i64>,
+    external: bool,
+    external_filename: Option<&str>,
+) -> String {
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_owned();
+    }
+    if external && let Some(base) = external_filename.and_then(external_sub_basename) {
+        return base;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(lang.to_ascii_uppercase());
+    }
+    if kind == "audio" && let Some(ch) = format_track_channels(channels) {
+        parts.push(ch.to_owned());
+    }
+    if let Some(c) = codec.filter(|s| !s.is_empty()) {
+        parts.push(c.to_owned());
+    }
+    if !parts.is_empty() {
+        return parts.join(" · ");
+    }
+    if external {
+        "External Subtitle".to_owned()
+    } else if kind == "audio" {
+        format!("Audio {id}")
+    } else {
+        format!("Subtitle {id}")
+    }
+}
+
+fn resolve_active_track_id(prop: Option<&str>, fallback: Option<i64>) -> Option<i64> {
+    let p = prop.map(str::trim).unwrap_or("");
+    if p.eq_ignore_ascii_case("no") {
+        return None;
+    }
+    if let Ok(n) = p.parse::<i64>() && n > 0 {
+        return Some(n);
+    }
+    fallback
+}
+
+/// Parses libmpv `track-list` JSON and `aid`/`sid`/`secondary-sid` props into UI-ready tracks.
+pub fn parse_track_list(
+    track_list_json: &str,
+    aid_prop: Option<&str>,
+    sid_prop: Option<&str>,
+    secondary_sid_prop: Option<&str>,
+) -> MpvTrackState {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(track_list_json) else {
+        return MpvTrackState {
+            active_audio_id: resolve_active_track_id(aid_prop, None),
+            active_sub_id: resolve_active_track_id(sid_prop, None),
+            active_secondary_sub_id: resolve_active_track_id(secondary_sid_prop, None),
+            ..Default::default()
+        };
+    };
+
+    let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
+    let mut fallback_audio = None;
+    let mut fallback_sub = None;
+    let mut fallback_secondary_sub = None;
+
+    for item in items {
+        if audio_tracks.len() + subtitle_tracks.len() >= MAX_PARSED_TRACKS {
+            break;
+        }
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if kind != "audio" && kind != "sub" {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        if id <= 0 {
+            continue;
+        }
+        let title = item.get("title").and_then(Value::as_str);
+        let language = item
+            .get("lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let codec = item
+            .get("codec")
+            .and_then(Value::as_str)
+            .map(codec_display_name)
+            .filter(|s| !s.is_empty());
+        let selected = item.get("selected").and_then(Value::as_bool).unwrap_or(false);
+        let forced = item.get("forced").and_then(Value::as_bool).unwrap_or(false);
+        let external = item.get("external").and_then(Value::as_bool).unwrap_or(false);
+        let channels = item.get("demux-channel-count").and_then(Value::as_i64);
+        let main_selection = item.get("main-selection").and_then(Value::as_i64);
+        let external_filename = if external {
+            item.get("external-filename")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(MAX_EXTERNAL_FILENAME_CHARS).collect::<String>())
+        } else {
+            None
+        };
+        let label = build_track_label(
+            kind,
+            id,
+            title,
+            language.as_deref(),
+            codec.as_deref(),
+            channels,
+            external,
+            external_filename.as_deref(),
+        );
+
+        if kind == "audio" {
+            if selected && fallback_audio.is_none() {
+                fallback_audio = Some(id);
+            }
+            let index = audio_tracks.len();
+            audio_tracks.push(MpvTrackInfo {
+                id,
+                index,
+                label,
+                language,
+                codec,
+                selected,
+                forced,
+                external,
+                external_filename,
+            });
+        } else {
+            if selected {
+                if main_selection == Some(1) {
+                    if fallback_secondary_sub.is_none() {
+                        fallback_secondary_sub = Some(id);
+                    }
+                } else if fallback_sub.is_none() {
+                    fallback_sub = Some(id);
+                }
+            }
+            let index = subtitle_tracks.len();
+            subtitle_tracks.push(MpvTrackInfo {
+                id,
+                index,
+                label,
+                language,
+                codec,
+                selected,
+                forced,
+                external,
+                external_filename,
+            });
+        }
+    }
+
+    let active_audio_id = resolve_active_track_id(aid_prop, fallback_audio);
+    let active_sub_id = resolve_active_track_id(sid_prop, fallback_sub);
+    let active_secondary_sub_id =
+        resolve_active_track_id(secondary_sid_prop, fallback_secondary_sub);
+    for t in &mut audio_tracks {
+        t.selected = active_audio_id == Some(t.id);
+    }
+    for t in &mut subtitle_tracks {
+        t.selected = active_sub_id == Some(t.id) || active_secondary_sub_id == Some(t.id);
+    }
+
+    MpvTrackState {
+        audio_tracks,
+        subtitle_tracks,
+        active_audio_id,
+        active_sub_id,
+        active_secondary_sub_id,
+    }
+}
+
 /// Extracts all external subtitle track IDs so `clear_external_subtitles` removes every `external==yes` track.
 pub fn extract_external_subtitle_ids(track_list_json: &str) -> Vec<i64> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(track_list_json) else {
@@ -538,5 +779,63 @@ mod tests {
             ua.initial_user_agent(Some("cdn-69.example.com"), None),
             crate::ua::NUVIO_PLAYER_UA
         );
+    }
+
+    #[test]
+    fn parse_track_list_handles_auto_no_secondary_external_and_cap() {
+        let json = r#"[
+            {"id":1,"type":"video","selected":true},
+            {"id":1,"type":"audio","lang":"eng","codec":"eac3","demux-channel-count":6,"selected":true,"external":false},
+            {"id":2,"type":"audio","title":"Commentary","lang":"eng","codec":"aac","selected":false,"external":false},
+            {"id":1,"type":"sub","lang":"eng","codec":"subrip","selected":true,"forced":false,"external":false,"main-selection":0},
+            {"id":2,"type":"sub","lang":"ara","codec":"ass","selected":true,"forced":true,"external":false,"main-selection":1},
+            {"id":3,"type":"sub","lang":"spa","codec":"subrip","selected":false,"external":true,"external-filename":"https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1952253562"}
+        ]"#;
+        let parsed = parse_track_list(json, Some("auto"), Some("auto"), Some("auto"));
+        assert_eq!(parsed.audio_tracks.len(), 2);
+        assert_eq!(parsed.audio_tracks[0].index, 0);
+        assert!(parsed.audio_tracks[0].label.contains("ENG"));
+        assert!(parsed.audio_tracks[0].label.contains("5.1"));
+        assert_eq!(parsed.audio_tracks[1].label, "Commentary");
+        assert_eq!(parsed.active_audio_id, Some(1));
+
+        assert_eq!(parsed.subtitle_tracks.len(), 3);
+        assert_eq!(parsed.active_sub_id, Some(1));
+        assert_eq!(parsed.active_secondary_sub_id, Some(2));
+        assert!(parsed.subtitle_tracks[1].forced);
+        assert!(parsed.subtitle_tracks[2].external);
+        assert_eq!(
+            parsed.subtitle_tracks[2].external_filename.as_deref(),
+            Some("https://subs5.strem.io/en/download/subencoding-stremio-utf8/src-api/file/1952253562")
+        );
+        assert!(parsed.subtitle_tracks[2].label.contains("SPA"));
+
+        let off = parse_track_list(json, Some("2"), Some("no"), Some("no"));
+        assert_eq!(off.active_audio_id, Some(2));
+        assert_eq!(off.active_sub_id, None);
+        assert_eq!(off.active_secondary_sub_id, None);
+        assert!(!off.audio_tracks[0].selected);
+        assert!(off.audio_tracks[1].selected);
+        assert!(off.subtitle_tracks.iter().all(|t| !t.selected));
+
+        let long_url = format!("https://example.com/{}.srt", "x".repeat(2100));
+        let long_json = format!(
+            r#"[{{"id":1,"type":"video","selected":true}},{{"id":1,"type":"sub","external":true,"external-filename":"{long_url}","selected":true}}]"#
+        );
+        let long_parsed = parse_track_list(&long_json, None, Some("auto"), None);
+        assert_eq!(
+            long_parsed.subtitle_tracks[0]
+                .external_filename
+                .as_deref()
+                .map(|s| s.chars().count()),
+            Some(MAX_EXTERNAL_FILENAME_CHARS)
+        );
+
+        let mut many = vec![r#"{"id":1,"type":"video","selected":true}"#.to_owned()];
+        for i in 1..=140 {
+            many.push(format!(r#"{{"id":{i},"type":"sub","lang":"eng","selected":false}}"#));
+        }
+        let capped = parse_track_list(&format!("[{}]", many.join(",")), None, None, None);
+        assert_eq!(capped.subtitle_tracks.len(), MAX_PARSED_TRACKS);
     }
 }

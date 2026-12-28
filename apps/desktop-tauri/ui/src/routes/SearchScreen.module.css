@@ -21,7 +21,7 @@
   background: var(--color-bg);
   margin-inline: calc(-16 * var(--dp));
   padding-inline: calc(16 * var(--dp));
-  padding-block-start: var(--space-screen-top);
+  padding-block-start: max(var(--space-screen-top), var(--window-controls-inset-top, 0px));
   padding-block-end: calc(14 * var(--dp));
 }
 
@@ -64,6 +64,15 @@
 .inputField:focus-visible {
   border-color: var(--border-focus);
   outline: none;
+}
+
+.inputField::-webkit-search-cancel-button,
+.inputField::-webkit-search-decoration,
+.inputField::-webkit-search-results-button,
+.inputField::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .clearBtn {
@@ -175,93 +184,6 @@
   flex-wrap: wrap;
 }
 
-/* Borderless r:12dp DropdownChip */
-.dropdownAnchor {
-  position: relative;
-  display: inline-flex;
-}
-
-.dropdownChip {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(6 * var(--dp));
-  padding: calc(8 * var(--dp)) calc(12 * var(--dp));
-  border-radius: calc(12 * var(--dp));
-  border: none;
-  background: var(--surface-card);
-  color: var(--text-primary);
-  font-size: calc(14 * var(--sp));
-  line-height: calc(18 * var(--sp));
-  font-weight: 600;
-  white-space: nowrap;
-  transition: background-color var(--dur-fast) var(--ease-standard);
-}
-
-.dropdownChip:hover:not(:disabled) {
-  background: var(--overlay-hover);
-}
-
-.dropdownChip:disabled {
-  color: var(--text-disabled);
-}
-
-.dropdownChipText {
-  max-width: calc(220 * var(--dp));
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.dropdownChevron {
-  display: inline-flex;
-  transform: rotate(90deg);
-  color: var(--text-muted);
-}
-
-.dropdownChip:disabled .dropdownChevron {
-  color: var(--border-default);
-}
-
-.dropdownMenu {
-  position: absolute;
-  inset-block-start: calc(100% + calc(4 * var(--dp)));
-  inset-inline-start: 0;
-  z-index: var(--z-dialog);
-  min-width: calc(180 * var(--dp));
-  max-width: calc(360 * var(--dp));
-  max-height: calc(340 * var(--dp));
-  overflow-y: auto;
-  padding: calc(6 * var(--dp));
-  border-radius: calc(12 * var(--dp));
-  background: var(--surface-popover);
-  display: flex;
-  flex-direction: column;
-  gap: calc(2 * var(--dp));
-}
-
-.dropdownItem {
-  border: none;
-  border-radius: calc(8 * var(--dp));
-  background: transparent;
-  color: var(--text-primary);
-  padding: calc(10 * var(--dp)) calc(12 * var(--dp));
-  font-size: calc(14 * var(--sp));
-  line-height: calc(18 * var(--sp));
-  font-weight: 500;
-  text-align: start;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.dropdownItem:hover {
-  background: var(--overlay-hover);
-}
-
-.dropdownItemSelected {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  font-weight: 600;
-}
-
 .discoverContext {
   margin: 0;
   color: var(--text-secondary);
@@ -321,35 +243,93 @@
   display: none;
 }
 
+.skeletonStack {
+  display: flex;
+  flex-direction: column;
+  gap: calc(20 * var(--dp));
+}
+
 .railSkeleton {
   display: flex;
   flex-direction: column;
-  gap: calc(12 * var(--dp));
+  gap: calc(10 * var(--dp));
 }
 
-.skeletonShelfCard {
-  width: calc(176 * var(--dp));
-  flex-shrink: 0;
-  aspect-ratio: 0.675 / 1;
-  border-radius: calc(12 * var(--dp));
+.skeletonTitleRow {
+  height: calc(32 * var(--dp));
+  display: flex;
+  align-items: center;
+}
+
+.skeletonTitleBar {
+  width: calc(128 * var(--dp));
+  height: calc(16 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+}
+
+.skeletonShelfTrack {
+  display: flex;
+  gap: calc(10 * var(--dp));
   overflow: hidden;
 }
 
-.stateCard {
-  padding: calc(28 * var(--dp)) calc(24 * var(--dp));
-  border-radius: calc(16 * var(--dp));
-  background: var(--surface-elevated);
+.skeletonPosterCol,
+.skeletonGridCol {
   display: flex;
   flex-direction: column;
-  gap: calc(10 * var(--dp));
-  max-width: calc(560 * var(--dp));
+  gap: calc(6 * var(--dp));
+}
+
+.skeletonPosterCol {
+  width: calc(176 * var(--dp));
+  flex-shrink: 0;
+}
+
+.skeletonShelfCard {
+  width: 100%;
+  aspect-ratio: 0.675 / 1;
+  border-radius: calc(12 * var(--dp));
+}
+
+.skeletonLabelBar {
+  width: 82%;
+  height: calc(16 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+}
+
+.skeletonDetailBar {
+  width: 46%;
+  height: calc(12 * var(--dp));
+  border-radius: calc(6 * var(--dp));
+}
+
+.stateCard {
+  width: 100%;
+  padding: calc(20 * var(--dp));
+  border-radius: calc(24 * var(--dp));
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--dp));
+}
+
+.stateTitle {
+  margin: 0;
+  font-size: calc(20 * var(--sp));
+  line-height: calc(26 * var(--sp));
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .stateBody {
   margin: 0;
   color: var(--text-secondary);
-  font-size: calc(14 * var(--sp));
-  line-height: calc(20 * var(--sp));
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 * var(--sp));
+}
+
+.stateAction {
+  margin-block-start: calc(8 * var(--dp));
 }
 
 .errorBanner {

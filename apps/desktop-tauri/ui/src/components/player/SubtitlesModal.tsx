@@ -46,6 +46,8 @@ interface SubtitlesModalProps {
   videoUrl?: string;
   season?: number;
   episode?: number;
+  filename?: string;
+  videoSizeBytes?: number;
   activeSubtitleText?: string;
   activeSubtitleFormat?: "srt" | "vtt" | "ass";
   autoSyncCues?: readonly AutoSyncCueItem[];
@@ -157,6 +159,8 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
   let disposed = false;
   let onlineReqSeq = 0;
   let subFileSeq = 0;
+  const pendingSubUrls = new Set<string>();
+  const pendingSubTimers = new Set<number>();
   let subFileInputRef: HTMLInputElement | undefined;
   let unlistenPack: (() => void) | undefined;
 
@@ -191,6 +195,8 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
         video_url: props.videoUrl ?? null,
         season: props.season ?? null,
         episode: props.episode ?? null,
+        filename: props.filename ?? null,
+        video_size_bytes: props.videoSizeBytes ?? null,
         language: language && language !== "__off__" && language !== "__unknown__" ? language : null,
       });
       if (!disposed && seq === onlineReqSeq) {
@@ -319,6 +325,9 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
     disposed = true;
     onlineReqSeq++;
     subFileSeq++;
+    for (const timer of pendingSubTimers) window.clearTimeout(timer);
+    pendingSubTimers.clear();
+    pendingSubUrls.clear();
     window.removeEventListener("keydown", handleFontPickerEsc, true);
     unlistenPack?.();
   });
@@ -330,7 +339,7 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
       const formatBadge = inferFormatBadge(track.codec, track.label);
       const metaParts = [
         formatBadge || track.codec?.toUpperCase() || "",
-        track.selected ? "Default" : "",
+        track.selected ? "Active" : "",
         track.forced ? "Forced" : "",
         track.external ? "External" : "",
       ].filter(Boolean);
@@ -657,9 +666,30 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
       props.onSelectPrimary(opt.trackId);
       props.onNotify(`Subtitle: ${opt.title}`);
     } else if (opt.kind === "addon" && opt.onlineId && opt.url) {
+      const cappedUrl = opt.url.slice(0, 2048);
+      const existing = props.embeddedTracks.find(
+        (t) => t.external && t.external_filename === cappedUrl,
+      );
       setSelectedOnlineId(opt.onlineId);
-      props.onDispatch({ type: "selectAddonSubtitle", index: opt.onlineIndex ?? 0 });
-      props.onDispatch({ type: "addExternalSubtitle", path_or_url: opt.url, select: true });
+      if (existing) {
+        props.onSelectPrimary(existing.id);
+        props.onNotify(`Subtitle: ${opt.title}`);
+        return;
+      }
+      if (pendingSubUrls.has(cappedUrl)) return;
+      pendingSubUrls.add(cappedUrl);
+      const timer = window.setTimeout(() => {
+        pendingSubUrls.delete(cappedUrl);
+        pendingSubTimers.delete(timer);
+      }, 8000);
+      pendingSubTimers.add(timer);
+      props.onDispatch({
+        type: "addExternalSubtitle",
+        path_or_url: opt.url,
+        select: true,
+        title: opt.title,
+        lang: opt.languageKey !== "__unknown__" ? opt.languageKey : undefined,
+      });
       props.onNotify(`Loaded ${displayLanguageName(opt.languageKey)} subtitle`);
     }
   };

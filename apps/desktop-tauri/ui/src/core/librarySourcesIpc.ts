@@ -13,12 +13,13 @@ const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i;
 /**
  * Resolves artwork URL safely for WebView rendering against Tauri CSP (`nuvio-img:`).
  * 64-char lowercase hex SHA-256 disk-cache keys wrap via `protocolUrl("nuvio-img", key)`.
- * In Tauri runtime, remote `http(s)` URLs route through `nuvio-img` fetch proxy (`w=640|2048`).
+ * In Tauri runtime, remote `http(s)` URLs route through `nuvio-img` fetch proxy (`w=160|342|500|780|1280|1920`, optional `&blur=1`).
  * In browser preview, remote `http(s)` URLs pass through directly; unsafe schemes return null.
  */
 export function resolveArtworkUrl(
   raw: string | null | undefined,
-  widthHint = 640,
+  widthHint = 780,
+  blur = false,
 ): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -47,8 +48,21 @@ export function resolveArtworkUrl(
   }
   if (/^https?:\/\//i.test(trimmed)) {
     if (!isTauriRuntime()) return trimmed;
-    const w = widthHint >= 1200 ? 2048 : 640;
-    return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=${w}`);
+    const w = blur
+      ? 160
+      : widthHint <= 200
+        ? 160
+        : widthHint <= 360
+          ? 342
+          : widthHint <= 560
+            ? 500
+            : widthHint <= 900
+              ? 780
+              : widthHint <= 1400
+                ? 1280
+                : 1920;
+    const suffix = blur ? "&blur=1" : "";
+    return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=${w}${suffix}`);
   }
   return null;
 }

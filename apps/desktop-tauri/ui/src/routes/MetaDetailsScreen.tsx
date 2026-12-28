@@ -9,7 +9,10 @@ import {
 } from "solid-js";
 import { PosterCard } from "../components/PosterCard";
 import {
+  FullscreenIcon,
   NuvioDialog,
+  NuvioDropdownChip,
+  appFullscreen,
   primitiveStyles,
   showToast,
   Skeleton,
@@ -17,12 +20,18 @@ import {
 import { RATING_ASSET_PATHS, RatingBadges, RatingChip } from "../components/RatingBadges";
 import { safeHexColor } from "../core/customTheme";
 import {
+  BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
+  computeHexRelativeLuminance,
+  detailScrolledBackgroundAlpha,
   discoveryIpc,
   formatEpisodeCode,
+  heroImageWidthHint,
+  isPreblurredImageUrl,
   normalizeDiscoveryError,
   posterFallbackHue,
   posterMonogram,
   resolveDiscoveryImageUrl,
+  resolveTrailerThumbnailUrl,
   type MetaDetailsDto,
   type MetaScreenSectionConfigDto,
   type MetaScreenSectionKey,
@@ -35,12 +44,10 @@ import {
 import {
   IconAdd,
   IconBack,
-  IconBookmark,
   IconCheck,
   IconCheckCircle,
   IconCheckCircleOutline,
   IconChevronRight,
-  IconFullscreen,
   IconMoreHoriz,
   IconPlay,
   IconShuffle,
@@ -134,13 +141,6 @@ function formatShortDate(raw: string | null): string | null {
   const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
   if (Number.isNaN(d.getTime())) return match[0];
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
-}
-
-function trailerThumbnailUrl(tr: MetaTrailerDto, fallbackBackdrop: string | null): string | null {
-  if (!tr.url && tr.site.toLowerCase() === "youtube" && tr.key) {
-    return resolveDiscoveryImageUrl(`https://img.youtube.com/vi/${tr.key}/hqdefault.jpg`);
-  }
-  return fallbackBackdrop;
 }
 
 /* Exact ExpandableDescription.kt:71-95 — overflow-only toggle + 20dp chevron */
@@ -251,6 +251,7 @@ export function MetaDetailsScreen(props: {
     launchId: number;
     title: string;
     manual?: boolean;
+    imdbId?: string;
     videoId?: string;
     season?: number;
     episode?: number;
@@ -262,6 +263,9 @@ export function MetaDetailsScreen(props: {
   let alive = true;
   let streamSeq = 400;
   let heroEl: HTMLElement | undefined;
+  let heroRo: ResizeObserver | undefined;
+  let scrolledCoverEl: HTMLDivElement | undefined;
+  let scrollRafId = 0;
 
   const [data, setData] = createSignal<MetaDetailsDto | null>(null);
   const [settings, setSettings] = createSignal<MetaScreenSettingsDto | null>(null);
@@ -279,11 +283,9 @@ export function MetaDetailsScreen(props: {
   const [shuffleOpen, setShuffleOpen] = createSignal(false);
   const [activeTabSelections, setActiveTabSelections] = createSignal<Record<number, MetaScreenSectionKey>>({});
   const [trailerCategory, setTrailerCategory] = createSignal<string>("");
-  const [trailerMenuOpen, setTrailerMenuOpen] = createSignal(false);
   const [bgFailed, setBgFailed] = createSignal(false);
   const [logoFailed, setLogoFailed] = createSignal(false);
   const [brokenImgs, setBrokenImgs] = createSignal<Set<string>>(new Set());
-  const [headerScrolled, setHeaderScrolled] = createSignal(false);
   const [heroScrollOffset, setHeroScrollOffset] = createSignal(0);
 
   const markImgBroken = (url: string) => {
@@ -296,32 +298,38 @@ export function MetaDetailsScreen(props: {
   };
   const usableImg = (url: string | null) => (url && !brokenImgs().has(url) ? url : null);
 
-  onMount(() => {
-    const onScroll = () => {
-      const y = window.scrollY;
-      const heroH = heroEl?.offsetHeight ?? 660;
-      const statusBar = 0;
-      setHeaderScrolled(y >= Math.max(120, heroH - statusBar));
+  const syncScrollChrome = () => {
+    scrollRafId = 0;
+    const y = window.scrollY;
+    const connectedHero = heroEl?.isConnected ? heroEl : undefined;
+    const heroH = connectedHero && connectedHero.offsetHeight > 0 ? connectedHero.offsetHeight : 660;
+    if (isCinematic()) {
       setHeroScrollOffset(Math.min(heroH, Math.max(0, y)));
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    onCleanup(() => window.removeEventListener("scroll", onScroll));
-  });
+    }
+    if (scrolledCoverEl?.isConnected) {
+      scrolledCoverEl.style.opacity = String(detailScrolledBackgroundAlpha(y, heroH));
+    }
+  };
 
-  createEffect(() => {
-    if (!trailerMenuOpen()) return;
-    const unreg = router.registerBackHandler(() => {
-      setTrailerMenuOpen(false);
-      return true;
-    });
-    const onDocClick = () => setTrailerMenuOpen(false);
-    const tid = window.setTimeout(() => {
-      window.addEventListener("click", onDocClick, { once: true });
-    }, 0);
+  const scheduleScrollSync = () => {
+    if (scrollRafId !== 0) return;
+    scrollRafId = window.requestAnimationFrame(syncScrollChrome);
+  };
+
+  onMount(() => {
+    window.addEventListener("scroll", scheduleScrollSync, { passive: true });
+    scheduleScrollSync();
     onCleanup(() => {
-      window.clearTimeout(tid);
-      unreg();
-      window.removeEventListener("click", onDocClick);
+      window.removeEventListener("scroll", scheduleScrollSync);
+      heroRo?.disconnect();
+      heroRo = undefined;
+      heroEl = undefined;
+      scrolledCoverEl = undefined;
+      if (scrollRafId !== 0) {
+        window.cancelAnimationFrame(scrollRafId);
+        scrollRafId = 0;
+      }
+      delete document.documentElement.dataset.backdropLight;
     });
   });
 
@@ -332,10 +340,14 @@ export function MetaDetailsScreen(props: {
     setBgFailed(false);
     setActiveTabSelections({});
     setTrailerCategory("");
-    setTrailerMenuOpen(false);
     setActionsExpanded(false);
     setLogoFailed(false);
     setBrokenImgs(new Set<string>());
+    setHeroScrollOffset(0);
+    if (scrolledCoverEl) scrolledCoverEl.style.opacity = "0";
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
     try {
       const res = await discoveryIpc.detailsLoad(props.mediaType, props.id);
       if (!alive || seq !== reqSeq) return;
@@ -478,11 +490,13 @@ export function MetaDetailsScreen(props: {
     const resolvedSeason = season ?? fallbackEp?.season ?? undefined;
     const resolvedEpisode = episode ?? fallbackEp?.episode ?? undefined;
     const backdropUrl = m.background ?? m.poster ?? undefined;
+    const resolvedImdbId = m.imdb_id ?? (/^tt\d+/i.test(m.id) ? m.id : undefined);
     if (props.onOpenStreams) {
       props.onOpenStreams({
         launchId,
         title,
         manual,
+        imdbId: resolvedImdbId,
         videoId: resolvedVideoId,
         season: resolvedSeason,
         episode: resolvedEpisode,
@@ -495,6 +509,7 @@ export function MetaDetailsScreen(props: {
         title,
         mediaType: m.type,
         contentId: m.id,
+        imdbId: resolvedImdbId,
         videoId: resolvedVideoId,
         season: resolvedSeason,
         episode: resolvedEpisode,
@@ -1026,7 +1041,7 @@ export function MetaDetailsScreen(props: {
           <div class={styles.castRow}>
             <For each={m.cast}>
               {(person) => {
-                const photo = () => usableImg(resolveDiscoveryImageUrl(person.photo));
+                const photo = () => usableImg(resolveDiscoveryImageUrl(person.photo, 500));
                 return (
                   <button
                     type="button"
@@ -1140,48 +1155,24 @@ export function MetaDetailsScreen(props: {
             <Show when={showHeader}>
               <h2 class={styles.sectionTitle}>Trailers</h2>
             </Show>
-            <div
-              class={styles.trailerMenuAnchor}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                class={styles.trailerSelector}
-                aria-expanded={trailerMenuOpen()}
-                aria-haspopup="menu"
-                onClick={() => setTrailerMenuOpen((v) => !v)}
-              >
-                <span>{activeCat()}</span>
-                <span class={styles.trailerSelectorChevron} aria-hidden="true">
-                  <IconChevronRight size={18} />
-                </span>
-              </button>
-              <Show when={trailerMenuOpen()}>
-                <div class={styles.trailerMenu} role="menu">
-                  <For each={categories()}>
-                    {(cat) => (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class={`${styles.trailerMenuItem} ${activeCat() === cat.name ? styles.trailerMenuItemSelected : ""}`}
-                        onClick={() => {
-                          setTrailerCategory(cat.name);
-                          setTrailerMenuOpen(false);
-                        }}
-                      >
-                        {cat.name} ({cat.count})
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </div>
+            <NuvioDropdownChip
+              variant={usesBackdrop() ? "backdrop" : "surface"}
+              ariaLabel="Trailer category"
+              label={activeCat()}
+              selectedKey={activeCat()}
+              options={categories().map((cat) => ({
+                key: cat.name,
+                label: `${cat.name} (${cat.count})`,
+              }))}
+              onSelect={setTrailerCategory}
+            />
           </div>
 
           <div class={styles.trailerRow}>
             <For each={filteredTrailers()}>
               {(tr) => {
-                const thumb = () => usableImg(trailerThumbnailUrl(tr, fallbackBg()));
+                const ytThumb = () => usableImg(resolveTrailerThumbnailUrl(tr, null));
+                const thumb = () => ytThumb() ?? fallbackBg();
                 const year = tr.published_at?.slice(0, 4);
                 return (
                   <button
@@ -1217,11 +1208,11 @@ export function MetaDetailsScreen(props: {
       // Exact 6-row table from DetailAdditionalInfoSection.kt:40-58 (no Director/Writer)
       const cells = [
         { k: "Status", v: m.status },
-        { k: "Release", v: formatReleaseLine(m.type, m.release_info, m.last_air_date, m.status) },
+        { k: "Release Info", v: formatReleaseLine(m.type, m.release_info, m.last_air_date, m.status) },
         { k: "Runtime", v: formatRuntimeForDisplay(m.runtime) },
         { k: "Certification", v: m.age_rating },
-        { k: "Origin", v: m.country },
-        { k: "Language", v: m.language?.toUpperCase() },
+        { k: "Origin Country", v: m.country },
+        { k: "Original Language", v: m.language?.toUpperCase() },
       ].filter((c) => Boolean(c.v));
       return (
         <section class={styles.section} aria-label="Details">
@@ -1235,7 +1226,7 @@ export function MetaDetailsScreen(props: {
                   <span class={styles.detailKey}>{cell.k}</span>
                   <span class={styles.detailVal}>
                     <Show
-                      when={cell.k === "Release" || cell.k === "Runtime"}
+                      when={cell.k === "Release Info" || cell.k === "Runtime"}
                       fallback={cell.v}
                     >
                       <bdi dir="ltr">{cell.v}</bdi>
@@ -1306,15 +1297,41 @@ export function MetaDetailsScreen(props: {
   };
 
   const heroBgUrl = createMemo(() =>
-    resolveDiscoveryImageUrl(meta()?.background ?? meta()?.poster, 2048),
+    resolveDiscoveryImageUrl(meta()?.background ?? meta()?.poster, heroImageWidthHint()),
   );
-  const heroLogoUrl = createMemo(() => resolveDiscoveryImageUrl(meta()?.logo));
+  const heroBlurredBgUrl = createMemo(() =>
+    resolveDiscoveryImageUrl(meta()?.background ?? meta()?.poster, 160, true),
+  );
+  const heroLogoUrl = createMemo(() => resolveDiscoveryImageUrl(meta()?.logo, 1280));
   const isCinematic = createMemo(() => settings()?.background_mode === "cinematic");
+  const usesBackdrop = createMemo(
+    () => (settings()?.background_mode ?? "dominant_color") !== "normal",
+  );
+  const rawDominantHex = createMemo(() => safeHexColor(data()?.dominant_color_hex));
+  const hasArtworkBackdrop = createMemo(() => Boolean(heroBgUrl() && !bgFailed()));
   const dominantBg = createMemo(() => {
     const mode = settings()?.background_mode ?? "dominant_color";
     if (mode !== "dominant_color") return "var(--color-bg)";
-    const domHex = safeHexColor(data()?.dominant_color_hex);
-    return domHex ? `color-mix(in srgb, ${domHex} 32%, var(--color-bg))` : "var(--color-bg)";
+    const domHex = rawDominantHex();
+    return domHex ? `color-mix(in srgb, ${domHex} 42%, var(--color-bg))` : "var(--color-bg)";
+  });
+
+  createEffect(() => {
+    if (
+      !loading() &&
+      usesBackdrop() &&
+      !isCinematic() &&
+      hasArtworkBackdrop() &&
+      rawDominantHex()
+    ) {
+      const lum = computeHexRelativeLuminance(rawDominantHex());
+      if (lum !== null) {
+        document.documentElement.dataset.backdropLight =
+          lum > BACKDROP_LIGHT_SCROLLBAR_LUMINANCE ? "true" : "false";
+        return;
+      }
+    }
+    delete document.documentElement.dataset.backdropLight;
   });
   const heroBgFallback = createMemo(() => {
     const hue = posterFallbackHue(meta()?.id ?? props.id);
@@ -1328,79 +1345,86 @@ export function MetaDetailsScreen(props: {
   return (
     <div
       class={styles.page}
+      data-on-backdrop={usesBackdrop() ? "true" : "false"}
       style={{
-        background: isCinematic() ? "var(--color-bg)" : dominantBg(),
+        background:
+          !loading() && meta() && usesBackdrop() && !isCinematic()
+            ? "transparent"
+            : isCinematic()
+              ? "var(--color-bg)"
+              : dominantBg(),
       }}
     >
-      <Show when={isCinematic() && heroBgUrl() && !bgFailed()}>
+      <Show when={!loading() && meta() && usesBackdrop() && !isCinematic()}>
+        <div
+          class={styles.desktopBackdrop}
+          style={{
+            background: dominantBg(),
+            "--hero-side-color": dominantBg(),
+          }}
+          aria-hidden="true"
+        >
+          <div class={styles.backdropArtworkWrap}>
+            <Show
+              when={heroBgUrl() && !bgFailed()}
+              fallback={
+                <div
+                  class={styles.backdropFallback}
+                  style={{ background: heroBgFallback() }}
+                />
+              }
+            >
+              <img
+                src={heroBgUrl()!}
+                alt=""
+                class={styles.backdropImg}
+                onError={() => setBgFailed(true)}
+              />
+            </Show>
+          </div>
+          <div class={styles.fadeNonCinematicSide} aria-hidden="true" />
+          <div class={styles.fadeNonCinematicBottomRadial} aria-hidden="true" />
+        </div>
+        <div
+          ref={(el) => {
+            scrolledCoverEl = el;
+            scheduleScrollSync();
+          }}
+          class={styles.scrolledBackdropCover}
+          style={{
+            background: dominantBg(),
+            opacity: "0",
+          }}
+          aria-hidden="true"
+        />
+      </Show>
+
+      <Show when={isCinematic() && heroBlurredBgUrl() && !bgFailed()}>
         <div class={styles.cinematicPageBackdrop} aria-hidden="true">
           <img
-            src={heroBgUrl()!}
+            src={heroBlurredBgUrl()!}
+            data-preblurred={isPreblurredImageUrl(heroBlurredBgUrl()) ? "true" : undefined}
             alt=""
+            decoding="async"
             class={styles.cinematicPageBackdropImg}
           />
           <div class={styles.cinematicPageScrim} />
         </div>
       </Show>
 
-      {/* DetailFloatingHeader.kt:69-203 — 56dp opaque header, shadow 4dp, 240x42dp logo */}
-      <Show when={meta()}>
-        {(m) => (
-          <header
-            class={`${styles.floatingHeader} ${headerScrolled() ? styles.floatingHeaderVisible : ""}`}
-            style={{
-              background: isCinematic()
-                ? "color-mix(in srgb, var(--color-bg) 88%, transparent)"
-                : dominantBg(),
-            }}
-            aria-hidden={!headerScrolled()}
-          >
-            <div class={styles.floatingHeaderSide}>
-              <button
-                type="button"
-                class={styles.floatingIconBtn}
-                aria-label="Back"
-                tabindex={headerScrolled() ? 0 : -1}
-                onClick={() => router.pop()}
-              >
-                <span class={styles.backGlyph}>
-                  <IconBack size={24} />
-                </span>
-              </button>
-            </div>
-            <div class={styles.floatingHeaderCenter}>
-              <Show
-                when={heroLogoUrl() && !logoFailed()}
-                fallback={<span class={styles.floatingTitle}>{m().name}</span>}
-              >
-                <img src={heroLogoUrl()!} alt={m().name} class={styles.floatingLogoImg} />
-              </Show>
-            </div>
-            <div class={`${styles.floatingHeaderSide} ${styles.floatingHeaderEnd}`}>
-              <button
-                type="button"
-                class={styles.floatingIconBtn}
-                aria-label={inLibrary() ? "Remove from Library" : "Add to Library"}
-                tabindex={headerScrolled() ? 0 : -1}
-                onClick={() => void toggleLibrary(false)}
-              >
-                {inLibrary() ? <IconBookmark size={22} /> : <IconAdd size={24} />}
-              </button>
-              <Show when={props.onToggleFullscreen}>
-                <button
-                  type="button"
-                  class={styles.floatingIconBtn}
-                  aria-label="Toggle fullscreen"
-                  tabindex={headerScrolled() ? 0 : -1}
-                  onClick={props.onToggleFullscreen}
-                >
-                  <IconFullscreen size={22} />
-                </button>
-              </Show>
-            </div>
-          </header>
-        )}
-      </Show>
+      {/* Desktop MetaDetailsScreen.kt: fixed translucent circular back button (no solid floating header) */}
+      <div class={styles.heroTopStart}>
+        <button
+          type="button"
+          class={styles.fixedBackBtn}
+          aria-label="Back"
+          onClick={() => router.pop()}
+        >
+          <span class={styles.backGlyph}>
+            <IconBack size={24} />
+          </span>
+        </button>
+      </div>
 
       <Show when={error()}>
         {(msg) => (
@@ -1429,76 +1453,58 @@ export function MetaDetailsScreen(props: {
             <section
               ref={(el) => {
                 heroEl = el;
+                heroRo?.disconnect();
+                if (typeof ResizeObserver !== "undefined") {
+                  heroRo = new ResizeObserver(() => scheduleScrollSync());
+                  heroRo.observe(el);
+                }
+                scheduleScrollSync();
               }}
               class={styles.hero}
               style={{ "--hero-side-color": dominantBg() }}
             >
-              <div
-                class={`${styles.backdropLayer} ${isCinematic() ? "feather-artwork" : ""}`}
-                style={{ background: dominantBg() }}
-              >
+              <Show when={isCinematic()}>
                 <div
-                  class={styles.backdropArtworkWrap}
-                  style={
-                    isCinematic()
-                      ? { transform: `translateY(${heroScrollOffset() * 0.25}px) scale(${1 + Math.min(0.06, heroScrollOffset() / 5000)})` }
-                      : undefined
-                  }
+                  class={`${styles.backdropLayer} feather-artwork`}
+                  style={{ background: dominantBg() }}
                 >
-                  <Show
-                    when={heroBgUrl() && !bgFailed()}
-                    fallback={
-                      <div
-                        class={styles.backdropFallback}
-                        style={{ background: heroBgFallback() }}
-                      />
-                    }
+                  <div
+                    class={styles.backdropArtworkWrap}
+                    style={{
+                      transform: `translateY(${heroScrollOffset() * 0.25}px) scale(${1 + Math.min(0.06, heroScrollOffset() / 5000)})`,
+                    }}
                   >
-                    <img
-                      src={heroBgUrl()!}
-                      alt=""
-                      class={`${styles.backdropImg} ${isCinematic() ? styles.backdropCinematic : ""}`}
-                      onError={() => setBgFailed(true)}
-                    />
-                  </Show>
+                    <Show
+                      when={heroBgUrl() && !bgFailed()}
+                      fallback={
+                        <div
+                          class={styles.backdropFallback}
+                          style={{ background: heroBgFallback() }}
+                        />
+                      }
+                    >
+                      <img
+                        src={heroBgUrl()!}
+                        alt=""
+                        class={`${styles.backdropImg} ${styles.backdropCinematic}`}
+                        onError={() => setBgFailed(true)}
+                      />
+                    </Show>
+                  </div>
+                  <div class={styles.fadeTop} aria-hidden="true" />
+                  <div class={styles.fadeSideCinematic} aria-hidden="true" />
                 </div>
-
-                <Show
-                  when={!isCinematic()}
-                  fallback={
-                    <>
-                      <div class={styles.fadeTop} aria-hidden="true" />
-                      <div class={styles.fadeSideCinematic} aria-hidden="true" />
-                    </>
-                  }
-                >
-                  <div class={styles.fadeNonCinematicSide} aria-hidden="true" />
-                  <div class={styles.fadeNonCinematicBottomRadial} aria-hidden="true" />
-                </Show>
-              </div>
-
-              <div class={styles.heroTopStart}>
-                <button
-                  type="button"
-                  class={styles.circleBtn}
-                  aria-label="Back"
-                  onClick={() => router.pop()}
-                >
-                  <span class={styles.backGlyph}>
-                    <IconBack size={24} />
-                  </span>
-                </button>
-              </div>
+              </Show>
 
               <Show when={props.onToggleFullscreen}>
                 <div class={styles.heroTopEnd}>
                   <button
                     type="button"
                     class={styles.circleBtn}
-                    aria-label="Toggle fullscreen"
+                    aria-label={appFullscreen() ? "Exit fullscreen" : "Fullscreen"}
                     onClick={props.onToggleFullscreen}
                   >
-                    <IconFullscreen size={24} />
+                    <FullscreenIcon size={24} />
                   </button>
                 </div>
               </Show>
@@ -1554,15 +1560,17 @@ export function MetaDetailsScreen(props: {
                       <span>{m().imdb_rating}</span>
                     </span>
                   </Show>
-                  <RatingChip
-                    rating={userRating()}
-                    title={m().name}
-                    focusId="details-rating-chip"
-                    onRate={(val) => {
-                      setUserRating(val);
-                      showToast(val != null ? `Rated ${val}/10` : "Rating cleared");
-                    }}
-                  />
+                  <Show when={data()?.rating_available || userRating() != null}>
+                    <RatingChip
+                      rating={userRating()}
+                      title={m().name}
+                      focusId="details-rating-chip"
+                      onRate={(val) => {
+                        setUserRating(val);
+                        showToast(val != null ? `Rated ${val}/10` : "Rating cleared");
+                      }}
+                    />
+                  </Show>
                 </div>
 
                 <Show when={(settings()?.show_overall_ratings ?? true) && m().external_ratings.length > 0}>

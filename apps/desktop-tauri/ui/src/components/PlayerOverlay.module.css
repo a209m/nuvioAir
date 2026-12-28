@@ -159,6 +159,7 @@
   justify-content: flex-end;
   align-items: flex-start;
   gap: 18px;
+  padding-inline-end: var(--window-controls-inset-end, 0px);
   transition: opacity 160ms ease;
 }
 
@@ -1152,6 +1153,7 @@
   display: flex;
   flex-direction: column;
   padding: 24px;
+  padding-block-start: calc(24px + var(--window-controls-inset-top, 0px));
   border: 0;
   border-radius: 16px 0 0 16px;
   background: #16171d;
@@ -1223,6 +1225,22 @@
 
 .partyIconBtnMuted {
   color: var(--theme-text-muted);
+}
+
+.partyIconBtnDone {
+  color: var(--theme-accent);
+  animation: partyPop 320ms var(--ease-out);
+}
+
+@keyframes partyPop {
+  from {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 
 .partyIconBtn svg {
@@ -1374,6 +1392,182 @@
 .partyActionBtnPrimary {
   background: var(--theme-accent);
   color: var(--theme-on-accent);
+}
+
+.partyActionBtnDanger {
+  background: var(--theme-danger, #e36a8a);
+  color: var(--theme-on-accent);
+}
+
+.partyStart {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.partyStartAction {
+  margin-top: 8px;
+}
+
+.partySeatsHero {
+  --party-avatar-size: 56px;
+  position: relative;
+  width: calc(56px + 56px * 0.72 * 2);
+  height: 56px;
+  margin-bottom: 8px;
+}
+
+.partySeatsHeroAvatar {
+  position: absolute;
+  top: 0;
+  inset-inline-start: 0;
+  z-index: 1;
+  width: var(--party-avatar-size);
+  height: var(--party-avatar-size);
+  border-radius: 999px;
+  box-shadow: 0 0 0 3px var(--theme-surface-elevated);
+}
+
+.partySeatsHeroAvatarFace {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--theme-surface-card);
+  color: var(--theme-text-primary);
+  font-size: calc(var(--party-avatar-size) * 0.4);
+  line-height: 1;
+  font-weight: 600;
+}
+
+.partySeatsHeroAvatarFace img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.partySeatsHeroSeat {
+  position: absolute;
+  top: 0;
+  width: var(--party-avatar-size);
+  height: var(--party-avatar-size);
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  border: 1.5px dashed var(--theme-text-muted);
+  color: var(--theme-text-secondary);
+}
+
+.partySeatsHeroSeat svg {
+  width: 42%;
+  height: 42%;
+}
+
+.partyStartTitle {
+  margin: 0;
+  color: var(--theme-text-primary);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 600;
+}
+
+.partyText {
+  margin: 0;
+  color: var(--theme-text-secondary);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.partyNote {
+  margin: 0;
+  color: var(--theme-text-muted);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.partyExperimental {
+  margin: 0;
+  color: var(--theme-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.partySpinner {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: partySpin 800ms linear infinite;
+}
+
+@keyframes partySpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.partyConfirm {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.5);
+  animation: partyFadeIn var(--motion-standard) ease;
+}
+
+.partyConfirmCard {
+  width: min(400px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  border-radius: 24px;
+  border: 1px solid var(--theme-border-default);
+  background: var(--theme-surface-elevated);
+  box-shadow: 0 20px 70px rgba(0, 0, 0, 0.45);
+  animation: partyCardIn var(--motion-panel) var(--ease-out);
+}
+
+@keyframes partyCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.partyConfirmTitle {
+  margin: 0;
+  color: var(--theme-text-primary);
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+}
+
+.partyConfirmMessage {
+  margin: 0;
+  color: var(--theme-text-secondary);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.partyConfirmActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
 }
 
 .partyChatRowMine {
@@ -1858,6 +2052,7 @@
 @media (min-width: 1200px) {
   .partyDrawer {
     padding: 32px;
+    padding-block-start: calc(32px + var(--window-controls-inset-top, 0px));
   }
 }
 
@@ -1891,7 +2086,11 @@
   .toastPill,
   .partyDrawer,
   .partyTabIndicator,
-  .partyPresenceBusy {
+  .partyPresenceBusy,
+  .partySpinner,
+  .partyIconBtnDone,
+  .partyConfirm,
+  .partyConfirmCard {
     transition-duration: 1ms;
     animation-duration: 1ms;
   }

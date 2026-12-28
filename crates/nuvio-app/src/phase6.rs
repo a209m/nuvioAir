@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,9 +12,9 @@ use std::sync::atomic::Ordering;
 use nuvio_core::{AppError, PackDownloadSpec, PackProgress};
 use nuvio_p2p::{
     CURRENT_CONSENT_POLICY_VERSION, NUVIO_ENGINE_PACK_NAME, NUVIO_ENGINE_VERSION,
-    NuvioEngineBackend, P2pBackend, P2pCacheClearResult, P2pConsent, P2pSettings,
-    P2pStatsSnapshot, P2pStorageMode, P2pStreamRequest, current_platform_artifact,
-    evict_disk_cache_dir,
+    NuvioEngineBackend, NuvioEngineLibrary, P2pBackend, P2pCacheClearResult, P2pConsent,
+    P2pSettings, P2pStatsSnapshot, P2pStorageMode, P2pStreamHandle, P2pStreamRequest,
+    current_platform_artifact, evict_disk_cache_dir,
 };
 use nuvio_streams::{StreamBehaviorHints, StreamItem, StreamProxyHeaders, StreamSubtitle};
 use nuvio_streams::downloads::{
@@ -564,6 +565,201 @@ pub fn load_usenet_config_from_storage(
         .sanitized()
 }
 
+const MAX_LEGACY_ENGINE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LEGACY_ENGINE_SUBDIRS: usize = 16;
+const MAX_P2P_TRACKERS: usize = 64;
+const MAX_P2P_TRACKER_LEN: usize = 512;
+
+fn sanitize_p2p_trackers(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in raw {
+        if out.len() >= MAX_P2P_TRACKERS {
+            break;
+        }
+        let mut s = entry.trim();
+        if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("tracker:")) {
+            s = s[8..].trim();
+        }
+        if s.is_empty() || s.len() > MAX_P2P_TRACKER_LEN || s.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        let valid_scheme = ["udp://", "http://", "https://", "ws://", "wss://"]
+            .iter()
+            .any(|p| lower.starts_with(p) && s.len() > p.len());
+        if !valid_scheme {
+            continue;
+        }
+        if seen.insert(s.to_owned()) {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+fn collect_legacy_engine_candidates(
+    legacy_engine_root: &Path,
+    filename: &str,
+) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let Ok(root_meta) = fs::symlink_metadata(legacy_engine_root) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(canon_root) = fs::canonicalize(legacy_engine_root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&canon_root) else {
+        return Vec::new();
+    };
+
+    let mut candidates = Vec::new();
+    let mut subdirs_scanned = 0usize;
+    let push_if_valid = |candidate: PathBuf, out: &mut Vec<(std::time::SystemTime, PathBuf)>| {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+        let len = meta.len();
+        if len == 0 || len > MAX_LEGACY_ENGINE_BYTES {
+            return;
+        }
+        let Ok(canon_file) = fs::canonicalize(&candidate) else {
+            return;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            return;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        out.push((mtime, canon_file));
+    };
+
+    push_if_valid(canon_root.join(filename), &mut candidates);
+    for entry in entries.flatten() {
+        if subdirs_scanned >= MAX_LEGACY_ENGINE_SUBDIRS {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        subdirs_scanned += 1;
+        push_if_valid(path.join(filename), &mut candidates);
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates
+}
+
+fn import_legacy_nuvio_engine_from_root(
+    legacy_engine_root: &Path,
+    data_dir: &Path,
+    filename: &str,
+    verify_load: bool,
+) -> bool {
+    let candidates = collect_legacy_engine_candidates(legacy_engine_root, filename);
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let dest_dir = data_dir
+        .join("packs")
+        .join(NUVIO_ENGINE_PACK_NAME)
+        .join(NUVIO_ENGINE_VERSION);
+    if fs::create_dir_all(&dest_dir).is_err() {
+        return false;
+    }
+    let dest = dest_dir.join(filename);
+    let tmp = dest_dir.join(format!(".tmp.{}.{filename}", std::process::id()));
+
+    for (_, src) in candidates {
+        let _ = fs::remove_file(&tmp);
+        let Ok(src_file) = fs::File::open(&src) else {
+            continue;
+        };
+        let Ok(src_meta) = src_file.metadata() else {
+            continue;
+        };
+        let src_len = src_meta.len();
+        if !src_meta.is_file() || src_len == 0 || src_len > MAX_LEGACY_ENGINE_BYTES {
+            continue;
+        }
+        let Ok(mut tmp_file) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+        else {
+            continue;
+        };
+        let copied = std::io::copy(&mut src_file.take(MAX_LEGACY_ENGINE_BYTES + 1), &mut tmp_file);
+        let flushed = tmp_file.flush();
+        drop(tmp_file);
+        let Ok(copied_len) = copied else {
+            let _ = fs::remove_file(&tmp);
+            continue;
+        };
+        if flushed.is_err() || copied_len == 0 || copied_len > MAX_LEGACY_ENGINE_BYTES {
+            let _ = fs::remove_file(&tmp);
+            continue;
+        }
+        if verify_load {
+            let ok = NuvioEngineLibrary::load_from_path(&tmp).is_ok();
+            // Library handle is dropped before renaming on Windows.
+            if !ok {
+                let _ = fs::remove_file(&tmp);
+                continue;
+            }
+        }
+        if fs::rename(&tmp, &dest).is_ok() {
+            return true;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    false
+}
+
+fn legacy_engine_roots_for(paths: &nuvio_core::AppPaths) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let os_dir = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
+    };
+    if cfg!(target_os = "windows")
+        && paths.cache_dir.ends_with(PathBuf::from("NuvioAir").join("Cache"))
+        && let Some(grandparent) = paths.cache_dir.parent().and_then(|p| p.parent())
+    {
+        roots.push(
+            grandparent
+                .join("Nuvio")
+                .join("Cache")
+                .join("nuvio-engine")
+                .join(os_dir),
+        );
+    }
+    if !cfg!(target_os = "windows")
+        && let Some(parent) = paths.cache_dir.parent()
+    {
+        let dir_name = if cfg!(target_os = "macos") {
+            "Nuvio"
+        } else {
+            "nuvio"
+        };
+        roots.push(parent.join(dir_name).join("nuvio-engine").join(os_dir));
+    }
+    if let Some(legacy_data) = paths.legacy_data_dir.as_deref() {
+        roots.push(legacy_data.join("Cache").join("nuvio-engine").join(os_dir));
+    }
+    roots
+}
+
 // ---- `AppFacade` Phase 6 methods ----
 
 impl AppFacade {
@@ -576,18 +772,62 @@ impl AppFacade {
     }
 
     pub fn set_p2p_active_stream_id(&self, stream_id: Option<String>) {
-        if let Ok(mut guard) = self.p2p_active_stream_id.lock() {
-            *guard = stream_id;
+        if let Ok(mut guard) = self.p2p_active_stream.lock() {
+            guard.1 = stream_id;
         }
+    }
+
+    pub fn active_p2p_stream_id(&self) -> Option<String> {
+        self.p2p_active_stream
+            .lock()
+            .ok()
+            .and_then(|g| g.1.clone())
+    }
+
+    pub fn cancel_and_take_p2p_stream(&self) -> Option<String> {
+        self.p2p_active_stream.lock().ok().and_then(|mut g| {
+            g.0 = g.0.wrapping_add(1);
+            g.1.take()
+        })
+    }
+
+    async fn try_import_legacy_nuvio_engine(&self) -> bool {
+        let paths = self.storage.paths();
+        if paths.legacy_data_dir.is_none() {
+            return false;
+        }
+        let Ok(artifact) = current_platform_artifact() else {
+            return false;
+        };
+        let data_dir = paths.data_dir.clone();
+        let roots = legacy_engine_roots_for(paths);
+        let lock = Arc::clone(&self.p2p_import_lock);
+        tokio::task::spawn_blocking(move || {
+            let Ok(_guard) = lock.lock() else {
+                return false;
+            };
+            if NuvioEngineLibrary::resolve_path(Some(&data_dir)).is_some() {
+                return true;
+            }
+            for root in roots {
+                if import_legacy_nuvio_engine_from_root(&root, &data_dir, artifact.filename, true) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
 
     pub fn subscribe_download_progress(&self) -> broadcast::Receiver<DownloadProgressEventDto> {
         self.download_progress_tx.subscribe()
     }
 
-    // ---- P2P (6) ----
+    // ---- P2P (8) ----
 
     pub async fn p2p_status(&self) -> Result<P2pStatusDto, AppError> {
+        let _ = self.try_import_legacy_nuvio_engine().await;
         let profile_index = self.active_profile_index();
         let settings = P2pSettings::load_from_storage(&self.storage, profile_index)
             .map_err(|e| AppError::Platform(e.to_string()))?;
@@ -636,6 +876,16 @@ impl AppFacade {
         ) {
             Ok(s) => s,
             Err(err) => {
+                if self.try_import_legacy_nuvio_engine().await {
+                    self.host.emit_event(AppEvent::PackProgress {
+                        pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+                        phase: "done".to_owned(),
+                        bytes: 0,
+                        total_bytes: None,
+                        error: None,
+                    });
+                    return self.p2p_status().await;
+                }
                 self.host.emit_event(AppEvent::PackProgress {
                     pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
                     phase: "error".to_owned(),
@@ -686,12 +936,15 @@ impl AppFacade {
                 policy_version: CURRENT_CONSENT_POLICY_VERSION,
             };
             settings.p2p_enabled = false;
-            let _ = self.p2p_backend.shutdown().await;
         }
         settings
             .save_to_storage(&self.storage, profile_index)
             .map_err(|e| AppError::Platform(e.to_string()))?;
         self.p2p_backend.update_settings(settings);
+        if !accepted {
+            let _ = self.cancel_and_take_p2p_stream();
+            let _ = self.p2p_backend.shutdown().await;
+        }
         self.p2p_status().await
     }
 
@@ -706,9 +959,120 @@ impl AppFacade {
             .map_err(|e| AppError::Platform(e.to_string()))?;
         self.p2p_backend.update_settings(settings.clone());
         if !settings.p2p_enabled {
+            let _ = self.cancel_and_take_p2p_stream();
             let _ = self.p2p_backend.shutdown().await;
         }
         self.p2p_status().await
+    }
+
+    pub async fn p2p_open_stream(
+        &self,
+        mut req: P2pStreamRequest,
+    ) -> Result<P2pStreamHandle, AppError> {
+        let profile_index = self.active_profile_index();
+        let settings = P2pSettings::load_from_storage(&self.storage, profile_index)
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        if !settings.consent.accepted {
+            return Err(AppError::InvalidArgument(
+                "p2p_consent_required: Accept P2P Terms & Conditions before streaming torrents."
+                    .to_owned(),
+            ));
+        }
+        if !settings.p2p_enabled {
+            return Err(AppError::InvalidArgument(
+                "p2p_disabled: Enable P2P playback before streaming torrents.".to_owned(),
+            ));
+        }
+        req.info_hash = nuvio_p2p::canonical_info_hash(&req.info_hash)
+            .map_err(|e| AppError::InvalidArgument(format!("p2p_invalid_info_hash: {e}")))?;
+        req.trackers = sanitize_p2p_trackers(&req.trackers);
+        let _ = self.try_import_legacy_nuvio_engine().await;
+
+        let (my_gen, prev) = self
+            .p2p_active_stream
+            .lock()
+            .map_err(|_| AppError::Platform("p2p_active_stream lock poisoned".to_owned()))
+            .map(|mut g| {
+                g.0 = g.0.wrapping_add(1);
+                (g.0, g.1.take())
+            })?;
+        if let Some(prev_id) = prev {
+            let _ = self.p2p_backend.close_session(&prev_id).await;
+        }
+        // Re-check consent & enabled after async import/close so revocation during await cannot start a stream.
+        let latest_settings = P2pSettings::load_from_storage(&self.storage, self.active_profile_index())
+            .map_err(|e| AppError::Platform(e.to_string()))?;
+        if !latest_settings.consent.accepted {
+            return Err(AppError::InvalidArgument(
+                "p2p_consent_required: Accept P2P Terms & Conditions before streaming torrents."
+                    .to_owned(),
+            ));
+        }
+        if !latest_settings.p2p_enabled {
+            return Err(AppError::InvalidArgument(
+                "p2p_disabled: Enable P2P playback before streaming torrents.".to_owned(),
+            ));
+        }
+        let still_current = self
+            .p2p_active_stream
+            .lock()
+            .map(|g| g.0 == my_gen)
+            .unwrap_or(false);
+        if !still_current {
+            return Err(AppError::Platform(
+                "p2p_open_cancelled: P2P stream open was cancelled.".to_owned(),
+            ));
+        }
+
+        let handle = self
+            .p2p_backend
+            .open_stream(req)
+            .await
+            .map_err(|err| match err {
+                nuvio_p2p::P2pError::NotInstalled { .. } => AppError::Platform(
+                    "p2p_engine_not_installed: P2P engine is not installed. Install it from Settings > Media Engines or set NUVIO_P2P_ENGINE_PATH.".to_owned(),
+                ),
+                other => AppError::Platform(other.to_string()),
+            })?;
+
+        let accepted = self
+            .p2p_active_stream
+            .lock()
+            .map(|mut g| {
+                if g.0 == my_gen {
+                    g.1 = Some(handle.stream_id.clone());
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !accepted {
+            let _ = self.p2p_backend.close_session(&handle.stream_id).await;
+            return Err(AppError::Platform(
+                "p2p_open_cancelled: P2P stream open was cancelled.".to_owned(),
+            ));
+        }
+        Ok(handle)
+    }
+
+    pub async fn p2p_close_stream(&self, stream_id: Option<&str>) -> Result<(), AppError> {
+        let target = match stream_id {
+            None => self.cancel_and_take_p2p_stream(),
+            Some(id) => {
+                if let Ok(mut g) = self.p2p_active_stream.lock()
+                    && g.1.as_deref() == Some(id)
+                {
+                    g.1 = None;
+                    g.0 = g.0.wrapping_add(1);
+                }
+                Some(id.to_owned())
+            }
+        };
+        if let Some(sid) = target {
+            let _ = self.p2p_backend.close_session(&sid).await;
+        }
+        Ok(())
     }
 
     pub async fn p2p_clear_cache(&self) -> Result<P2pCacheClearResult, AppError> {
@@ -729,10 +1093,10 @@ impl AppFacade {
 
     pub async fn p2p_poll_active_stats(&self) -> Option<P2pStatsSnapshot> {
         let stream_id = self
-            .p2p_active_stream_id
+            .p2p_active_stream
             .lock()
             .ok()
-            .and_then(|g| g.clone())?;
+            .and_then(|g| g.1.clone())?;
         self.p2p_backend.poll_stats(&stream_id).await.ok()
     }
 
@@ -1616,6 +1980,7 @@ impl AppFacade {
             }
         }
         self.usenet_sidecar.stop().await;
+        let _ = self.cancel_and_take_p2p_stream();
         let _ = self.p2p_backend.shutdown().await;
     }
 
@@ -2096,6 +2461,186 @@ mod tests {
         assert_eq!(reloaded.configuration.read_ahead, 64);
         assert!(!reloaded.configuration.cache_nzb);
         assert_eq!(reloaded.sort, UsenetSort::Smallest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_p2p_trackers_strips_prefix_filters_dedupes_and_caps() {
+        let mut raw = vec![
+            "tracker:udp://tracker.opentrackr.org:1337/announce".to_owned(),
+            "TRACKER:https://tracker.example/announce".to_owned(),
+            "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+            "dht:f8fbe0647f697440692205118faf01c179686427".to_owned(),
+            "ééééé".to_owned(),
+            "aéééé".to_owned(),
+            "éééétracker:udp://example.com/announce".to_owned(),
+            "ftp://invalid.example/announce".to_owned(),
+            "udp://bad\nnewline/announce".to_owned(),
+            "udp://".to_owned(),
+            format!("https://example.com/{}", "a".repeat(520)),
+            "wss://tracker.openwebtorrent.com".to_owned(),
+        ];
+        for i in 0..80 {
+            raw.push(format!("http://t{i}.example.com/announce"));
+        }
+        let got = sanitize_p2p_trackers(&raw);
+        assert_eq!(got.len(), MAX_P2P_TRACKERS);
+        assert_eq!(got[0], "udp://tracker.opentrackr.org:1337/announce");
+        assert_eq!(got[1], "https://tracker.example/announce");
+        assert_eq!(got[2], "wss://tracker.openwebtorrent.com");
+        assert!(got.iter().all(|t| !t.starts_with("dht:") && !t.contains('\n')));
+    }
+
+    #[tokio::test]
+    async fn p2p_open_stream_enforces_consent_disabled_hash_and_installed_gates() {
+        let (root, facade) = setup("p2p-open-gates");
+        let req = P2pStreamRequest {
+            info_hash: "f8fbe0647f697440692205118faf01c179686427".to_owned(),
+            file_idx: None,
+            filename: Some("movie.mkv".to_owned()),
+            trackers: vec![],
+        };
+
+        let err = facade.p2p_open_stream(req.clone()).await.unwrap_err().to_string();
+        assert!(err.contains("p2p_consent_required"), "unexpected error: {err}");
+
+        let mut disabled = P2pSettings::default();
+        disabled.consent = P2pConsent::accepted_now();
+        disabled.p2p_enabled = false;
+        facade.p2p_set_settings(disabled).await.unwrap();
+        let err = facade.p2p_open_stream(req.clone()).await.unwrap_err().to_string();
+        assert!(err.contains("p2p_disabled"), "unexpected error: {err}");
+
+        facade.p2p_set_consent(true).await.unwrap();
+        let bad_hash = P2pStreamRequest {
+            info_hash: "not-a-hash".to_owned(),
+            ..req.clone()
+        };
+        let err = facade.p2p_open_stream(bad_hash).await.unwrap_err().to_string();
+        assert!(err.contains("p2p_invalid_info_hash"), "unexpected error: {err}");
+
+        // Tests run with legacy_data_dir = None and empty data_dir; expect NotInstalled unless env overrides.
+        if std::env::var_os(nuvio_p2p::ENGINE_PATH_ENV).is_none()
+            && nuvio_p2p::NuvioEngineLibrary::resolve_path(Some(&root.join("data"))).is_none()
+        {
+            let err = facade.p2p_open_stream(req).await.unwrap_err().to_string();
+            assert!(err.contains("p2p_engine_not_installed"), "unexpected error: {err}");
+        }
+
+        facade.set_p2p_active_stream_id(Some("s-1".to_owned()));
+        facade.p2p_close_stream(Some("other")).await.unwrap();
+        assert_eq!(facade.active_p2p_stream_id().as_deref(), Some("s-1"));
+        facade.p2p_close_stream(Some("s-1")).await.unwrap();
+        assert_eq!(facade.active_p2p_stream_id(), None);
+
+        facade.set_p2p_active_stream_id(Some("s-2".to_owned()));
+        facade.p2p_close_stream(None).await.unwrap();
+        assert_eq!(facade.active_p2p_stream_id(), None);
+
+        let gen_before = facade.p2p_active_stream.lock().unwrap().0;
+        facade.set_p2p_active_stream_id(Some("s-3".to_owned()));
+        assert_eq!(facade.cancel_and_take_p2p_stream().as_deref(), Some("s-3"));
+        let gen_after_take = facade.p2p_active_stream.lock().unwrap().0;
+        assert_eq!(gen_after_take, gen_before.wrapping_add(1));
+        assert_eq!(facade.active_p2p_stream_id(), None);
+
+        facade.set_p2p_active_stream_id(Some("s-4".to_owned()));
+        facade.p2p_set_consent(false).await.unwrap();
+        assert_eq!(facade.active_p2p_stream_id(), None);
+        let gen_after_revoke = facade.p2p_active_stream.lock().unwrap().0;
+        assert!(gen_after_revoke > gen_after_take);
+
+        facade.set_p2p_active_stream_id(Some("s-5".to_owned()));
+        let mut disabled_again = P2pSettings::default();
+        disabled_again.consent = P2pConsent::accepted_now();
+        disabled_again.p2p_enabled = false;
+        facade.p2p_set_settings(disabled_again).await.unwrap();
+        assert_eq!(facade.active_p2p_stream_id(), None);
+        let gen_after_disable = facade.p2p_active_stream.lock().unwrap().0;
+        assert!(gen_after_disable > gen_after_revoke);
+
+        facade.set_p2p_active_stream_id(Some("s-6".to_owned()));
+        facade.pause_and_stop_engines().await;
+        assert_eq!(facade.active_p2p_stream_id(), None);
+        assert!(facade.p2p_active_stream.lock().unwrap().0 > gen_after_disable);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_legacy_nuvio_engine_copies_valid_and_rejects_oversized() {
+        let root = std::env::temp_dir().join(format!("nuvio-app-p6-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy_root = root.join("legacy-engine");
+        let sub = legacy_root.join("44e0db5f");
+        fs::create_dir_all(&sub).unwrap();
+        let data_dir = root.join("data");
+        let lib_name = "nuvio_engine.dll";
+
+        let src = sub.join(lib_name);
+        fs::write(&src, b"dummy-engine-bytes").unwrap();
+        assert!(import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, false));
+        let dest_dir = data_dir
+            .join("packs")
+            .join(NUVIO_ENGINE_PACK_NAME)
+            .join(NUVIO_ENGINE_VERSION);
+        let dest = dest_dir.join(lib_name);
+        assert_eq!(fs::read(&dest).unwrap(), b"dummy-engine-bytes");
+
+        // Zero-byte candidate must be rejected.
+        let _ = fs::remove_file(&dest);
+        fs::write(&src, b"").unwrap();
+        assert!(!import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, false));
+        assert!(!dest.exists());
+
+        // verify_load rejects invalid binary bytes and cleans up temp file.
+        fs::write(&src, b"not-a-valid-native-library").unwrap();
+        assert!(!import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, true));
+        assert!(!dest.exists());
+        let tmp = dest_dir.join(format!(".tmp.{}.{lib_name}", std::process::id()));
+        assert!(!tmp.exists());
+
+        // Oversized candidate must be rejected.
+        let _ = fs::remove_file(&dest);
+        let f = fs::File::create(&src).unwrap();
+        f.set_len(MAX_LEGACY_ENGINE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(!import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, false));
+        assert!(!dest.exists());
+
+        // Enforce 16-subdir scan cap.
+        let cap_root = root.join("cap-engine");
+        for i in 0..=MAX_LEGACY_ENGINE_SUBDIRS {
+            let dir = cap_root.join(format!("sub-{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(lib_name), b"valid").unwrap();
+        }
+        assert_eq!(
+            collect_legacy_engine_candidates(&cap_root, lib_name).len(),
+            MAX_LEGACY_ENGINE_SUBDIRS
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_paths = nuvio_core::AppPaths::from_roots(
+                PathBuf::from(r"C:\Users\u\AppData\Roaming\NuvioAir"),
+                PathBuf::from(r"C:\Users\u\AppData\Local\NuvioAir\Cache"),
+                Some(PathBuf::from(r"C:\Users\u\AppData\Roaming\Nuvio")),
+            );
+            let roots = legacy_engine_roots_for(&win_paths);
+            assert!(roots.iter().any(|p| p.ends_with(r"Nuvio\Cache\nuvio-engine\windows")));
+            assert!(roots.iter().all(|p| !p.to_string_lossy().contains(r"NuvioAir\nuvio")));
+        }
+
+        #[cfg(unix)]
+        {
+            let target = root.join("outside.so");
+            fs::write(&target, b"outside").unwrap();
+            let _ = fs::remove_file(&src);
+            std::os::unix::fs::symlink(&target, &src).unwrap();
+            assert!(!import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, false));
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

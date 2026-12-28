@@ -5,28 +5,47 @@ import {
   type JSX,
   onCleanup,
   Show,
+  untrack,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import { setOverlayActive } from "../core/focus";
 import {
   IconBack,
   IconCheck,
+  IconChevronRight,
   IconClose,
   IconFullscreen,
+  IconFullscreenExit,
   IconPlay,
   IconTrash,
 } from "../core/icons";
 import { router } from "../core/router";
 import styles from "./Primitives.module.css";
 
+/* ---- Shared app fullscreen reactive state (FullscreenAction.kt parity) ---- */
+const [appFullscreen, setAppFullscreen] = createSignal(false);
+export { appFullscreen, setAppFullscreen };
+
+export function FullscreenIcon(props: { size?: number }) {
+  return (
+    <Show
+      when={appFullscreen()}
+      fallback={<IconFullscreen size={props.size ?? 24} />}
+    >
+      <IconFullscreenExit size={props.size ?? 24} />
+    </Show>
+  );
+}
+
 /* ---- Overlay ref-count so overlapping modals don't clear focus zone early ---- */
 let overlayDepth = 0;
 
-function acquireOverlay() {
+export function acquireOverlay() {
   overlayDepth += 1;
   setOverlayActive(true);
 }
 
-function releaseOverlay() {
+export function releaseOverlay() {
   overlayDepth = Math.max(0, overlayDepth - 1);
   if (overlayDepth === 0) setOverlayActive(false);
 }
@@ -169,10 +188,10 @@ export function NuvioScreenHeader(props: {
           <button
             type="button"
             class={styles.iconActionBtn}
-            aria-label="Toggle fullscreen"
+            aria-label={appFullscreen() ? "Exit fullscreen" : "Fullscreen"}
             onClick={props.onToggleFullscreen}
           >
-            <IconFullscreen size={24} />
+            <FullscreenIcon size={24} />
           </button>
         </Show>
         {props.actions}
@@ -353,6 +372,249 @@ export function NuvioBottomSheet(props: {
         </div>
       </div>
     </Show>
+  );
+}
+
+/* ---- NuvioDropdownChip (DropdownChip.kt + Menu.kt: portal popover, checkmark, RTL-safe) ---- */
+export interface DropdownChipOption {
+  key: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export function NuvioDropdownChip(props: {
+  label: string;
+  selectedKey: string;
+  options: readonly DropdownChipOption[];
+  disabled?: boolean;
+  focusId?: string;
+  ariaLabel?: string;
+  variant?: "surface" | "backdrop";
+  onSelect: (key: string) => void;
+}) {
+  let triggerRef: HTMLButtonElement | undefined;
+  let menuRef: HTMLDivElement | undefined;
+  const [open, setOpen] = createSignal(false);
+  const [menuPos, setMenuPos] = createSignal<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  }>({ top: 0, left: 0, maxHeight: 380 });
+
+  const computePosition = () => {
+    if (!triggerRef) return;
+    const rect = triggerRef.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 6;
+    const edgePad = 12;
+    const estimatedW = Math.min(Math.max(188, rect.width), Math.min(360, vw - edgePad * 2));
+    const desiredH = Math.min(380, Math.max(88, untrack(() => props.options.length) * 46 + 16));
+    const spaceBelow = Math.max(0, vh - rect.bottom - gap - edgePad);
+    const spaceAbove = Math.max(0, rect.top - gap - edgePad);
+    const openUp = spaceBelow < desiredH && spaceAbove > spaceBelow;
+    const availH = openUp ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(120, Math.min(380, availH));
+    const placedH = Math.min(desiredH, maxHeight);
+    const top = openUp
+      ? Math.max(edgePad, rect.top - gap - placedH)
+      : Math.min(vh - edgePad - placedH, rect.bottom + gap);
+    const isRtl =
+      typeof document !== "undefined" && document.documentElement.dir === "rtl";
+    const rawLeft = isRtl ? rect.right - estimatedW : rect.left;
+    const left = Math.max(edgePad, Math.min(rawLeft, vw - estimatedW - edgePad));
+    setMenuPos({ top: Math.round(top), left: Math.round(left), maxHeight: Math.round(maxHeight) });
+  };
+
+  const refineHorizontalPosition = () => {
+    if (!triggerRef || !menuRef) return;
+    const rect = triggerRef.getBoundingClientRect();
+    const menuW = menuRef.offsetWidth;
+    const vw = window.innerWidth;
+    const edgePad = 12;
+    const isRtl = document.documentElement.dir === "rtl";
+    const rawLeft = isRtl ? rect.right - menuW : rect.left;
+    const left = Math.round(Math.max(edgePad, Math.min(rawLeft, vw - menuW - edgePad)));
+    setMenuPos((prev) => (prev.left === left ? prev : { ...prev, left }));
+  };
+
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    triggerRef?.focus();
+  };
+
+  createEffect(() => {
+    if (!open()) return;
+    computePosition();
+    const unregister = router.registerBackHandler(() => {
+      closeAndRestoreFocus();
+      return true;
+    });
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (triggerRef?.contains(target) || menuRef?.contains(target))) return;
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAndRestoreFocus();
+      }
+    };
+    const onDismissViewport = () => setOpen(false);
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && menuRef?.contains(target)) return;
+      setOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onDismissViewport, { passive: true });
+    window.addEventListener("blur", onDismissViewport);
+    window.addEventListener("scroll", onScroll, { passive: true, capture: true });
+
+    queueMicrotask(() => {
+      if (!menuRef) return;
+      refineHorizontalPosition();
+      const selectedEl = menuRef.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+      if (selectedEl) {
+        menuRef.scrollTop = Math.max(
+          0,
+          selectedEl.offsetTop - menuRef.clientHeight / 2 + selectedEl.offsetHeight / 2,
+        );
+      }
+    });
+
+    onCleanup(() => {
+      unregister();
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onDismissViewport);
+      window.removeEventListener("blur", onDismissViewport);
+      window.removeEventListener("scroll", onScroll, { capture: true });
+    });
+  });
+
+  const handleMenuKeyDown = (e: KeyboardEvent) => {
+    if (!menuRef) return;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    const buttons = Array.from(
+      menuRef.querySelectorAll<HTMLButtonElement>('button[role="option"]:not(:disabled)'),
+    );
+    if (buttons.length === 0) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      buttons[(idx + 1 + buttons.length) % buttons.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      buttons[(idx - 1 + buttons.length) % buttons.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      e.stopPropagation();
+      buttons[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      e.stopPropagation();
+      buttons[buttons.length - 1]?.focus();
+    }
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-focus-id={props.focusId}
+        disabled={props.disabled}
+        aria-label={props.ariaLabel}
+        aria-expanded={open()}
+        aria-haspopup="listbox"
+        class={`${styles.dropdownChip} ${
+          props.variant === "backdrop" ? styles.dropdownChipBackdrop : ""
+        }`}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (props.disabled) return;
+          setOpen((v) => !v);
+        }}
+        onKeyDown={(e) => {
+          if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !props.disabled) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!open()) setOpen(true);
+            queueMicrotask(() => {
+              const buttons = Array.from(
+                menuRef?.querySelectorAll<HTMLButtonElement>('button[role="option"]:not(:disabled)') ??
+                  [],
+              );
+              if (buttons.length === 0) return;
+              const selected = menuRef?.querySelector<HTMLButtonElement>(
+                '[aria-selected="true"]:not(:disabled)',
+              );
+              const target =
+                selected ?? (e.key === "ArrowUp" ? buttons[buttons.length - 1] : buttons[0]);
+              target?.focus();
+            });
+          }
+        }}
+      >
+        <span class={styles.dropdownChipText}>{props.label}</span>
+        <span class={styles.dropdownChevron} aria-hidden="true">
+          <IconChevronRight size={18} />
+        </span>
+      </button>
+      <Show when={open()}>
+        <Portal>
+          <div
+            ref={menuRef}
+            role="listbox"
+            aria-label={props.ariaLabel ?? props.label}
+            class={`${styles.dropdownPortalMenu} ${styles.surfaceEdge}`}
+            style={{
+              top: `${menuPos().top}px`,
+              left: `${menuPos().left}px`,
+              "max-height": `${menuPos().maxHeight}px`,
+            }}
+            onKeyDown={handleMenuKeyDown}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <For each={props.options}>
+              {(opt) => {
+                const isSelected = () => props.selectedKey === opt.key;
+                return (
+                  <button
+                    type="button"
+                    role="option"
+                    disabled={opt.disabled}
+                    aria-selected={isSelected()}
+                    class={`${styles.dropdownPortalItem} ${
+                      isSelected() ? styles.dropdownPortalItemSelected : ""
+                    }`}
+                    onClick={() => {
+                      props.onSelect(opt.key);
+                      closeAndRestoreFocus();
+                    }}
+                  >
+                    <span class={styles.dropdownPortalLabel}>{opt.label}</span>
+                    <Show when={isSelected()}>
+                      <IconCheck size={16} class={styles.dropdownCheck} />
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </Portal>
+      </Show>
+    </>
   );
 }
 

@@ -372,12 +372,12 @@ interface ProfileSelectionScreenProps {
   onRememberLastChange: (enabled: boolean) => Promise<void>;
   onProfilesUpdated: (profiles: ProfileSummary[]) => void;
   onClearStartupUnlock: () => void;
+  meshPaused?: boolean;
   onBack?: () => void;
 }
 
 export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
   const [manageMode, setManageMode] = createSignal(false);
-  const [hoveredColor, setHoveredColor] = createSignal<string | undefined>(undefined);
   const [pinTarget, setPinTarget] = createSignal<ProfileSummary | null>(null);
   const [pinIntent, setPinIntent] = createSignal<"select" | "edit">("select");
   const [fetchedMemberAccess, setFetchedMemberAccess] = createSignal<MemberAccessDto | null>(null);
@@ -453,8 +453,47 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
     props.onSelectProfile(profile);
   };
 
-  const avatarSrc = (p: ProfileSummary) =>
-    resolveProfileAvatarUrl(p, props.avatarUrlsById, (path) => protocolUrl("nuvio-asset", path));
+  const [failedAvatarByProfile, setFailedAvatarByProfile] = createSignal<
+    ReadonlyMap<number, string>
+  >(new Map());
+  const markAvatarFailed = (profileIndex: number, url: string) => {
+    setFailedAvatarByProfile((prev) => {
+      if (prev.get(profileIndex) === url) return prev;
+      const next = new Map(prev);
+      next.set(profileIndex, url);
+      return next;
+    });
+  };
+  const avatarSrc = (p: ProfileSummary) => {
+    const resolved = resolveProfileAvatarUrl(p, props.avatarUrlsById, (path) =>
+      protocolUrl("nuvio-asset", path),
+    );
+    return resolved && failedAvatarByProfile().get(p.profile_index) !== resolved
+      ? resolved
+      : null;
+  };
+  createEffect(() => {
+    const current = new Map(
+      props.profiles.map((p) => [
+        p.profile_index,
+        resolveProfileAvatarUrl(p, props.avatarUrlsById, (path) =>
+          protocolUrl("nuvio-asset", path),
+        ),
+      ]),
+    );
+    setFailedAvatarByProfile((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const [idx, url] of prev) {
+        if (current.get(idx) !== url) {
+          next.delete(idx);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  });
 
   // Add card visible ONLY in Edit/Manage mode (ProfileSelectionScreen.kt:211)
   const showAddCard = createMemo(
@@ -463,7 +502,7 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
 
   return (
     <div class={styles.page} data-focus-group="profile-selection">
-      <ProfileMeshBackground color={hoveredColor()} />
+      <ProfileMeshBackground paused={props.meshPaused} />
 
       <Show when={props.onBack}>
         <button
@@ -497,15 +536,11 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
                       "--card-delay": `${idx() * 80 + 150}ms`,
                     }}
                     onPointerEnter={() => {
-                      setHoveredColor(p.avatar_color_hex);
                       preloadProfile(p.profile_index);
                     }}
-                    onPointerLeave={() => setHoveredColor(undefined)}
                     onFocus={() => {
-                      setHoveredColor(p.avatar_color_hex);
                       preloadProfile(p.profile_index);
                     }}
-                    onBlur={() => setHoveredColor(undefined)}
                     onClick={() => handleCardClick(p)}
                   >
                     <div class={styles.avatarWrap}>
@@ -528,7 +563,12 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
                           }
                         >
                           {(src) => (
-                            <img src={src()} alt={p.name} class={styles.avatarImg} />
+                            <img
+                              src={src()}
+                              alt={p.name}
+                              class={styles.avatarImg}
+                              onError={() => markAvatarFailed(p.profile_index, src())}
+                            />
                           )}
                         </Show>
                       </div>

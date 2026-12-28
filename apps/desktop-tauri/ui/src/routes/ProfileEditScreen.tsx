@@ -172,7 +172,9 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
 
   const previewAvatarSrc = createMemo(() => {
     const custom = validCustomAvatarUrl();
-    if (custom) return custom;
+    if (custom) {
+      return resolveMediaAssetUrl(custom, (p) => protocolUrl("nuvio-asset", p));
+    }
     const item = selectedAvatarItem();
     if (!item) return null;
     return resolveMediaAssetUrl(item.image_url, (p) => protocolUrl("nuvio-asset", p));

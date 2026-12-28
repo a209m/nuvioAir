@@ -22,6 +22,7 @@ import { ipc, isTauriRuntime, protocolUrl } from "../core/ipc";
 import {
   createDefaultProfileSummaries,
   MAX_PROFILES,
+  resolveMediaAssetUrl,
   resolveProfileAvatarUrl,
 } from "../core/phase2Helpers";
 import { router, type TabName } from "../core/router";
@@ -330,9 +331,14 @@ function ProfileMiniAvatar(props: {
   sizeDp: number;
 }) {
   const src = () =>
-    props.profile?.avatarUrl
-      ? props.profile.avatarUrl
-      : null;
+    resolveMediaAssetUrl(props.profile?.avatarUrl, (path) =>
+      protocolUrl("nuvio-asset", path),
+    );
+  const [imgFailed, setImgFailed] = createSignal(false);
+  createEffect(() => {
+    src();
+    setImgFailed(false);
+  });
   const color = () => props.profile?.colorVar || "var(--accent)";
   const initial = () =>
     props.profile?.name?.trim() ? props.profile.name.trim().slice(0, 1).toUpperCase() : "P";
@@ -345,8 +351,15 @@ function ProfileMiniAvatar(props: {
         "--avatar-color": color(),
       }}
     >
-      <Show when={src()} fallback={<span>{initial()}</span>}>
-        {(url) => <img src={url()} alt="" class={styles.avatarImg} />}
+      <Show when={!imgFailed() ? src() : null} fallback={<span>{initial()}</span>}>
+        {(url) => (
+          <img
+            src={url()}
+            alt=""
+            class={styles.avatarImg}
+            onError={() => setImgFailed(true)}
+          />
+        )}
       </Show>
     </span>
   );
@@ -808,6 +821,7 @@ export function JellyNavigationBar(props: JellyNavigationBarProps) {
             ref={(el) => (trackPanelRef = el)}
             class={`${styles.jellyTrack} ${props.frosted ? styles.jellyTrackFrosted : ""}`}
             data-focus-group="jelly-nav"
+            data-no-drag="true"
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}

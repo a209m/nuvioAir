@@ -1,6 +1,13 @@
 /* Clean inline tree-shaken SVG icon components (zero icon-pack mega-bundle!) */
 
 import { createUniqueId, type JSX } from "solid-js";
+import {
+  activeBrandIcon,
+  AERO_WING_LOWER_PATH,
+  AERO_WING_UPPER_PATH,
+  resolveAeroWingPalette,
+} from "./brandLogo";
+import type { AppIconOption } from "./types";
 
 interface IconProps {
   size?: number;
@@ -193,12 +200,38 @@ export const IconSparkle = (p: IconProps) => (
   </svg>
 );
 
-export const IconBrandMark = (p: IconProps) => (
-  <svg {...base(p)} stroke="none" fill="none">
-    <rect x="2" y="2" width="20" height="20" rx="6" stroke="currentColor" stroke-width="1.9" />
-    <path d="M9.6 8.3 15.8 12l-6.2 3.7z" fill="currentColor" />
-  </svg>
-);
+export const IconBrandMark = (p: IconProps & { colorway?: AppIconOption }) => {
+  const uid = createUniqueId();
+  const upperGradId = `bm-u-${uid}`;
+  const lowerGradId = `bm-l-${uid}`;
+  const palette = () => resolveAeroWingPalette(p.colorway ?? activeBrandIcon());
+  const size = () => p.size ?? 20;
+  return (
+    <svg
+      width={size()}
+      height={size()}
+      viewBox="0 0 64 64"
+      fill="none"
+      class={p.class}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={upperGradId} x1="10%" y1="10%" x2="92%" y2="90%">
+          <stop offset="0%" stop-color={palette().c1} />
+          <stop offset="52%" stop-color={palette().c2} />
+          <stop offset="100%" stop-color={palette().c3} />
+        </linearGradient>
+        <linearGradient id={lowerGradId} x1="0%" y1="35%" x2="100%" y2="65%">
+          <stop offset="0%" stop-color={palette().c3} />
+          <stop offset="55%" stop-color={palette().c2} />
+          <stop offset="100%" stop-color={palette().c1} />
+        </linearGradient>
+      </defs>
+      <path d={AERO_WING_LOWER_PATH} fill={`url(#${lowerGradId})`} opacity="0.80" />
+      <path d={AERO_WING_UPPER_PATH} fill={`url(#${upperGradId})`} />
+    </svg>
+  );
+};
 
 export const IconLock = (p: IconProps) => (
   <svg {...base(p)}>

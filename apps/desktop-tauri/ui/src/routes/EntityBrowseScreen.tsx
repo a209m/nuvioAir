@@ -94,7 +94,7 @@ export function EntityBrowseScreen(props: {
   const logoUrl = createMemo(() => resolveDiscoveryImageUrl(header()?.logo));
   const ambientBgUrl = createMemo(() => {
     const first = data()?.rails.find((r) => r.items.length > 0)?.items[0];
-    return resolveDiscoveryImageUrl(first?.poster ?? first?.banner, 2048);
+    return resolveDiscoveryImageUrl(first?.poster ?? first?.banner, 1280);
   });
 
   const kindLabel = createMemo(() =>

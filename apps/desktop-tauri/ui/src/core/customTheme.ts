@@ -54,6 +54,18 @@ export interface Rgb {
   b: number;
 }
 
+export interface HsvColor {
+  h: number;
+  s: number;
+  v: number;
+}
+
+/** Validates strict `#RRGGBB` / `RRGGBB` hex color (matching CustomThemeColors.kt:40-44). */
+export function parseStrictHex6(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^#/, "");
+  return /^[0-9a-fA-F]{6}$/.test(cleaned) ? `#${cleaned.toUpperCase()}` : null;
+}
+
 export function normalizeHex(raw: string, fallback = "#EC70A9"): string {
   const cleaned = raw.trim().replace(/^#/, "");
   if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
@@ -92,6 +104,84 @@ function rgbToHex({ r, g, b }: Rgb): string {
   const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
   const h = (v: number) => clamp(v).toString(16).padStart(2, "0").toUpperCase();
   return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+/** Exact port of upstream HsvColor.kt:9-26 (keeps float precision internally). */
+export function rgbToHsv(hex: string): HsvColor {
+  const { r, g, b } = parseHexRgb(hex);
+  const rf = r / 255;
+  const gf = g / 255;
+  const bf = b / 255;
+  const max = Math.max(rf, gf, bf);
+  const min = Math.min(rf, gf, bf);
+  const delta = max - min;
+  const rawH =
+    delta === 0
+      ? 0
+      : max === rf
+        ? ((gf - bf) / delta) % 6
+        : max === gf
+          ? (bf - rf) / delta + 2
+          : (rf - gf) / delta + 4;
+  return {
+    h: (((rawH * 60) % 360) + 360) % 360,
+    s: max === 0 ? 0 : delta / max,
+    v: max,
+  };
+}
+
+/** Exact match to Compose `Color.hsv(h, s, v)` with hue wrap-around. */
+export function hsvToHex(h: number, s: number, v: number): string {
+  const hue = ((((Number.isFinite(h) ? h : 0) % 360) + 360) % 360);
+  const sat = Math.max(0, Math.min(1, Number.isFinite(s) ? s : 0));
+  const val = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+  const c = val * sat;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = val - c;
+  let rf = 0;
+  let gf = 0;
+  let bf = 0;
+  if (hue < 60) {
+    rf = c;
+    gf = x;
+  } else if (hue < 120) {
+    rf = x;
+    gf = c;
+  } else if (hue < 180) {
+    gf = c;
+    bf = x;
+  } else if (hue < 240) {
+    gf = x;
+    bf = c;
+  } else if (hue < 300) {
+    rf = x;
+    bf = c;
+  } else {
+    rf = c;
+    bf = x;
+  }
+  return rgbToHex({
+    r: (rf + m) * 255,
+    g: (gf + m) * 255,
+    b: (bf + m) * 255,
+  });
+}
+
+export function isSolidCustomGradient(gradient: readonly [string, string, string]): boolean {
+  const g0 = normalizeHex(gradient[0], DEFAULT_CUSTOM_GRADIENT[0]);
+  const g1 = normalizeHex(gradient[1], DEFAULT_CUSTOM_GRADIENT[1]);
+  const g2 = normalizeHex(gradient[2], DEFAULT_CUSTOM_GRADIENT[2]);
+  return g0 === g1 && g1 === g2;
+}
+
+export function resolveCustomGradientForTier(
+  gradient: readonly [string, string, string],
+  allowGradient: boolean,
+): [string, string, string] {
+  const g0 = normalizeHex(gradient[0], DEFAULT_CUSTOM_GRADIENT[0]);
+  const g1 = normalizeHex(gradient[1], DEFAULT_CUSTOM_GRADIENT[1]);
+  const g2 = normalizeHex(gradient[2], DEFAULT_CUSTOM_GRADIENT[2]);
+  return allowGradient ? [g0, g1, g2] : [g1, g1, g1];
 }
 
 function srgbToLinear(channel: number): number {

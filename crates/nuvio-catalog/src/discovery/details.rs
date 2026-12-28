@@ -16,7 +16,7 @@ use crate::mdblist::{
     MdbListRatingsCredential, MdbListRatingsService, RottenTomatoesStatus, extract_imdb_id,
     rotten_tomatoes_status,
 };
-use crate::models::{MetaDetails, MetaExternalRating, MetaVideo, MoreLikeThisSource};
+use crate::models::{MetaDetails, MetaExternalRating, MetaPerson, MetaVideo, MoreLikeThisSource};
 use crate::seriesgraph::{
     AddonEpisodeAirDate, ImdbEpisodeRatingsRepository, align_episode_ratings, iso_epoch_day,
 };
@@ -408,6 +408,94 @@ pub fn grouped_episodes_for_display(episodes: &[ResolvedEpisode]) -> BTreeMap<i3
     regular
 }
 
+/// Normalizes a person's display name for cross-addon deduplication.
+pub fn normalize_person_name_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn non_empty_trimmed(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Merges two cast/crew slices preserving `primary` order, matching by positive `tmdb_id`
+/// or normalized name (never collapsing differing positive `tmdb_id`s), filling missing
+/// `role`/`photo`/`tmdb_id` without overwriting existing non-empty values, and appending
+/// unmatched `secondary` entries.
+pub fn merge_meta_people(primary: &[MetaPerson], secondary: &[MetaPerson]) -> Vec<MetaPerson> {
+    let mut out: Vec<MetaPerson> = Vec::with_capacity(primary.len() + secondary.len());
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_tmdb: HashMap<i64, usize> = HashMap::new();
+
+    for person in primary.iter().chain(secondary.iter()) {
+        let name = person.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            continue;
+        }
+        let name_key = normalize_person_name_key(&name);
+        let tmdb_key = person.tmdb_id.filter(|&id| id > 0);
+        let role = non_empty_trimmed(&person.role);
+        let photo = non_empty_trimmed(&person.photo);
+
+        let existing_idx = tmdb_key
+            .and_then(|id| by_tmdb.get(&id).copied())
+            .or_else(|| {
+                by_name.get(&name_key).and_then(|indices| {
+                    indices.iter().copied().find(|&idx| {
+                        let existing_id = out[idx].tmdb_id.filter(|&id| id > 0);
+                        match (existing_id, tmdb_key) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        }
+                    })
+                })
+            });
+
+        if let Some(idx) = existing_idx {
+            let entry = &mut out[idx];
+            if non_empty_trimmed(&entry.role).is_none() {
+                entry.role = role;
+            }
+            if non_empty_trimmed(&entry.photo).is_none() {
+                entry.photo = photo;
+            }
+            if entry.tmdb_id.filter(|&id| id > 0).is_none() {
+                entry.tmdb_id = tmdb_key;
+            }
+            if let Some(id) = tmdb_key {
+                by_tmdb.entry(id).or_insert(idx);
+            }
+            let list = by_name.entry(name_key).or_default();
+            if !list.contains(&idx) {
+                list.push(idx);
+            }
+        } else {
+            let idx = out.len();
+            if let Some(id) = tmdb_key {
+                by_tmdb.insert(id, idx);
+            }
+            by_name.entry(name_key).or_default().push(idx);
+            out.push(MetaPerson {
+                name,
+                role,
+                photo,
+                tmdb_id: tmdb_key,
+            });
+        }
+    }
+    out
+}
+
+fn has_any_person_photo(list: &[MetaPerson]) -> bool {
+    list.iter()
+        .any(|p| p.photo.as_deref().is_some_and(|s| !s.trim().is_empty()))
+}
+
 /// Merges metadata and series episodes across multiple addon payloads:
 /// - Keeps first payload as base metadata; fills missing metadata fields from subsequent payloads.
 /// - Merges episodes by `(season, episode)` (or `id`), filling missing overview/thumbnail/airdate/
@@ -426,7 +514,7 @@ pub fn merge_addon_metas(
     let mut episode_order: Vec<String> = Vec::new();
     let mut merged_eps: HashMap<String, AddonVideoEpisode> = HashMap::new();
 
-    for payload in payloads {
+    for (payload_idx, payload) in payloads.iter().enumerate() {
         if base.imdb_id.is_none() {
             base.imdb_id = payload.imdb_id.clone();
         }
@@ -445,8 +533,14 @@ pub fn merge_addon_metas(
         if base.genres.is_empty() {
             base.genres = payload.genres.clone();
         }
-        if base.cast.is_empty() {
-            base.cast = payload.cast.clone();
+        if payload_idx > 0 && !payload.cast.is_empty() {
+            if base.cast.is_empty() {
+                base.cast = payload.cast.clone();
+            } else if !has_any_person_photo(&base.cast) && has_any_person_photo(&payload.cast) {
+                base.cast = merge_meta_people(&payload.cast, &base.cast);
+            } else {
+                base.cast = merge_meta_people(&base.cast, &payload.cast);
+            }
         }
         if base.trailers.is_empty() {
             base.trailers = payload.trailers.clone();
@@ -949,4 +1043,152 @@ pub fn list_watched_episodes(
         }
         Ok(set)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PosterShape;
+
+    fn sample_payload(addon_id: &str, cast: Vec<MetaPerson>) -> AddonMetaPayload {
+        AddonMetaPayload {
+            addon_id: addon_id.to_owned(),
+            id: "tt1160419".to_owned(),
+            imdb_id: Some("tt1160419".to_owned()),
+            content_type: "movie".to_owned(),
+            name: "Dune".to_owned(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: None,
+            last_air_date: None,
+            status: None,
+            imdb_rating: None,
+            age_rating: None,
+            runtime: None,
+            genres: Vec::new(),
+            director: Vec::new(),
+            writer: Vec::new(),
+            cast,
+            production_companies: Vec::new(),
+            networks: Vec::new(),
+            country: None,
+            language: None,
+            has_scheduled_videos: false,
+            default_video_id: None,
+            more_like_this: Vec::new(),
+            collection_name: None,
+            collection_items: Vec::new(),
+            trailers: Vec::new(),
+            season_posters: HashMap::new(),
+            videos: Vec::new(),
+            poster_shape: PosterShape::Poster,
+        }
+    }
+
+    #[test]
+    fn merge_addon_metas_prefers_photo_cast_order_and_preserves_unmatched() {
+        let p1 = sample_payload(
+            "cinemeta",
+            vec![
+                MetaPerson {
+                    name: "  Timothee   Chalamet ".to_owned(),
+                    role: Some("Paul Atreides".to_owned()),
+                    photo: Some("   ".to_owned()),
+                    tmdb_id: None,
+                },
+                MetaPerson {
+                    name: "Unmatched Extra".to_owned(),
+                    role: None,
+                    photo: None,
+                    tmdb_id: None,
+                },
+            ],
+        );
+        let p2 = sample_payload(
+            "tmdb",
+            vec![
+                MetaPerson {
+                    name: "Zendaya".to_owned(),
+                    role: Some("Chani".to_owned()),
+                    photo: Some("https://img.example/z.jpg".to_owned()),
+                    tmdb_id: Some(505710),
+                },
+                MetaPerson {
+                    name: "timothee chalamet".to_owned(),
+                    role: Some("".to_owned()),
+                    photo: Some("https://img.example/tc.jpg".to_owned()),
+                    tmdb_id: Some(1190668),
+                },
+            ],
+        );
+
+        let (merged, _, _, _) = merge_addon_metas(&[p1, p2], 0).unwrap();
+        assert_eq!(merged.cast.len(), 3);
+        assert_eq!(merged.cast[0].name, "Zendaya");
+        assert_eq!(merged.cast[1].name, "timothee chalamet");
+        assert_eq!(merged.cast[1].role.as_deref(), Some("Paul Atreides"));
+        assert_eq!(merged.cast[1].photo.as_deref(), Some("https://img.example/tc.jpg"));
+        assert_eq!(merged.cast[1].tmdb_id, Some(1190668));
+        assert_eq!(merged.cast[2].name, "Unmatched Extra");
+    }
+
+    #[test]
+    fn merge_meta_people_never_overwrites_existing_role_or_photo() {
+        let primary = vec![MetaPerson {
+            name: "Rebecca Ferguson".to_owned(),
+            role: Some("Lady Jessica".to_owned()),
+            photo: Some("https://img.example/rf.jpg".to_owned()),
+            tmdb_id: Some(933238),
+        }];
+        let secondary = vec![MetaPerson {
+            name: "Rebecca  Ferguson".to_owned(),
+            role: Some("Other".to_owned()),
+            photo: Some("".to_owned()),
+            tmdb_id: Some(933238),
+        }];
+        let out = merge_meta_people(&primary, &secondary);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role.as_deref(), Some("Lady Jessica"));
+        assert_eq!(out[0].photo.as_deref(), Some("https://img.example/rf.jpg"));
+    }
+
+    #[test]
+    fn merge_meta_people_keeps_distinct_tmdb_ids_and_folds_unicode_case() {
+        let primary = vec![
+            MetaPerson {
+                name: "Chris Evans".to_owned(),
+                role: Some("Steve Rogers".to_owned()),
+                photo: None,
+                tmdb_id: Some(16828),
+            },
+            MetaPerson {
+                name: "Élodie Yung".to_owned(),
+                role: None,
+                photo: None,
+                tmdb_id: None,
+            },
+        ];
+        let secondary = vec![
+            MetaPerson {
+                name: "Chris Evans".to_owned(),
+                role: Some("Host".to_owned()),
+                photo: Some("https://img.example/host.jpg".to_owned()),
+                tmdb_id: Some(90001),
+            },
+            MetaPerson {
+                name: "élodie yung".to_owned(),
+                role: Some("Elektra".to_owned()),
+                photo: Some("https://img.example/ey.jpg".to_owned()),
+                tmdb_id: Some(12345),
+            },
+        ];
+        let out = merge_meta_people(&primary, &secondary);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].tmdb_id, Some(16828));
+        assert_eq!(out[2].tmdb_id, Some(90001));
+        assert_eq!(out[1].role.as_deref(), Some("Elektra"));
+        assert_eq!(out[1].photo.as_deref(), Some("https://img.example/ey.jpg"));
+    }
 }

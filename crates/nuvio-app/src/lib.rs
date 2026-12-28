@@ -65,8 +65,8 @@ pub use phase6::{
 };
 pub use phase7::{
     AutoSyncRunRequest, AutoSyncRunResultDto, AutoSyncSettingsDto, AutoSyncSettingsPatch,
-    PartyChatMessageDto, PartyMemberDto, PartyPlaybackDto, ShareTargetValidationDto,
-    WatchPartyStateDto,
+    PartyChatMessageDto, PartyCreateMediaInput, PartyMemberDto, PartyPlaybackDto,
+    ShareTargetValidationDto, WatchPartyStateDto,
 };
 pub use phase8::{
     FullSettingsDto, LayoutSettingsDto, LayoutSettingsPatch, LicenseNoticeDto, LogEntryDto,
@@ -79,7 +79,9 @@ pub use nuvio_mpv::{
     DiscoveredPlayer, ExternalPlayerKind, PipCapability, PipResizeEdge, PipState, PlayerAction,
     PlayerStreamInfo, SubtitleStyle,
 };
-pub use nuvio_p2p::{P2pCacheClearResult, P2pSettings, P2pStatsSnapshot};
+pub use nuvio_p2p::{
+    P2pCacheClearResult, P2pSettings, P2pStatsSnapshot, P2pStreamHandle, P2pStreamRequest,
+};
 pub use nuvio_streams::downloads::DownloadItem;
 pub use nuvio_streams::skip::{ParentalGuideResult, SkipInterval, SubmitIntroRequest};
 pub use nuvio_usenet::{UsenetConfiguration, UsenetSort};

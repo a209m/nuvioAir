@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import {
   LoadingArc,
   NuvioDialog,
@@ -6,16 +6,14 @@ import {
   showToast,
   Switch,
 } from "./Primitives";
+import panelStyles from "./settings/SettingsPanels.module.css";
 import {
-  IconAlertTriangle,
   IconCheck,
-  IconCloud,
   IconEdit,
   IconEye,
   IconEyeOff,
   IconPlus,
   IconRefresh,
-  IconShield,
   IconTrash,
 } from "../core/icons";
 import { isTauriRuntime, normalizeError } from "../core/ipc";
@@ -195,6 +193,7 @@ function indexerToSaveInput(i: UsenetIndexerDto): UsenetIndexerSaveInput {
 
 function PillSwitch(props: {
   label: string;
+  labelledBy?: string;
   checked: boolean;
   disabled?: boolean;
   onToggle: (next: boolean) => void;
@@ -203,13 +202,32 @@ function PillSwitch(props: {
     <Switch
       checked={props.checked}
       disabled={props.disabled}
-      ariaLabel={props.label}
+      ariaLabel={props.labelledBy ? undefined : props.label}
+      ariaLabelledBy={props.labelledBy}
       onChange={props.onToggle}
     />
   );
 }
 
-export function P2pUsenetPanel() {
+export type P2pUsenetSection = "all" | "p2p" | "usenet";
+
+export interface P2pUsenetPanelProps {
+  section?: P2pUsenetSection;
+}
+
+export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
+  const uid = createUniqueId();
+  const p2pEnabledLabelId = `${uid}-p2p-enabled-label`;
+  const p2pCacheSizeId = `${uid}-p2p-cache-size-select`;
+  const p2pProfileId = `${uid}-p2p-profile-select`;
+  const p2pUploadId = `${uid}-p2p-upload-select`;
+  const p2pHideStatsLabelId = `${uid}-p2p-hide-stats-label`;
+  const usenetEnabledLabelId = `${uid}-usenet-enabled-label`;
+
+  const activeSection = () => props.section ?? "all";
+  const showP2p = () => activeSection() !== "usenet";
+  const showUsenet = () => activeSection() !== "p2p";
+
   const [p2p, setP2p] = createSignal<P2pStatus | null>(null);
   const [p2pSettings, setP2pSettings] = createSignal<P2pSettingsDto>({ ...DEFAULT_P2P_SETTINGS });
   const [p2pStats, setP2pStats] = createSignal<P2pStatsSnapshot | null>(null);
@@ -242,6 +260,10 @@ export function P2pUsenetPanel() {
 
   let disposed = false;
   let unlistenPack: (() => void) | undefined;
+  let p2pStatsSubscribed = false;
+  let p2pStatsSubscribing = false;
+  let p2pLoadSeq = 0;
+  let usenetLoadSeq = 0;
 
   onCleanup(() => {
     disposed = true;
@@ -257,19 +279,43 @@ export function P2pUsenetPanel() {
     p2pSettings().cache_size === "MEMORY_ONLY" ? "Memory" : "Disk",
   );
 
-  const loadAll = async () => {
+  const loadP2pSection = async () => {
     if (!isTauriRuntime()) return;
-    const [p2pRes, usenetRes, srcRes, diagRes, statsRes] = await Promise.allSettled([
-      mediaEnginesIpc.p2pStatus(),
+    const seq = ++p2pLoadSeq;
+    try {
+      const status = await mediaEnginesIpc.p2pStatus();
+      if (!disposed && seq === p2pLoadSeq) applyP2pStatus(status);
+    } catch (err) {
+      if (!disposed && seq === p2pLoadSeq) setP2pError(normalizeError(err));
+    }
+    if (!p2pStatsSubscribed && !p2pStatsSubscribing && !disposed && showP2p()) {
+      p2pStatsSubscribing = true;
+      void mediaEnginesIpc
+        .p2pSubscribeStats((snap) => {
+          if (!disposed && activeSection() !== "usenet") setP2pStats(snap);
+        })
+        .then(() => {
+          p2pStatsSubscribed = true;
+        })
+        .catch((err) => {
+          if (!disposed && activeSection() !== "usenet") setP2pError(normalizeError(err));
+        })
+        .finally(() => {
+          p2pStatsSubscribing = false;
+        });
+    }
+  };
+
+  const loadUsenetSection = async () => {
+    if (!isTauriRuntime()) return;
+    const seq = ++usenetLoadSeq;
+    const [usenetRes, srcRes, diagRes, statsRes] = await Promise.allSettled([
       mediaEnginesIpc.usenetStatus(),
       mediaEnginesIpc.usenetGetSources(),
       mediaEnginesIpc.usenetGetDiagnostics(),
       mediaEnginesIpc.usenetGetStats(),
     ]);
-    if (disposed) return;
-    if (p2pRes.status === "fulfilled") applyP2pStatus(p2pRes.value);
-    else setP2pError(normalizeError(p2pRes.reason));
-
+    if (disposed || seq !== usenetLoadSeq) return;
     if (usenetRes.status === "fulfilled") setUsenet(usenetRes.value);
     else setUsenetError(normalizeError(usenetRes.reason));
 
@@ -282,28 +328,43 @@ export function P2pUsenetPanel() {
 
   onMount(() => {
     if (!isTauriRuntime()) return;
-    void loadAll();
     void mediaEnginesIpc
       .onPackProgress((ev) => {
         if (disposed) return;
-        if (ev.pack_id === "nuvio_engine") setP2pPackProgress(ev);
-        else if (ev.pack_id === "nuvio-usenet") setUsenetPackProgress(ev);
+        if (ev.pack_id === "nuvio_engine" && activeSection() !== "usenet") {
+          setP2pPackProgress(ev);
+        } else if (ev.pack_id === "nuvio-usenet" && activeSection() !== "p2p") {
+          setUsenetPackProgress(ev);
+        }
       })
       .then((fn) => {
         if (disposed) fn();
         else unlistenPack = fn;
       })
       .catch((err) => {
-        if (!disposed) setP2pError(normalizeError(err));
+        if (!disposed && activeSection() !== "usenet") setP2pError(normalizeError(err));
       });
+  });
 
-    void mediaEnginesIpc
-      .p2pSubscribeStats((snap) => {
-        if (!disposed) setP2pStats(snap);
-      })
-      .catch((err) => {
-        if (!disposed) setP2pError(normalizeError(err));
-      });
+  let prevSection: P2pUsenetSection | null = null;
+  createEffect(() => {
+    const sec = activeSection();
+    if (prevSection !== null && prevSection !== sec) {
+      setP2pError(null);
+      setUsenetError(null);
+      setModalError(null);
+      setConsentOpen(false);
+      setConsentChecked(false);
+      setProviderDraft(null);
+      setIndexerDraft(null);
+      setProviderPwVisible(false);
+      setIndexerKeyVisible(false);
+      setDiagModal(null);
+    }
+    prevSection = sec;
+    if (!isTauriRuntime()) return;
+    if (sec !== "usenet") void loadP2pSection();
+    if (sec !== "p2p") void loadUsenetSection();
   });
 
   // ---- P2P Handlers ----
@@ -688,582 +749,601 @@ export function P2pUsenetPanel() {
   };
 
   return (
-    <div class={styles.wrap} data-focus-group="p2p_usenet_panel">
+    <div class={panelStyles.panelStack} data-focus-group="p2p_usenet_panel">
       {/* ==================== P2P / TORRENT ENGINE ==================== */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.titleGroup}>
-            <span class={styles.iconBadge}>
-              <IconShield size={18} />
-            </span>
-            <h2 class="type-title-large">P2P / Torrents (nuvio_engine)</h2>
-          </div>
-          <span
-            class={`${styles.badge} ${
-              p2p()?.enabled && p2p()?.installed
-                ? styles.badgeOk
-                : p2p()?.consent_accepted
-                  ? ""
-                  : styles.badgeWarn
-            }`}
-          >
-            {p2p()?.installed
-              ? p2p()?.enabled
-                ? p2p()?.running
-                  ? "Enabled · Running"
-                  : "Enabled"
-                : "Installed · Off"
-              : "Pack Not Installed"}
-          </span>
-        </div>
-
+      <Show when={showP2p()}>
         <Show when={p2pError()}>
           {(msg) => (
-            <div class={styles.errorBox} role="alert">
+            <div class={panelStyles.errorBox} role="alert">
               {msg()}
             </div>
           )}
         </Show>
 
-        {/* Legal Consent Gate */}
-        <Show
-          when={p2p()?.consent_accepted}
-          fallback={
-            <div class={styles.consentBanner} role="region" aria-label="P2P IP visibility consent">
-              <div class={styles.consentLead}>
-                <IconAlertTriangle size={18} />
-                <div>
-                  <strong>P2P IP Visibility Notice</strong>
-                  <p class="nuvio-body-sm" style={{ margin: "4px 0 0", color: "var(--text-secondary)" }}>
-                    Streaming or downloading torrents connects directly to peer swarms, exposing your public IP address unless you use a VPN.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                class={primitiveStyles.btnPrimary}
-                data-focus-id="p2p-consent-open"
-                onClick={() => {
-                  setConsentChecked(false);
-                  setConsentOpen(true);
-                }}
-              >
-                Review &amp; Enable P2P
-              </button>
-            </div>
-          }
-        >
-          <div class={styles.packTop}>
-            <span class="nuvio-body-sm" style={{ color: "var(--text-secondary)" }}>
-              P2P consent accepted. Your IP address is visible to peers while streaming torrents.
-            </span>
-            <button
-              type="button"
-              class={p2p()?.enabled ? primitiveStyles.btnSecondary : primitiveStyles.btnPrimary}
-              disabled={consentBusy()}
-              onClick={() => void updateP2pSettings({ p2p_enabled: !p2p()?.enabled })}
-            >
-              {p2p()?.enabled ? "Disable P2P" : "Enable P2P"}
-            </button>
-          </div>
-        </Show>
-
-        {/* Lazy nuvio_engine Pack Installer */}
-        <div class={styles.packBox}>
-          <div class={styles.packTop}>
-            <div style={{ "min-width": 0 }}>
-              <div class="type-body-medium" style={{ "font-weight": 600 }}>
-                nuvio_engine Native Pack
-              </div>
-              <div class={styles.metaRow}>
-                <span>{p2p()?.engine_version ? `v${p2p()?.engine_version}` : "Optional on-demand download"}</span>
-                <Show when={p2p()?.installed}>
-                  <span class={styles.secretTag}>SHA-256 verified</span>
-                </Show>
-              </div>
-            </div>
-            <Show when={!p2p()?.installed}>
-              <button
-                type="button"
-                class={primitiveStyles.btnPrimary}
-                data-focus-id="p2p-install-pack"
-                disabled={p2pInstalling()}
-                onClick={() => void handleInstallP2p()}
-              >
-                <Show when={p2pInstalling()}>
-                  <LoadingArc size={15} />
-                </Show>
-                <span>Install nuvio_engine Pack</span>
-              </button>
-            </Show>
-          </div>
-
-          <Show when={p2pPackProgress()}>
-            {(prog) => (
-              <>
-                <div class={styles.progressTrack} role="progressbar" aria-valuenow={Math.round(packPercent(prog()))} aria-valuemin={0} aria-valuemax={100}>
-                  <div
-                    class={`${styles.progressFill} ${prog().phase === "done" ? styles.progressFillDone : ""}`}
-                    style={{ width: `${packPercent(prog()).toFixed(1)}%` }}
-                  />
-                </div>
-                <span class="nuvio-label-xs type-mono" style={{ color: "var(--text-muted)" }}>
-                  {packPhaseLabel(prog())}
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>P2P STREAMING</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span id={p2pEnabledLabelId} class={panelStyles.rowLabel}>
+                  Enable P2P streaming
                 </span>
-              </>
-            )}
-          </Show>
+                <span class={panelStyles.rowDesc}>
+                  {p2p()?.consent_accepted
+                    ? "Your IP address is visible to peers while streaming torrents."
+                    : "Streaming torrents connects to peer swarms and exposes your public IP address."}
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <Show
+                  when={p2p()?.consent_accepted}
+                  fallback={
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnPrimary}
+                      data-focus-id="p2p-consent-open"
+                      onClick={() => {
+                        setConsentChecked(false);
+                        setConsentOpen(true);
+                      }}
+                    >
+                      Review &amp; Enable
+                    </button>
+                  }
+                >
+                  <PillSwitch
+                    label="Enable P2P streaming"
+                    labelledBy={p2pEnabledLabelId}
+                    checked={Boolean(p2p()?.enabled)}
+                    disabled={consentBusy()}
+                    onToggle={(next) => void updateP2pSettings({ p2p_enabled: next })}
+                  />
+                </Show>
+              </div>
+            </div>
+
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>nuvio_engine Native Pack</span>
+                <span class={panelStyles.rowDesc}>
+                  {p2p()?.installed
+                    ? `${p2p()?.engine_version ? `v${p2p()?.engine_version} · ` : ""}SHA-256 verified${p2p()?.running ? " · Running" : ""}`
+                    : p2p()?.engine_version
+                      ? `v${p2p()?.engine_version} · Optional on-demand download`
+                      : "Optional on-demand download"}
+                </span>
+                <Show when={p2pPackProgress()}>
+                  {(prog) => (
+                    <div class={styles.packProgressWrap}>
+                      <div
+                        class={styles.progressTrack}
+                        role="progressbar"
+                        aria-valuenow={Math.round(packPercent(prog()))}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <div
+                          class={`${styles.progressFill} ${prog().phase === "done" ? styles.progressFillDone : ""}`}
+                          style={{ width: `${packPercent(prog()).toFixed(1)}%` }}
+                        />
+                      </div>
+                      <span class="nuvio-label-xs type-mono" style={{ color: "var(--text-muted)" }}>
+                        {packPhaseLabel(prog())}
+                      </span>
+                    </div>
+                  )}
+                </Show>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <Show
+                  when={!p2p()?.installed}
+                  fallback={<span class={styles.rowValueText}>Installed</span>}
+                >
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnPrimary}
+                    data-focus-id="p2p-install-pack"
+                    disabled={p2pInstalling()}
+                    onClick={() => void handleInstallP2p()}
+                  >
+                    <Show when={p2pInstalling()}>
+                      <LoadingArc size={15} />
+                    </Show>
+                    <span>Install Pack</span>
+                  </button>
+                </Show>
+              </div>
+            </div>
+          </section>
         </div>
 
-        {/* Storage Mode, Cache Cap & Upload Policy */}
-        <div class={styles.formGrid}>
-          <label class={styles.field}>
-            <span class={styles.label}>Storage Mode &amp; Cache Cap ({storageModeLabel()})</span>
-            <select
-              class={styles.select}
-              value={p2pSettings().cache_size}
-              onChange={(e) =>
-                void updateP2pSettings({ cache_size: e.currentTarget.value as P2pCacheSize })
-              }
-            >
-              <For each={CACHE_SIZE_OPTIONS}>
-                {(opt) => (
-                  <option value={opt.value}>
-                    {opt.label} ({opt.mode})
-                  </option>
-                )}
-              </For>
-            </select>
-          </label>
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>BEHAVIOR</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <label class={panelStyles.rowLabel} for={p2pCacheSizeId}>
+                  Storage Mode &amp; Cache Cap
+                </label>
+                <span class={panelStyles.rowDesc}>Currently using {storageModeLabel()} mode.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <select
+                  id={p2pCacheSizeId}
+                  class={panelStyles.select}
+                  value={p2pSettings().cache_size}
+                  onChange={(e) =>
+                    void updateP2pSettings({ cache_size: e.currentTarget.value as P2pCacheSize })
+                  }
+                >
+                  <For each={CACHE_SIZE_OPTIONS}>
+                    {(opt) => (
+                      <option value={opt.value}>
+                        {opt.label} ({opt.mode})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </div>
+            </div>
 
-          <label class={styles.field}>
-            <span class={styles.label}>Connection Profile</span>
-            <select
-              class={styles.select}
-              value={p2pSettings().torrent_profile}
-              onChange={(e) =>
-                void updateP2pSettings({
-                  torrent_profile: e.currentTarget.value as P2pTorrentProfile,
-                })
-              }
-            >
-              <For each={PROFILE_OPTIONS}>
-                {(opt) => <option value={opt.value}>{opt.label}</option>}
-              </For>
-            </select>
-          </label>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <label class={panelStyles.rowLabel} for={p2pProfileId}>
+                  Connection Profile
+                </label>
+                <span class={panelStyles.rowDesc}>Tune peer limits and swarm aggressiveness.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <select
+                  id={p2pProfileId}
+                  class={panelStyles.select}
+                  value={p2pSettings().torrent_profile}
+                  onChange={(e) =>
+                    void updateP2pSettings({
+                      torrent_profile: e.currentTarget.value as P2pTorrentProfile,
+                    })
+                  }
+                >
+                  <For each={PROFILE_OPTIONS}>
+                    {(opt) => <option value={opt.value}>{opt.label}</option>}
+                  </For>
+                </select>
+              </div>
+            </div>
 
-          <label class={styles.field}>
-            <span class={styles.label}>Upload Policy</span>
-            <select
-              class={styles.select}
-              value={p2pSettings().enable_upload ? "unlimited" : "disabled"}
-              onChange={(e) =>
-                void updateP2pSettings({ enable_upload: e.currentTarget.value === "unlimited" })
-              }
-            >
-              <option value="unlimited">Unlimited Seeding</option>
-              <option value="disabled">Disabled (Download Only)</option>
-            </select>
-          </label>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <label class={panelStyles.rowLabel} for={p2pUploadId}>
+                  Upload Policy
+                </label>
+                <span class={panelStyles.rowDesc}>Control seeding while streaming or downloading.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <select
+                  id={p2pUploadId}
+                  class={panelStyles.select}
+                  value={p2pSettings().enable_upload ? "unlimited" : "disabled"}
+                  onChange={(e) =>
+                    void updateP2pSettings({ enable_upload: e.currentTarget.value === "unlimited" })
+                  }
+                >
+                  <option value="unlimited">Unlimited Seeding</option>
+                  <option value="disabled">Disabled (Download Only)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+              <div class={panelStyles.rowInfo}>
+                <span id={p2pHideStatsLabelId} class={panelStyles.rowLabel}>
+                  Hide torrent stats overlay in player
+                </span>
+                <span class={panelStyles.rowDesc}>
+                  Conceal live speed and peer counts during playback.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <PillSwitch
+                  label="Hide torrent stats overlay in player"
+                  labelledBy={p2pHideStatsLabelId}
+                  checked={p2pSettings().hide_torrent_stats}
+                  onToggle={(next) => void updateP2pSettings({ hide_torrent_stats: next })}
+                />
+              </div>
+            </div>
+          </section>
         </div>
 
-        <div class={styles.toggleRow}>
-          <span class={styles.toggleLabelWrap}>Hide torrent stats overlay in player</span>
-          <PillSwitch
-            label="Hide torrent stats overlay in player"
-            checked={p2pSettings().hide_torrent_stats}
-            onToggle={(next) => void updateP2pSettings({ hide_torrent_stats: next })}
-          />
-        </div>
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>STATUS &amp; CACHE</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={styles.statsGrid} style={{ width: "100%" }}>
+                <div class={styles.statTile}>
+                  <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
+                    Download Speed
+                  </span>
+                  <span class={styles.statValue}>{formatTransferRate(p2pStats()?.download_bps)}</span>
+                </div>
+                <div class={styles.statTile}>
+                  <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
+                    Upload Speed
+                  </span>
+                  <span class={styles.statValue}>{formatTransferRate(p2pStats()?.upload_bps)}</span>
+                </div>
+                <div class={styles.statTile}>
+                  <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
+                    Peers / Seeds
+                  </span>
+                  <span class={styles.statValue}>
+                    {p2pStats()?.peers ?? 0} / {p2pStats()?.seeds ?? 0}
+                  </span>
+                </div>
+                <div class={styles.statTile}>
+                  <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
+                    Disk Cache Used
+                  </span>
+                  <span class={styles.statValue}>
+                    {formatBytes(p2p()?.disk_cache_used_bytes)}
+                  </span>
+                </div>
+              </div>
+            </div>
 
-        {/* Live P2P Stats Card */}
-        <div class={styles.statsGrid}>
-          <div class={styles.statTile}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Download Speed
-            </span>
-            <span class={styles.statValue}>{formatTransferRate(p2pStats()?.download_bps)}</span>
-          </div>
-          <div class={styles.statTile}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Upload Speed
-            </span>
-            <span class={styles.statValue}>{formatTransferRate(p2pStats()?.upload_bps)}</span>
-          </div>
-          <div class={styles.statTile}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Peers / Seeds
-            </span>
-            <span class={styles.statValue}>
-              {p2pStats()?.peers ?? 0} / {p2pStats()?.seeds ?? 0}
-            </span>
-          </div>
-          <div class={styles.statTile}>
-            <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-              Disk Cache Used
-            </span>
-            <span class={styles.statValue}>
-              {formatBytes(p2p()?.disk_cache_used_bytes)}
-            </span>
-          </div>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Clear P2P Cache</span>
+                <span class={panelStyles.rowDesc}>Remove cached torrent data from disk.</span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  data-focus-id="p2p-clear-cache"
+                  disabled={p2pClearing()}
+                  onClick={() => void handleClearP2pCache()}
+                >
+                  <Show when={p2pClearing()} fallback={<IconTrash size={15} />}>
+                    <LoadingArc size={15} />
+                  </Show>
+                  <span>Clear Cache</span>
+                </button>
+              </div>
+            </div>
+          </section>
         </div>
-
-        <div class={styles.actionsRow}>
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            data-focus-id="p2p-clear-cache"
-            disabled={p2pClearing()}
-            onClick={() => void handleClearP2pCache()}
-          >
-            <Show when={p2pClearing()} fallback={<IconTrash size={15} />}>
-              <LoadingArc size={15} />
-            </Show>
-            <span>Clear P2P Cache</span>
-          </button>
-        </div>
-      </section>
+      </Show>
 
       {/* ==================== USENET / NZB ENGINE ==================== */}
-      <section class={`${styles.card} nuvio-card-depth`}>
-        <div class={styles.cardHeader}>
-          <div class={styles.titleGroup}>
-            <span class={styles.iconBadge}>
-              <IconCloud size={18} />
-            </span>
-            <h2 class="type-title-large">Usenet / NZB (nuvio-usenet)</h2>
-          </div>
-          <div class={styles.actionsRow}>
-            <div class={styles.toggleLabelWrap}>
-              <span class="nuvio-label-sm" style={{ color: "var(--text-secondary)" }}>
-                {sources().enabled ? "Enabled" : "Disabled"}
-              </span>
-              <PillSwitch
-                label="Enable Usenet"
-                checked={Boolean(sources().enabled)}
-                onToggle={(next) => void persistUsenet(baseSaveInput({ enabled: next }))}
-              />
-            </div>
-            <span
-              class={`${styles.badge} ${
-                usenet()?.installed ? styles.badgeOk : styles.badgeWarn
-              }`}
-            >
-              {usenet()?.installed
-                ? usenet()?.running
-                  ? `Running :${usenet()?.port ?? ""}`
-                  : "Installed"
-                : "Sidecar Not Installed"}
-            </span>
-          </div>
-        </div>
-
+      <Show when={showUsenet()}>
         <Show when={usenetError()}>
           {(msg) => (
-            <div class={styles.errorBox} role="alert">
+            <div class={panelStyles.errorBox} role="alert">
               {msg()}
             </div>
           )}
         </Show>
 
-        {/* Lazy Go Sidecar Pack Installer */}
-        <div class={styles.packBox}>
-          <div class={styles.packTop}>
-            <div style={{ "min-width": 0 }}>
-              <div class="type-body-medium" style={{ "font-weight": 600 }}>
-                nuvio-usenet Go Sidecar Pack
-              </div>
-              <div class={styles.metaRow}>
-                <span>{usenet()?.version ? `v${usenet()?.version}` : "Optional loopback NZB engine"}</span>
-                <span>{usenet()?.active_sessions ?? 0} active sessions</span>
-                <Show when={usenet()?.max_concurrency}>
-                  <span>max {usenet()?.max_concurrency} concurrent</span>
-                </Show>
-                <Show when={(usenet()?.cache_bytes ?? 0) > 0}>
-                  <span>cache {formatBytes(usenet()?.cache_bytes)}</span>
-                </Show>
-                <Show when={usenet()?.installed}>
-                  <span class={styles.secretTag}>SHA-256 verified</span>
-                </Show>
-              </div>
-            </div>
-            <Show when={!usenet()?.installed}>
-              <button
-                type="button"
-                class={primitiveStyles.btnPrimary}
-                data-focus-id="usenet-install-pack"
-                disabled={usenetInstalling()}
-                onClick={() => void handleInstallUsenet()}
-              >
-                <Show when={usenetInstalling()}>
-                  <LoadingArc size={15} />
-                </Show>
-                <span>Install Sidecar Pack</span>
-              </button>
-            </Show>
-          </div>
-
-          <Show when={usenetPackProgress()}>
-            {(prog) => (
-              <>
-                <div class={styles.progressTrack} role="progressbar" aria-valuenow={Math.round(packPercent(prog()))} aria-valuemin={0} aria-valuemax={100}>
-                  <div
-                    class={`${styles.progressFill} ${prog().phase === "done" ? styles.progressFillDone : ""}`}
-                    style={{ width: `${packPercent(prog()).toFixed(1)}%` }}
-                  />
-                </div>
-                <span class="nuvio-label-xs type-mono" style={{ color: "var(--text-muted)" }}>
-                  {packPhaseLabel(prog())}
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>USENET</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+              <div class={panelStyles.rowInfo}>
+                <span id={usenetEnabledLabelId} class={panelStyles.rowLabel}>
+                  Enable Usenet
                 </span>
-              </>
-            )}
-          </Show>
-        </div>
+                <span class={panelStyles.rowDesc}>
+                  Stream NZB releases through the local nuvio-usenet sidecar.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <PillSwitch
+                  label="Enable Usenet"
+                  labelledBy={usenetEnabledLabelId}
+                  checked={Boolean(sources().enabled)}
+                  onToggle={(next) => void persistUsenet(baseSaveInput({ enabled: next }))}
+                />
+              </div>
+            </div>
 
-        {/* NNTP Providers CRUD */}
-        <div class={styles.subSection}>
-          <div class={styles.subHeader}>
-            <h3 class="type-title-medium">NNTP Providers ({sources().providers.length})</h3>
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              data-focus-id="usenet-add-provider"
-              onClick={openAddProvider}
-            >
-              <IconPlus size={15} />
-              <span>Add Provider</span>
-            </button>
-          </div>
-
-          <Show
-            when={sources().providers.length > 0}
-            fallback={<p class={styles.hintText}>No NNTP providers configured. Credentials stay device-local in the OS Vault.</p>}
-          >
-            <div class={styles.itemList}>
-              <For each={sources().providers}>
-                {(prov) => (
-                  <article class={styles.itemCard}>
-                    <div class={styles.itemTop}>
-                      <div style={{ "min-width": 0 }}>
-                        <div class="type-title-medium">{prov.name}</div>
-                        <div class={styles.metaRow}>
-                          <span class="type-mono">
-                            {prov.host}:{prov.port}
-                          </span>
-                          <span class={styles.tag}>{prov.tls ? "NNTPS (TLS)" : "NNTP"}</span>
-                          <span class={styles.tag}>{prov.connections} conns</span>
-                          <span class={styles.tag}>Priority {prov.priority}</span>
-                          <span class={prov.has_password ? styles.secretTag : styles.tag}>
-                            {prov.has_password
-                              ? `Vault (${prov.password_hint ?? "saved"})`
-                              : "No password"}
-                          </span>
-                        </div>
-                      </div>
-                      <div class={styles.toggleLabelWrap}>
-                        <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-                          {prov.enabled ? "On" : "Off"}
-                        </span>
-                        <PillSwitch
-                          label={`Enable ${prov.name}`}
-                          checked={prov.enabled}
-                          disabled={savingSources()}
-                          onToggle={(next) => {
-                            const providers = sources().providers.map((p) =>
-                              p.id === prov.id
-                                ? { ...providerToSaveInput(p), enabled: next }
-                                : providerToSaveInput(p),
-                            );
-                            void persistUsenet(baseSaveInput({ providers }));
-                          }}
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>nuvio-usenet Go Sidecar Pack</span>
+                <span class={panelStyles.rowDesc}>
+                  {usenet()?.version ? `v${usenet()?.version}` : "Optional loopback NZB engine"}
+                  {` · ${usenet()?.active_sessions ?? 0} active sessions`}
+                  {usenet()?.max_concurrency ? ` · max ${usenet()?.max_concurrency}` : ""}
+                  {(usenet()?.cache_bytes ?? 0) > 0 ? ` · cache ${formatBytes(usenet()?.cache_bytes)}` : ""}
+                  {usenet()?.installed
+                    ? usenet()?.running
+                      ? ` · Running :${usenet()?.port ?? ""}`
+                      : " · SHA-256 verified"
+                    : ""}
+                </span>
+                <Show when={usenetPackProgress()}>
+                  {(prog) => (
+                    <div class={styles.packProgressWrap}>
+                      <div
+                        class={styles.progressTrack}
+                        role="progressbar"
+                        aria-valuenow={Math.round(packPercent(prog()))}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                      >
+                        <div
+                          class={`${styles.progressFill} ${prog().phase === "done" ? styles.progressFillDone : ""}`}
+                          style={{ width: `${packPercent(prog()).toFixed(1)}%` }}
                         />
                       </div>
+                      <span class="nuvio-label-xs type-mono" style={{ color: "var(--text-muted)" }}>
+                        {packPhaseLabel(prog())}
+                      </span>
                     </div>
-
-                    <div class={styles.actionsRow}>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnSecondary}
-                        disabled={testingId() === prov.id}
-                        onClick={() => void handleTestProvider(prov)}
-                      >
-                        <Show when={testingId() === prov.id} fallback={<IconCheck size={14} />}>
-                          <LoadingArc size={14} />
-                        </Show>
-                        <span>Test NNTP</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnSecondary}
-                        disabled={tuningId() === prov.id}
-                        onClick={() => void handleTuneProvider(prov)}
-                      >
-                        <Show when={tuningId() === prov.id} fallback={<IconRefresh size={14} />}>
-                          <LoadingArc size={14} />
-                        </Show>
-                        <span>Tune Connections</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnSecondary}
-                        onClick={() => openEditProvider(prov)}
-                      >
-                        <IconEdit size={14} />
-                        <span>Edit</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnDanger}
-                        disabled={savingSources()}
-                        onClick={() => void handleRemoveProvider(prov)}
-                      >
-                        <IconTrash size={14} />
-                        <span>Remove</span>
-                      </button>
-                    </div>
-                  </article>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
-
-        {/* Newznab Indexers CRUD */}
-        <div class={styles.subSection}>
-          <div class={styles.subHeader}>
-            <h3 class="type-title-medium">Newznab Indexers ({sources().indexers.length})</h3>
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              data-focus-id="usenet-add-indexer"
-              onClick={openAddIndexer}
-            >
-              <IconPlus size={15} />
-              <span>Add Indexer</span>
-            </button>
-          </div>
-
-          <Show
-            when={sources().indexers.length > 0}
-            fallback={<p class={styles.hintText}>No Newznab indexers added yet. API keys are masked and stored in the OS Vault.</p>}
-          >
-            <div class={styles.itemList}>
-              <For each={sources().indexers}>
-                {(idx) => (
-                  <article class={styles.itemCard}>
-                    <div class={styles.itemTop}>
-                      <div style={{ "min-width": 0 }}>
-                        <div class="type-title-medium">{idx.name}</div>
-                        <div class={styles.metaRow}>
-                          <span class="type-mono">
-                            {idx.api_url}
-                            {idx.api_path}
-                          </span>
-                          <span class={styles.tag}>Priority {idx.priority}</span>
-                          <span class={idx.has_api_key ? styles.secretTag : styles.tag}>
-                            {idx.has_api_key
-                              ? `API Key (${idx.api_key_hint ?? "saved"})`
-                              : "No API key"}
-                          </span>
-                        </div>
-                      </div>
-                      <div class={styles.toggleLabelWrap}>
-                        <span class="nuvio-label-xs" style={{ color: "var(--text-muted)" }}>
-                          {idx.enabled ? "On" : "Off"}
-                        </span>
-                        <PillSwitch
-                          label={`Enable ${idx.name}`}
-                          checked={idx.enabled}
-                          disabled={savingSources()}
-                          onToggle={(next) => {
-                            const indexers = sources().indexers.map((item) =>
-                              item.id === idx.id
-                                ? { ...indexerToSaveInput(item), enabled: next }
-                                : indexerToSaveInput(item),
-                            );
-                            void persistUsenet(baseSaveInput({ indexers }));
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div class={styles.actionsRow}>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnSecondary}
-                        onClick={() => openEditIndexer(idx)}
-                      >
-                        <IconEdit size={14} />
-                        <span>Edit</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnDanger}
-                        disabled={savingSources()}
-                        onClick={() => void handleRemoveIndexer(idx)}
-                      >
-                        <IconTrash size={14} />
-                        <span>Remove</span>
-                      </button>
-                    </div>
-                  </article>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
-
-        {/* Diagnostics & Unplayable Releases */}
-        <div class={styles.subSection}>
-          <div class={styles.subHeader}>
-            <h3 class="type-title-medium">Diagnostics &amp; Cache</h3>
-            <div class={styles.actionsRow}>
-              <button
-                type="button"
-                class={primitiveStyles.btnSecondary}
-                onClick={() => void refreshDiagnostics()}
-              >
-                <IconRefresh size={14} />
-                <span>Refresh Diagnostics</span>
-              </button>
-              <button
-                type="button"
-                class={primitiveStyles.btnSecondary}
-                data-focus-id="usenet-clear-unplayable"
-                disabled={clearingUnplayable()}
-                onClick={() => void handleClearUnplayable()}
-              >
-                <Show when={clearingUnplayable()} fallback={<IconTrash size={14} />}>
-                  <LoadingArc size={14} />
+                  )}
                 </Show>
-                <span>Clear Unplayable Releases</span>
-              </button>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <Show
+                  when={!usenet()?.installed}
+                  fallback={<span class={styles.rowValueText}>{usenet()?.running ? "Running" : "Installed"}</span>}
+                >
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnPrimary}
+                    data-focus-id="usenet-install-pack"
+                    disabled={usenetInstalling()}
+                    onClick={() => void handleInstallUsenet()}
+                  >
+                    <Show when={usenetInstalling()}>
+                      <LoadingArc size={15} />
+                    </Show>
+                    <span>Install Pack</span>
+                  </button>
+                </Show>
+              </div>
             </div>
-          </div>
-
-          <Show when={diagnostics() || usenetStats()}>
-            <div class={styles.formGrid}>
-              <Show when={diagnostics()}>
-                {(diag) => (
-                  <div class={styles.field}>
-                    <span class={styles.label}>Startup Diagnostics</span>
-                    <pre class={styles.diagPre}>{JSON.stringify(diag(), null, 2)}</pre>
-                  </div>
-                )}
-              </Show>
-              <Show when={usenetStats()}>
-                {(st) => (
-                  <div class={styles.field}>
-                    <span class={styles.label}>Source Stats</span>
-                    <pre class={styles.diagPre}>{JSON.stringify(st(), null, 2)}</pre>
-                  </div>
-                )}
-              </Show>
-            </div>
-          </Show>
+          </section>
         </div>
-      </section>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>
+            NNTP PROVIDERS ({sources().providers.length})
+          </span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Add NNTP Provider</span>
+                <span class={panelStyles.rowDesc}>
+                  Credentials stay device-local in the OS Vault.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  data-focus-id="usenet-add-provider"
+                  onClick={openAddProvider}
+                >
+                  <IconPlus size={15} />
+                  <span>Add Provider</span>
+                </button>
+              </div>
+            </div>
+
+            <For each={sources().providers}>
+              {(prov) => (
+                <div class={`${panelStyles.row} ${styles.stackedRow}`}>
+                  <div class={styles.itemTop}>
+                    <div class={panelStyles.rowInfo}>
+                      <span class={panelStyles.rowLabel}>{prov.name}</span>
+                      <span class={panelStyles.rowDesc}>
+                        {prov.host}:{prov.port} · {prov.tls ? "NNTPS (TLS)" : "NNTP"} · {prov.connections} conns · Priority {prov.priority} ·{" "}
+                        {prov.has_password ? `Vault (${prov.password_hint ?? "saved"})` : "No password"}
+                      </span>
+                    </div>
+                    <div class={panelStyles.rowControl}>
+                      <PillSwitch
+                        label={`Enable ${prov.name}`}
+                        checked={prov.enabled}
+                        disabled={savingSources()}
+                        onToggle={(next) => {
+                          const providers = sources().providers.map((p) =>
+                            p.id === prov.id
+                              ? { ...providerToSaveInput(p), enabled: next }
+                              : providerToSaveInput(p),
+                          );
+                          void persistUsenet(baseSaveInput({ providers }));
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div class={styles.actionsRow}>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnSecondary}
+                      disabled={testingId() === prov.id}
+                      onClick={() => void handleTestProvider(prov)}
+                    >
+                      <Show when={testingId() === prov.id} fallback={<IconCheck size={14} />}>
+                        <LoadingArc size={14} />
+                      </Show>
+                      <span>Test NNTP</span>
+                    </button>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnSecondary}
+                      disabled={tuningId() === prov.id}
+                      onClick={() => void handleTuneProvider(prov)}
+                    >
+                      <Show when={tuningId() === prov.id} fallback={<IconRefresh size={14} />}>
+                        <LoadingArc size={14} />
+                      </Show>
+                      <span>Tune Connections</span>
+                    </button>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnSecondary}
+                      onClick={() => openEditProvider(prov)}
+                    >
+                      <IconEdit size={14} />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnDanger}
+                      disabled={savingSources()}
+                      onClick={() => void handleRemoveProvider(prov)}
+                    >
+                      <IconTrash size={14} />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </For>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>
+            NEWZNAB INDEXERS ({sources().indexers.length})
+          </span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Add Newznab Indexer</span>
+                <span class={panelStyles.rowDesc}>
+                  API keys are masked and stored in the OS Vault.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  data-focus-id="usenet-add-indexer"
+                  onClick={openAddIndexer}
+                >
+                  <IconPlus size={15} />
+                  <span>Add Indexer</span>
+                </button>
+              </div>
+            </div>
+
+            <For each={sources().indexers}>
+              {(idx) => (
+                <div class={`${panelStyles.row} ${styles.stackedRow}`}>
+                  <div class={styles.itemTop}>
+                    <div class={panelStyles.rowInfo}>
+                      <span class={panelStyles.rowLabel}>{idx.name}</span>
+                      <span class={panelStyles.rowDesc}>
+                        {idx.api_url}
+                        {idx.api_path} · Priority {idx.priority} ·{" "}
+                        {idx.has_api_key ? `API Key (${idx.api_key_hint ?? "saved"})` : "No API key"}
+                      </span>
+                    </div>
+                    <div class={panelStyles.rowControl}>
+                      <PillSwitch
+                        label={`Enable ${idx.name}`}
+                        checked={idx.enabled}
+                        disabled={savingSources()}
+                        onToggle={(next) => {
+                          const indexers = sources().indexers.map((item) =>
+                            item.id === idx.id
+                              ? { ...indexerToSaveInput(item), enabled: next }
+                              : indexerToSaveInput(item),
+                          );
+                          void persistUsenet(baseSaveInput({ indexers }));
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div class={styles.actionsRow}>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnSecondary}
+                      onClick={() => openEditIndexer(idx)}
+                    >
+                      <IconEdit size={14} />
+                      <span>Edit</span>
+                    </button>
+                    <button
+                      type="button"
+                      class={primitiveStyles.btnDanger}
+                      disabled={savingSources()}
+                      onClick={() => void handleRemoveIndexer(idx)}
+                    >
+                      <IconTrash size={14} />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </For>
+          </section>
+        </div>
+
+        <div class={panelStyles.sectionBlock}>
+          <span class={panelStyles.sectionLabel}>DIAGNOSTICS &amp; CACHE</span>
+          <section class={panelStyles.cardGrouped}>
+            <div class={panelStyles.row}>
+              <div class={panelStyles.rowInfo}>
+                <span class={panelStyles.rowLabel}>Sidecar Diagnostics</span>
+                <span class={panelStyles.rowDesc}>
+                  Refresh startup diagnostics and clear unplayable cached releases.
+                </span>
+              </div>
+              <div class={panelStyles.rowControl}>
+                <div class={styles.actionsRow}>
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnSecondary}
+                    onClick={() => void refreshDiagnostics()}
+                  >
+                    <IconRefresh size={14} />
+                    <span>Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    class={primitiveStyles.btnSecondary}
+                    data-focus-id="usenet-clear-unplayable"
+                    disabled={clearingUnplayable()}
+                    onClick={() => void handleClearUnplayable()}
+                  >
+                    <Show when={clearingUnplayable()} fallback={<IconTrash size={14} />}>
+                      <LoadingArc size={14} />
+                    </Show>
+                    <span>Clear Unplayable</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <Show when={diagnostics() || usenetStats()}>
+              <div class={panelStyles.row}>
+                <div class={styles.formGrid} style={{ width: "100%" }}>
+                  <Show when={diagnostics()}>
+                    {(diag) => (
+                      <div class={styles.field}>
+                        <span class={styles.label}>Startup Diagnostics</span>
+                        <pre class={styles.diagPre}>{JSON.stringify(diag(), null, 2)}</pre>
+                      </div>
+                    )}
+                  </Show>
+                  <Show when={usenetStats()}>
+                    {(st) => (
+                      <div class={styles.field}>
+                        <span class={styles.label}>Source Stats</span>
+                        <pre class={styles.diagPre}>{JSON.stringify(st(), null, 2)}</pre>
+                      </div>
+                    )}
+                  </Show>
+                </div>
+              </div>
+            </Show>
+          </section>
+        </div>
+      </Show>
 
       {/* P2P Consent Modal */}
       <NuvioDialog
@@ -1417,6 +1497,7 @@ export function P2pUsenetPanel() {
                     <input
                       type={providerPwVisible() ? "text" : "password"}
                       autocomplete="off"
+                      spellcheck={false}
                       class={`${styles.input} ${styles.secretInput}`}
                       placeholder={
                         d().hasPassword && !d().clearCredentials
@@ -1436,6 +1517,7 @@ export function P2pUsenetPanel() {
                       type="button"
                       class={styles.secretEyeBtn}
                       aria-label={providerPwVisible() ? "Hide password" : "Show password"}
+                      aria-pressed={providerPwVisible()}
                       onClick={() => setProviderPwVisible((v) => !v)}
                     >
                       <Show when={providerPwVisible()} fallback={<IconEye size={16} />}>
@@ -1584,6 +1666,7 @@ export function P2pUsenetPanel() {
                     <input
                       type={indexerKeyVisible() ? "text" : "password"}
                       autocomplete="off"
+                      spellcheck={false}
                       class={`${styles.input} ${styles.secretInput}`}
                       placeholder={
                         d().hasApiKey && !d().clearApiKey
@@ -1603,6 +1686,7 @@ export function P2pUsenetPanel() {
                       type="button"
                       class={styles.secretEyeBtn}
                       aria-label={indexerKeyVisible() ? "Hide API key" : "Show API key"}
+                      aria-pressed={indexerKeyVisible()}
                       onClick={() => setIndexerKeyVisible((v) => !v)}
                     >
                       <Show when={indexerKeyVisible()} fallback={<IconEye size={16} />}>

@@ -33,6 +33,10 @@
 
 .menuAnchorEnd {
   inset-inline-start: auto;
+  inset-inline-end: calc(8 * var(--dp) + var(--window-controls-inset-end, 0px));
+}
+
+:global(html[dir="rtl"]) .menuAnchorEnd {
   inset-inline-end: calc(8 * var(--dp));
 }
 

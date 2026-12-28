@@ -1,5 +1,6 @@
 /* Pure-TS Phase 2 helpers matching Kotlin 0.1.45-beta rules (zero Solid/Tauri imports for Node tests) */
 
+import { isTauriRuntime, protocolUrl } from "./ipc";
 import type {
   AuthStateDto,
   AvatarCatalogItemDto,
@@ -244,12 +245,21 @@ export function resolveMediaAssetUrl(
   if (/^data:/i.test(trimmed)) {
     return isSafeDataImageUri(trimmed, isDevBrowserPreview()) ? trimmed : null;
   }
+  if (/^nuvio-img:/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\/nuvio-img\.localhost\//i.test(trimmed)) {
+    return trimmed.replace(/^https:/i, "http:");
+  }
   const stripped = trimmed.replace(
     /^(?:nuvio-asset:\/\/localhost\/|https?:\/\/nuvio-asset\.localhost\/)/i,
     "",
   );
   if (stripped !== trimmed) return assetUrlBuilder(stripped);
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (!isTauriRuntime()) return trimmed;
+    return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=640`);
+  }
   return assetUrlBuilder(trimmed);
 }
 

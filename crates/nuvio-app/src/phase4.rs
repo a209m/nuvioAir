@@ -927,6 +927,8 @@ impl AppFacade {
         let eff = self.addon_repo.effective_profile_index(profile_index)?;
         match self.addon_repo.add(profile_index, manifest_url).await? {
             AddAddonResult::Success(manifest) => {
+                self.invalidate_cw_enrichment_cache();
+                self.invalidate_home_cache();
                 self.schedule_addons_push(eff);
                 let addons = self.addons_list()?;
                 let addon = addons
@@ -988,6 +990,8 @@ impl AppFacade {
         }
         self.addon_repo
             .install_with_tracking_consent(profile_index, &manifest)?;
+        self.invalidate_cw_enrichment_cache();
+        self.invalidate_home_cache();
         self.schedule_addons_push(eff);
         let found = self
             .addon_repo
@@ -1002,6 +1006,8 @@ impl AppFacade {
         let profile_index = self.active_profile_index();
         let eff = self.addon_repo.effective_profile_index(profile_index)?;
         let _ = self.addon_repo.remove(profile_index, manifest_url)?;
+        self.invalidate_cw_enrichment_cache();
+        self.invalidate_home_cache();
         self.schedule_addons_push(eff);
         self.addons_list()
     }
@@ -1014,6 +1020,8 @@ impl AppFacade {
         let profile_index = self.active_profile_index();
         let eff = self.addon_repo.effective_profile_index(profile_index)?;
         self.addon_repo.set_enabled(profile_index, manifest_url, enabled)?;
+        self.invalidate_cw_enrichment_cache();
+        self.invalidate_home_cache();
         self.schedule_addons_push(eff);
         self.addons_list()
     }
@@ -1040,6 +1048,8 @@ impl AppFacade {
             tx.commit()?;
             Ok(())
         })?;
+        self.invalidate_cw_enrichment_cache();
+        self.invalidate_home_cache();
         self.schedule_addons_push(eff);
         self.addons_list()
     }
@@ -1055,6 +1065,8 @@ impl AppFacade {
         } else {
             let _ = self.addon_repo.refresh_all(profile_index).await?;
         }
+        self.invalidate_cw_enrichment_cache();
+        self.invalidate_home_cache();
         self.schedule_addons_push(eff);
         self.addons_list()
     }
@@ -1321,6 +1333,7 @@ impl AppFacade {
             prev.cancel();
         }
 
+        let _ = self.addon_repo.hydrate_missing_manifests(profile_index).await;
         let addons = self.addon_repo.list(profile_index)?;
         let active_addons: Vec<ManagedAddon> =
             addons.into_iter().filter(ManagedAddon::is_active).collect();

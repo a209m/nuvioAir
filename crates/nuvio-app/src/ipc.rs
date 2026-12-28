@@ -246,6 +246,8 @@ pub struct ShellPrefs {
     pub close_to_tray: bool,
     pub controller_enabled: bool,
     pub controller_sound: bool,
+    #[serde(default = "default_true")]
+    pub launch_intro_enabled: bool,
 }
 
 impl Default for ShellPrefs {
@@ -256,6 +258,7 @@ impl Default for ShellPrefs {
             close_to_tray: false,
             controller_enabled: true,
             controller_sound: true,
+            launch_intro_enabled: true,
         }
     }
 }
@@ -267,6 +270,8 @@ pub struct ShellPrefsPatch {
     pub close_to_tray: Option<bool>,
     pub controller_enabled: Option<bool>,
     pub controller_sound: Option<bool>,
+    #[serde(default)]
+    pub launch_intro_enabled: Option<bool>,
 }
 
 pub fn validate_nav_bar_style(style: &str) -> Result<(), AppError> {
@@ -569,6 +574,7 @@ pub struct BootstrapState {
     pub close_to_tray: bool,
     pub controller_enabled: bool,
     pub controller_sound: bool,
+    pub launch_intro_enabled: bool,
     pub active_icon: String,
     pub icons: Vec<AppIconMetadata>,
     pub active_profile_index: i64,
@@ -752,5 +758,66 @@ mod tests {
                 DEFAULT_CUSTOM_GRADIENT[2].to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn all_bundled_icon_assets_are_valid_and_default_to_arctic_blue() {
+        use std::fs;
+        use std::path::Path;
+
+        let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
+        let tauri_icons_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop-tauri/icons");
+
+        for opt in AppIconOption::ALL {
+            let png = bundled_icon_png(opt);
+            let (w, h, rgba) = nuvio_os::decode_rgba_icon(png).unwrap();
+            assert_eq!((w, h), (256, 256), "unexpected png dims for {}", opt.key());
+            assert!(
+                rgba.chunks_exact(4).any(|px| px[3] > 0),
+                "empty transparent png for {}",
+                opt.key()
+            );
+
+            let ico = fs::read(icons_dir.join(opt.ico_filename())).unwrap();
+            assert!(ico.len() >= 6 + 7 * 16, "truncated ico dir for {}", opt.key());
+            assert_eq!(&ico[0..4], &[0, 0, 1, 0], "bad ico magic for {}", opt.key());
+            assert_eq!(
+                u16::from_le_bytes([ico[4], ico[5]]),
+                7,
+                "expected 7 ico entries for {}",
+                opt.key()
+            );
+            for i in 0..7 {
+                let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+                let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+                let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+                assert!(
+                    size > 0 && offset.checked_add(size).is_some_and(|end| end as usize <= ico.len()),
+                    "out-of-bounds ico entry {i} for {}",
+                    opt.key()
+                );
+            }
+
+            let icns = fs::read(icons_dir.join(opt.icns_filename())).unwrap();
+            assert!(
+                nuvio_os::is_valid_icns_big_endian(&icns),
+                "invalid big-endian icns for {}",
+                opt.key()
+            );
+        }
+
+        for (bundle_name, default_name) in [
+            ("icon.png", AppIconOption::ArcticBlue.png_filename()),
+            ("icon.ico", AppIconOption::ArcticBlue.ico_filename()),
+            ("icon.icns", AppIconOption::ArcticBlue.icns_filename()),
+        ] {
+            let bundled = fs::read(tauri_icons_dir.join(bundle_name)).unwrap();
+            let expected = fs::read(icons_dir.join(default_name)).unwrap();
+            assert_eq!(
+                bundled, expected,
+                "tauri bundle {bundle_name} must match {default_name}"
+            );
+        }
     }
 }

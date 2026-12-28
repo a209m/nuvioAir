@@ -20,10 +20,11 @@ use crate::actions::{
     ScreenshotMode, SubtitleStyle,
 };
 use crate::options::{
-    ClearKeyLavfOptions, EndFileErrorKind, MpvOptionsConfig, build_audio_filter_chain,
-    build_core_options, clamp_audio_amp_db, clamp_audio_delay_secs, clamp_pan, clamp_speed,
-    clamp_subtitle_delay_secs, clamp_zoom, classify_end_file_error, codec_display_name,
-    escape_http_header_fields, extract_external_subtitle_ids, seek_by_args, seek_to_args,
+    ClearKeyLavfOptions, EndFileErrorKind, MpvOptionsConfig, MpvTrackState,
+    build_audio_filter_chain, build_core_options, clamp_audio_amp_db, clamp_audio_delay_secs,
+    clamp_pan, clamp_speed, clamp_subtitle_delay_secs, clamp_zoom, classify_end_file_error,
+    codec_display_name, escape_http_header_fields, extract_external_subtitle_ids,
+    parse_track_list, seek_by_args, seek_to_args,
 };
 use crate::pip::PipAspectLock;
 use crate::surface::windows::build_rtx_vf_chain;
@@ -48,6 +49,8 @@ pub struct TelemetrySnapshot {
     pub rtx_vsr: bool,
     pub rtx_hdr: bool,
     pub end_error: Option<MpvEndFileEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks: Option<MpvTrackState>,
 }
 
 /// Live stream metadata & stats overlay snapshot (`P1-14`).
@@ -121,7 +124,12 @@ enum MpvCommand {
     SetRtxHdr(bool),
     SelectSubtitleTrack(i64),
     SelectSecondarySubtitleTrack(Option<i64>),
-    AddExternalSubtitle { path_or_url: String, select: bool },
+    AddExternalSubtitle {
+        path_or_url: String,
+        select: bool,
+        title: Option<String>,
+        lang: Option<String>,
+    },
     ClearExternalSubtitles,
     SetSubtitleVisible(bool),
     SubtitleDelayDelta(i64),
@@ -134,6 +142,8 @@ enum MpvCommand {
 struct SharedState {
     telemetry: TelemetrySnapshot,
     stream_info: PlayerStreamInfo,
+    tracks: MpvTrackState,
+    tracks_dirty: bool,
     active_mode: bool,
     last_emit: Instant,
     last_log_error: Option<String>,
@@ -231,6 +241,10 @@ impl MpvHandle {
             (26_u64, c"audio-params/samplerate", MPV_FORMAT_INT64),
             (27_u64, c"demuxer-cache-duration", MPV_FORMAT_DOUBLE),
             (28_u64, c"demuxer-cache-state/fw-bytes", MPV_FORMAT_INT64),
+            (29_u64, c"track-list/count", MPV_FORMAT_INT64),
+            (30_u64, c"aid", MPV_FORMAT_STRING),
+            (31_u64, c"sid", MPV_FORMAT_STRING),
+            (32_u64, c"secondary-sid", MPV_FORMAT_STRING),
         ] {
             let _ = unsafe { (api.observe_property)(ctx.0, id, name.as_ptr(), fmt) };
         }
@@ -248,6 +262,8 @@ impl MpvHandle {
                 ..Default::default()
             },
             stream_info: PlayerStreamInfo::default(),
+            tracks: MpvTrackState::default(),
+            tracks_dirty: false,
             active_mode: false,
             last_emit: Instant::now() - Duration::from_secs(1),
             last_log_error: None,
@@ -430,7 +446,10 @@ impl MpvHandle {
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        self.state.lock().unwrap().telemetry.clone()
+        let g = self.state.lock().unwrap();
+        let mut snap = g.telemetry.clone();
+        snap.tracks = Some(g.tracks.clone());
+        snap
     }
 
     pub fn stream_info(&self) -> PlayerStreamInfo {
@@ -492,9 +511,13 @@ fn action_to_mpv_cmd(action: PlayerAction) -> Option<MpvCommand> {
         PlayerAction::AddExternalSubtitle {
             path_or_url,
             select,
+            title,
+            lang,
         } => MpvCommand::AddExternalSubtitle {
             path_or_url,
             select,
+            title,
+            lang,
         },
         PlayerAction::ClearExternalSubtitles => MpvCommand::ClearExternalSubtitles,
         PlayerAction::SubtitleVisibility { visible } => MpvCommand::SetSubtitleVisible(visible),
@@ -587,7 +610,18 @@ fn run_event_loop(
                     let _ = api.run_command(ctx, &["quit"]);
                     break;
                 }
+                let needs_track_refresh = matches!(
+                    &cmd,
+                    MpvCommand::SelectAudioTrack(_)
+                        | MpvCommand::SelectSubtitleTrack(_)
+                        | MpvCommand::SelectSecondarySubtitleTrack(_)
+                        | MpvCommand::AddExternalSubtitle { .. }
+                        | MpvCommand::ClearExternalSubtitles
+                );
                 execute_command(&api, ctx, &state, cmd);
+                if needs_track_refresh {
+                    let _ = refresh_track_list(&api, ctx, &state);
+                }
             }
         }
         if !quit_sent && shutting_down.load(Ordering::Acquire) {
@@ -658,6 +692,7 @@ fn run_event_loop(
             }
             MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
                 state.lock().unwrap().active_mode = false;
+                let _ = refresh_track_list(&api, ctx, &state);
                 force_emit = true;
             }
             MPV_EVENT_END_FILE => {
@@ -688,10 +723,16 @@ fn run_event_loop(
                 if !ev.data.is_null() {
                     let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
                     let name = c_str_lossy(prop.name);
-                    let mut g = state.lock().unwrap();
-                    apply_property_change(&mut g, &aspect_lock, ev.reply_userdata, &name, prop);
-                    if matches!(ev.reply_userdata, 3 | 4 | 5 | 8 | 9 | 10 | 13 | 14) {
-                        force_emit = true;
+                    if matches!(ev.reply_userdata, 29 | 30 | 31 | 32) {
+                        if refresh_track_list(&api, ctx, &state) {
+                            force_emit = true;
+                        }
+                    } else {
+                        let mut g = state.lock().unwrap();
+                        apply_property_change(&mut g, &aspect_lock, ev.reply_userdata, &name, prop);
+                        if matches!(ev.reply_userdata, 3 | 4 | 5 | 8 | 9 | 10 | 13 | 14) {
+                            force_emit = true;
+                        }
                     }
                 }
             }
@@ -708,9 +749,14 @@ fn run_event_loop(
             } else {
                 Duration::from_millis(250)
             };
-            if force_emit || g.last_emit.elapsed() >= interval {
+            if force_emit || g.tracks_dirty || g.last_emit.elapsed() >= interval {
                 g.last_emit = Instant::now();
-                Some(g.telemetry.clone())
+                let mut snap = g.telemetry.clone();
+                if g.tracks_dirty {
+                    snap.tracks = Some(g.tracks.clone());
+                    g.tracks_dirty = false;
+                }
+                Some(snap)
             } else {
                 None
             }
@@ -884,9 +930,33 @@ fn execute_command(
         MpvCommand::AddExternalSubtitle {
             path_or_url,
             select,
+            title,
+            lang,
         } => {
             let mode = if select { "select" } else { "auto" };
-            let _ = api.run_command(ctx, &["sub-add", &path_or_url, mode]);
+            let target = path_or_url.trim();
+            let title_clean = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lang_clean = lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (title_clean, lang_clean) {
+                (Some(t), Some(l)) => {
+                    let _ = api.run_command(ctx, &["sub-add", target, mode, t, l]);
+                }
+                (None, Some(l)) => {
+                    let _ = api.run_command(ctx, &["sub-add", target, mode, "", l]);
+                }
+                (Some(t), None) => {
+                    let _ = api.run_command(ctx, &["sub-add", target, mode, t]);
+                }
+                (None, None) => {
+                    let _ = api.run_command(ctx, &["sub-add", target, mode]);
+                }
+            }
         }
         MpvCommand::ClearExternalSubtitles => {
             if let Some(json) = api.get_prop_str(ctx, "track-list") {
@@ -920,6 +990,31 @@ fn execute_command(
             let _ = api.set_prop_str(ctx, "wid", &wid.to_string());
         }
         MpvCommand::Quit => {}
+    }
+}
+
+fn refresh_track_list(
+    api: &LibMpvApi,
+    ctx: *mut MpvHandleRaw,
+    state: &Arc<Mutex<SharedState>>,
+) -> bool {
+    let json = api.get_prop_str(ctx, "track-list").unwrap_or_default();
+    let aid = api.get_prop_str(ctx, "aid");
+    let sid = api.get_prop_str(ctx, "sid");
+    let secondary_sid = api.get_prop_str(ctx, "secondary-sid");
+    let next = parse_track_list(
+        &json,
+        aid.as_deref(),
+        sid.as_deref(),
+        secondary_sid.as_deref(),
+    );
+    let mut g = state.lock().unwrap();
+    if g.tracks != next {
+        g.tracks = next;
+        g.tracks_dirty = true;
+        true
+    } else {
+        false
     }
 }
 

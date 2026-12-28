@@ -24,7 +24,8 @@ use nuvio_cloud::party::{
     sanitize_chat_body,
 };
 use nuvio_cloud::{
-    PartyChatPayload, PartyIdentity, PartyMedia, PartyPlayback, SupabaseError, generate_uuid_v4,
+    PartyChatPayload, PartyIdentity, PartyMedia, PartyPlayback, PartySource, SupabaseError,
+    generate_uuid_v4,
 };
 use nuvio_core::{AppError, AppStorage, LazyBinaryManager, PackProgress, validate_url_for_ssrf};
 use nuvio_mpv::{ExternalPlayerKind, discover_players};
@@ -177,6 +178,28 @@ impl WatchPartyStateDto {
             can_use_external_player: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyCreateMediaInput {
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub meta_id: Option<String>,
+    #[serde(default)]
+    pub meta_type: Option<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub season: Option<i32>,
+    #[serde(default)]
+    pub episode: Option<i32>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,13 +363,77 @@ fn build_autosync_dto(storage: &AppStorage, stored: &StoredAutoSyncSettings) -> 
     }
 }
 
+fn trim_non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_party_media_from_input(media: Option<PartyCreateMediaInput>) -> PartyMedia {
+    let input = media.unwrap_or_default();
+    let title = trim_non_empty(input.title).unwrap_or_else(|| "nuvioAir Watch Party".to_owned());
+    let Some(meta_id) = trim_non_empty(input.meta_id) else {
+        return PartyMedia {
+            media_type: "browsing".to_owned(),
+            meta_id: "home".to_owned(),
+            meta_type: "movie".to_owned(),
+            video_id: None,
+            season: None,
+            episode: None,
+            title,
+            episode_title: None,
+            description: None,
+            poster: None,
+            background: None,
+            logo: None,
+            source: None,
+        };
+    };
+    let has_episode = input.season.is_some() || input.episode.is_some();
+    let meta_type = trim_non_empty(input.meta_type).unwrap_or_else(|| {
+        if has_episode {
+            "series".to_owned()
+        } else {
+            "movie".to_owned()
+        }
+    });
+    let media_type = trim_non_empty(input.media_type).unwrap_or_else(|| meta_type.clone());
+    let source = trim_non_empty(input.filename).map(|filename| PartySource {
+        info_hash: None,
+        file_idx: None,
+        filename: Some(filename),
+        video_size: None,
+        binge_group: None,
+        addon_id: None,
+        name: None,
+    });
+    PartyMedia {
+        media_type,
+        meta_id,
+        meta_type,
+        video_id: trim_non_empty(input.video_id),
+        season: input.season,
+        episode: input.episode,
+        title,
+        episode_title: trim_non_empty(input.episode_title),
+        description: None,
+        poster: None,
+        background: None,
+        logo: None,
+        source,
+    }
+}
+
 fn map_party_error(err: PartyError) -> AppError {
     match err {
         PartyError::InvalidCode => {
             AppError::InvalidArgument("Enter a valid 6-character party code (no 0, O, 1, I).".to_owned())
         }
         PartyError::SignInRequired => {
-            AppError::Auth("Sign in required to use Watch Party.".to_owned())
+            AppError::Auth("Sign in to your Nuvio account to use watch parties.".to_owned())
+        }
+        PartyError::Unavailable => {
+            AppError::Platform("Watch parties aren't available right now.".to_owned())
         }
         other => AppError::Platform(other.to_string()),
     }
@@ -1228,31 +1315,31 @@ impl AppFacade {
     pub async fn party_create(
         &self,
         max_members: Option<i32>,
+        media: Option<PartyCreateMediaInput>,
     ) -> Result<WatchPartyStateDto, AppError> {
+        if !self.supabase.server_config().await.capabilities.watch_party {
+            return Err(map_party_error(PartyError::Unavailable));
+        }
+        if !self.auth_repo.state().is_registered_authenticated() {
+            return Err(map_party_error(PartyError::SignInRequired));
+        }
         let identity = self.current_party_identity();
         let cap = max_members
             .unwrap_or(DEFAULT_MAX_PARTY_MEMBERS)
             .clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS);
-        let media = PartyMedia {
-            media_type: "browsing".to_owned(),
-            meta_id: "home".to_owned(),
-            meta_type: "movie".to_owned(),
-            video_id: None,
-            season: None,
-            episode: None,
-            title: "nuvioAir Watch Party".to_owned(),
-            episode_title: None,
-            description: None,
-            poster: None,
-            background: None,
-            logo: None,
-            source: None,
-        };
+        let party_media = build_party_media_from_input(media);
         self.party_service
-            .create(&identity, &media, None)
+            .create(&identity, &party_media, None)
             .await
             .map_err(map_party_error)?;
         Ok(self.sync_party_dto_from_service(Some(cap)).await)
+    }
+
+    pub async fn party_check_enabled(&self) -> bool {
+        if !self.supabase.server_config().await.capabilities.watch_party {
+            return false;
+        }
+        self.party_service.rpc_enabled().await.unwrap_or(true)
     }
 
     pub async fn party_join(&self, code: &str) -> Result<WatchPartyStateDto, AppError> {
@@ -1271,6 +1358,25 @@ impl AppFacade {
     pub async fn party_leave(&self) -> Result<WatchPartyStateDto, AppError> {
         self.party_service.leave().await.map_err(map_party_error)?;
         Ok(self.publish_party_state(WatchPartyStateDto::inactive()))
+    }
+
+    pub async fn party_end(&self) -> Result<WatchPartyStateDto, AppError> {
+        let Some(active) = self.party_service.active_party().await else {
+            return Ok(self.publish_party_state(WatchPartyStateDto::inactive()));
+        };
+        if !active.is_host() {
+            return Err(AppError::Auth(
+                "Only the Watch Party host can end the watch party.".to_owned(),
+            ));
+        }
+        match self.party_service.end().await {
+            Ok(()) => Ok(self.publish_party_state(WatchPartyStateDto::inactive())),
+            Err(PartyError::Ended | PartyError::NotFound | PartyError::Removed) => {
+                let _ = self.party_service.leave().await;
+                Ok(self.publish_party_state(WatchPartyStateDto::inactive()))
+            }
+            Err(err) => Err(map_party_error(err)),
+        }
     }
 
     pub async fn party_set_host_only(&self, enabled: bool) -> Result<WatchPartyStateDto, AppError> {
@@ -1775,5 +1881,46 @@ mod tests {
             },
         );
         assert_eq!(msgs.len(), 3);
+    }
+
+    #[test]
+    fn party_create_media_input_deserializes_snake_case_json_and_trims_empty() {
+        let input: PartyCreateMediaInput = serde_json::from_str(
+            r#"{"media_type":"movie","meta_id":"tt1160419","meta_type":"movie","title":"  Dune: Part Three  ","episode_title":"   ","filename":" Dune.mkv "}"#,
+        )
+        .unwrap();
+        let media = build_party_media_from_input(Some(input));
+        assert_eq!(media.media_type, "movie");
+        assert_eq!(media.meta_id, "tt1160419");
+        assert_eq!(media.meta_type, "movie");
+        assert_eq!(media.title, "Dune: Part Three");
+        assert_eq!(media.episode_title, None);
+        assert_eq!(
+            media.source.as_ref().and_then(|s| s.filename.as_deref()),
+            Some("Dune.mkv")
+        );
+
+        let fallback = build_party_media_from_input(Some(PartyCreateMediaInput {
+            meta_id: Some("   ".to_owned()),
+            title: Some("  Local Video  ".to_owned()),
+            ..Default::default()
+        }));
+        assert_eq!(fallback.media_type, "browsing");
+        assert_eq!(fallback.meta_id, "home");
+        assert_eq!(fallback.title, "Local Video");
+        assert!(fallback.source.is_none());
+    }
+
+    #[tokio::test]
+    async fn party_create_requires_registered_auth_and_end_inactive_returns_inactive() {
+        let (_dir, _host, facade) = setup("party-auth-guard");
+        let err = facade.party_create(None, None).await.unwrap_err();
+        match err {
+            AppError::Auth(msg) => assert!(msg.to_lowercase().contains("sign in"), "{msg}"),
+            other => panic!("expected AppError::Auth, got {other:?}"),
+        }
+
+        let ended = facade.party_end().await.unwrap();
+        assert!(!ended.active);
     }
 }

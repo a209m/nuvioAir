@@ -174,6 +174,7 @@ export interface ShellPrefs {
   close_to_tray: boolean;
   controller_enabled: boolean;
   controller_sound: boolean;
+  launch_intro_enabled: boolean;
 }
 
 export interface ShellPrefsPatch {
@@ -182,6 +183,7 @@ export interface ShellPrefsPatch {
   close_to_tray?: boolean;
   controller_enabled?: boolean;
   controller_sound?: boolean;
+  launch_intro_enabled?: boolean;
 }
 
 export interface ProfileSummary {
@@ -410,6 +412,7 @@ export interface BootstrapState {
   close_to_tray: boolean;
   controller_enabled: boolean;
   controller_sound: boolean;
+  launch_intro_enabled: boolean;
   active_icon: AppIconOption;
   icons: AppIconMetadata[];
   active_profile_index: number;
@@ -458,6 +461,26 @@ export interface MpvEndFileEvent {
   message: string;
 }
 
+export interface MpvTrackInfo {
+  id: number;
+  index: number;
+  label: string;
+  language?: string;
+  codec?: string;
+  selected: boolean;
+  forced: boolean;
+  external: boolean;
+  external_filename?: string;
+}
+
+export interface MpvTrackState {
+  audio_tracks: MpvTrackInfo[];
+  subtitle_tracks: MpvTrackInfo[];
+  active_audio_id: number | null;
+  active_sub_id: number | null;
+  active_secondary_sub_id: number | null;
+}
+
 export interface TelemetrySnapshot {
   time_pos: number;
   duration: number;
@@ -474,6 +497,7 @@ export interface TelemetrySnapshot {
   rtx_vsr: boolean;
   rtx_hdr: boolean;
   end_error: MpvEndFileEvent | null;
+  tracks?: MpvTrackState | null;
 }
 
 export type PlayerCommand =

@@ -136,7 +136,11 @@ impl UiHost for TauriUiHost {
             WindowAction::Focus => focus_main_window(&self.app),
             WindowAction::Tray => {
                 if let Some(window) = self.app.get_webview_window("main") {
-                    let _ = window.hide();
+                    if let Some(st) = self.app.try_state::<Arc<crate::AppState>>() {
+                        let _ = crate::hide_main_window_to_tray(&window, &st);
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
             WindowAction::ToggleFullscreen | WindowAction::Pip | WindowAction::Icon => {}

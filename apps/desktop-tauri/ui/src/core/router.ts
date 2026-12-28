@@ -44,13 +44,26 @@ export type AppRoute =
       title: string;
       mediaType?: string;
       contentId?: string;
+      imdbId?: string;
       videoId?: string;
       season?: number;
       episode?: number;
       backdropUrl?: string;
       manualSelection?: boolean;
     }
-  | { name: "Player"; launchId: number; title: string; path?: string }
+  | {
+      name: "Player";
+      launchId: number;
+      title: string;
+      path?: string;
+      mediaType?: string;
+      metaId?: string;
+      imdbId?: string;
+      season?: number;
+      episode?: number;
+      filename?: string;
+      videoSizeBytes?: number;
+    }
   | {
       name: "Catalog";
       launchId: number;
@@ -159,7 +172,11 @@ export function routeDrawsUnderVerticalBar(route: AppRoute, activeTab: TabName):
 }
 
 export function routeHidesNav(route: AppRoute): boolean {
-  return route.name !== "Tabs";
+  return (
+    route.name !== "Tabs" &&
+    route.name !== "SettingsDestination" &&
+    route.name !== "Membership"
+  );
 }
 
 export function routesEqual(a: AppRoute, b: AppRoute): boolean {

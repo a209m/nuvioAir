@@ -111,6 +111,8 @@ fn all_player_actions_serde_roundtrip_and_lane_routing() {
         PlayerAction::AddExternalSubtitle {
             path_or_url: "https://subs.example.com/en.srt".to_owned(),
             select: true,
+            title: None,
+            lang: None,
         },
         PlayerAction::ClearExternalSubtitles,
         PlayerAction::SubtitleVisibility { visible: true },

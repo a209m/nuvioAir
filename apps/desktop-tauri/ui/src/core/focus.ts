@@ -496,7 +496,7 @@ export function installFocusSystem(): () => void {
     if (e.key === "F11" || (e.metaKey && e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f")) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      fullscreenCallback?.();
+      if (!e.repeat) fullscreenCallback?.();
       return;
     }
 

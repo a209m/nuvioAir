@@ -10,9 +10,10 @@ import {
 import { PosterCard } from "../components/PosterCard";
 import {
   LoadingArc,
+  NuvioDropdownChip,
+  NuvioPrimaryButton,
   NuvioScreenHeader,
-  primitiveStyles,
-  Skeleton,
+  type DropdownChipOption,
 } from "../components/Primitives";
 import {
   discoveryIpc,
@@ -24,8 +25,9 @@ import {
   type MetaPreviewDto,
   type SearchEmptyStateReason,
 } from "../core/discoveryIpc";
-import { IconChevronRight, IconClose } from "../core/icons";
+import { IconClose } from "../core/icons";
 import { getFocusState } from "../core/focus";
+import { librarySourcesIpc } from "../core/librarySourcesIpc";
 import { router } from "../core/router";
 import styles from "./SearchScreen.module.css";
 
@@ -70,8 +72,8 @@ function emptyMessageForReason(reason: SearchEmptyStateReason | null): {
   switch (reason) {
     case "no_active_addons":
       return {
-        title: "No active search addons",
-        body: "Install a catalog addon supporting search extras to search titles.",
+        title: "No active addons",
+        body: "Enable or add an addon before searching.",
         cta: {
           label: "Open Addons",
           onClick: () => router.push({ name: "Addons", title: "Addons" }),
@@ -80,102 +82,51 @@ function emptyMessageForReason(reason: SearchEmptyStateReason | null): {
     case "no_search_catalogs":
       return {
         title: "No searchable catalogs",
-        body: "None of your active addons expose a search-capable catalog.",
+        body: "Your enabled addons do not support catalog search.",
       };
     case "request_failed":
       return {
         title: "Search failed",
-        body: "Every configured search source failed to respond. Check connection and retry.",
+        body: "Installed addons failed to return valid search results.",
       };
     case "no_results":
     default:
       return {
-        title: "No matches found",
-        body: "Try a broader title or switch back to Discover mode.",
+        title: "No results found",
+        body: "Installed searchable catalogs did not return any matches for this query.",
       };
   }
 }
 
-/* Exact upstream DropdownChip.kt:71-118 — borderless r:12dp surface chip + popover menu */
-function DiscoverDropdownChip(props: {
-  label: string;
-  selectedKey: string;
-  options: readonly DropdownOption[];
-  disabled?: boolean;
-  focusId: string;
-  onSelect: (key: string) => void;
-}) {
-  const [open, setOpen] = createSignal(false);
-
-  createEffect(() => {
-    if (!open()) return;
-    const unreg = router.registerBackHandler(() => {
-      setOpen(false);
-      return true;
-    });
-    const onDocClick = () => setOpen(false);
-    const tid = window.setTimeout(() => {
-      window.addEventListener("click", onDocClick, { once: true });
-    }, 0);
-    onCleanup(() => {
-      window.clearTimeout(tid);
-      unreg();
-      window.removeEventListener("click", onDocClick);
-    });
-  });
-
+function SearchSkeletonRow() {
   return (
-    <div
-      class={styles.dropdownAnchor}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <button
-        type="button"
-        class={styles.dropdownChip}
-        data-focus-id={props.focusId}
-        disabled={props.disabled}
-        aria-expanded={open()}
-        aria-haspopup="listbox"
-        onClick={() => {
-          if (!props.disabled) setOpen((v) => !v);
-        }}
-      >
-        <span class={styles.dropdownChipText}>{props.label}</span>
-        <span class={styles.dropdownChevron} aria-hidden="true">
-          <IconChevronRight size={18} />
-        </span>
-      </button>
-      <Show when={open()}>
-        <div class={styles.dropdownMenu} role="listbox">
-          <For each={props.options}>
-            {(opt) => (
-              <button
-                type="button"
-                role="option"
-                aria-selected={props.selectedKey === opt.key}
-                class={`${styles.dropdownItem} ${props.selectedKey === opt.key ? styles.dropdownItemSelected : ""}`}
-                onClick={() => {
-                  props.onSelect(opt.key);
-                  setOpen(false);
-                }}
-              >
-                {opt.label}
-              </button>
-            )}
-          </For>
-        </div>
-      </Show>
+    <div class={styles.railSkeleton} aria-hidden="true">
+      <div class={styles.skeletonTitleRow}>
+        <div class={`nuvio-skeleton ${styles.skeletonTitleBar}`} />
+      </div>
+      <div class={styles.skeletonShelfTrack}>
+        <For each={Array.from({ length: 10 })}>
+          {() => (
+            <div class={styles.skeletonPosterCol}>
+              <div class={`nuvio-skeleton ${styles.skeletonShelfCard}`} />
+              <div class={`nuvio-skeleton ${styles.skeletonLabelBar}`} />
+              <div class={`nuvio-skeleton ${styles.skeletonDetailBar}`} />
+            </div>
+          )}
+        </For>
+      </div>
     </div>
   );
 }
 
-export function SearchScreen() {
+export function SearchScreen(props: { active?: boolean; onToggleFullscreen?: () => void }) {
   let inputRef: HTMLInputElement | undefined;
   let sentinelEl: HTMLDivElement | undefined;
   let debounceTimer = 0;
   let activeReqId: number | null = null;
   let searchSeq = 0;
   let discoverSeq = 0;
+  let membershipSeq = 0;
   let loadMoreInFlight = false;
   let alive = true;
   let backendRecentEnabled = true;
@@ -202,6 +153,49 @@ export function SearchScreen() {
     null,
   );
   const [searchError, setSearchError] = createSignal<string | null>(null);
+  const [retryTick, setRetryTick] = createSignal(0);
+  const [librarySet, setLibrarySet] = createSignal<Set<string>>(new Set());
+  const [watchedSet, setWatchedSet] = createSignal<Set<string>>(new Set());
+
+  const refreshMembership = async () => {
+    const seq = ++membershipSeq;
+    try {
+      const res = await librarySourcesIpc.libraryGetState({ source_mode: "LOCAL" });
+      if (!alive || seq !== membershipSeq) return;
+      setLibrarySet(new Set(res.items.map((it) => stableMetaKey(it.type, it.id))));
+      setWatchedSet(new Set(res.watched_keys ?? []));
+    } catch (err) {
+      console.debug("SearchScreen membership refresh failed:", normalizeDiscoveryError(err));
+    }
+  };
+
+  const handleCardLibraryChange = (item: MetaPreviewDto, inLibrary: boolean) => {
+    ++membershipSeq;
+    const key = stableMetaKey(item.type, item.id);
+    setLibrarySet((prev) => {
+      const next = new Set(prev);
+      if (inLibrary) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+
+  const handleCardWatchedChange = (item: MetaPreviewDto, watched: boolean) => {
+    ++membershipSeq;
+    const key = stableMetaKey(item.type, item.id);
+    setWatchedSet((prev) => {
+      const next = new Set(prev);
+      if (watched) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+
+  createEffect(() => {
+    if (props.active !== false) {
+      void refreshMembership();
+    }
+  });
 
   const cancelActiveSearch = () => {
     if (activeReqId != null) {
@@ -289,11 +283,10 @@ export function SearchScreen() {
     }
   };
 
-  onMount(() => {
-    if (!getFocusState().isControllerActive) {
-      queueMicrotask(() => inputRef?.focus());
-    }
+  const runDiscoverInit = () => {
     const initSeq = ++discoverSeq;
+    setDiscoverLoading(true);
+    setDiscoverError(null);
     void discoveryIpc
       .discoverInit()
       .then((res) => {
@@ -312,9 +305,17 @@ export function SearchScreen() {
         );
       })
       .catch((err) => {
-        if (!alive) return;
+        if (!alive || initSeq !== discoverSeq) return;
         setDiscoverError(normalizeDiscoveryError(err));
+        setDiscoverLoading(false);
       });
+  };
+
+  onMount(() => {
+    if (!getFocusState().isControllerActive) {
+      queueMicrotask(() => inputRef?.focus());
+    }
+    runDiscoverInit();
 
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -385,8 +386,8 @@ export function SearchScreen() {
     return list.find((c) => c.key === key) ?? list[0] ?? null;
   });
 
-  const genreDropdownOptions = createMemo<DropdownOption[]>(() => {
-    const opts: DropdownOption[] = [];
+  const genreDropdownOptions = createMemo<DropdownChipOption[]>(() => {
+    const opts: DropdownChipOption[] = [];
     if (!activeCatalog()?.genre_required) {
       opts.push({ key: "", label: "All Genres" });
     }
@@ -397,6 +398,7 @@ export function SearchScreen() {
   });
 
   createEffect(() => {
+    void retryTick();
     const q = query().trim();
     if (debounceTimer) {
       window.clearTimeout(debounceTimer);
@@ -514,12 +516,33 @@ export function SearchScreen() {
     }
   };
 
+  const retrySearch = () => {
+    if (!query().trim()) return;
+    setSearchError(null);
+    setSearchEmptyReason(null);
+    setSearchLoading(true);
+    setRetryTick((n) => n + 1);
+  };
+
+  const retryDiscover = () => {
+    setDiscoverError(null);
+    if (!discoverInit()) {
+      runDiscoverInit();
+      return;
+    }
+    void loadDiscoverQuery(selectedType(), selectedCatalogKey(), selectedGenre());
+  };
+
   const isBlankQuery = () => query().trim().length === 0;
 
   return (
     <section class={styles.screen}>
       <div class={styles.stickyHeader}>
-        <NuvioScreenHeader title="Search" class={styles.screenHeader} />
+        <NuvioScreenHeader
+          title="Search"
+          onToggleFullscreen={props.onToggleFullscreen}
+          class={styles.screenHeader}
+        />
         <div class={styles.inputFieldWrap}>
           <input
             ref={inputRef}
@@ -585,8 +608,9 @@ export function SearchScreen() {
         <div class={styles.discoverHeaderBlock}>
           <h2 class={styles.discoverTitle}>Discover</h2>
           <div class={styles.discoverFilters} data-focus-group="discover-filters">
-            <DiscoverDropdownChip
+            <NuvioDropdownChip
               focusId="discover-type"
+              ariaLabel="Filter by type"
               label={selectedType() ? formatTypeLabel(selectedType()!) : "Type"}
               selectedKey={selectedType() ?? ""}
               options={(discoverInit()?.types ?? []).map((t) => ({
@@ -596,8 +620,9 @@ export function SearchScreen() {
               disabled={(discoverInit()?.types.length ?? 0) === 0}
               onSelect={handleTypeChange}
             />
-            <DiscoverDropdownChip
+            <NuvioDropdownChip
               focusId="discover-catalog"
+              ariaLabel="Filter by catalog"
               label={activeCatalog()?.catalog_name ?? "Catalog"}
               selectedKey={selectedCatalogKey() ?? ""}
               options={catalogsForType().map((c) => ({
@@ -607,8 +632,9 @@ export function SearchScreen() {
               disabled={catalogsForType().length === 0}
               onSelect={handleCatalogChange}
             />
-            <DiscoverDropdownChip
+            <NuvioDropdownChip
               focusId="discover-genre"
+              ariaLabel="Filter by genre"
               label={selectedGenre() ?? "All Genres"}
               selectedKey={selectedGenre() ?? ""}
               options={genreDropdownOptions()}
@@ -627,7 +653,7 @@ export function SearchScreen() {
           </Show>
         </div>
 
-        <Show when={discoverError()}>
+        <Show when={discoverError() && discoverItems().length > 0}>
           {(msg) => (
             <div class={styles.errorBanner} role="alert">
               {msg()}
@@ -638,11 +664,13 @@ export function SearchScreen() {
         <Show
           when={!discoverLoading()}
           fallback={
-            <div class={styles.grid}>
-              <For each={Array.from({ length: 12 })}>
+            <div class={styles.grid} aria-hidden="true">
+              <For each={Array.from({ length: 14 })}>
                 {() => (
-                  <div class={styles.skeletonCard}>
-                    <Skeleton height="100%" />
+                  <div class={styles.skeletonGridCol}>
+                    <div class={`nuvio-skeleton ${styles.skeletonCard}`} />
+                    <div class={`nuvio-skeleton ${styles.skeletonLabelBar}`} />
+                    <div class={`nuvio-skeleton ${styles.skeletonDetailBar}`} />
                   </div>
                 )}
               </For>
@@ -653,24 +681,39 @@ export function SearchScreen() {
             when={discoverItems().length > 0}
             fallback={
               <div class={styles.stateCard}>
-                <h2 class="nuvio-title-md">Nothing in this Discover slice</h2>
+                <h2 class={styles.stateTitle}>
+                  {discoverError() ? "Could not load discover" : "No titles found"}
+                </h2>
                 <p class={styles.stateBody}>
-                  Switch Type, Catalog, or Genre above to browse another feed.
+                  {discoverError() ??
+                    "The selected catalog and filters did not return any items."}
                 </p>
+                <Show when={discoverError()}>
+                  <div class={styles.stateAction}>
+                    <NuvioPrimaryButton onClick={retryDiscover}>Retry</NuvioPrimaryButton>
+                  </div>
+                </Show>
               </div>
             }
           >
             <div class={styles.grid} data-focus-group="discover-grid">
               <For each={discoverItems()}>
-                {(item, idx) => (
-                  <PosterCard
-                    item={item}
-                    variant="grid"
-                    hoverPreviewEnabled
-                    focusId={`discover-item-${idx()}`}
-                    onOpenDetails={openDetails}
-                  />
-                )}
+                {(item, idx) => {
+                  const key = () => stableMetaKey(item.type, item.id);
+                  return (
+                    <PosterCard
+                      item={item}
+                      variant="grid"
+                      hoverPreviewEnabled
+                      inLibrary={librarySet().has(key())}
+                      watched={watchedSet().has(key())}
+                      focusId={`discover-item-${idx()}`}
+                      onOpenDetails={openDetails}
+                      onLibraryChange={handleCardLibraryChange}
+                      onWatchedChange={handleCardWatchedChange}
+                    />
+                  );
+                }}
               </For>
             </div>
           </Show>
@@ -684,7 +727,7 @@ export function SearchScreen() {
       </Show>
 
       <Show when={!isBlankQuery()}>
-        <Show when={searchError()}>
+        <Show when={searchError() && orderedSections().length > 0}>
           {(msg) => (
             <div class={styles.errorBanner} role="alert">
               {msg()}
@@ -693,17 +736,9 @@ export function SearchScreen() {
         </Show>
 
         <Show when={searchLoading() && orderedSections().length === 0}>
-          <div class={styles.railSkeleton}>
-            <Skeleton width="calc(180 * var(--dp))" height="calc(24 * var(--dp))" />
-            <div class={styles.shelfTrack}>
-              <For each={Array.from({ length: 6 })}>
-                {() => (
-                  <div class={styles.skeletonShelfCard}>
-                    <Skeleton height="100%" />
-                  </div>
-                )}
-              </For>
-            </div>
+          <div class={styles.skeletonStack}>
+            <SearchSkeletonRow />
+            <SearchSkeletonRow />
           </div>
         </Show>
 
@@ -713,16 +748,23 @@ export function SearchScreen() {
               <h2 class={styles.sectionTitle}>{section.title}</h2>
               <div class={styles.shelfTrack} data-focus-group={`search-${section.key}`}>
                 <For each={section.items}>
-                  {(item, idx) => (
-                    <PosterCard
-                      item={item}
-                      variant="shelf"
-                      widthPx={176}
-                      hoverPreviewEnabled
-                      focusId={`search-${section.key}-${idx()}`}
-                      onOpenDetails={openDetails}
-                    />
-                  )}
+                  {(item, idx) => {
+                    const key = () => stableMetaKey(item.type, item.id);
+                    return (
+                      <PosterCard
+                        item={item}
+                        variant="shelf"
+                        widthPx={176}
+                        hoverPreviewEnabled
+                        inLibrary={librarySet().has(key())}
+                        watched={watchedSet().has(key())}
+                        focusId={`search-${section.key}-${idx()}`}
+                        onOpenDetails={openDetails}
+                        onLibraryChange={handleCardLibraryChange}
+                        onWatchedChange={handleCardWatchedChange}
+                      />
+                    );
+                  }}
                 </For>
               </div>
             </section>
@@ -730,28 +772,30 @@ export function SearchScreen() {
         </For>
 
         <Show when={searchLoading() && orderedSections().length > 0}>
-          <div class={styles.discoverFooter}>
-            <LoadingArc size={22} />
-          </div>
+          <SearchSkeletonRow />
         </Show>
 
         <Show when={!searchLoading() && orderedSections().length === 0}>
           {(() => {
-            const info = emptyMessageForReason(searchEmptyReason());
+            const reason = searchEmptyReason();
+            const info = emptyMessageForReason(reason);
+            const body =
+              reason === "request_failed" && searchError() ? searchError()! : info.body;
             return (
               <div class={styles.stateCard}>
-                <h2 class="nuvio-title-md">{info.title}</h2>
-                <p class={styles.stateBody}>{info.body}</p>
-                <Show when={info.cta}>
+                <h2 class={styles.stateTitle}>{info.title}</h2>
+                <p class={styles.stateBody}>{body}</p>
+                <Show when={reason === "request_failed"}>
+                  <div class={styles.stateAction}>
+                    <NuvioPrimaryButton onClick={retrySearch}>Retry</NuvioPrimaryButton>
+                  </div>
+                </Show>
+                <Show when={reason !== "request_failed" && info.cta}>
                   {(cta) => (
-                    <div>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnPrimary}
-                        onClick={cta().onClick}
-                      >
+                    <div class={styles.stateAction}>
+                      <NuvioPrimaryButton onClick={cta().onClick}>
                         {cta().label}
-                      </button>
+                      </NuvioPrimaryButton>
                     </div>
                   )}
                 </Show>

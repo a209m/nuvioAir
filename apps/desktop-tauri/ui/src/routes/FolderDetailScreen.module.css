@@ -27,6 +27,10 @@
   transform: scale(1.06);
 }
 
+.backdropImg[data-preblurred="true"] {
+  filter: none;
+}
+
 .backdropScrim {
   position: absolute;
   inset: 0;

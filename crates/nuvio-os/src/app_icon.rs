@@ -36,11 +36,17 @@ pub struct IconApplyResult {
     pub requires_relaunch: bool,
 }
 
+impl Default for AppIconOption {
+    fn default() -> Self {
+        Self::ArcticBlue
+    }
+}
+
 impl AppIconOption {
     pub const ALL: [AppIconOption; 7] = [
+        Self::ArcticBlue,
         Self::Original,
         Self::Gold,
-        Self::ArcticBlue,
         Self::Emerald,
         Self::RoseGold,
         Self::Copper,
@@ -61,7 +67,7 @@ impl AppIconOption {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Original => "Original",
+            Self::Original => "Sky Blue",
             Self::Gold => "Gold",
             Self::ArcticBlue => "Arctic Blue",
             Self::Emerald => "Emerald",
@@ -72,7 +78,7 @@ impl AppIconOption {
     }
 
     pub const fn requires_gold_theme(self) -> bool {
-        matches!(self, Self::Gold)
+        false
     }
 
     pub const fn png_filename(self) -> &'static str {
@@ -132,13 +138,9 @@ impl AppIconOption {
     }
 }
 
-/// Reverts entitlement-gated `Gold` back to `Original` when entitlement is absent.
-pub const fn effective_icon(selected: AppIconOption, has_gold_theme: bool) -> AppIconOption {
-    if selected.requires_gold_theme() && !has_gold_theme {
-        AppIconOption::Original
-    } else {
-        selected
-    }
+/// Returns the selected icon colorway (all 7 Aero Wing colorways are unlocked for all users).
+pub const fn effective_icon(selected: AppIconOption, _has_gold_theme: bool) -> AppIconOption {
+    selected
 }
 
 /// Decodes raw PNG bytes into `(width, height, rgba_pixels)` for `window.set_icon` / `tray.set_icon`.
@@ -486,20 +488,22 @@ mod tests {
 
     #[test]
     fn exact_seven_colorways_and_gold_entitlement() {
+        assert_eq!(AppIconOption::default(), AppIconOption::ArcticBlue);
         assert_eq!(AppIconOption::ALL.len(), 7);
         let keys: Vec<_> = AppIconOption::ALL.into_iter().map(|i| i.key()).collect();
         assert_eq!(
             keys,
             vec![
+                "arctic_blue",
                 "original",
                 "gold",
-                "arctic_blue",
                 "emerald",
                 "rose_gold",
                 "copper",
                 "graphite"
             ]
         );
+        assert_eq!(AppIconOption::Original.display_name(), "Sky Blue");
         assert_eq!(
             AppIconOption::Gold.png_filename(),
             "app-icon-gold-transparent.png"
@@ -512,11 +516,10 @@ mod tests {
             AppIconOption::RoseGold.icns_filename(),
             "app-icon-rose_gold-transparent.icns"
         );
-        assert!(AppIconOption::Gold.requires_gold_theme());
-        assert_eq!(
-            effective_icon(AppIconOption::Gold, false),
-            AppIconOption::Original
-        );
+        for opt in AppIconOption::ALL {
+            assert!(!opt.requires_gold_theme());
+            assert_eq!(effective_icon(opt, false), opt);
+        }
         assert_eq!(
             effective_icon(AppIconOption::Gold, true),
             AppIconOption::Gold

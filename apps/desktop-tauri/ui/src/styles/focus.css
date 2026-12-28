@@ -88,26 +88,37 @@ html[data-nav-active="true"] [data-focus-group]:has([data-spatial-focused="true"
   animation: nuvio-focus-sheen 180ms var(--ease-standard) 1 both;
 }
 
-/* Shared 2400ms linear skeleton shimmer (paused when [data-screen-active="false"]) */
+/* Shared 2400ms linear compositor-only skeleton shimmer (Shimmer.kt, paused when inactive) */
 @keyframes nuvio-skeleton-shimmer {
   0% {
-    background-position: -200% 0;
+    transform: translateX(-100%);
   }
   100% {
-    background-position: 200% 0;
+    transform: translateX(100%);
   }
 }
 
 .nuvio-skeleton {
+  position: relative;
+  overflow: hidden;
   background-color: var(--skeleton);
+}
+
+.nuvio-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   background-image: linear-gradient(
     90deg,
     transparent 0%,
+    color-mix(in srgb, var(--shimmer) 35%, transparent) 25%,
     var(--shimmer) 50%,
+    color-mix(in srgb, var(--shimmer) 35%, transparent) 75%,
     transparent 100%
   );
-  background-size: 200% 100%;
+  transform: translateX(-100%);
   animation: nuvio-skeleton-shimmer 2400ms linear infinite;
+  pointer-events: none;
 }
 
 /* 2000ms accent SVG loading spinner rotation */
@@ -149,8 +160,8 @@ html[data-nav-active="true"] [data-focus-group]:has([data-spatial-focused="true"
     animation: none;
     opacity: 0;
   }
-  .nuvio-skeleton {
+  .nuvio-skeleton::after {
     animation: none;
-    background-image: none;
+    display: none;
   }
 }

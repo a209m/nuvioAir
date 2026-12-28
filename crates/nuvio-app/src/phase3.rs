@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, FixedOffset, Local};
 use nuvio_catalog::discovery::{
     AddonCatalogSource, AddonMetaPayload, AddonVideoEpisode, BoxFuture as CatalogBoxFuture,
-    CatalogDescriptor, CatalogExtraProperty, CatalogExtraValue, CatalogItemPreview,
-    CatalogScrollPosition, CatalogTarget, ContinueWatchingCardStyle, ContinueWatchingClickAction,
-    ContinueWatchingItem, ContinueWatchingSortMode, DesktopRowContinuation, DiscoverCatalogOption,
+    CW_COMPLETION_HIDE_RATIO, CatalogDescriptor, CatalogExtraProperty, CatalogExtraValue,
+    CatalogItemPreview, CatalogScrollPosition, CatalogTarget, ContinueWatchingCardStyle,
+    ContinueWatchingClickAction, ContinueWatchingItem, ContinueWatchingOutput,
+    ContinueWatchingSortMode, DesktopRowContinuation, DiscoverCatalogOption,
     DiscoverFilters, EntityBrowseTarget, EpisodeAvailabilityBadge, EpisodeRatingsVisibility,
-    HERO_SOURCE_SELECTION_LIMIT, HeroBackgroundMode, HeroEnrichedItem, HomeCatalogPreference,
+    HERO_META_FETCH_CONCURRENCY, HERO_SOURCE_SELECTION_LIMIT, HeroBackgroundMode,
+    HeroEnrichedItem, HomeCatalogPreference,
     HomeCatalogSection, HomeCatalogSettings, IndexedSearchSection, META_SCREEN_SETTINGS_NAMESPACE,
     MetaDetailsResolverDeps, MetaEpisodeCardStyle, MetaScreenBackgroundMode,
     MetaScreenSectionConfig, MetaScreenSettings, PersonDetailView, ResolvedEpisode,
@@ -33,6 +35,7 @@ use nuvio_catalog::discovery::{
     season_display_order, set_recent_searches_enabled, stream_search, today_iso_date,
     today_iso_string,
 };
+use nuvio_catalog::discovery::details::merge_meta_people;
 use nuvio_catalog::library::{
     CALENDAR_MAX_TARGETS, CalendarBadge, CalendarEntry, CalendarMonth, CalendarProgressInput,
     CalendarSeries, CalendarViewMode, CalendarWatchedInput, CollectionFolder, CollectionModel,
@@ -67,17 +70,29 @@ use nuvio_core::{AppError, AppStorage, redact_sensitive};
 use nuvio_streams::{AddonClient, AddonRepository, ManagedAddon};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::facade::AppFacade;
+use crate::facade::{AppFacade, RemoteImageFetchRequest, fetch_remote_image_with_client};
 
 const NS_HOME_SETTINGS: &str = "home_catalog_settings";
+const NS_CW_ENRICHMENT: &str = "continue_watching_enrichment";
 const NS_META_EXTRA_SETTINGS: &str = "meta_screen_extra";
 const NS_PERSONAL_RATINGS: &str = "personal_ratings";
+const KV_CW_CACHE_PREFIX: &str = "cw_cache:";
+const KV_HERO_META_PREFIX: &str = "hero_meta:";
 const KV_CALENDAR_LAST_REFRESHED: &str = "calendar_last_refreshed_ms";
 const KV_CALENDAR_FAILURES: &str = "calendar_failures";
+const CW_META_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+const CW_SERIES_INCOMPLETE_TTL_MS: i64 = 4 * 60 * 60 * 1_000;
+const HERO_META_CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+const HERO_META_CACHE_MAX_ENTRIES: i64 = 128;
+const HERO_ENRICH_BUDGET: Duration = Duration::from_millis(3_000);
+const CW_NEG_CACHE_TTL: Duration = Duration::from_secs(600);
+const CW_LIVE_ENRICH_LIMIT: usize = 16;
+const CW_LIVE_ENRICH_CONCURRENCY: usize = 4;
+const CW_LIVE_ENRICH_BUDGET: Duration = Duration::from_secs(4);
 const FOLDER_PAGE_STEP: usize = 20;
 const HOME_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_DUPLICATE_PAGES: u32 = 3;
@@ -106,7 +121,7 @@ pub(crate) struct HomeCacheSlot {
     pub rows: Vec<HomeCatalogSection>,
     pub continuations: HashMap<String, DesktopRowContinuation>,
     pub descriptors_by_key: HashMap<String, CatalogDescriptor>,
-    pub hero_items: Vec<HeroEnrichedItem>,
+    pub hero_items: Vec<HeroEnrichedItemDto>,
     pub continue_watching: Vec<ContinueWatchingItem>,
     pub upcoming: Vec<ContinueWatchingItem>,
 }
@@ -166,7 +181,7 @@ impl Default for StoredHomeSettings {
     fn default() -> Self {
         Self {
             settings: HomeCatalogSettings::default(),
-            hero_mode: HeroBackgroundMode::Normal,
+            hero_mode: HeroBackgroundMode::DominantColor,
             cw_style: ContinueWatchingCardStyle::Card,
             cw_sort_mode: ContinueWatchingSortMode::Default,
             cw_click_action: ContinueWatchingClickAction::Details,
@@ -504,7 +519,10 @@ pub struct MetaDetailsDto {
     pub shuffle_available: bool,
     pub shuffle_enabled: bool,
     pub shuffle_include_watched: bool,
+    #[serde(default)]
     pub dominant_color_hex: Option<String>,
+    #[serde(default)]
+    pub rating_available: bool,
     pub stream_autoplay_enabled: bool,
     pub has_library_tracking_removal_warning: bool,
 }
@@ -870,6 +888,7 @@ impl CatalogAddonSource {
 impl AddonCatalogSource for CatalogAddonSource {
     fn list_catalog_descriptors(&self) -> CatalogBoxFuture<'_, Result<Vec<CatalogDescriptor>, AppError>> {
         Box::pin(async move {
+            let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
             let mut out = Vec::new();
             for addon in self.active_addons() {
                 let Some(manifest) = addon.manifest else {
@@ -975,20 +994,21 @@ impl AddonCatalogSource for CatalogAddonSource {
     ) -> CatalogBoxFuture<'_, Result<Vec<AddonMetaPayload>, AppError>> {
         let mtype = content_type.to_owned();
         let item_id = id.to_owned();
-        let targets: Vec<(String, String)> = self
-            .active_addons()
-            .into_iter()
-            .filter_map(|a| {
-                let m = a.manifest?;
-                if m.supports_resource("meta", &mtype, &item_id) {
-                    Some((m.id, m.transport_url))
-                } else {
-                    None
-                }
-            })
-            .collect();
         let client = self.client.clone();
         Box::pin(async move {
+            let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
+            let targets: Vec<(String, String)> = self
+                .active_addons()
+                .into_iter()
+                .filter_map(|a| {
+                    let m = a.manifest?;
+                    if m.supports_resource("meta", &mtype, &item_id) {
+                        Some((m.id, m.transport_url))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let mut join_set = JoinSet::new();
             for (addon_id, url) in targets {
                 let c = client.clone();
@@ -1093,6 +1113,115 @@ fn parse_catalog_metas(root: &Value, fallback_type: &str) -> Vec<MetaPreview> {
         .unwrap_or_default()
 }
 
+fn normalize_person_photo(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        Some(format!("https://image.tmdb.org/t/p/w300{trimmed}"))
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn parse_people_value(v: Option<&Value>) -> Vec<MetaPerson> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(n) => (!n.trim().is_empty()).then(|| MetaPerson {
+                    name: n.trim().to_owned(),
+                    role: None,
+                    photo: None,
+                    tmdb_id: None,
+                }),
+                Value::Object(o) => {
+                    let name = json_opt_str(o.get("name"))?;
+                    let role = json_opt_str(o.get("character"))
+                        .or_else(|| json_opt_str(o.get("role")));
+                    let photo = normalize_person_photo(
+                        json_opt_str(o.get("photo"))
+                            .or_else(|| json_opt_str(o.get("profile_path"))),
+                    );
+                    let tmdb_id = o
+                        .get("tmdbId")
+                        .and_then(Value::as_i64)
+                        .filter(|&id| id > 0)
+                        .or_else(|| {
+                            o.get("tmdb_id")
+                                .and_then(Value::as_i64)
+                                .filter(|&id| id > 0)
+                        });
+                    Some(MetaPerson {
+                        name,
+                        role,
+                        photo,
+                        tmdb_id,
+                    })
+                }
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(csv)) => csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| MetaPerson {
+                name: name.to_owned(),
+                role: None,
+                photo: None,
+                tmdb_id: None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_links_people(links: Option<&Value>, categories: &[&str]) -> Vec<MetaPerson> {
+    links
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .filter_map(|o| {
+                    let cat = o.get("category").and_then(Value::as_str)?.trim();
+                    if !categories.iter().any(|c| c.eq_ignore_ascii_case(cat)) {
+                        return None;
+                    }
+                    let name = json_opt_str(o.get("name"))?;
+                    Some(MetaPerson {
+                        name,
+                        role: None,
+                        photo: None,
+                        tmdb_id: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_app_extras_season_posters(
+    app_extras: Option<&serde_json::Map<String, Value>>,
+    season_posters: &mut HashMap<i32, String>,
+) {
+    let Some(extras) = app_extras else {
+        return;
+    };
+    let keyed = extras
+        .get("seasonPosters")
+        .or_else(|| extras.get("seasonPosterByNumber"))
+        .and_then(Value::as_object);
+    if let Some(map) = keyed {
+        for (k, v) in map {
+            if let (Ok(season_num), Some(url)) = (k.trim().parse::<i32>(), json_opt_str(Some(v))) {
+                season_posters.entry(season_num).or_insert(url);
+            }
+        }
+    }
+}
+
 fn parse_addon_meta_payload(
     root: &Value,
     addon_id: &str,
@@ -1118,29 +1247,44 @@ fn parse_addon_meta_payload(
             g
         }
     };
-    let cast = meta
-        .get("cast")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| match item {
-                    Value::String(n) => (!n.trim().is_empty()).then(|| MetaPerson {
-                        name: n.trim().to_owned(),
-                        role: None,
-                        photo: None,
-                        tmdb_id: None,
-                    }),
-                    Value::Object(o) => Some(MetaPerson {
-                        name: json_opt_str(o.get("name"))?,
-                        role: json_opt_str(o.get("character")).or_else(|| json_opt_str(o.get("role"))),
-                        photo: json_opt_str(o.get("photo")),
-                        tmdb_id: o.get("tmdbId").or_else(|| o.get("tmdb_id")).and_then(Value::as_i64),
-                    }),
-                    _ => None,
-                })
+    let app_extras = meta.get("app_extras").and_then(Value::as_object);
+    let cast = {
+        let extra_cast = parse_people_value(app_extras.and_then(|e| e.get("cast")));
+        let top_cast = parse_people_value(meta.get("cast"));
+        let link_cast = parse_links_people(meta.get("links"), &["cast", "actor", "actors"]);
+        let merged = merge_meta_people(&extra_cast, &top_cast);
+        merge_meta_people(&merged, &link_cast)
+    };
+    let director = {
+        let base = json_str_vec(meta.get("director"));
+        if !base.is_empty() {
+            base
+        } else {
+            let from_extras = parse_people_value(app_extras.and_then(|e| e.get("directors")));
+            let from_links = parse_links_people(meta.get("links"), &["director", "directors"]);
+            merge_meta_people(&from_extras, &from_links)
+                .into_iter()
+                .map(|p| p.name)
                 .collect()
-        })
-        .unwrap_or_default();
+        }
+    };
+    let writer = {
+        let base = json_str_vec(meta.get("writer"));
+        if !base.is_empty() {
+            base
+        } else {
+            let from_extras = parse_people_value(app_extras.and_then(|e| e.get("writers")));
+            let from_links =
+                parse_links_people(meta.get("links"), &["writer", "writers", "screenplay"]);
+            merge_meta_people(&from_extras, &from_links)
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        }
+    };
+    let age_rating = json_opt_str(meta.get("ageRating"))
+        .or_else(|| app_extras.and_then(|e| json_opt_str(e.get("certificationLocal"))))
+        .or_else(|| app_extras.and_then(|e| json_opt_str(e.get("certification"))));
 
     let trailers = meta
         .get("trailers")
@@ -1226,6 +1370,7 @@ fn parse_addon_meta_payload(
                 .collect()
         })
         .unwrap_or_default();
+    parse_app_extras_season_posters(app_extras, &mut season_posters);
 
     Some(AddonMetaPayload {
         addon_id: addon_id.to_owned(),
@@ -1241,11 +1386,11 @@ fn parse_addon_meta_payload(
         last_air_date: json_opt_str(meta.get("lastAirDate")),
         status: json_opt_str(meta.get("status")),
         imdb_rating,
-        age_rating: json_opt_str(meta.get("ageRating")),
+        age_rating,
         runtime: json_opt_str(meta.get("runtime")),
         genres,
-        director: json_str_vec(meta.get("director")),
-        writer: json_str_vec(meta.get("writer")),
+        director,
+        writer,
         cast,
         production_companies: parse_companies(meta.get("productionCompanies")),
         networks: parse_companies(meta.get("networks")),
@@ -2070,9 +2215,310 @@ fn load_progress_for_content(
         .unwrap_or_default()
 }
 
-fn load_cw_inputs(storage: &AppStorage, profile_index: i64) -> Vec<ContinueWatchingItem> {
-    let items: Vec<(String, String, Option<String>, Option<i32>, Option<i32>, i64, i64, i64)> = storage
-        .with_conn(|conn| {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CwCachedEpisode {
+    season: i32,
+    episode: i32,
+    video_id: String,
+    title: Option<String>,
+    thumbnail: Option<String>,
+    released: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CwCachedMeta {
+    name: Option<String>,
+    poster: Option<String>,
+    background: Option<String>,
+    logo: Option<String>,
+    #[serde(default)]
+    episodes: Vec<CwCachedEpisode>,
+    #[serde(default)]
+    cached_at_ms: i64,
+}
+
+struct CwRawData {
+    in_progress: Vec<ContinueWatchingItem>,
+    raw_types_by_key: HashMap<String, String>,
+    library_meta: HashMap<String, CwCachedMeta>,
+    watched_episodes_by_series: HashMap<String, HashSet<(i32, i32)>>,
+    latest_watched_ep_by_series: HashMap<String, (i32, i32, i64, String)>,
+}
+
+fn non_blank_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_cw_parent_id(raw: &str, known_se: Option<(i32, i32)>) -> String {
+    let trimmed = raw.trim();
+    if let Some((s, e)) = known_se {
+        if s > 0 && e > 0 {
+            let suffix = format!(":{s}:{e}");
+            if let Some(parent) = trimmed.strip_suffix(&suffix)
+                && !parent.is_empty()
+            {
+                return parent.to_owned();
+            }
+        }
+        return trimmed.to_owned();
+    }
+    if let Some((rest, ep)) = trimmed.rsplit_once(':')
+        && !ep.is_empty()
+        && ep.bytes().all(|b| b.is_ascii_digit())
+        && let Some((parent, season)) = rest.rsplit_once(':')
+        && !parent.is_empty()
+        && !season.is_empty()
+        && season.bytes().all(|b| b.is_ascii_digit())
+    {
+        let is_imdb = parent.starts_with("tt")
+            && parent.len() > 2
+            && parent[2..].bytes().all(|b| b.is_ascii_digit());
+        // Preserve 3-segment numeric IDs like `kitsu:12345:1` / `tmdb:550:1`.
+        if is_imdb || parent.contains(':') {
+            return parent.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn canonical_cw_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tv" | "show" | "tvshow" | "anime" => "series".to_owned(),
+        "film" => "movie".to_owned(),
+        other if !other.is_empty() => other.to_owned(),
+        _ => "movie".to_owned(),
+    }
+}
+
+fn cw_cache_key(content_type: &str, content_id: &str) -> String {
+    format!(
+        "{KV_CW_CACHE_PREFIX}{}:{}",
+        canonical_cw_type(content_type),
+        normalize_cw_parent_id(content_id, None)
+    )
+}
+
+fn merge_cw_episode(dst: &mut CwCachedEpisode, src: &CwCachedEpisode) {
+    if dst.video_id.trim().is_empty() && !src.video_id.trim().is_empty() {
+        dst.video_id = src.video_id.clone();
+    }
+    if dst.title.is_none() {
+        dst.title = non_blank_opt(src.title.as_deref());
+    }
+    if dst.thumbnail.is_none() {
+        dst.thumbnail = non_blank_opt(src.thumbnail.as_deref());
+    }
+    if dst.released.is_none() {
+        dst.released = non_blank_opt(src.released.as_deref());
+    }
+}
+
+fn merge_cw_meta(base: &mut CwCachedMeta, overlay: &CwCachedMeta) {
+    if non_blank_opt(base.name.as_deref()).is_none() {
+        base.name = non_blank_opt(overlay.name.as_deref());
+    }
+    if non_blank_opt(base.poster.as_deref()).is_none() {
+        base.poster = non_blank_opt(overlay.poster.as_deref());
+    }
+    if non_blank_opt(base.background.as_deref()).is_none() {
+        base.background = non_blank_opt(overlay.background.as_deref());
+    }
+    if non_blank_opt(base.logo.as_deref()).is_none() {
+        base.logo = non_blank_opt(overlay.logo.as_deref());
+    }
+    if base.cached_at_ms == 0 {
+        base.cached_at_ms = overlay.cached_at_ms;
+    }
+    if !overlay.episodes.is_empty() {
+        let mut by_se: HashMap<(i32, i32), usize> = base
+            .episodes
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| ((e.season, e.episode), idx))
+            .collect();
+        for ep in &overlay.episodes {
+            if ep.season <= 0 || ep.episode <= 0 {
+                continue;
+            }
+            if let Some(&idx) = by_se.get(&(ep.season, ep.episode)) {
+                merge_cw_episode(&mut base.episodes[idx], ep);
+            } else {
+                by_se.insert((ep.season, ep.episode), base.episodes.len());
+                base.episodes.push(ep.clone());
+            }
+        }
+        base.episodes.sort_by_key(|e| (e.season, e.episode));
+    }
+}
+
+fn parse_cw_legacy_entry(
+    obj: &serde_json::Map<String, Value>,
+    out: &mut HashMap<String, CwCachedMeta>,
+) {
+    let Some(raw_id) = json_opt_str(obj.get("contentId")).or_else(|| json_opt_str(obj.get("content_id"))) else {
+        return;
+    };
+    let season = obj.get("season").and_then(Value::as_i64).map(|v| v as i32);
+    let episode = obj.get("episode").and_then(Value::as_i64).map(|v| v as i32);
+    let known_se = match (season, episode) {
+        (Some(s), Some(e)) if s > 0 && e > 0 => Some((s, e)),
+        _ => None,
+    };
+    let parent_id = normalize_cw_parent_id(&raw_id, known_se);
+    if parent_id.is_empty() {
+        return;
+    }
+    let ctype = json_opt_str(obj.get("contentType"))
+        .or_else(|| json_opt_str(obj.get("content_type")))
+        .unwrap_or_else(|| {
+            if season.is_some_and(|s| s > 0) && episode.is_some_and(|e| e > 0) {
+                "series".to_owned()
+            } else {
+                "movie".to_owned()
+            }
+        });
+    let key = cw_cache_key(&ctype, &parent_id);
+    let mut incoming = CwCachedMeta {
+        name: json_opt_str(obj.get("name")).or_else(|| json_opt_str(obj.get("title"))),
+        poster: json_opt_str(obj.get("poster")),
+        background: json_opt_str(obj.get("backdrop")).or_else(|| json_opt_str(obj.get("background"))),
+        logo: json_opt_str(obj.get("logo")),
+        episodes: Vec::new(),
+        cached_at_ms: 0,
+    };
+    if let (Some(s), Some(e)) = (season, episode)
+        && s > 0
+        && e > 0
+    {
+        incoming.episodes.push(CwCachedEpisode {
+            season: s,
+            episode: e,
+            video_id: json_opt_str(obj.get("videoId"))
+                .or_else(|| json_opt_str(obj.get("video_id")))
+                .unwrap_or_else(|| format!("{parent_id}:{s}:{e}")),
+            title: json_opt_str(obj.get("episodeTitle"))
+                .or_else(|| json_opt_str(obj.get("episode_title"))),
+            thumbnail: json_opt_str(obj.get("episodeThumbnail"))
+                .or_else(|| json_opt_str(obj.get("episode_thumbnail"))),
+            released: json_opt_str(obj.get("released")),
+        });
+    }
+    let entry = out.entry(key).or_default();
+    merge_cw_meta(entry, &incoming);
+}
+
+fn load_legacy_cw_enrichment(
+    storage: &AppStorage,
+    profile_index: i64,
+) -> HashMap<String, CwCachedMeta> {
+    let mut out = HashMap::new();
+    let Ok(Some(raw)) = storage.get_profile_setting(profile_index, NS_CW_ENRICHMENT) else {
+        return out;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return out;
+    };
+    let Some(root_obj) = root.as_object() else {
+        return out;
+    };
+    let mut collect_bucket = |obj: &serde_json::Map<String, Value>| {
+        for field in ["inProgress", "nextUp"] {
+            if let Some(arr) = obj.get(field).and_then(Value::as_array) {
+                for item in arr.iter().filter_map(Value::as_object) {
+                    parse_cw_legacy_entry(item, &mut out);
+                }
+            }
+        }
+    };
+    collect_bucket(root_obj);
+    for child in root_obj.values() {
+        if let Some(child_obj) = child.as_object() {
+            collect_bucket(child_obj);
+        }
+    }
+    out
+}
+
+fn load_cw_kv_cache(
+    storage: &AppStorage,
+    keys: &[String],
+    now_ms: i64,
+) -> HashMap<String, CwCachedMeta> {
+    let mut out = HashMap::new();
+    if keys.is_empty() {
+        return out;
+    }
+    let _ = storage.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT value_json FROM kv_global WHERE key = ?1")?;
+        for key in keys {
+            let mut rows = stmt.query_map([key.as_str()], |r| r.get::<_, String>(0))?;
+            if let Some(Ok(raw)) = rows.next()
+                && let Ok(meta) = serde_json::from_str::<CwCachedMeta>(&raw)
+            {
+                let is_incomplete_series =
+                    key.starts_with("cw_cache:series:") && meta.episodes.is_empty();
+                let ttl_ms = if is_incomplete_series {
+                    CW_SERIES_INCOMPLETE_TTL_MS
+                } else {
+                    CW_META_CACHE_TTL_MS
+                };
+                if meta.cached_at_ms > 0 && now_ms.saturating_sub(meta.cached_at_ms) < ttl_ms {
+                    out.insert(key.clone(), meta);
+                }
+            }
+        }
+        Ok(())
+    });
+    out
+}
+
+fn apply_cw_meta_to_item(item: &mut ContinueWatchingItem, meta: &CwCachedMeta) {
+    let needs_title = item.title.trim().is_empty() || item.title == item.parent_meta_id;
+    if needs_title
+        && let Some(name) = non_blank_opt(meta.name.as_deref())
+    {
+        item.title = name;
+    }
+    if non_blank_opt(item.background.as_deref()).is_none() {
+        item.background = non_blank_opt(meta.background.as_deref());
+    }
+    if non_blank_opt(item.poster.as_deref()).is_none() {
+        item.poster = non_blank_opt(meta.poster.as_deref());
+    }
+    if non_blank_opt(item.logo.as_deref()).is_none() {
+        item.logo = non_blank_opt(meta.logo.as_deref());
+    }
+    if let (Some(s), Some(e)) = (item.season_number, item.episode_number)
+        && let Some(ep) = meta.episodes.iter().find(|ep| ep.season == s && ep.episode == e)
+    {
+        if non_blank_opt(item.episode_title.as_deref()).is_none() {
+            item.episode_title = non_blank_opt(ep.title.as_deref());
+        }
+        if non_blank_opt(item.episode_thumbnail.as_deref()).is_none() {
+            item.episode_thumbnail = non_blank_opt(ep.thumbnail.as_deref());
+        }
+        if non_blank_opt(item.released.as_deref()).is_none() {
+            item.released = non_blank_opt(ep.released.as_deref());
+        }
+    }
+    item.image_url = item
+        .episode_thumbnail
+        .clone()
+        .or_else(|| item.background.clone())
+        .or_else(|| item.poster.clone());
+}
+
+fn load_cw_raw_data(storage: &AppStorage, profile_index: i64) -> CwRawData {
+    let mut progress_rows: Vec<(String, String, Option<String>, Option<i32>, Option<i32>, i64, i64, i64)> =
+        Vec::new();
+    let mut library_meta: HashMap<String, CwCachedMeta> = HashMap::new();
+    let mut watched_movies: HashMap<String, i64> = HashMap::new();
+    let mut watched_episodes_ts: HashMap<(String, i32, i32), i64> = HashMap::new();
+
+    let _ = storage.with_conn(|conn| {
+        {
             let mut stmt = conn.prepare(
                 "SELECT content_id, content_type, video_id, season, episode, position_ms, duration_ms, last_watched
                  FROM watch_progress
@@ -2092,78 +2538,474 @@ fn load_cw_inputs(storage: &AppStorage, profile_index: i64) -> Vec<ContinueWatch
                     r.get(7)?,
                 ))
             })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
-        })
-        .unwrap_or_default();
-
-    let lib_names: HashMap<String, LibraryItem> = storage
-        .with_conn(|conn| {
+            progress_rows = rows.collect::<Result<Vec<_>, _>>()?;
+        }
+        {
             let mut stmt = conn.prepare(
-                "SELECT content_id, content_type, name, poster, background, logo FROM library_items WHERE profile_index = ?1",
+                "SELECT content_id, content_type, name, poster, background, logo
+                 FROM library_items WHERE profile_index = ?1",
             )?;
             let rows = stmt.query_map([profile_index], |r| {
-                Ok(LibraryItem {
-                    id: r.get(0)?,
-                    content_type: r.get(1)?,
-                    name: r.get(2)?,
-                    poster: r.get(3)?,
-                    banner: r.get(4)?,
-                    logo: r.get(5)?,
-                    ..LibraryItem::default()
-                })
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
             })?;
-            let mut map = HashMap::new();
-            for row in rows {
-                if let Ok(li) = row {
-                    map.insert(li.id.clone(), li);
+            for row in rows.flatten() {
+                let (cid, ctype, name, poster, background, logo) = row;
+                let key = cw_cache_key(&ctype, &cid);
+                let incoming = CwCachedMeta {
+                    name: non_blank_opt(name.as_deref()),
+                    poster: non_blank_opt(poster.as_deref()),
+                    background: non_blank_opt(background.as_deref()),
+                    logo: non_blank_opt(logo.as_deref()),
+                    episodes: Vec::new(),
+                    cached_at_ms: 0,
+                };
+                merge_cw_meta(library_meta.entry(key).or_default(), &incoming);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT content_id, season, episode, watched_at
+                 FROM watched_items WHERE profile_index = ?1",
+            )?;
+            let rows = stmt.query_map([profile_index], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i32>>(1)?,
+                    r.get::<_, Option<i32>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (cid, season, episode, watched_at) = row;
+                match (season, episode) {
+                    (Some(s), Some(e)) if s > 0 && e > 0 => {
+                        let parent_id = normalize_cw_parent_id(&cid, Some((s, e)));
+                        let entry = watched_episodes_ts
+                            .entry((parent_id, s, e))
+                            .or_insert(watched_at);
+                        if watched_at > *entry {
+                            *entry = watched_at;
+                        }
+                    }
+                    (None, None) => {
+                        // Do not strip `:s:e` on untyped `(None, None)` rows so episode entries cannot hide a whole series.
+                        let parent_id = cid.trim().to_owned();
+                        let entry = watched_movies.entry(parent_id).or_insert(watched_at);
+                        if watched_at > *entry {
+                            *entry = watched_at;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(map)
-        })
-        .unwrap_or_default();
+        }
+        Ok(())
+    });
 
-    items
-        .into_iter()
-        .map(
-            |(content_id, content_type, video_id, season, episode, position_ms, duration_ms, last_watched)| {
-                let lib = lib_names.get(&content_id);
-                let vid = video_id.unwrap_or_else(|| match (season, episode) {
-                    (Some(s), Some(e)) => format!("{content_id}:{s}:{e}"),
-                    _ => content_id.clone(),
-                });
-                let subtitle = match (season, episode) {
-                    (Some(s), Some(e)) => Some(format!("S{s} E{e}")),
-                    _ => None,
-                };
-                ContinueWatchingItem {
-                    title: lib.map_or_else(|| content_id.clone(), |l| l.name.clone()),
-                    subtitle,
-                    image_url: lib.and_then(|l| l.banner.clone().or_else(|| l.poster.clone())),
-                    logo: lib.and_then(|l| l.logo.clone()),
-                    poster: lib.and_then(|l| l.poster.clone()),
-                    background: lib.and_then(|l| l.banner.clone()),
-                    parent_meta_id: content_id,
-                    parent_meta_type: content_type,
-                    video_id: vid,
-                    season_number: season,
-                    episode_number: episode,
-                    episode_title: None,
-                    episode_thumbnail: None,
-                    released: None,
-                    is_next_up: false,
-                    next_up_seed_season: None,
-                    next_up_seed_episode: None,
-                    resume_position_ms: position_ms,
-                    duration_ms,
-                    last_updated_epoch_ms: last_watched,
-                    is_release_alert: false,
-                    is_premiere: false,
-                    shuffle_playback: false,
-                    is_rewatch: false,
-                }
-            },
+    let mut watched_episodes_by_series: HashMap<String, HashSet<(i32, i32)>> = HashMap::new();
+    let mut latest_watched_ep_by_series: HashMap<String, (i32, i32, i64, String)> = HashMap::new();
+    let mut record_watched_ep = |parent_id: &str, s: i32, e: i32, ts: i64, ctype: &str| {
+        if s <= 0 || e <= 0 {
+            return;
+        }
+        watched_episodes_by_series
+            .entry(parent_id.to_owned())
+            .or_default()
+            .insert((s, e));
+        match latest_watched_ep_by_series.get(parent_id) {
+            Some(&(cur_s, cur_e, cur_ts, _))
+                if cur_ts > ts || (cur_ts == ts && (cur_s, cur_e) >= (s, e)) => {}
+            _ => {
+                latest_watched_ep_by_series
+                    .insert(parent_id.to_owned(), (s, e, ts, ctype.to_owned()));
+            }
+        }
+    };
+
+    for ((parent_id, s, e), ts) in &watched_episodes_ts {
+        record_watched_ep(parent_id, *s, *e, *ts, "series");
+    }
+
+    let mut in_progress = Vec::with_capacity(progress_rows.len());
+    let mut raw_types_by_key: HashMap<String, String> = HashMap::new();
+    for (content_id, content_type, video_id, season, episode, position_ms, duration_ms, last_watched) in
+        progress_rows
+    {
+        let known_se = match (season, episode) {
+            (Some(s), Some(e)) if s > 0 && e > 0 => Some((s, e)),
+            _ => None,
+        };
+        let parent_id = normalize_cw_parent_id(&content_id, known_se);
+        let raw_type = {
+            let t = content_type.trim().to_ascii_lowercase();
+            if t.is_empty() { "movie".to_owned() } else { t }
+        };
+        let ctype = canonical_cw_type(&raw_type);
+        raw_types_by_key
+            .entry(cw_cache_key(&ctype, &parent_id))
+            .or_insert(raw_type);
+        if let (Some(s), Some(e)) = (season, episode)
+            && s > 0
+            && e > 0
+            && duration_ms > 0
+            && (position_ms.max(0) as f64 / duration_ms as f64) >= CW_COMPLETION_HIDE_RATIO
+        {
+            record_watched_ep(&parent_id, s, e, last_watched, &ctype);
+        }
+
+        let hidden_by_watched = match (season, episode) {
+            (None, None) => watched_movies
+                .get(&parent_id)
+                .is_some_and(|&w| w >= last_watched),
+            (Some(s), Some(e)) if s > 0 && e > 0 => watched_episodes_ts
+                .get(&(parent_id.clone(), s, e))
+                .is_some_and(|&w| w >= last_watched),
+            _ => false,
+        };
+        if hidden_by_watched {
+            continue;
+        }
+
+        let vid = video_id.unwrap_or_else(|| match (season, episode) {
+            (Some(s), Some(e)) => format!("{parent_id}:{s}:{e}"),
+            _ => parent_id.clone(),
+        });
+        let subtitle = match (season, episode) {
+            (Some(s), Some(e)) => Some(format!("S{s} E{e}")),
+            _ => None,
+        };
+        in_progress.push(ContinueWatchingItem {
+            title: parent_id.clone(),
+            subtitle,
+            image_url: None,
+            logo: None,
+            poster: None,
+            background: None,
+            parent_meta_id: parent_id,
+            parent_meta_type: ctype,
+            video_id: vid,
+            season_number: season,
+            episode_number: episode,
+            episode_title: None,
+            episode_thumbnail: None,
+            released: None,
+            is_next_up: false,
+            next_up_seed_season: None,
+            next_up_seed_episode: None,
+            resume_position_ms: position_ms,
+            duration_ms,
+            last_updated_epoch_ms: last_watched,
+            is_release_alert: false,
+            is_premiere: false,
+            shuffle_playback: false,
+            is_rewatch: false,
+        });
+    }
+
+    CwRawData {
+        in_progress,
+        raw_types_by_key,
+        library_meta,
+        watched_episodes_by_series,
+        latest_watched_ep_by_series,
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HeroCachedEnrichment {
+    #[serde(default)]
+    genres: Vec<String>,
+    runtime: Option<String>,
+    status: Option<String>,
+    age_rating: Option<String>,
+    language: Option<String>,
+    imdb_rating: Option<String>,
+    description: Option<String>,
+    logo: Option<String>,
+    dominant_color_hex: Option<String>,
+    dominant_art_url: Option<String>,
+    #[serde(default)]
+    meta_fetched_at_ms: Option<i64>,
+}
+
+impl HeroCachedEnrichment {
+    fn has_meta_fields(&self) -> bool {
+        !self.genres.is_empty()
+            || self.runtime.is_some()
+            || self.status.is_some()
+            || self.age_rating.is_some()
+            || self.language.is_some()
+    }
+
+    fn has_any_fields(&self) -> bool {
+        self.has_meta_fields()
+            || self.imdb_rating.is_some()
+            || self.description.is_some()
+            || self.logo.is_some()
+    }
+}
+
+fn hero_cache_key(content_type: &str, id: &str) -> String {
+    format!(
+        "{KV_HERO_META_PREFIX}{}:{}",
+        canonical_cw_type(content_type),
+        id.trim().to_ascii_lowercase()
+    )
+}
+
+fn clamp_dominant_hex_for_dark_bg(hex: &str) -> Option<String> {
+    let raw = hex.trim().strip_prefix('#')?;
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0;
+    const MAX_HERO_BG_LUMA: f32 = 0.32;
+    let (r, g, b) = if luma > MAX_HERO_BG_LUMA {
+        let scale = MAX_HERO_BG_LUMA / luma;
+        (
+            (f32::from(r) * scale).floor().clamp(0.0, 255.0) as u8,
+            (f32::from(g) * scale).floor().clamp(0.0, 255.0) as u8,
+            (f32::from(b) * scale).floor().clamp(0.0, 255.0) as u8,
         )
-        .collect()
+    } else {
+        (r, g, b)
+    };
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+fn apply_hero_cached_enrichment(
+    item: &mut HeroEnrichedItem,
+    cached: &HeroCachedEnrichment,
+    overwrite: bool,
+) {
+    if !cached.genres.is_empty() && (overwrite || item.genres.is_empty()) {
+        item.genres = cached.genres.clone();
+    }
+    if cached.runtime.is_some()
+        && (overwrite || item.runtime.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        item.runtime = cached.runtime.clone();
+    }
+    if cached.status.is_some()
+        && (overwrite || item.status.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        item.status = cached.status.clone();
+    }
+    if cached.age_rating.is_some()
+        && (overwrite || item.age_rating.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        item.age_rating = cached.age_rating.clone();
+    }
+    if cached.language.is_some()
+        && (overwrite || item.language.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        item.language = cached.language.clone();
+    }
+    if cached.imdb_rating.is_some()
+        && (overwrite || item.imdb_rating.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        item.imdb_rating = cached.imdb_rating.clone();
+    }
+    if cached.description.is_some()
+        && (overwrite
+            || item
+                .preview
+                .description
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()))
+    {
+        item.preview.description = cached.description.clone();
+    }
+    if cached.logo.is_some()
+        && (overwrite
+            || item
+                .preview
+                .logo
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()))
+    {
+        item.preview.logo = cached.logo.clone();
+    }
+}
+
+fn payloads_to_hero_meta(payloads: &[AddonMetaPayload], now_ms: i64) -> HeroCachedEnrichment {
+    let mut out = HeroCachedEnrichment::default();
+    for p in payloads {
+        if out.genres.is_empty() && !p.genres.is_empty() {
+            out.genres = p.genres.clone();
+        }
+        if out.runtime.is_none() {
+            out.runtime = p.runtime.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.status.is_none() {
+            out.status = p.status.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.age_rating.is_none() {
+            out.age_rating = p.age_rating.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.language.is_none() {
+            out.language = p.language.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.imdb_rating.is_none() {
+            out.imdb_rating = p.imdb_rating.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.description.is_none() {
+            out.description = p.description.clone().filter(|s| !s.trim().is_empty());
+        }
+        if out.logo.is_none() {
+            out.logo = p.logo.clone().filter(|s| !s.trim().is_empty());
+        }
+    }
+    if out.has_meta_fields() {
+        out.meta_fetched_at_ms = Some(now_ms);
+    }
+    out
+}
+
+fn overwrite_hero_cached_meta(dst: &mut HeroCachedEnrichment, fresh: &HeroCachedEnrichment) {
+    if !fresh.genres.is_empty() {
+        dst.genres = fresh.genres.clone();
+    }
+    if fresh.runtime.is_some() {
+        dst.runtime = fresh.runtime.clone();
+    }
+    if fresh.status.is_some() {
+        dst.status = fresh.status.clone();
+    }
+    if fresh.age_rating.is_some() {
+        dst.age_rating = fresh.age_rating.clone();
+    }
+    if fresh.language.is_some() {
+        dst.language = fresh.language.clone();
+    }
+    if fresh.imdb_rating.is_some() {
+        dst.imdb_rating = fresh.imdb_rating.clone();
+    }
+    if fresh.description.is_some() {
+        dst.description = fresh.description.clone();
+    }
+    if fresh.logo.is_some() {
+        dst.logo = fresh.logo.clone();
+    }
+    if fresh.meta_fetched_at_ms.is_some() {
+        dst.meta_fetched_at_ms = fresh.meta_fetched_at_ms;
+    }
+}
+
+async fn fetch_cw_meta_direct(
+    addons: &AddonRepository,
+    client: &AddonClient,
+    profile_index: i64,
+    content_type: &str,
+    id: &str,
+) -> (Vec<AddonMetaPayload>, bool, bool) {
+    let targets: Vec<(String, String)> = addons
+        .list(profile_index)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(ManagedAddon::is_active)
+        .filter_map(|a| {
+            let m = a.manifest?;
+            if m.supports_resource("meta", content_type, id) {
+                Some((m.id, m.transport_url))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if targets.is_empty() {
+        return (Vec::new(), false, false);
+    }
+    let mut join_set = JoinSet::new();
+    for (addon_id, url) in targets {
+        let c = client.clone();
+        let t = content_type.to_owned();
+        let i = id.to_owned();
+        join_set.spawn(async move {
+            match c.fetch_meta(&url, &t, &i, false).await {
+                Ok(json) => Ok(parse_addon_meta_payload(&json, &addon_id, &t)),
+                Err(_) => Err(()),
+            }
+        });
+    }
+    let mut payloads = Vec::new();
+    let mut had_error = false;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(Some(payload))) => payloads.push(payload),
+            Ok(Ok(None)) => {}
+            Ok(Err(())) | Err(_) => had_error = true,
+        }
+    }
+    (payloads, true, had_error)
+}
+
+fn meta_payloads_to_cw_cached(
+    payloads: &[AddonMetaPayload],
+    now_ms: i64,
+) -> Option<CwCachedMeta> {
+    let mut name = None;
+    let mut poster = None;
+    let mut background = None;
+    let mut logo = None;
+    let mut best_videos: &[AddonVideoEpisode] = &[];
+    for p in payloads {
+        if name.is_none() {
+            name = non_blank_opt(Some(p.name.as_str()));
+        }
+        if poster.is_none() {
+            poster = non_blank_opt(p.poster.as_deref());
+        }
+        if background.is_none() {
+            background = non_blank_opt(p.background.as_deref());
+        }
+        if logo.is_none() {
+            logo = non_blank_opt(p.logo.as_deref());
+        }
+        if p.videos.len() > best_videos.len() {
+            best_videos = &p.videos;
+        }
+    }
+    let mut episodes: Vec<CwCachedEpisode> = Vec::new();
+    let mut seen_se: HashSet<(i32, i32)> = HashSet::new();
+    for v in best_videos {
+        let (Some(s), Some(e)) = (v.season, v.episode) else {
+            continue;
+        };
+        if s <= 0 || e <= 0 || !seen_se.insert((s, e)) {
+            continue;
+        }
+        episodes.push(CwCachedEpisode {
+            season: s,
+            episode: e,
+            video_id: v.id.clone(),
+            title: non_blank_opt(Some(v.title.as_str())),
+            thumbnail: non_blank_opt(v.thumbnail.as_deref()),
+            released: non_blank_opt(v.released.as_deref()),
+        });
+    }
+    episodes.sort_by_key(|e| (e.season, e.episode));
+    if name.is_none() && poster.is_none() && background.is_none() && episodes.is_empty() {
+        return None;
+    }
+    Some(CwCachedMeta {
+        name,
+        poster,
+        background,
+        logo,
+        episodes,
+        cached_at_ms: now_ms,
+    })
 }
 
 fn random_index(len: usize) -> usize {
@@ -2184,6 +3026,338 @@ impl AppFacade {
             self.addon_client.clone(),
             profile_index,
         ))
+    }
+
+    async fn enrich_cw_and_build_next_up(
+        &self,
+        profile_index: i64,
+        rows: &[HomeCatalogSection],
+        sort_mode: ContinueWatchingSortMode,
+        today: chrono::NaiveDate,
+        now_ms: i64,
+    ) -> ContinueWatchingOutput {
+        let mut raw = load_cw_raw_data(&self.storage, profile_index);
+        if raw.in_progress.is_empty() && raw.latest_watched_ep_by_series.is_empty() {
+            return ContinueWatchingOutput {
+                main: Vec::new(),
+                upcoming: Vec::new(),
+            };
+        }
+
+        let effective_profile = self
+            .addon_repo
+            .effective_profile_index(profile_index)
+            .unwrap_or(profile_index);
+        let start_cw_epoch = self.cw_cache_epoch.load(Ordering::Acquire);
+        let legacy_map = load_legacy_cw_enrichment(&self.storage, profile_index);
+        let mut all_keys_set: HashSet<String> = HashSet::new();
+        for item in &raw.in_progress {
+            all_keys_set.insert(cw_cache_key(&item.parent_meta_type, &item.parent_meta_id));
+        }
+        for (parent_id, (_, _, _, ctype)) in &raw.latest_watched_ep_by_series {
+            all_keys_set.insert(cw_cache_key(ctype, parent_id));
+        }
+        let all_keys: Vec<String> = all_keys_set.into_iter().collect();
+        let kv_map = load_cw_kv_cache(&self.storage, &all_keys, now_ms);
+
+        let mut row_meta: HashMap<String, CwCachedMeta> = HashMap::new();
+        for row in rows {
+            for preview in &row.items {
+                let key = cw_cache_key(&preview.content_type, &preview.id);
+                let incoming = CwCachedMeta {
+                    name: non_blank_opt(Some(preview.name.as_str())),
+                    poster: non_blank_opt(preview.poster.as_deref()),
+                    background: non_blank_opt(preview.banner.as_deref()),
+                    logo: non_blank_opt(preview.logo.as_deref()),
+                    episodes: Vec::new(),
+                    cached_at_ms: 0,
+                };
+                merge_cw_meta(row_meta.entry(key).or_default(), &incoming);
+            }
+        }
+
+        // Seed display fields from kv_cache > legacy > library > home row previews
+        // without mutating `raw.in_progress` yet so fresh addon data overrides stale values.
+        let mut seeded_meta: HashMap<String, CwCachedMeta> = HashMap::new();
+        for key in &all_keys {
+            let mut merged = CwCachedMeta::default();
+            if let Some(m) = kv_map.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            if let Some(m) = legacy_map.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            if let Some(m) = raw.library_meta.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            if let Some(m) = row_meta.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            seeded_meta.insert(key.clone(), merged);
+        }
+
+        let active_in_progress_series: HashSet<String> = raw
+            .in_progress
+            .iter()
+            .filter(|i| i.should_display())
+            .map(|i| i.parent_meta_id.clone())
+            .collect();
+
+        // Pick distinct targets needing live addon meta fetch, sorted by recency descending.
+        let mut candidate_ts: HashMap<String, (String, String, i64)> = HashMap::new();
+        for item in &raw.in_progress {
+            if !item.should_display() {
+                continue;
+            }
+            let key = cw_cache_key(&item.parent_meta_type, &item.parent_meta_id);
+            let kv_has_eps = kv_map.get(&key).is_some_and(|m| !m.episodes.is_empty());
+            let seeded = seeded_meta.get(&key);
+            let seeded_has_title = seeded
+                .and_then(|m| non_blank_opt(m.name.as_deref()))
+                .is_some_and(|n| n != item.parent_meta_id);
+            let seeded_has_art = seeded.is_some_and(|m| {
+                non_blank_opt(m.background.as_deref()).is_some()
+                    || non_blank_opt(m.poster.as_deref()).is_some()
+            });
+            let seeded_has_ep_title = match (item.season_number, item.episode_number) {
+                (Some(s), Some(e)) => seeded.is_some_and(|m| {
+                    m.episodes
+                        .iter()
+                        .find(|ep| ep.season == s && ep.episode == e)
+                        .and_then(|ep| non_blank_opt(ep.title.as_deref()))
+                        .is_some()
+                }),
+                _ => true,
+            };
+            let missing_meta = !seeded_has_title
+                || !seeded_has_art
+                || (item.season_number.is_some() && !seeded_has_ep_title && !kv_has_eps);
+            if missing_meta {
+                let outbound_type = raw
+                    .raw_types_by_key
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| item.parent_meta_type.clone());
+                candidate_ts
+                    .entry(key)
+                    .and_modify(|(_, _, ts)| *ts = (*ts).max(item.last_updated_epoch_ms))
+                    .or_insert_with(|| {
+                        (
+                            outbound_type,
+                            item.parent_meta_id.clone(),
+                            item.last_updated_epoch_ms,
+                        )
+                    });
+            }
+        }
+        for (parent_id, (_, _, latest_ts, ctype)) in &raw.latest_watched_ep_by_series {
+            if active_in_progress_series.contains(parent_id) {
+                continue;
+            }
+            let key = cw_cache_key(ctype, parent_id);
+            let kv_has_eps = kv_map.get(&key).is_some_and(|m| !m.episodes.is_empty());
+            if !kv_has_eps {
+                let outbound_type = raw
+                    .raw_types_by_key
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| ctype.clone());
+                candidate_ts
+                    .entry(key)
+                    .and_modify(|(_, _, ts)| *ts = (*ts).max(*latest_ts))
+                    .or_insert_with(|| (outbound_type, parent_id.clone(), *latest_ts));
+            }
+        }
+
+        let mut targets: Vec<(String, String, String, i64)> = {
+            let mut failed = self.cw_enrich_failures.lock().ok();
+            if let Some(map) = failed.as_mut() {
+                map.retain(|_, ts| ts.elapsed() < CW_NEG_CACHE_TTL);
+            }
+            candidate_ts
+                .into_iter()
+                .filter(|(key, _)| {
+                    !failed
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(&(effective_profile, key.clone())))
+                })
+                .map(|(key, (ctype, parent_id, ts))| (key, ctype, parent_id, ts))
+                .collect()
+        };
+        targets.sort_by_key(|(_, _, _, ts)| std::cmp::Reverse(*ts));
+        targets.truncate(CW_LIVE_ENRICH_LIMIT);
+
+        let mut fresh_map: HashMap<String, CwCachedMeta> = HashMap::new();
+        if !targets.is_empty() {
+            let sem = Arc::new(Semaphore::new(CW_LIVE_ENRICH_CONCURRENCY));
+            let mut join_set = JoinSet::new();
+            for (cache_key, ctype, parent_id, _) in targets {
+                let sem = Arc::clone(&sem);
+                let addons = Arc::clone(&self.addon_repo);
+                let client = self.addon_client.clone();
+                join_set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (cache_key, None, false, true);
+                    };
+                    let (payloads, had_any_addon, had_error) =
+                        fetch_cw_meta_direct(&addons, &client, effective_profile, &ctype, &parent_id)
+                            .await;
+                    let parsed = meta_payloads_to_cw_cached(&payloads, now_ms);
+                    (cache_key, parsed, had_any_addon, had_error)
+                });
+            }
+
+            let deadline = tokio::time::Instant::now() + CW_LIVE_ENRICH_BUDGET;
+            while !join_set.is_empty() {
+                match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                    Ok(Some(Ok((cache_key, Some(meta), _, _)))) => {
+                        if let Ok(mut failed) = self.cw_enrich_failures.lock() {
+                            failed.remove(&(effective_profile, cache_key.clone()));
+                        }
+                        fresh_map.insert(cache_key, meta);
+                    }
+                    Ok(Some(Ok((cache_key, None, had_any_addon, had_error)))) => {
+                        // Only negative-cache confirmed empty responses when an addon existed and none errored.
+                        if had_any_addon
+                            && !had_error
+                            && let Ok(mut failed) = self.cw_enrich_failures.lock()
+                            && self.cw_cache_epoch.load(Ordering::Acquire) == start_cw_epoch
+                        {
+                            failed.insert((effective_profile, cache_key), Instant::now());
+                        }
+                    }
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !fresh_map.is_empty() && self.cw_cache_epoch.load(Ordering::Acquire) == start_cw_epoch {
+            let storage = self.storage.clone();
+            let to_persist: Vec<(String, String)> = fresh_map
+                .iter()
+                .filter_map(|(k, v)| serde_json::to_string(v).ok().map(|json| (k.clone(), json)))
+                .collect();
+            if !to_persist.is_empty() {
+                let cw_epoch = &self.cw_cache_epoch;
+                let _ = storage.with_conn(|conn| {
+                    if cw_epoch.load(Ordering::Acquire) != start_cw_epoch {
+                        return Ok(());
+                    }
+                    let tx = conn.unchecked_transaction()?;
+                    for (k, json) in &to_persist {
+                        tx.execute(
+                            "INSERT INTO kv_global (key, value_json, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at = excluded.updated_at",
+                            (k.as_str(), json.as_str(), now_ms),
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                });
+            }
+        }
+
+        // Compose final meta map: fresh > kv_cache > legacy > library > home row previews.
+        let mut final_meta: HashMap<String, CwCachedMeta> = HashMap::new();
+        for key in &all_keys {
+            let mut merged = CwCachedMeta::default();
+            if let Some(m) = fresh_map.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            if let Some(m) = seeded_meta.get(key) {
+                merge_cw_meta(&mut merged, m);
+            }
+            final_meta.insert(key.clone(), merged);
+        }
+
+        for item in &mut raw.in_progress {
+            let key = cw_cache_key(&item.parent_meta_type, &item.parent_meta_id);
+            if let Some(meta) = final_meta.get(&key) {
+                apply_cw_meta_to_item(item, meta);
+            }
+        }
+
+        let mut next_up_by_series: HashMap<String, (i64, ContinueWatchingItem)> = HashMap::new();
+        for (parent_id, (seed_s, seed_e, latest_ts, ctype)) in &raw.latest_watched_ep_by_series {
+            if active_in_progress_series.contains(parent_id) {
+                continue;
+            }
+            let key = cw_cache_key(ctype, parent_id);
+            let Some(meta) = final_meta.get(&key) else {
+                continue;
+            };
+            let watched_set = raw.watched_episodes_by_series.get(parent_id);
+            let Some(next_ep) = meta.episodes.iter().find(|ep| {
+                (ep.season, ep.episode) > (*seed_s, *seed_e)
+                    && !watched_set.is_some_and(|set| set.contains(&(ep.season, ep.episode)))
+                    && (sort_mode != ContinueWatchingSortMode::Default
+                        || ep
+                            .released
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|r| nuvio_catalog::discovery::is_released_by(today, r)))
+            }) else {
+                continue;
+            };
+            let title = non_blank_opt(meta.name.as_deref()).unwrap_or_else(|| parent_id.clone());
+            let background = non_blank_opt(meta.background.as_deref());
+            let poster = non_blank_opt(meta.poster.as_deref());
+            let logo = non_blank_opt(meta.logo.as_deref());
+            let ep_thumb = non_blank_opt(next_ep.thumbnail.as_deref());
+            let image_url = ep_thumb
+                .clone()
+                .or_else(|| background.clone())
+                .or_else(|| poster.clone());
+            let item = ContinueWatchingItem {
+                parent_meta_id: parent_id.clone(),
+                parent_meta_type: canonical_cw_type(ctype),
+                video_id: if next_ep.video_id.trim().is_empty() {
+                    format!("{parent_id}:{}:{}", next_ep.season, next_ep.episode)
+                } else {
+                    next_ep.video_id.clone()
+                },
+                title,
+                subtitle: Some(format!("S{} E{}", next_ep.season, next_ep.episode)),
+                image_url,
+                logo,
+                poster,
+                background,
+                season_number: Some(next_ep.season),
+                episode_number: Some(next_ep.episode),
+                episode_title: non_blank_opt(next_ep.title.as_deref()),
+                episode_thumbnail: ep_thumb,
+                released: non_blank_opt(next_ep.released.as_deref()),
+                is_next_up: true,
+                next_up_seed_season: Some(*seed_s),
+                next_up_seed_episode: Some(*seed_e),
+                resume_position_ms: 0,
+                duration_ms: 0,
+                last_updated_epoch_ms: *latest_ts,
+                is_release_alert: false,
+                is_premiere: false,
+                shuffle_playback: false,
+                is_rewatch: false,
+            };
+            next_up_by_series.insert(parent_id.clone(), (*latest_ts, item));
+        }
+
+        build_continue_watching_items(
+            &raw.in_progress,
+            &next_up_by_series,
+            &HashSet::new(),
+            sort_mode,
+            today,
+            now_ms,
+        )
     }
 
     pub(crate) fn schedule_home_settings_push(&self, profile_index: i64) {
@@ -2277,15 +3451,240 @@ impl AppFacade {
 
     // ---- 18 Discovery / Home / Catalog / Search / Details / Person / EntityBrowse Commands ----
 
+    async fn enrich_hero_items(
+        &self,
+        profile_index: i64,
+        items: Vec<HeroEnrichedItem>,
+        now_ms: i64,
+    ) -> (Vec<HeroEnrichedItemDto>, bool) {
+        if items.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let keys: Vec<String> = items
+            .iter()
+            .map(|i| hero_cache_key(&i.preview.content_type, &i.preview.id))
+            .collect();
+        let cached_rows: HashMap<String, HeroCachedEnrichment> = self
+            .storage
+            .with_conn(|conn| {
+                let mut out = HashMap::new();
+                let mut stmt = conn.prepare("SELECT value_json FROM kv_global WHERE key = ?1")?;
+                for key in &keys {
+                    if let Ok(json) = stmt.query_row([key.as_str()], |r| r.get::<_, String>(0))
+                        && let Ok(parsed) = serde_json::from_str::<HeroCachedEnrichment>(&json)
+                    {
+                        out.insert(key.clone(), parsed);
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap_or_default();
+
+        let mut work: Vec<(usize, String, String, String, Option<String>, bool, bool)> = Vec::new();
+        let mut results: Vec<HeroEnrichedItemDto> = Vec::with_capacity(items.len());
+        let mut persist_map: HashMap<String, HeroCachedEnrichment> = HashMap::new();
+
+        for (idx, mut item) in items.into_iter().enumerate() {
+            let key = keys[idx].clone();
+            let art_url = item
+                .backdrop_original_url
+                .clone()
+                .or_else(|| item.preview.banner.clone())
+                .or_else(|| item.preview.poster.clone())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            let mut dom_hex = art_url
+                .as_deref()
+                .and_then(|u| self.palette_cache().get(u))
+                .and_then(|h| clamp_dominant_hex_for_dark_bg(&h));
+            let mut meta_fresh = false;
+            if let Some(cached) = cached_rows.get(&key) {
+                apply_hero_cached_enrichment(&mut item, cached, false);
+                let art_matches = cached.dominant_art_url.is_none()
+                    || cached.dominant_art_url.as_deref() == art_url.as_deref();
+                if dom_hex.is_none() && art_matches {
+                    dom_hex = cached
+                        .dominant_color_hex
+                        .as_deref()
+                        .and_then(clamp_dominant_hex_for_dark_bg);
+                }
+                meta_fresh = cached
+                    .meta_fetched_at_ms
+                    .is_some_and(|ts| now_ms.saturating_sub(ts) < HERO_META_CACHE_TTL_MS)
+                    && cached.has_meta_fields();
+                persist_map.insert(key.clone(), cached.clone());
+            }
+            let need_meta = !meta_fresh;
+            let need_dom = dom_hex.is_none() && art_url.is_some();
+            if need_meta || need_dom {
+                work.push((
+                    idx,
+                    key,
+                    item.preview.content_type.clone(),
+                    item.preview.id.clone(),
+                    art_url,
+                    need_meta,
+                    need_dom,
+                ));
+            }
+            results.push(HeroEnrichedItemDto {
+                inner: item,
+                dominant_color_hex: dom_hex,
+            });
+        }
+
+        let mut had_timeout = false;
+        let mut to_persist: HashMap<String, HeroCachedEnrichment> = HashMap::new();
+        if !work.is_empty() {
+            let sem = Arc::new(Semaphore::new(HERO_META_FETCH_CONCURRENCY));
+            let images_dir = self.images_cache_dir();
+            let mut join_set = JoinSet::new();
+            for (idx, key, ctype, id, art_url, need_meta, need_dom) in work {
+                let sem = Arc::clone(&sem);
+                let addons = Arc::clone(&self.addon_repo);
+                let client = self.addon_client.clone();
+                let img_http = self.remote_img_http.clone();
+                let img_dir = images_dir.clone();
+                let img_sem = Arc::clone(&self.remote_img_resize_sem);
+                let img_inf = Arc::clone(&self.remote_img_inflight);
+                join_set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (idx, key, None, None);
+                    };
+                    let meta_fut = async {
+                        if !need_meta {
+                            return None;
+                        }
+                        let (payloads, _had_addon, _had_error) =
+                            fetch_cw_meta_direct(&addons, &client, profile_index, &ctype, &id)
+                                .await;
+                        let parsed = payloads_to_hero_meta(&payloads, now_ms);
+                        parsed.has_any_fields().then_some(parsed)
+                    };
+                    let dom_fut = async {
+                        if !need_dom {
+                            return None;
+                        }
+                        let url = art_url?;
+                        let req = RemoteImageFetchRequest {
+                            url: url.clone(),
+                            width: 160,
+                            blur: false,
+                        };
+                        let (bytes, _mime) = fetch_remote_image_with_client(
+                            &img_http,
+                            &img_dir,
+                            &img_sem,
+                            &img_inf,
+                            &req,
+                            false,
+                        )
+                        .await
+                        .ok()?;
+                        let raw_hex = tokio::task::spawn_blocking(move || {
+                            nuvio_os::extract_dominant_rgb(&bytes)
+                        })
+                        .await
+                        .ok()?
+                        .ok()?;
+                        let clamped = clamp_dominant_hex_for_dark_bg(&raw_hex)?;
+                        Some((url, clamped))
+                    };
+                    let (meta_opt, dom_opt) = tokio::join!(meta_fut, dom_fut);
+                    (idx, key, meta_opt, dom_opt)
+                });
+            }
+
+            let deadline = tokio::time::Instant::now() + HERO_ENRICH_BUDGET;
+            while !join_set.is_empty() {
+                match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                    Ok(Some(Ok((idx, key, meta_opt, dom_opt)))) => {
+                        if meta_opt.is_none() && dom_opt.is_none() {
+                            continue;
+                        }
+                        let mut entry = to_persist
+                            .remove(&key)
+                            .or_else(|| persist_map.remove(&key))
+                            .unwrap_or_default();
+                        if let Some(meta) = meta_opt {
+                            apply_hero_cached_enrichment(&mut results[idx].inner, &meta, true);
+                            overwrite_hero_cached_meta(&mut entry, &meta);
+                        }
+                        if let Some((art_url, clamped)) = dom_opt {
+                            self.palette_cache().insert(art_url.clone(), clamped.clone());
+                            results[idx].dominant_color_hex = Some(clamped.clone());
+                            entry.dominant_color_hex = Some(clamped);
+                            entry.dominant_art_url = Some(art_url);
+                        }
+                        to_persist.insert(key, entry);
+                    }
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        had_timeout = true;
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !to_persist.is_empty() {
+            let rows_json: Vec<(String, String)> = to_persist
+                .iter()
+                .filter_map(|(k, v)| serde_json::to_string(v).ok().map(|json| (k.clone(), json)))
+                .collect();
+            if !rows_json.is_empty() {
+                let _ = self.storage.with_conn(|conn| {
+                    let tx = conn.unchecked_transaction()?;
+                    for (k, json) in &rows_json {
+                        tx.execute(
+                            "INSERT INTO kv_global (key, value_json, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at = excluded.updated_at",
+                            (k.as_str(), json.as_str(), now_ms),
+                        )?;
+                    }
+                    tx.execute(
+                        "DELETE FROM kv_global
+                         WHERE key LIKE 'hero\\_meta:%' ESCAPE '\\'
+                           AND key NOT IN (
+                               SELECT key FROM kv_global
+                               WHERE key LIKE 'hero\\_meta:%' ESCAPE '\\'
+                               ORDER BY updated_at DESC
+                               LIMIT ?1
+                           )",
+                        [HERO_META_CACHE_MAX_ENTRIES],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                });
+            }
+        }
+
+        (results, had_timeout)
+    }
+
     pub async fn catalog_home_load(&self, force: bool) -> Result<HomeLoadDto, AppError> {
         let profile_index = self.active_profile_index();
+        let hydrated = self.addon_repo.hydrate_missing_manifests(profile_index).await;
+        if hydrated > 0 {
+            self.invalidate_home_cache();
+        }
+        let start_epoch = self.home_cache_epoch.load(Ordering::Acquire);
         let stored = load_stored_home_settings(&self.storage, profile_index);
-        let has_active_addons = self
-            .addon_repo
-            .list(profile_index)
-            .unwrap_or_default()
-            .iter()
-            .any(ManagedAddon::is_active);
+        let addons = self.addon_repo.list(profile_index).unwrap_or_default();
+        let has_active_addons = addons.iter().any(ManagedAddon::is_active);
+        let has_home_addon_potential = addons.iter().any(|a| {
+            a.enabled
+                && a.manifest.as_ref().is_some_and(|m| {
+                    m.catalogs
+                        .iter()
+                        .any(|c| !c.is_search_only() && c.show_in_home != Some(false))
+                })
+        });
         let watched_keys = load_home_watched_keys(&self.storage, profile_index);
         let library_keys: Vec<String> = self
             .library_store
@@ -2299,14 +3698,10 @@ impl AppFacade {
             && let Ok(cache) = self.home_cache.lock()
             && let Some(slot) = cache.get(&profile_index)
             && slot.fetched_at.elapsed() < HOME_CACHE_TTL
+            && (!slot.rows.is_empty() || !has_home_addon_potential)
         {
             return Ok(HomeLoadDto {
-                hero_items: slot
-                    .hero_items
-                    .iter()
-                    .cloned()
-                    .map(HeroEnrichedItemDto::from)
-                    .collect(),
+                hero_items: slot.hero_items.clone(),
                 continue_watching: slot.continue_watching.clone(),
                 upcoming: slot.upcoming.clone(),
                 rows: slot.rows.iter().map(home_row_to_dto).collect(),
@@ -2346,7 +3741,7 @@ impl AppFacade {
         .await;
         let is_complete = continuations.is_empty();
 
-        let hero_items = if stored.settings.hero_enabled {
+        let base_hero_items = if stored.settings.hero_enabled {
             let hero_sources: Vec<Vec<MetaPreview>> = rows
                 .iter()
                 .filter(|r| {
@@ -2368,18 +3763,22 @@ impl AppFacade {
             Vec::new()
         };
 
-        let raw_cw = load_cw_inputs(&self.storage, profile_index);
-        let cw_out = build_continue_watching_items(
-            &raw_cw,
-            &HashMap::new(),
-            &HashSet::new(),
-            stored.cw_sort_mode,
-            today,
-            now_ms,
+        let ((hero_items, hero_incomplete), cw_out) = tokio::join!(
+            self.enrich_hero_items(profile_index, base_hero_items, now_ms),
+            self.enrich_cw_and_build_next_up(
+                profile_index,
+                &rows,
+                stored.cw_sort_mode,
+                today,
+                now_ms,
+            ),
         );
         let (continue_watching, upcoming) = (cw_out.main, cw_out.upcoming);
 
-        if let Ok(mut cache) = self.home_cache.lock() {
+        if !hero_incomplete
+            && let Ok(mut cache) = self.home_cache.lock()
+            && self.home_cache_epoch.load(Ordering::Acquire) == start_epoch
+        {
             cache.insert(
                 profile_index,
                 HomeCacheSlot {
@@ -2395,7 +3794,7 @@ impl AppFacade {
         }
 
         Ok(HomeLoadDto {
-            hero_items: hero_items.into_iter().map(HeroEnrichedItemDto::from).collect(),
+            hero_items,
             continue_watching,
             upcoming,
             rows: rows.iter().map(home_row_to_dto).collect(),
@@ -2412,6 +3811,7 @@ impl AppFacade {
     pub async fn catalog_home_complete_rows(&self) -> Result<Vec<HomeRowDto>, AppError> {
         let profile_index = self.active_profile_index();
         let stored = load_stored_home_settings(&self.storage, profile_index);
+        let start_epoch = self.home_cache_epoch.load(Ordering::Acquire);
         let (mut rows, continuations, descriptors_by_key) = {
             let cache = self
                 .home_cache
@@ -2443,6 +3843,7 @@ impl AppFacade {
         )
         .await;
         if let Ok(mut cache) = self.home_cache.lock()
+            && self.home_cache_epoch.load(Ordering::Acquire) == start_epoch
             && let Some(slot) = cache.get_mut(&profile_index)
         {
             slot.rows = rows.clone();
@@ -2559,9 +3960,7 @@ impl AppFacade {
                 .collect();
         }
         save_stored_home_settings(&self.storage, profile_index, &stored)?;
-        if let Ok(mut cache) = self.home_cache.lock() {
-            cache.remove(&profile_index);
-        }
+        self.invalidate_home_cache();
         self.schedule_home_settings_push(profile_index);
         Ok(home_settings_to_dto(&stored))
     }
@@ -3232,6 +4631,82 @@ impl AppFacade {
             .ok()
             .flatten();
         let user_rating = load_personal_rating(&self.storage, profile_index, &resolved.meta.id);
+        let trakt_ready = self
+            .trakt_client
+            .load_tokens(profile_index)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|t| !t.access_token.trim().is_empty());
+        let simkl_ready = if trakt_ready {
+            false
+        } else {
+            self.simkl_client
+                .load_tokens(profile_index)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|t| !t.access_token.trim().is_empty())
+        };
+        let rating_available = trakt_ready || simkl_ready;
+
+        let dominant_color_hex =
+            if meta_settings.background_mode != MetaScreenBackgroundMode::DominantColor {
+                None
+            } else if let Some(art_url) = resolved
+                .meta
+                .background
+                .as_deref()
+                .or(resolved.meta.poster.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cache_key = format!("raw:{art_url}");
+                if let Some(cached) = self.palette_cache().get(&cache_key) {
+                    (!cached.is_empty()).then_some(cached)
+                } else {
+                    let req = RemoteImageFetchRequest {
+                        url: art_url.to_owned(),
+                        width: 160,
+                        blur: false,
+                    };
+                    match tokio::time::timeout(
+                        Duration::from_millis(600),
+                        fetch_remote_image_with_client(
+                            &self.remote_img_http,
+                            &self.images_cache_dir(),
+                            &self.remote_img_resize_sem,
+                            &self.remote_img_inflight,
+                            &req,
+                            false,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok((bytes, _mime))) => {
+                            let extracted = tokio::task::spawn_blocking(move || {
+                                nuvio_os::extract_dominant_rgb(&bytes)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                            self.palette_cache()
+                                .insert(cache_key, extracted.clone().unwrap_or_default());
+                            extracted
+                        }
+                        Ok(Err(_)) => {
+                            self.palette_cache().insert(cache_key, String::new());
+                            None
+                        }
+                        Err(_) => {
+                            // Transient timeout: do not poison negative cache.
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
 
         let grouped = grouped_episodes_for_display(&resolved.episodes);
         let order = season_display_order(&grouped);
@@ -3344,7 +4819,8 @@ impl AppFacade {
             shuffle_available,
             shuffle_enabled,
             shuffle_include_watched,
-            dominant_color_hex: None,
+            dominant_color_hex,
+            rating_available,
             stream_autoplay_enabled: true,
             has_library_tracking_removal_warning,
         })
@@ -3788,6 +5264,7 @@ impl AppFacade {
                 Ok(())
             })?;
         }
+        self.invalidate_home_cache();
         Ok(())
     }
 
@@ -3811,6 +5288,7 @@ impl AppFacade {
             false,
             now,
         )?;
+        self.invalidate_home_cache();
         Ok(count as u32)
     }
 
@@ -3830,6 +5308,7 @@ impl AppFacade {
                 )
                 .map_err(AppError::from)
             })?;
+            self.invalidate_home_cache();
             return Ok(count as u32);
         }
         let details = self.fetch_series_episodes_for_bulk(content_id).await;
@@ -3843,6 +5322,7 @@ impl AppFacade {
             &details,
             now,
         )?;
+        self.invalidate_home_cache();
         Ok(count as u32)
     }
 
@@ -4892,6 +6372,7 @@ mod tests {
         assert_eq!(details.settings.items.len(), 10);
         assert_eq!(details.settings.rating_order.len(), 8);
         assert_eq!(details.meta.release_info.as_deref(), Some("2008"));
+        assert!(!details.rating_available);
         assert_eq!(details.meta.last_air_date.as_deref(), Some("2013-09-29"));
         assert!(details.shuffle_available);
         assert!(details.settings.blur_unwatched_episodes);
@@ -5676,5 +7157,493 @@ mod tests {
             .find(|(s, _)| s.content_id == "tt9999999")
             .unwrap();
         assert!(*failing_retry > now_ms);
+    }
+
+    #[tokio::test]
+    async fn catalog_home_load_hydrates_synced_null_manifest_and_invalidates_on_addon_toggle() {
+        let dir = TempDir::new("home_hydrate_synced");
+        let base_slot = Arc::new(Mutex::new(String::new()));
+        let base_slot_srv = Arc::clone(&base_slot);
+        let addon_base = spawn_mock_server(move |path| {
+            let base = base_slot_srv.lock().unwrap().clone();
+            if path == "/manifest.json" {
+                let manifest = serde_json::json!({
+                    "id": "org.nuvio.synced",
+                    "name": "Synced Catalog",
+                    "version": "1.0.0",
+                    "resources": ["catalog"],
+                    "types": ["movie"],
+                    "catalogs": [
+                        { "type": "movie", "id": "trending", "name": "Trending" }
+                    ]
+                });
+                return (200, manifest.to_string());
+            }
+            if path == "/catalog/movie/trending.json" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "metas": [
+                            { "id": "tt0133093", "type": "movie", "name": "The Matrix", "poster": format!("{base}/p1.jpg") }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        })
+        .await;
+        *base_slot.lock().unwrap() = addon_base.clone();
+
+        let facade = build_facade(&dir, &addon_base, &addon_base);
+        let manifest_url = format!("{addon_base}/manifest.json");
+        facade
+            .storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 0, NULL, 1)",
+                    [&manifest_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let home = facade.catalog_home_load(false).await.unwrap();
+        assert!(home.has_active_addons);
+        assert_eq!(home.rows.len(), 1);
+        assert_eq!(home.rows[0].items.len(), 1);
+
+        let stored_manifest: Option<String> = facade
+            .storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT manifest_json FROM addons WHERE profile_index = 1 AND manifest_url = ?1",
+                    [&manifest_url],
+                    |r| r.get(0),
+                )
+                .map_err(AppError::from)
+            })
+            .unwrap();
+        assert!(stored_manifest.is_some());
+
+        let _ = facade.addons_set_enabled(&manifest_url, false).unwrap();
+        let after_disable = facade.catalog_home_load(false).await.unwrap();
+        assert!(!after_disable.has_active_addons);
+        assert!(after_disable.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn continue_watching_enriches_legacy_and_live_meta_hides_watched_and_resolves_next_up() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new("cw_enrichment");
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits_srv = Arc::clone(&meta_hits);
+        let addon_base = spawn_mock_server(move |path| {
+            if path == "/manifest.json" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "org.nuvio.cw",
+                        "name": "CW Addon",
+                        "version": "1.0.0",
+                        "resources": [
+                            { "name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt"] }
+                        ],
+                        "types": ["movie", "series"],
+                        "catalogs": []
+                    })
+                    .to_string(),
+                );
+            }
+            if path == "/meta/movie/tt0222222.json" {
+                meta_hits_srv.fetch_add(1, Ordering::SeqCst);
+                return (
+                    200,
+                    serde_json::json!({
+                        "meta": {
+                            "id": "tt0222222",
+                            "type": "movie",
+                            "name": "Live Enriched Movie",
+                            "poster": "https://img.example/live-poster.jpg",
+                            "background": "https://img.example/live-bg.jpg",
+                            "logo": "https://img.example/live-logo.png"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if path == "/meta/series/tt0333333.json" {
+                meta_hits_srv.fetch_add(1, Ordering::SeqCst);
+                return (
+                    200,
+                    serde_json::json!({
+                        "meta": {
+                            "id": "tt0333333",
+                            "type": "series",
+                            "name": "Next Up Show",
+                            "poster": "https://img.example/s-poster.jpg",
+                            "background": "https://img.example/s-bg.jpg",
+                            "videos": [
+                                { "id": "tt0333333:1:1", "season": 1, "episode": 1, "name": "Ep 1", "released": "2020-01-01T00:00:00.000Z" },
+                                { "id": "tt0333333:1:2", "season": 1, "episode": 2, "name": "Ep 2", "released": "2020-01-08T00:00:00.000Z" },
+                                { "id": "tt0333333:1:3", "season": 1, "episode": 3, "name": "Ep 3", "released": "2020-01-15T00:00:00.000Z", "thumbnail": "https://img.example/e3.jpg" },
+                                { "id": "tt0333333:1:4", "season": 1, "episode": 4, "name": "Unaired", "released": "2099-01-01T00:00:00.000Z" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        })
+        .await;
+
+        let facade = build_facade(&dir, &addon_base, &addon_base);
+        let manifest_url = format!("{addon_base}/manifest.json");
+        let _ = facade.addons_add(&manifest_url).await.unwrap();
+
+        let now_ms = catalog_now_epoch_ms();
+        let legacy_json = serde_json::json!({
+            "continue_watching_enrichment_cw_enrichment_cache_nuvio_sync_1_1": {
+                "inProgress": [{
+                    "contentId": "tt0111070",
+                    "contentType": "movie",
+                    "name": "The Santa Clause",
+                    "poster": "https://img.example/santa-poster.jpg",
+                    "backdrop": "https://img.example/santa-bg.jpg",
+                    "logo": "https://img.example/santa-logo.png"
+                }],
+                "nextUp": []
+            }
+        });
+        facade
+            .storage
+            .set_profile_setting(1, NS_CW_ENRICHMENT, &legacy_json.to_string())
+            .unwrap();
+        facade
+            .record_watch_progress(1, "tt0111070", "movie", None, None, 10_000, 100_000, now_ms - 3_000)
+            .unwrap();
+        facade
+            .record_watch_progress(1, "tt0222222", "movie", None, None, 20_000, 100_000, now_ms - 2_000)
+            .unwrap();
+        // Completed S01E01 + already watched S01E02 -> Next Up should skip S01E02 and pick S01E03 (not unaired S01E04).
+        facade
+            .record_watch_progress(1, "tt0333333", "series", Some(1), Some(1), 99_600, 100_000, now_ms - 1_000)
+            .unwrap();
+        facade
+            .storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO watched_items (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                     VALUES (1, 'tt0333333:1:2', 'tt0333333', 'series', 'Ep 2', 1, 2, ?1, 'local', 0)",
+                    [now_ms - 5_000],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let home = facade.catalog_home_load(true).await.unwrap();
+        assert_eq!(home.continue_watching.len(), 3);
+        let santa = home
+            .continue_watching
+            .iter()
+            .find(|i| i.parent_meta_id == "tt0111070")
+            .unwrap();
+        assert_eq!(santa.title, "The Santa Clause");
+        assert_eq!(santa.background.as_deref(), Some("https://img.example/santa-bg.jpg"));
+        assert_eq!(santa.logo.as_deref(), Some("https://img.example/santa-logo.png"));
+        let live = home
+            .continue_watching
+            .iter()
+            .find(|i| i.parent_meta_id == "tt0222222")
+            .unwrap();
+        assert_eq!(live.title, "Live Enriched Movie");
+        assert_eq!(live.image_url.as_deref(), Some("https://img.example/live-bg.jpg"));
+        let next_up = home
+            .continue_watching
+            .iter()
+            .find(|i| i.parent_meta_id == "tt0333333")
+            .unwrap();
+        assert!(next_up.is_next_up);
+        assert_eq!(next_up.title, "Next Up Show");
+        assert_eq!(next_up.season_number, Some(1));
+        assert_eq!(next_up.episode_number, Some(3));
+        assert_eq!(next_up.episode_title.as_deref(), Some("Ep 3"));
+        assert_eq!(next_up.image_url.as_deref(), Some("https://img.example/e3.jpg"));
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 2);
+
+        // Second forced load reads kv_global cw_cache:* without re-fetching HTTP.
+        let _ = facade.catalog_home_load(true).await.unwrap();
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 2);
+
+        // settings_clear_cw_cache evicts cw_cache:* + home_cache, so next load re-fetches.
+        let evicted = facade.settings_clear_cw_cache().unwrap();
+        assert!(evicted >= 2);
+        let _ = facade.catalog_home_load(false).await.unwrap();
+        assert!(meta_hits.load(Ordering::SeqCst) >= 4);
+
+        // Marking movie watched hides it from CW; newer rewatch progress brings it back.
+        facade
+            .library_toggle_watched(ToggleWatchedReq {
+                content_type: "movie".to_owned(),
+                content_id: "tt0111070".to_owned(),
+                video_id: None,
+                season: None,
+                episode: None,
+                watched: true,
+                title: Some("The Santa Clause".to_owned()),
+            })
+            .unwrap();
+        let after_watched = facade.catalog_home_load(false).await.unwrap();
+        assert!(
+            after_watched
+                .continue_watching
+                .iter()
+                .all(|i| i.parent_meta_id != "tt0111070")
+        );
+
+        facade
+            .record_watch_progress(1, "tt0111070", "movie", None, None, 15_000, 100_000, now_ms + 60_000)
+            .unwrap();
+        let after_rewatch = facade.catalog_home_load(false).await.unwrap();
+        assert!(
+            after_rewatch
+                .continue_watching
+                .iter()
+                .any(|i| i.parent_meta_id == "tt0111070" && i.resume_position_ms == 15_000)
+        );
+
+        // Parent ID & type alias normalization invariants.
+        assert_eq!(normalize_cw_parent_id("kitsu:12345:1", None), "kitsu:12345:1");
+        assert_eq!(normalize_cw_parent_id("tt1234567:1:2", None), "tt1234567");
+        assert_eq!(normalize_cw_parent_id("kitsu:12345:1:2", Some((1, 2))), "kitsu:12345");
+        assert_eq!(canonical_cw_type("anime"), "series");
+        assert_eq!(canonical_cw_type("tvshow"), "series");
+        assert_eq!(canonical_cw_type("film"), "movie");
+
+        // Watched episode hiding and episode rewatch return.
+        facade
+            .record_watch_progress(1, "tt0333333", "series", Some(1), Some(3), 12_000, 100_000, now_ms - 500)
+            .unwrap();
+        facade
+            .library_toggle_watched(ToggleWatchedReq {
+                content_type: "series".to_owned(),
+                content_id: "tt0333333".to_owned(),
+                video_id: Some("tt0333333:1:3".to_owned()),
+                season: Some(1),
+                episode: Some(3),
+                watched: true,
+                title: Some("Ep 3".to_owned()),
+            })
+            .unwrap();
+        let after_ep_watched = facade.catalog_home_load(false).await.unwrap();
+        assert!(
+            after_ep_watched
+                .continue_watching
+                .iter()
+                .all(|i| !(i.parent_meta_id == "tt0333333" && i.episode_number == Some(3)))
+        );
+        facade
+            .record_watch_progress(1, "tt0333333", "series", Some(1), Some(3), 25_000, 100_000, now_ms + 120_000)
+            .unwrap();
+        let after_ep_rewatch = facade.catalog_home_load(false).await.unwrap();
+        assert!(after_ep_rewatch.continue_watching.iter().any(|i| {
+            i.parent_meta_id == "tt0333333"
+                && i.episode_number == Some(3)
+                && i.resume_position_ms == 25_000
+        }));
+    }
+
+    #[tokio::test]
+    async fn home_hero_enriches_metadata_caches_kv_and_clamps_dominant_color() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new("hero_meta_enrich");
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits_srv = Arc::clone(&meta_hits);
+        let addon_base = spawn_mock_server(move |path| {
+            if path == "/manifest.json" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "id": "org.nuvio.hero",
+                        "name": "Hero Addon",
+                        "version": "1.0.0",
+                        "resources": [
+                            "catalog",
+                            { "name": "meta", "types": ["series"], "idPrefixes": ["tt"] }
+                        ],
+                        "types": ["series"],
+                        "catalogs": [
+                            { "type": "series", "id": "top", "name": "Top Series" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if path == "/catalog/series/top.json" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "metas": [{
+                            "id": "tt26743760",
+                            "type": "series",
+                            "name": "The Apothecary Diaries",
+                            "releaseInfo": "2023-",
+                            "imdbRating": "8.6",
+                            "poster": "https://img.example/poster.jpg",
+                            "background": "https://img.example/bg.jpg"
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            if path == "/meta/series/tt26743760.json" {
+                meta_hits_srv.fetch_add(1, Ordering::SeqCst);
+                return (
+                    200,
+                    serde_json::json!({
+                        "meta": {
+                            "id": "tt26743760",
+                            "type": "series",
+                            "name": "The Apothecary Diaries",
+                            "genres": ["Animation", "Mystery"],
+                            "runtime": "23m",
+                            "status": "Returning Series",
+                            "ageRating": "TV-14",
+                            "language": "ja",
+                            "imdbRating": "8.6"
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_owned())
+        })
+        .await;
+
+        let facade = build_facade(&dir, &addon_base, &addon_base);
+        let manifest_url = format!("{addon_base}/manifest.json");
+        let _ = facade.addons_add(&manifest_url).await.unwrap();
+
+        // Seed an expired stale hero_meta:* entry to verify TTL expiry overwrites stale fields & timestamp.
+        let stale_ts = catalog_now_epoch_ms() - HERO_META_CACHE_TTL_MS - 60_000;
+        let stale_json = serde_json::json!({
+            "genres": ["Old"],
+            "runtime": "10m",
+            "status": "Ended",
+            "age_rating": "TV-G",
+            "language": "en",
+            "dominant_color_hex": "#2A1F1D",
+            "dominant_art_url": "https://img.example/bg.jpg",
+            "meta_fetched_at_ms": stale_ts
+        })
+        .to_string();
+        facade
+            .storage
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO kv_global (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                    ("hero_meta:series:tt26743760", stale_json.as_str(), stale_ts),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let home = facade.catalog_home_load(true).await.unwrap();
+        assert_eq!(home.settings.home_background_mode, HeroBackgroundMode::DominantColor);
+        assert_eq!(home.hero_items.len(), 1);
+        let hero = &home.hero_items[0].inner;
+        assert_eq!(hero.genres, vec!["Animation", "Mystery"]);
+        assert_eq!(hero.runtime.as_deref(), Some("23m"));
+        assert_eq!(hero.status.as_deref(), Some("Returning Series"));
+        assert_eq!(hero.age_rating.as_deref(), Some("TV-14"));
+        assert_eq!(hero.language.as_deref(), Some("ja"));
+        assert_eq!(home.hero_items[0].dominant_color_hex.as_deref(), Some("#2A1F1D"));
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+
+        let cached_row: String = facade
+            .storage
+            .with_conn(|c| {
+                let row: String = c.query_row(
+                    "SELECT value_json FROM kv_global WHERE key = ?1",
+                    ["hero_meta:series:tt26743760"],
+                    |r| r.get(0),
+                )?;
+                Ok(row)
+            })
+            .unwrap();
+        let parsed: HeroCachedEnrichment = serde_json::from_str(&cached_row).unwrap();
+        assert_eq!(parsed.status.as_deref(), Some("Returning Series"));
+        assert!(parsed.meta_fetched_at_ms.unwrap() > stale_ts);
+
+        // Second forced load reads fresh kv_global cache without hitting /meta/ again.
+        let home2 = facade.catalog_home_load(true).await.unwrap();
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(home2.hero_items[0].dominant_color_hex.as_deref(), Some("#2A1F1D"));
+
+        // Non-forced load hits HomeCacheSlot preserving dominant_color_hex.
+        let home3 = facade.catalog_home_load(false).await.unwrap();
+        assert!(home3.cached);
+        assert_eq!(home3.hero_items[0].dominant_color_hex.as_deref(), Some("#2A1F1D"));
+
+        // Luminance clamp rejects non-ASCII/malformed hex without panicking.
+        assert_eq!(clamp_dominant_hex_for_dark_bg("#1E1818").as_deref(), Some("#1E1818"));
+        assert_eq!(clamp_dominant_hex_for_dark_bg("#a🚀x"), None);
+        assert_eq!(clamp_dominant_hex_for_dark_bg("#+1+2+3"), None);
+        let clamped_white = clamp_dominant_hex_for_dark_bg("#FFFFFF").unwrap();
+        let r = u8::from_str_radix(&clamped_white[1..3], 16).unwrap();
+        assert!(f32::from(r) / 255.0 <= 0.32);
+    }
+
+    #[test]
+    fn parse_addon_meta_payload_merges_app_extras_cast_photos_and_links() {
+        let root = serde_json::json!({
+            "meta": {
+                "id": "tt1160419",
+                "type": "movie",
+                "name": "Dune",
+                "cast": ["Timothee Chalamet", "Stellan Skarsgard"],
+                "app_extras": {
+                    "certificationLocal": "PG-13",
+                    "directors": [{"name": "Denis Villeneuve"}],
+                    "cast": [
+                        {
+                            "name": "Timothee Chalamet",
+                            "character": "Paul Atreides",
+                            "photo": "/tc.jpg",
+                            "tmdbId": 1190668
+                        },
+                        {
+                            "name": "Zendaya",
+                            "character": "Chani",
+                            "photo": "https://image.tmdb.org/t/p/w300/z.jpg",
+                            "tmdb_id": 505710
+                        }
+                    ]
+                },
+                "links": [
+                    {"category": "cast", "name": "Rebecca Ferguson"},
+                    {"category": "Genres", "name": "Sci-Fi"},
+                    {"category": "imdb", "name": "tt1160419"}
+                ]
+            }
+        });
+        let parsed = parse_addon_meta_payload(&root, "cinemeta", "movie").unwrap();
+        assert_eq!(parsed.age_rating.as_deref(), Some("PG-13"));
+        assert_eq!(parsed.director, vec!["Denis Villeneuve"]);
+        assert_eq!(parsed.cast.len(), 4);
+        assert_eq!(parsed.cast[0].name, "Timothee Chalamet");
+        assert_eq!(parsed.cast[0].role.as_deref(), Some("Paul Atreides"));
+        assert_eq!(
+            parsed.cast[0].photo.as_deref(),
+            Some("https://image.tmdb.org/t/p/w300/tc.jpg")
+        );
+        assert_eq!(parsed.cast[0].tmdb_id, Some(1190668));
+        assert_eq!(parsed.cast[1].name, "Zendaya");
+        assert_eq!(parsed.cast[2].name, "Stellan Skarsgard");
+        assert_eq!(parsed.cast[3].name, "Rebecca Ferguson");
     }
 }

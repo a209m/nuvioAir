@@ -56,16 +56,20 @@ struct StreamEntry {
     state: P2pStreamingState,
 }
 
+struct PendingCommand {
+    expected: P2pEventType,
+    tx: oneshot::Sender<Result<P2pEvent, P2pError>>,
+}
+
 struct BackendState {
     library: Option<Arc<NuvioEngineLibrary>>,
     engine: Option<Arc<NuvioEngineHandle>>,
     config_key: Option<P2pEngineConfigKey>,
     event_pump: Option<JoinHandle<()>>,
-    known_torrents: HashSet<String>,
     active_playback_stream_id: Option<String>,
     download_stream_ids: HashSet<String>,
     streams: HashMap<String, StreamEntry>,
-    pending_commands: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<P2pEvent, P2pError>>>>>,
+    pending_commands: Arc<StdMutex<HashMap<u64, PendingCommand>>>,
 }
 
 /// Primary `P2pBackend` implementation backed directly by `nuvio_engine` v0.1.9 via `libloading`.
@@ -91,7 +95,6 @@ impl NuvioEngineBackend {
                 engine: None,
                 config_key: None,
                 event_pump: None,
-                known_torrents: HashSet::new(),
                 active_playback_stream_id: None,
                 download_stream_ids: HashSet::new(),
                 streams: HashMap::new(),
@@ -184,6 +187,7 @@ impl NuvioEngineBackend {
 
     async fn send_and_await_command<F>(
         &self,
+        expected: P2pEventType,
         timeout: Duration,
         invoke: F,
     ) -> Result<P2pEvent, P2pError>
@@ -197,7 +201,7 @@ impl NuvioEngineBackend {
         let request_id = {
             let mut map = pending.lock().map_err(poison_err)?;
             let req_id = invoke()?;
-            map.insert(req_id, tx);
+            map.insert(req_id, PendingCommand { expected, tx });
             req_id
         };
 
@@ -244,34 +248,29 @@ impl NuvioEngineBackend {
             .map(|s| s.total_payload_download_bytes)
             .unwrap_or(0);
 
-        let reused = self
-            .state
-            .lock()
-            .map_err(poison_err)?
-            .known_torrents
-            .contains(&canonical_hash);
-
-        let torrent_id = if reused {
+        // Always wait for `TorrentMetadataReady` (`add_magnet` emits `TorrentAdded` first;
+        // live/warm re-adds return `TorrentMetadataReady` immediately and merge fresh trackers).
+        let ev = match self
+            .send_and_await_command(P2pEventType::TorrentMetadataReady, METADATA_TIMEOUT, || {
+                engine.add_magnet(&magnet_uri)
+            })
+            .await
+        {
+            Ok(ev) => ev,
+            Err(P2pError::MetadataTimeout) => {
+                let _ = engine.remove_torrent(&canonical_hash);
+                return Err(P2pError::MetadataTimeout);
+            }
+            Err(err) => return Err(err),
+        };
+        let torrent_id = if ev.torrent_id.is_empty() {
             canonical_hash
         } else {
-            let ev = self
-                .send_and_await_command(METADATA_TIMEOUT, || engine.add_magnet(&magnet_uri))
-                .await?;
-            let id = if ev.torrent_id.is_empty() {
-                canonical_hash
-            } else {
-                ev.torrent_id
-            };
-            self.state
-                .lock()
-                .map_err(poison_err)?
-                .known_torrents
-                .insert(id.clone());
-            id
+            ev.torrent_id
         };
 
         let prepared = self
-            .send_and_await_command(METADATA_TIMEOUT, || {
+            .send_and_await_command(P2pEventType::StreamPrepared, METADATA_TIMEOUT, || {
                 engine.prepare_stream(
                     &torrent_id,
                     request.file_idx,
@@ -335,7 +334,9 @@ impl NuvioEngineBackend {
             }
         }
         match self
-            .send_and_await_command(Duration::from_secs(5), || engine.stop_stream(stream_id))
+            .send_and_await_command(P2pEventType::StreamStopped, Duration::from_secs(5), || {
+                engine.stop_stream(stream_id)
+            })
             .await
         {
             Ok(_) => Ok(()),
@@ -353,7 +354,6 @@ impl NuvioEngineBackend {
                 return;
             };
             st.config_key = None;
-            st.known_torrents.clear();
             st.active_playback_stream_id = None;
             st.download_stream_ids.clear();
             st.streams.clear();
@@ -364,8 +364,8 @@ impl NuvioEngineBackend {
             let _ = task.await;
         }
         if let Ok(mut map) = pending.lock() {
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(P2pError::Native {
+            for (_, entry) in map.drain() {
+                let _ = entry.tx.send(Err(P2pError::Native {
                     code: -1,
                     message: "engine shut down".to_owned(),
                 }));
@@ -384,8 +384,8 @@ impl Drop for NuvioEngineBackend {
                 task.abort();
             }
             if let Ok(mut map) = st.pending_commands.lock() {
-                for (_, tx) in map.drain() {
-                    let _ = tx.send(Err(P2pError::Native {
+                for (_, entry) in map.drain() {
+                    let _ = entry.tx.send(Err(P2pError::Native {
                         code: -1,
                         message: "engine dropped".to_owned(),
                     }));
@@ -516,9 +516,11 @@ impl P2pBackend for NuvioEngineBackend {
             let engine = self.ensure_engine().await?;
             let before = engine.stats()?;
             let _ = self
-                .send_and_await_command(Duration::from_secs(15), || {
-                    engine.reclaim_disk_cache(target_bytes)
-                })
+                .send_and_await_command(
+                    P2pEventType::DiskCacheReclaimed,
+                    Duration::from_secs(15),
+                    || engine.reclaim_disk_cache(target_bytes),
+                )
                 .await?;
             tokio::time::sleep(SAMPLE_LOG_INTERVAL + Duration::from_millis(100)).await;
             let after = engine.stats()?;
@@ -556,10 +558,42 @@ impl P2pBackend for NuvioEngineBackend {
     }
 }
 
+fn dispatch_command_event(
+    pending: &StdMutex<HashMap<u64, PendingCommand>>,
+    event: P2pEvent,
+) {
+    let waiter = pending.lock().ok().and_then(|mut map| {
+        let should_resolve = map.get(&event.request_id).is_some_and(|entry| {
+            event.event_type == Some(entry.expected)
+                || event.event_type == Some(P2pEventType::TorrentError)
+        });
+        if should_resolve {
+            map.remove(&event.request_id)
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = waiter {
+        if event.event_type == Some(P2pEventType::TorrentError) {
+            let msg = if event.message.trim().is_empty() {
+                UNKNOWN_TORRENT_ERROR.to_owned()
+            } else {
+                event.message
+            };
+            let _ = entry.tx.send(Err(P2pError::Native {
+                code: -1,
+                message: msg,
+            }));
+        } else {
+            let _ = entry.tx.send(Ok(event));
+        }
+    }
+}
+
 async fn run_event_pump(
     engine: Arc<NuvioEngineHandle>,
     state: Arc<StdMutex<BackendState>>,
-    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<P2pEvent, P2pError>>>>>,
+    pending: Arc<StdMutex<HashMap<u64, PendingCommand>>>,
 ) {
     loop {
         match engine.poll_event() {
@@ -572,25 +606,7 @@ async fn run_event_pump(
                     "nuvio_engine event"
                 );
                 if event.request_id != 0 {
-                    let waiter = pending
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.remove(&event.request_id));
-                    if let Some(tx) = waiter {
-                        if event.event_type == Some(P2pEventType::TorrentError) {
-                            let msg = if event.message.trim().is_empty() {
-                                UNKNOWN_TORRENT_ERROR.to_owned()
-                            } else {
-                                event.message
-                            };
-                            let _ = tx.send(Err(P2pError::Native {
-                                code: -1,
-                                message: msg,
-                            }));
-                        } else {
-                            let _ = tx.send(Ok(event));
-                        }
-                    }
+                    dispatch_command_event(&pending, event);
                     continue;
                 }
 
@@ -690,24 +706,26 @@ mod tests {
         let pending_bg = Arc::clone(&pending);
         let dispatch_task = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let tx = pending_bg.lock().unwrap().remove(&42).expect("must be registered");
-            let _ = tx.send(Ok(P2pEvent {
-                event_type: Some(P2pEventType::TorrentMetadataReady),
-                raw_type: 1,
-                sequence: 1,
-                request_id: 42,
-                dropped_events: 0,
-                torrent_id: "abc".to_owned(),
-                message: String::new(),
-                file_index: 0,
-                file_size: 100,
-                stream_id: "s1".to_owned(),
-                stream_url: "http://127.0.0.1/s1".to_owned(),
-            }));
+            dispatch_command_event(
+                &pending_bg,
+                P2pEvent {
+                    event_type: Some(P2pEventType::TorrentMetadataReady),
+                    raw_type: 2,
+                    sequence: 1,
+                    request_id: 42,
+                    dropped_events: 0,
+                    torrent_id: "abc".to_owned(),
+                    message: String::new(),
+                    file_index: 0,
+                    file_size: 100,
+                    stream_id: "s1".to_owned(),
+                    stream_url: "http://127.0.0.1/s1".to_owned(),
+                },
+            );
         });
 
         let ev = backend
-            .send_and_await_command(Duration::from_secs(2), || {
+            .send_and_await_command(P2pEventType::TorrentMetadataReady, Duration::from_secs(2), || {
                 // Hold the lock longer than the dispatcher sleep so dispatcher waits on pending lock.
                 std::thread::sleep(Duration::from_millis(30));
                 Ok(42)
@@ -720,7 +738,7 @@ mod tests {
 
         // Synchronous invoke failure leaves no stale entry in pending_commands.
         let err = backend
-            .send_and_await_command(Duration::from_secs(1), || {
+            .send_and_await_command(P2pEventType::TorrentMetadataReady, Duration::from_secs(1), || {
                 Err(P2pError::Native {
                     code: -2,
                     message: "sync fail".to_owned(),
@@ -730,5 +748,62 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, P2pError::Native { code: -2, .. }));
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_event_waits_past_torrent_added_and_surfaces_error() {
+        let pending = StdMutex::new(HashMap::new());
+        let (tx, mut rx) = oneshot::channel();
+        pending.lock().unwrap().insert(
+            7,
+            PendingCommand {
+                expected: P2pEventType::TorrentMetadataReady,
+                tx,
+            },
+        );
+
+        let make_ev = |event_type, message: &str| P2pEvent {
+            event_type: Some(event_type),
+            raw_type: event_type as i32,
+            sequence: 1,
+            request_id: 7,
+            dropped_events: 0,
+            torrent_id: "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c".to_owned(),
+            message: message.to_owned(),
+            file_index: -1,
+            file_size: 0,
+            stream_id: String::new(),
+            stream_url: String::new(),
+        };
+
+        // Intermediate TorrentAdded must leave the waiter armed.
+        dispatch_command_event(&pending, make_ev(P2pEventType::TorrentAdded, ""));
+        assert!(pending.lock().unwrap().contains_key(&7));
+        assert!(rx.try_recv().is_err());
+
+        // Matching TorrentMetadataReady resolves Ok and drains the entry.
+        dispatch_command_event(
+            &pending,
+            make_ev(P2pEventType::TorrentMetadataReady, "metadata_source=cold"),
+        );
+        assert!(pending.lock().unwrap().is_empty());
+        let ok = rx.await.unwrap().unwrap();
+        assert_eq!(ok.event_type, Some(P2pEventType::TorrentMetadataReady));
+
+        // TorrentError resolves Err even when waiting for StreamPrepared.
+        let (tx_err, rx_err) = oneshot::channel();
+        pending.lock().unwrap().insert(
+            8,
+            PendingCommand {
+                expected: P2pEventType::StreamPrepared,
+                tx: tx_err,
+            },
+        );
+        let mut err_ev = make_ev(P2pEventType::TorrentError, "boom");
+        err_ev.request_id = 8;
+        dispatch_command_event(&pending, err_ev);
+        assert!(pending.lock().unwrap().is_empty());
+        let err = rx_err.await.unwrap().unwrap_err();
+        assert!(matches!(err, P2pError::Native { message, .. } if message == "boom"));
     }
 }

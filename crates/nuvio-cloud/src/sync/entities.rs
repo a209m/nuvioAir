@@ -241,6 +241,89 @@ const MILLIS_PER_DAY: i64 = 86_400_000;
 // 1. AddonsSync
 // ============================================================================
 
+fn canonical_addon_url_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("stremio://") {
+        format!("https://{rest}")
+    } else {
+        format!("https://{trimmed}")
+    };
+    let without_fragment = with_scheme.split('#').next().unwrap_or(&with_scheme);
+    let (path_raw, query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (without_fragment, ""),
+    };
+    let lower_origin_path = match path_raw.split_once("://") {
+        Some((scheme, rest)) => match rest.find('/') {
+            Some(slash) => {
+                format!(
+                    "{}://{}{}",
+                    scheme.to_ascii_lowercase(),
+                    rest[..slash].to_ascii_lowercase(),
+                    &rest[slash..]
+                )
+            }
+            None => format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                rest.to_ascii_lowercase()
+            ),
+        },
+        None => path_raw.to_owned(),
+    };
+    let path = lower_origin_path.trim_end_matches('/');
+    let with_suffix = if path.ends_with("/manifest.json") {
+        path.to_owned()
+    } else {
+        format!("{path}/manifest.json")
+    };
+    if query.is_empty() {
+        with_suffix
+    } else {
+        format!("{with_suffix}?{query}")
+    }
+}
+
+type CachedAddonMeta = (Option<String>, Option<String>, Option<i64>);
+
+fn merge_cached_addon_entry(existing: Option<&CachedAddonMeta>, incoming: &CachedAddonMeta) -> CachedAddonMeta {
+    let Some(prev) = existing else {
+        return incoming.clone();
+    };
+    let (prev_name, prev_manifest, prev_ts) = prev;
+    let (inc_name, inc_manifest, inc_ts) = incoming;
+    let use_incoming_manifest = match (prev_manifest.is_some(), inc_manifest.is_some()) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => inc_ts.unwrap_or(0) > prev_ts.unwrap_or(0),
+    };
+    let manifest_json = if use_incoming_manifest {
+        inc_manifest.clone()
+    } else {
+        prev_manifest.clone()
+    };
+    let refreshed_at = if use_incoming_manifest {
+        inc_ts.or(*prev_ts)
+    } else {
+        prev_ts.or(*inc_ts)
+    };
+    let name = inc_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            prev_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    (name, manifest_json, refreshed_at)
+}
+
 pub struct AddonsSync {
     client: Arc<SupabaseClient>,
     auth_repo: Arc<AuthRepository>,
@@ -324,18 +407,65 @@ impl AddonsSync {
             let now = now_unix_ms();
             storage.with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
+                let mut cached_rows: HashMap<String, CachedAddonMeta> = HashMap::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT manifest_url, name, manifest_json, refreshed_at
+                         FROM addons WHERE profile_index = ?1",
+                    )?;
+                    let existing = stmt.query_map([effective_id as i64], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    })?;
+                    for item in existing {
+                        let (url, name, manifest_json, refreshed_at) = item?;
+                        let canonical = canonical_addon_url_key(&url);
+                        let entry = (name, manifest_json, refreshed_at);
+                        let merged_exact = merge_cached_addon_entry(cached_rows.get(&url), &entry);
+                        cached_rows.insert(url, merged_exact);
+                        let merged_canon =
+                            merge_cached_addon_entry(cached_rows.get(&canonical), &entry);
+                        cached_rows.insert(canonical, merged_canon);
+                    }
+                }
                 tx.execute("DELETE FROM addons WHERE profile_index = ?1", [effective_id as i64])?;
                 for row in &to_store {
+                    let cached = cached_rows
+                        .get(row.url.as_str())
+                        .or_else(|| cached_rows.get(&canonical_addon_url_key(&row.url)));
+                    let resolved_name = row
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            cached
+                                .and_then(|(n, _, _)| n.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
+                    let preserved_manifest_json = cached.and_then(|(_, m, _)| m.as_deref());
+                    let resolved_refreshed_at = if preserved_manifest_json.is_some() {
+                        cached.and_then(|(_, _, ts)| *ts).unwrap_or(now)
+                    } else {
+                        now
+                    };
                     tx.execute(
-                        "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, refreshed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         (
                             effective_id as i64,
                             row.url.as_str(),
-                            row.name.as_deref().unwrap_or(""),
+                            resolved_name,
                             i64::from(row.enabled),
                             row.sort_order,
-                            now,
+                            preserved_manifest_json,
+                            resolved_refreshed_at,
                         ),
                     )?;
                 }

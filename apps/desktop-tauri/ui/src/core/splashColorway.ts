@@ -56,10 +56,16 @@ export function applySplashColorway(
   const slots = manifest.slots;
   if (!colorways || !Array.isArray(slots)) return cloned;
 
-  const palette = colorways[iconKey] ?? colorways[manifest.master ?? "original"];
+  const masterKey = manifest.master ?? "arctic_blue";
+  const palette = Object.prototype.hasOwnProperty.call(colorways, iconKey)
+    ? colorways[iconKey]
+    : Object.prototype.hasOwnProperty.call(colorways, masterKey)
+      ? colorways[masterKey]
+      : undefined;
   if (!palette) return cloned;
 
   for (const slot of slots) {
+    if (!Object.prototype.hasOwnProperty.call(palette, slot.id)) continue;
     const stopSet = palette[slot.id];
     if (!stopSet?.rgba || !Array.isArray(slot.path) || slot.path.length === 0) continue;
     setAtPath(cloned, slot.path, stopSet.rgba, slot.offsets);

@@ -153,7 +153,7 @@ pub fn handle_img_request(
 
     if request.uri().path() == "/fetch" {
         let raw_uri = request.uri().to_string();
-        let (target_url, width) = match parse_remote_image_fetch_uri(&raw_uri) {
+        let req = match parse_remote_image_fetch_uri(&raw_uri) {
             Ok(parsed) => parsed,
             Err(_) => {
                 responder.respond(asset_error_response(
@@ -166,7 +166,7 @@ pub fn handle_img_request(
         };
 
         tauri::async_runtime::spawn(async move {
-            match facade.fetch_remote_image(&target_url, width).await {
+            match facade.fetch_remote_image(&req.url, req.width, req.blur).await {
                 Ok((bytes, mime)) => {
                     let resp = Response::builder()
                         .status(StatusCode::OK)
@@ -504,31 +504,76 @@ mod tests {
 
     #[test]
     fn remote_image_fetch_uri_parses_clamps_and_blocks_ssrf() {
-        let (u1, w1) = parse_remote_image_fetch_uri(
+        let r1 = parse_remote_image_fetch_uri(
             "nuvio-img://localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw500%2Fabc.jpg",
         )
         .unwrap();
-        assert_eq!(u1, "https://image.tmdb.org/t/p/w500/abc.jpg");
-        assert_eq!(w1, 640);
+        assert_eq!(r1.url, "https://image.tmdb.org/t/p/w500/abc.jpg");
+        assert_eq!(r1.width, 780);
+        assert!(!r1.blur);
 
-        let (u2, w2) = parse_remote_image_fetch_uri(
+        let r2 = parse_remote_image_fetch_uri(
             "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2Fabc.jpg&w=2048",
         )
         .unwrap();
-        assert_eq!(u2, "https://image.tmdb.org/t/p/original/abc.jpg");
-        assert_eq!(w2, 2048);
+        assert_eq!(r2.url, "https://image.tmdb.org/t/p/original/abc.jpg");
+        assert_eq!(r2.width, 1920);
+        assert!(!r2.blur);
 
-        let (_, w_clamped_hi) = parse_remote_image_fetch_uri(
+        let r_clamped_hi = parse_remote_image_fetch_uri(
             "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=9999",
         )
         .unwrap();
-        assert_eq!(w_clamped_hi, 2048);
+        assert_eq!(r_clamped_hi.width, 1920);
 
-        let (_, w_clamped_lo) = parse_remote_image_fetch_uri(
+        let r_1280 = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=1280",
+        )
+        .unwrap();
+        assert_eq!(r_1280.width, 1280);
+
+        let r_640 = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=640",
+        )
+        .unwrap();
+        assert_eq!(r_640.width, 780);
+
+        let r_500 = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=500",
+        )
+        .unwrap();
+        assert_eq!(r_500.width, 500);
+
+        let r_mid = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=360",
+        )
+        .unwrap();
+        assert_eq!(r_mid.width, 342);
+
+        let r_342 = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=342",
+        )
+        .unwrap();
+        assert_eq!(r_342.width, 342);
+
+        let r_361 = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=361",
+        )
+        .unwrap();
+        assert_eq!(r_361.width, 500);
+
+        let r_clamped_lo = parse_remote_image_fetch_uri(
             "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=100",
         )
         .unwrap();
-        assert_eq!(w_clamped_lo, 640);
+        assert_eq!(r_clamped_lo.width, 160);
+
+        let r_blur = parse_remote_image_fetch_uri(
+            "http://nuvio-img.localhost/fetch?url=https%3A%2F%2Fimage.tmdb.org%2Fa.jpg&w=1280&blur=1",
+        )
+        .unwrap();
+        assert_eq!(r_blur.width, 160);
+        assert!(r_blur.blur);
 
         for blocked in [
             "http://nuvio-img.localhost/fetch?url=http%3A%2F%2F127.0.0.1%2Fx.png",

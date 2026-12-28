@@ -29,94 +29,34 @@
   display: block;
 }
 
+.cinematicPageBackdropImg[data-preblurred="true"] {
+  filter: none;
+}
+
 .cinematicPageScrim {
   position: absolute;
   inset: 0;
   background: var(--grad-backdrop-scrim);
 }
 
-/* ── DetailFloatingHeader.kt:69-203 — 56dp opaque bg, shadow 4dp, no border/blur, slide -20dp -> 0 ── */
-.floatingHeader {
+/* ── DesktopDetailHero.kt:129-483 (no DetailFloatingHeader on desktop) ── */
+.desktopBackdrop {
   position: fixed;
-  inset-block-start: 0;
-  inset-inline-start: var(--sidebar-fixed-inset, 0px);
-  inset-inline-end: 0;
-  z-index: var(--z-sticky);
-  height: calc(56 * var(--dp));
-  padding-inline: var(--space-screen-x);
-  padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: calc(10 * var(--dp));
-  background: var(--color-bg);
-  box-shadow: 0 calc(4 * var(--dp)) calc(8 * var(--dp)) rgb(0 0 0 / 0.28);
-  opacity: 0;
-  transform: translateY(calc(-20 * var(--dp)));
-  pointer-events: none;
-  transition:
-    opacity 100ms var(--ease-standard),
-    transform 100ms var(--ease-standard);
-}
-
-.floatingHeaderVisible {
-  opacity: 1;
-  transform: translateY(0);
-  pointer-events: auto;
-  transition:
-    opacity 150ms var(--ease-standard),
-    transform 150ms var(--ease-standard);
-}
-
-.floatingHeaderSide {
-  display: flex;
-  align-items: center;
-  gap: calc(4 * var(--dp));
-  min-width: calc(84 * var(--dp));
-}
-
-.floatingHeaderEnd {
-  justify-content: flex-end;
-}
-
-.floatingHeaderCenter {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.floatingLogoImg {
-  max-width: min(calc(240 * var(--dp)), 60vw);
-  height: calc(42 * var(--dp));
-  object-fit: contain;
-  display: block;
-}
-
-.floatingTitle {
-  color: var(--text-primary);
-  font-size: calc(18 * var(--sp));
-  line-height: calc(24 * var(--sp));
-  font-weight: 700;
-  white-space: nowrap;
+  inset: 0;
+  z-index: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
+  pointer-events: none;
+  background: var(--color-bg);
 }
 
-.floatingIconBtn {
-  width: calc(40 * var(--dp));
-  height: calc(40 * var(--dp));
-  border-radius: calc(999 * var(--dp));
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.scrolledBackdropCover {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  will-change: opacity;
 }
 
-/* ── DesktopDetailHero.kt:129-483 ── */
 .hero {
   position: relative;
   z-index: 1;
@@ -124,7 +64,6 @@
   min-height: calc(540 * var(--dp));
   display: flex;
   align-items: flex-end;
-  overflow: hidden;
   isolation: isolate;
 }
 
@@ -136,6 +75,7 @@
   position: absolute;
   inset: 0;
   z-index: 0;
+  overflow: hidden;
   background: var(--color-bg);
 }
 
@@ -144,7 +84,6 @@
   inset-block: 0;
   inset-inline-end: 0;
   width: 100%;
-  will-change: transform;
 }
 
 .backdropFallback {
@@ -198,7 +137,7 @@
   position: absolute;
   inset: 0;
   background: radial-gradient(
-    circle at 0% 115%,
+    ellipse 72% 72% at 0% 115%,
     color-mix(in srgb, var(--hero-side-color, var(--color-bg)) 12%, transparent) 0%,
     color-mix(in srgb, var(--hero-side-color, var(--color-bg)) 12%, transparent) 55%,
     transparent 100%
@@ -209,7 +148,7 @@
 
 :global(html[dir="rtl"]) .fadeNonCinematicBottomRadial {
   background: radial-gradient(
-    circle at 100% 115%,
+    ellipse 72% 72% at 100% 115%,
     color-mix(in srgb, var(--hero-side-color, var(--color-bg)) 12%, transparent) 0%,
     color-mix(in srgb, var(--hero-side-color, var(--color-bg)) 12%, transparent) 55%,
     transparent 100%
@@ -235,19 +174,45 @@
   z-index: 2;
 }
 
-/* Hero corner buttons: top 32dp, 48dp circle, surfaceVariant@0.82, NO border/blur/gear */
+/* Desktop back button: fixed top 32dp, translucent Color.Black@0.34 */
 .heroTopStart {
-  position: absolute;
+  position: fixed;
   inset-block-start: calc(32 * var(--dp));
   inset-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
-  z-index: 4;
+  z-index: var(--z-sticky);
+}
+
+.fixedBackBtn {
+  width: calc(48 * var(--dp));
+  height: calc(48 * var(--dp));
+  border-radius: calc(999 * var(--dp));
+  border: none;
+  background: rgb(0 0 0 / 0.34);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.fixedBackBtn:hover {
+  background: rgb(0 0 0 / 0.52);
+}
+
+.fixedBackBtn:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--accent);
+  outline-offset: calc(2 * var(--dp));
 }
 
 .heroTopEnd {
   position: absolute;
-  inset-block-start: calc(32 * var(--dp));
+  inset-block-start: max(calc(32 * var(--dp)), calc(var(--window-controls-inset-top, 0px) + 12 * var(--dp)));
   inset-inline-end: var(--space-screen-x);
   z-index: 4;
+}
+
+:global(html[dir="rtl"]) .heroTopEnd {
+  inset-block-start: calc(32 * var(--dp));
 }
 
 .circleBtn {
@@ -588,6 +553,36 @@
   transform: translateX(50%);
 }
 
+.page[data-on-backdrop="true"] .circleBtn {
+  background: rgb(28 28 30 / 0.62);
+}
+
+.page[data-on-backdrop="true"] .circleBtn:hover {
+  background: rgb(28 28 30 / 0.82);
+}
+
+.page[data-on-backdrop="true"] .genres,
+.page[data-on-backdrop="true"] .moreToggle {
+  color: rgb(255 255 255 / 0.72);
+}
+
+.page[data-on-backdrop="true"] .actionCircleBtn:not(.actionCircleBtnActive),
+.page[data-on-backdrop="true"] .moreActionsBtn:not(.moreActionsBtnActive) {
+  background: rgb(255 255 255 / 0.14);
+}
+
+.page[data-on-backdrop="true"] .actionCircleBtn:not(.actionCircleBtnActive):hover,
+.page[data-on-backdrop="true"] .moreActionsBtn:not(.moreActionsBtnActive):hover {
+  background: rgb(255 255 255 / 0.22);
+}
+
+.page[data-on-backdrop="true"] .castAvatar {
+  background: rgb(255 255 255 / 0.12);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.18),
+    0 4px 12px rgb(0 0 0 / 0.3);
+}
+
 /* ── Sections & Inline Pipe Tabs (DetailSection.kt:40, MetaDetailsScreen.kt:2880-2941) ── */
 .sectionsWrap {
   position: relative;
@@ -597,7 +592,7 @@
   gap: calc(20 * var(--dp));
   padding-inline: var(--space-screen-x);
   padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
-  padding-block-start: calc(16 * var(--dp));
+  padding-block-start: 0;
 }
 
 .tabGroupBlock {
@@ -1545,76 +1540,6 @@
   gap: calc(10 * var(--dp));
 }
 
-.trailerMenuAnchor {
-  position: relative;
-  display: inline-flex;
-}
-
-.trailerSelector {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(6 * var(--dp));
-  padding: calc(5 * var(--dp)) calc(10 * var(--dp));
-  border-radius: calc(16 * var(--dp));
-  border: none;
-  background: color-mix(in srgb, var(--surface-elevated) 45%, transparent);
-  color: var(--text-primary);
-  font-size: calc(14 * var(--sp));
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-:global(html[data-bp-1024="1"]) .trailerSelector {
-  padding: calc(6 * var(--dp)) calc(12 * var(--dp));
-  border-radius: calc(18 * var(--dp));
-}
-
-:global(html[data-bp-1200="1"]) .trailerSelector {
-  padding: calc(8 * var(--dp)) calc(14 * var(--dp));
-  border-radius: calc(20 * var(--dp));
-}
-
-.trailerSelectorChevron {
-  display: inline-flex;
-  transform: rotate(90deg);
-  color: var(--text-secondary);
-}
-
-.trailerMenu {
-  position: absolute;
-  inset-block-start: calc(100% + calc(4 * var(--dp)));
-  inset-inline-start: 0;
-  z-index: var(--z-dialog);
-  min-width: calc(180 * var(--dp));
-  padding: calc(6 * var(--dp));
-  border-radius: calc(16 * var(--dp));
-  background: var(--surface-popover);
-  display: flex;
-  flex-direction: column;
-  gap: calc(2 * var(--dp));
-}
-
-.trailerMenuItem {
-  border: none;
-  border-radius: calc(10 * var(--dp));
-  padding: calc(10 * var(--dp)) calc(12 * var(--dp));
-  background: transparent;
-  color: var(--text-primary);
-  font-size: calc(14 * var(--sp));
-  font-weight: 500;
-  text-align: start;
-  white-space: nowrap;
-}
-
-.trailerMenuItem:hover {
-  background: var(--overlay-hover);
-}
-
-.trailerMenuItemSelected {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  font-weight: 600;
-}
-
 .trailerRow {
   display: flex;
   gap: calc(12 * var(--dp));
@@ -1809,6 +1734,8 @@
 }
 
 .errorBox {
+  position: relative;
+  z-index: 1;
   margin: var(--space-screen-x);
   padding: calc(16 * var(--dp));
   border-radius: calc(16 * var(--dp));

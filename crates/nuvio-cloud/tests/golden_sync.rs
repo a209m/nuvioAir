@@ -1558,3 +1558,129 @@ async fn sync_manager_emits_refreshing_false_when_cancelled() {
     assert!(!ev4.refreshing);
     assert!(!ev4.last_ok);
 }
+
+#[tokio::test]
+async fn addons_sync_pull_preserves_manifest_json_and_name() {
+    let server = MockHttpServer::start(|req| {
+        if req.target.starts_with("/rest/v1/addons") {
+            MockResp::json(
+                200,
+                json!([
+                    {
+                        "url": "https://exact.example/manifest.json",
+                        "name": "",
+                        "enabled": false,
+                        "sort_order": 1
+                    },
+                    {
+                        "url": "https://canon.example/manifest.json",
+                        "name": null,
+                        "enabled": true,
+                        "sort_order": 0
+                    },
+                    {
+                        "url": "https://dup.example/manifest.json",
+                        "name": "",
+                        "enabled": true,
+                        "sort_order": 3
+                    },
+                    {
+                        "url": "https://new.example/manifest.json",
+                        "name": "Remote New",
+                        "enabled": true,
+                        "sort_order": 2
+                    }
+                ]),
+            )
+        } else {
+            MockResp::json(200, json!([]))
+        }
+    })
+    .await;
+
+    let tmp = TestDir::new("addons_preserve_manifest");
+    let storage = tmp.open_storage(MemKeyProvider::new());
+    storage
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                 VALUES (1, 'https://exact.example/manifest.json', 'Exact Cached', 1, 0, '{\"id\":\"exact\"}', 111)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                 VALUES (1, 'stremio://CANON.EXAMPLE/', 'Canon Cached', 1, 1, '{\"id\":\"canon\"}', 222)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                 VALUES (1, 'https://DUP.EXAMPLE/', '', 1, 2, NULL, 999)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                 VALUES (1, 'https://dup.example/manifest.json', 'Dup Populated', 1, 3, '{\"id\":\"dup\"}', 444)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                 VALUES (1, 'https://removed.example/manifest.json', 'Removed', 1, 4, '{\"id\":\"removed\"}', 333)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (client, auth_repo, profile_repo) =
+        make_signed_in_env(&server.base_url, storage.clone(), "user-1").await;
+    let addons_sync = AddonsSync::new(client, auth_repo, profile_repo, storage.clone());
+    let pulled = addons_sync.pull(1).await.unwrap();
+    assert_eq!(pulled.len(), 4);
+
+    let rows: Vec<(String, String, i64, i64, Option<String>, Option<i64>)> = storage
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT manifest_url, name, enabled, sort_order, manifest_json, refreshed_at
+                 FROM addons WHERE profile_index = 1 ORDER BY sort_order ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        })
+        .unwrap();
+
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].0, "https://canon.example/manifest.json");
+    assert_eq!(rows[0].1, "Canon Cached");
+    assert_eq!(rows[0].2, 1);
+    assert_eq!(rows[0].3, 0);
+    assert_eq!(rows[0].4.as_deref(), Some("{\"id\":\"canon\"}"));
+    assert_eq!(rows[0].5, Some(222));
+
+    assert_eq!(rows[1].0, "https://exact.example/manifest.json");
+    assert_eq!(rows[1].1, "Exact Cached");
+    assert_eq!(rows[1].2, 0);
+    assert_eq!(rows[1].3, 1);
+    assert_eq!(rows[1].4.as_deref(), Some("{\"id\":\"exact\"}"));
+    assert_eq!(rows[1].5, Some(111));
+
+    assert_eq!(rows[2].0, "https://new.example/manifest.json");
+    assert_eq!(rows[2].1, "Remote New");
+    assert_eq!(rows[2].2, 1);
+    assert_eq!(rows[2].3, 2);
+    assert_eq!(rows[2].4, None);
+    assert!(rows[2].5.unwrap_or(0) > 333);
+
+    assert_eq!(rows[3].0, "https://dup.example/manifest.json");
+    assert_eq!(rows[3].1, "Dup Populated");
+    assert_eq!(rows[3].4.as_deref(), Some("{\"id\":\"dup\"}"));
+    assert_eq!(rows[3].5, Some(444));
+}

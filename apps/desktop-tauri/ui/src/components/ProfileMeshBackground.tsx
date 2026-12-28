@@ -1,3 +1,4 @@
+import { activeBrandIcon, resolveAeroWingPalette } from "../core/brandLogo";
 import styles from "./Shell.module.css";
 
 interface ProfileMeshBackgroundProps {
@@ -6,12 +7,29 @@ interface ProfileMeshBackgroundProps {
 }
 
 export function ProfileMeshBackground(props: ProfileMeshBackgroundProps) {
+  const palette = () => resolveAeroWingPalette(activeBrandIcon());
+  const meshStyle = () => {
+    if (props.color) {
+      return {
+        "--mesh-color": props.color,
+        "--mesh-accent": props.color,
+        "--mesh-deep": props.color,
+      };
+    }
+    const pal = palette();
+    return {
+      "--mesh-color": pal.c2,
+      "--mesh-accent": pal.c1,
+      "--mesh-deep": pal.c3,
+    };
+  };
+
   return (
     <div
       class={styles.meshRoot}
       data-mesh-paused={props.paused ? "true" : "false"}
       aria-hidden="true"
-      style={props.color ? { "--mesh-color": props.color } : undefined}
+      style={meshStyle()}
     >
       <div class={`${styles.meshLayer} ${styles.meshLayer1}`} />
       <div class={`${styles.meshLayer} ${styles.meshLayer2}`} />

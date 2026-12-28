@@ -1,0 +1,115 @@
+/* Hallmark · macrostructure: Flush Windows Caption Strip · genre: atmospheric · theme: Nuvio minimalist chrome */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
+
+.stripWrap {
+  position: fixed;
+  top: 0;
+  right: 0;
+  direction: ltr;
+  z-index: var(--z-window-controls);
+  pointer-events: auto;
+}
+
+.strip {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0;
+  height: calc(32 * var(--dp));
+  background: transparent;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.strip::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: calc(200 * var(--dp));
+  height: calc(68 * var(--dp));
+  background: radial-gradient(
+    ellipse at top right,
+    rgb(0 0 0 / 0.42) 0%,
+    rgb(0 0 0 / 0.16) 52%,
+    transparent 78%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.stripPlayer::before {
+  background: radial-gradient(
+    ellipse at top right,
+    rgb(0 0 0 / 0.56) 0%,
+    rgb(0 0 0 / 0.24) 55%,
+    transparent 80%
+  );
+}
+
+.stripHidden {
+  opacity: 0;
+}
+
+.btn {
+  position: relative;
+  z-index: 1;
+  width: calc(44 * var(--dp));
+  height: calc(32 * var(--dp));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-primary);
+  opacity: 0.9;
+  cursor: default;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard);
+}
+
+.btn:hover {
+  background: var(--window-control-hover);
+  opacity: 1;
+}
+
+.btn:active {
+  background: var(--window-control-active);
+  opacity: 1;
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: -2px;
+  opacity: 1;
+}
+
+.closeBtn:hover {
+  background: var(--window-close-hover);
+  color: var(--color-white);
+  opacity: 1;
+}
+
+.closeBtn:active {
+  background: color-mix(in srgb, var(--window-close-hover) 82%, var(--color-black));
+  color: var(--color-white);
+  opacity: 1;
+}
+
+.icon {
+  width: calc(11 * var(--dp));
+  height: calc(11 * var(--dp));
+  display: block;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.55));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .strip,
+  .btn {
+    transition-duration: 1ms;
+  }
+}

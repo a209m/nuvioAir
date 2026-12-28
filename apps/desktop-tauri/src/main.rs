@@ -31,6 +31,7 @@ use nuvio_app::{
     DownloadProgressEventDto, ExternalLaunchPlanDto, ExternalPlayerInfoDto,
     ExternalPlayerLaunchInput, JellyfinEmbySignInInput, OnlineSubtitleDto,
     OnlineSubtitlesRequestDto, P2pCacheClearResult, P2pSettings, P2pStatsSnapshot, P2pStatusDto,
+    P2pStreamHandle, P2pStreamRequest,
     ParentalGuideResult, PipState, PipStateDto, PlayerAction, PlayerStreamInfo, PlexPinPollDto,
     PlexPinStartDto, ServerConnectionDto, SiloLoginInput, SkipIntervalsQuery, SkipInterval,
     SubmitIntroRequest, SubtitleFontDto, SubtitleStyle, TrailerStartResultDto,
@@ -39,7 +40,8 @@ use nuvio_app::{
     // Phase 7+8
     AutoSyncRunRequest, AutoSyncRunResultDto, AutoSyncSettingsDto, AutoSyncSettingsPatch,
     FullSettingsDto, LayoutSettingsDto, LayoutSettingsPatch, LicenseNoticeDto, LogEntryDto,
-    MembershipOverviewDto, PartyChatMessageDto, PlaybackSettingsDto, PlaybackSettingsPatch,
+    MembershipOverviewDto, PartyChatMessageDto, PartyCreateMediaInput, PlaybackSettingsDto,
+    PlaybackSettingsPatch,
     ResumePromptDto, ShareTargetValidationDto, SupporterEntryDto, SystemSettingsDto,
     SystemSettingsPatch, TrackerAuthPollDto, TrackerDeviceAuthDto, TrackerSyncSettingsDto,
     TrackerSyncSettingsPatch, TrackersStatusDto, UpdateCheckDto, WatchPartyStateDto,
@@ -120,12 +122,17 @@ pub(crate) struct AppState {
     window_destroyed: AtomicBool,
     quitting: Arc<AtomicBool>,
     tray_available: AtomicBool,
+    webview_suspend_gen: AtomicU64,
+    webview_hidden_to_tray: AtomicBool,
     saved_rect: Mutex<Option<SavedWindowRect>>,
     fullscreen: AtomicBool,
+    maximized: AtomicBool,
+    pip_active: AtomicBool,
     pending_bounds: Mutex<Option<WindowBounds>>,
     last_bounds_save: Mutex<Instant>,
     facade: OnceLock<Arc<AppFacade>>,
     pip_state: Mutex<PipState>,
+    pip_transition_lock: Mutex<()>,
     trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
     trailer_reap_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     p2p_stats_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -403,7 +410,11 @@ async fn auth_sign_out(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     apply_chrome_for_theme(&window, &ThemeSettings::default());
-    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    let icon = state
+        .facade()
+        .map(|f| f.get_active_icon())
+        .unwrap_or_default();
+    let _ = update_tray_and_window_icon(&app, icon);
     Ok(dto)
 }
 
@@ -423,7 +434,11 @@ async fn auth_delete_account(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     apply_chrome_for_theme(&window, &ThemeSettings::default());
-    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    let icon = state
+        .facade()
+        .map(|f| f.get_active_icon())
+        .unwrap_or_default();
+    let _ = update_tray_and_window_icon(&app, icon);
     Ok(dto)
 }
 
@@ -1531,6 +1546,7 @@ async fn wipe_local_data(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    teardown_player(&app, &state);
     state
         .facade()?
         .wipe_local_data_async()
@@ -1544,7 +1560,7 @@ async fn wipe_local_data(
         poller.set_enabled(true);
     }
     apply_chrome_for_theme(&window, &ThemeSettings::default());
-    let _ = update_tray_and_window_icon(&app, AppIconOption::Original);
+    let _ = update_tray_and_window_icon(&app, AppIconOption::default());
     Ok(())
 }
 
@@ -1580,6 +1596,54 @@ fn window_minimize(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn window_toggle_maximize(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    if state.fullscreen.load(Ordering::SeqCst)
+        || state
+            .pip_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+    {
+        return Ok(false);
+    }
+    let currently_max = window.is_maximized().map_err(|e| e.to_string())?;
+    if currently_max {
+        window.unmaximize().map_err(|e| e.to_string())?;
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+    }
+    let next = window.is_maximized().unwrap_or(!currently_max);
+    let prev = state.maximized.swap(next, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        nuvio_mpv::surface::windows::apply_window_corner_preference(hwnd.0 as isize, !next);
+    }
+    if prev != next {
+        let _ = window.emit("window:maximized-changed", next);
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn window_is_maximized(window: WebviewWindow) -> Result<bool, String> {
+    window.is_maximized().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_start_dragging(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if state.fullscreen.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn window_close_or_hide(
     app: AppHandle,
     window: WebviewWindow,
@@ -1596,7 +1660,7 @@ fn window_close_or_hide(
         && state.tray_available.load(Ordering::SeqCst)
         && !state.quitting.load(Ordering::SeqCst)
     {
-        window.hide().map_err(|e| e.to_string())
+        hide_main_window_to_tray(&window, &state)
     } else {
         state.quitting.store(true, Ordering::SeqCst);
         teardown_player(&app, &state);
@@ -1609,25 +1673,52 @@ fn window_toggle_fullscreen(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let next = !state.fullscreen.load(Ordering::SeqCst);
-    #[cfg(target_os = "windows")]
-    {
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-        let mut saved = state.saved_rect.lock().unwrap();
-        nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, next, &mut saved);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        window.set_fullscreen(next).map_err(|e| e.to_string())?;
-    }
-    state.fullscreen.store(next, Ordering::SeqCst);
-    let _ = &state.saved_rect;
-    Ok(next)
+    toggle_fullscreen_inner(&window, &state)
 }
 
 #[tauri::command]
 fn pick_media_file() -> Option<String> {
     pick_media_file_native()
+}
+
+fn validate_player_open_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("Provide a local file path or media URL.".to_owned());
+    }
+    if target.chars().any(|c| c.is_control()) {
+        return Err("Media target contains invalid control characters.".to_owned());
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = target
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("Provide a valid http:// or https:// media URL.".to_owned());
+        }
+        return Ok(());
+    }
+    if let Some(colon_idx) = target.find(':') {
+        let prefix = &target[..colon_idx];
+        let after_colon = &target[colon_idx + 1..];
+        let has_sep_before_colon = prefix.contains('/') || prefix.contains('\\');
+        if !has_sep_before_colon && (prefix.len() >= 2 || after_colon.starts_with("//")) {
+            let mut chars = prefix.chars();
+            let is_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+            if is_scheme {
+                if prefix.eq_ignore_ascii_case("magnet") {
+                    return Err(
+                        "Magnet links cannot be opened directly in the player. Use the P2P stream launcher."
+                            .to_owned(),
+                    );
+                }
+                return Err(format!("Unsupported media URI scheme: {prefix}:"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1636,25 +1727,63 @@ async fn player_open(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     path: String,
+    title: Option<String>,
+    p2p_stream_id: Option<String>,
     rtx_vsr: Option<bool>,
     rtx_hdr: Option<bool>,
     has_clear_key: Option<bool>,
     on_telemetry: Channel<TelemetrySnapshot>,
 ) -> Result<TelemetrySnapshot, String> {
     let trimmed = path.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err("Provide a local file path or media URL.".to_owned());
+    let requested_p2p = p2p_stream_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Err(err) = validate_player_open_target(&trimmed) {
+        if let (Ok(facade), Some(sid)) = (state.facade(), requested_p2p.as_deref()) {
+            let _ = facade.p2p_close_stream(Some(sid)).await;
+        }
+        return Err(err);
     }
     if let Ok(facade) = state.facade() {
+        if let Some(prev_id) = facade.active_p2p_stream_id() {
+            if requested_p2p.as_deref() != Some(prev_id.as_str()) {
+                if let Some(task) = state
+                    .p2p_stats_task
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    task.abort();
+                }
+                let _ = facade.p2p_close_stream(Some(&prev_id)).await;
+            }
+        }
         facade.set_current_stream_clear_key(has_clear_key.unwrap_or(false));
     }
     let state_arc = Arc::clone(state.inner());
     // Run blocking libmpv init / Condvar wait off the main UI thread so `with_webview` and Win32 messages never deadlock.
-    tauri::async_runtime::spawn_blocking(move || {
-        player_open_blocking(app, window, state_arc, trimmed, rtx_vsr, rtx_hdr, on_telemetry)
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        player_open_blocking(
+            app,
+            window,
+            state_arc,
+            trimmed,
+            title,
+            rtx_vsr,
+            rtx_hdr,
+            on_telemetry,
+        )
     })
     .await
-    .map_err(|e| format!("player_open task failed: {e}"))?
+    .map_err(|e| format!("player_open task failed: {e}"))
+    .and_then(|r| r);
+
+    if result.is_err() {
+        if let (Ok(facade), Some(sid)) = (state.facade(), requested_p2p.as_deref()) {
+            let _ = facade.p2p_close_stream(Some(sid)).await;
+        }
+    }
+    result
 }
 
 fn player_open_blocking(
@@ -1662,6 +1791,7 @@ fn player_open_blocking(
     window: WebviewWindow,
     state: Arc<AppState>,
     trimmed: String,
+    title: Option<String>,
     rtx_vsr: Option<bool>,
     rtx_hdr: Option<bool>,
     on_telemetry: Channel<TelemetrySnapshot>,
@@ -1672,9 +1802,23 @@ fn player_open_blocking(
 
     let my_gen = state.player_gen.fetch_add(1, Ordering::SeqCst) + 1;
     teardown_player_preserve_gen(&app, &state);
-    ensure_surface_captured(&window, &state)?;
+    let restore_memory_level_on_err = || {
+        if state.player_gen.load(Ordering::SeqCst) == my_gen {
+            sync_windows_webview2_memory_level(&window, &state);
+        }
+    };
+    if let Err(e) = ensure_surface_captured(&window, &state) {
+        restore_memory_level_on_err();
+        return Err(e);
+    }
 
-    let (wid, created_child_hwnd) = resolve_player_wid(&app, &window, &state)?;
+    let (wid, created_child_hwnd) = match resolve_player_wid(&app, &window, &state) {
+        Ok(pair) => pair,
+        Err(e) => {
+            restore_memory_level_on_err();
+            return Err(e);
+        }
+    };
     let cfg = MpvPlayerConfig {
         wid,
         rtx_vsr: rtx_vsr.unwrap_or(false),
@@ -1705,6 +1849,7 @@ fn player_open_blocking(
         Ok(h) => h,
         Err(e) => {
             cleanup_owned_child(created_child_hwnd);
+            restore_memory_level_on_err();
             return Err(e.to_string());
         }
     };
@@ -1714,12 +1859,14 @@ fn player_open_blocking(
     {
         drop(handle);
         cleanup_owned_child(created_child_hwnd);
+        restore_memory_level_on_err();
         return Err("Player open superseded or cancelled.".to_owned());
     }
 
     if let Err(e) = handle.load_file(&trimmed) {
         drop(handle);
         cleanup_owned_child(created_child_hwnd);
+        restore_memory_level_on_err();
         return Err(e.to_string());
     }
 
@@ -1739,14 +1886,27 @@ fn player_open_blocking(
     drop(stale_handle);
     if !installed {
         cleanup_owned_child(created_child_hwnd);
+        restore_memory_level_on_err();
         return Err("Player open cancelled during startup.".to_owned());
     }
+    sync_windows_webview2_memory_level(&window, &state);
     if let Ok(facade) = state.facade() {
-        let title = std::path::Path::new(&trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&trimmed);
-        facade.os_on_playback_state(true, Some(title), 0, None);
+        let lower = trimmed.to_ascii_lowercase();
+        let is_url = lower.starts_with("http://") || lower.starts_with("https://");
+        let fallback_title = if is_url {
+            "nuvioAir"
+        } else {
+            std::path::Path::new(&trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("nuvioAir")
+        };
+        let display_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_title);
+        facade.os_on_playback_state(true, Some(display_title), 0, None);
     }
     Ok(initial)
 }
@@ -1822,14 +1982,31 @@ fn current_window_bounds_and_work_area(window: &WebviewWindow) -> (PipBounds, Wo
     (bounds, work_area)
 }
 
-fn apply_pip_window_geometry(window: &WebviewWindow, bounds: PipBounds, active: bool) {
+fn apply_pip_window_geometry(
+    window: &WebviewWindow,
+    bounds: PipBounds,
+    active: bool,
+    emit_change: bool,
+) {
     let _ = window.set_always_on_top(active);
+    #[cfg(not(target_os = "windows"))]
     let _ = window.set_decorations(!active);
     #[cfg(target_os = "windows")]
-    if let Ok(hwnd) = window.hwnd() {
-        nuvio_mpv::pip::set_pip_topmost(hwnd.0 as isize, active);
-        if active {
-            nuvio_mpv::pip::apply_pip_rounded_corners(hwnd.0 as isize);
+    {
+        if !active {
+            let _ = window.set_shadow(true);
+        }
+        if let Ok(hwnd) = window.hwnd() {
+            nuvio_mpv::pip::set_pip_topmost(hwnd.0 as isize, active);
+            if active {
+                nuvio_mpv::pip::apply_pip_rounded_corners(hwnd.0 as isize);
+            } else {
+                let is_max = window.is_maximized().unwrap_or(false);
+                nuvio_mpv::surface::windows::apply_window_corner_preference(
+                    hwnd.0 as isize,
+                    !is_max,
+                );
+            }
         }
     }
     let _ = window.set_position(PhysicalPosition::new(bounds.x, bounds.y));
@@ -1837,6 +2014,9 @@ fn apply_pip_window_geometry(window: &WebviewWindow, bounds: PipBounds, active: 
         bounds.width.max(1) as u32,
         bounds.height.max(1) as u32,
     ));
+    if emit_change {
+        let _ = window.emit("window:pip-changed", active);
+    }
 }
 
 fn sync_pip_aspect_from_player(state: &AppState) {
@@ -1856,23 +2036,44 @@ fn sync_pip_aspect_from_player(state: &AppState) {
 }
 
 fn toggle_fullscreen_inner(window: &WebviewWindow, state: &AppState) -> Result<bool, String> {
-    let next = !state.fullscreen.load(Ordering::SeqCst);
     #[cfg(target_os = "windows")]
-    {
+    let next = {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-        let mut saved = state.saved_rect.lock().unwrap();
-        nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, next, &mut saved);
-    }
+        let mut saved = state.saved_rect.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = state.fullscreen.load(Ordering::SeqCst);
+        let target = !cur;
+        let applied = nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, target, &mut saved);
+        if !applied {
+            return Ok(state.fullscreen.load(Ordering::SeqCst));
+        }
+        state.fullscreen.store(target, Ordering::SeqCst);
+        target
+    };
     #[cfg(not(target_os = "windows"))]
-    {
-        window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    let next = {
+        let mut saved = state.saved_rect.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = &mut *saved;
+        let target = !state.fullscreen.load(Ordering::SeqCst);
+        window.set_fullscreen(target).map_err(|e| e.to_string())?;
+        state.fullscreen.store(target, Ordering::SeqCst);
+        target
+    };
+    let _ = window.emit("window:fullscreen-changed", next);
+    if !next {
+        let is_max = window.is_maximized().unwrap_or(false);
+        let prev = state.maximized.swap(is_max, Ordering::SeqCst);
+        if prev != is_max {
+            let _ = window.emit("window:maximized-changed", is_max);
+        }
     }
-    state.fullscreen.store(next, Ordering::SeqCst);
-    let _ = &state.saved_rect;
     Ok(next)
 }
 
 fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipStateDto, String> {
+    let _pip_tx = state
+        .pip_transition_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     sync_pip_aspect_from_player(state);
     let already_active = state
         .pip_state
@@ -1881,6 +2082,14 @@ fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipState
         .active;
     if !already_active && state.fullscreen.load(Ordering::SeqCst) {
         let _ = toggle_fullscreen_inner(window, state);
+    }
+    #[cfg(target_os = "windows")]
+    if !already_active && window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+        let prev_max = state.maximized.swap(false, Ordering::SeqCst);
+        if prev_max {
+            let _ = window.emit("window:maximized-changed", false);
+        }
     }
     let (main_bounds, work_area) = current_window_bounds_and_work_area(window);
     let (dto, next_bounds, active) = {
@@ -1894,7 +2103,8 @@ fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipState
         }
     };
     if let Some(bounds) = next_bounds {
-        apply_pip_window_geometry(window, bounds, active);
+        let changed = state.pip_active.swap(active, Ordering::SeqCst) != active;
+        apply_pip_window_geometry(window, bounds, active, changed);
     }
     Ok(dto)
 }
@@ -1913,6 +2123,10 @@ fn resize_pip_inner(
     delta_y: i32,
 ) -> Result<PipStateDto, String> {
     let edge = parse_pip_resize_edge(edge_raw).map_err(|e| e.to_string())?;
+    let _pip_tx = state
+        .pip_transition_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     sync_pip_aspect_from_player(state);
     let (_, work_area) = current_window_bounds_and_work_area(window);
     let (dto, updated) = {
@@ -1972,7 +2186,7 @@ fn resize_pip_inner(
         (PipStateDto::from(&*pip), next)
     };
     if let Some(bounds) = updated {
-        apply_pip_window_geometry(window, bounds, true);
+        apply_pip_window_geometry(window, bounds, true, false);
     }
     Ok(dto)
 }
@@ -2436,6 +2650,30 @@ async fn p2p_clear_cache(state: State<'_, Arc<AppState>>) -> Result<P2pCacheClea
 }
 
 #[tauri::command]
+async fn p2p_open_stream(
+    state: State<'_, Arc<AppState>>,
+    request: P2pStreamRequest,
+) -> Result<P2pStreamHandle, String> {
+    state
+        .facade()?
+        .p2p_open_stream(request)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn p2p_close_stream(
+    state: State<'_, Arc<AppState>>,
+    stream_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .facade()?
+        .p2p_close_stream(stream_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn p2p_subscribe_stats(
     state: State<'_, Arc<AppState>>,
     on_stats: Channel<P2pStatsSnapshot>,
@@ -2801,7 +3039,7 @@ pub(crate) fn apply_chrome_for_theme(window: &WebviewWindow, theme: &ThemeSettin
     }
 }
 
-fn restore_window_bounds(window: &WebviewWindow, facade: &AppFacade) {
+fn restore_window_bounds(window: &WebviewWindow, facade: &AppFacade) -> bool {
     let monitors: Vec<MonitorWorkArea> = window
         .available_monitors()
         .unwrap_or_default()
@@ -2824,9 +3062,7 @@ fn restore_window_bounds(window: &WebviewWindow, facade: &AppFacade) {
         bounds.width.max(1) as u32,
         bounds.height.max(1) as u32,
     ));
-    if bounds.maximized {
-        let _ = window.maximize();
-    }
+    bounds.maximized
 }
 
 fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
@@ -3007,12 +3243,27 @@ fn party_get_state(state: State<'_, Arc<AppState>>) -> Result<WatchPartyStateDto
 async fn party_create(
     state: State<'_, Arc<AppState>>,
     max_members: Option<i32>,
+    media: Option<PartyCreateMediaInput>,
 ) -> Result<WatchPartyStateDto, String> {
     state
         .facade()?
-        .party_create(max_members)
+        .party_create(max_members, media)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_end(state: State<'_, Arc<AppState>>) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_end()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn party_check_enabled(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    Ok(state.facade()?.party_check_enabled().await)
 }
 
 #[tauri::command]
@@ -3417,11 +3668,50 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
 
 fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
     state.player_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(task) = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        task.abort();
+    }
+    if let Ok(facade) = state.facade() {
+        if let Some(prev_id) = facade.cancel_and_take_p2p_stream() {
+            tauri::async_runtime::spawn(async move {
+                let _ = facade.p2p_close_stream(Some(&prev_id)).await;
+            });
+        }
+    }
     *state
         .trailer_frame_channel
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     teardown_player_preserve_gen(app, state);
+    let _pip_tx = state
+        .pip_transition_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let exit_pip_bounds = {
+        let mut pip = state.pip_state.lock().unwrap_or_else(|e| e.into_inner());
+        if pip.active {
+            pip.exit()
+        } else {
+            None
+        }
+    };
+    let was_pip = state.pip_active.swap(false, Ordering::SeqCst);
+    if !state.quitting.load(Ordering::SeqCst)
+        && !state.window_destroyed.load(Ordering::SeqCst)
+        && let Some(window) = app.get_webview_window("main")
+    {
+        if let Some(bounds) = exit_pip_bounds {
+            apply_pip_window_geometry(&window, bounds, false, was_pip);
+        } else if was_pip {
+            let _ = window.emit("window:pip-changed", false);
+        }
+        sync_windows_webview2_memory_level(&window, state);
+    }
 }
 
 fn abort_subscription_tasks(state: &AppState) {
@@ -3592,6 +3882,205 @@ fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
     });
 }
 
+fn can_suspend_webview_flags(
+    player_active: bool,
+    pip_active: bool,
+    party_active: bool,
+    p2p_active: bool,
+) -> bool {
+    !player_active && !pip_active && !party_active && !p2p_active
+}
+
+fn can_suspend_webview(state: &AppState) -> bool {
+    let player_active = state
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    let pip_active = state
+        .pip_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active;
+    let party_active = state.facade().ok().is_some_and(|f| f.party_is_active());
+    let p2p_active = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || state
+            .facade()
+            .ok()
+            .is_some_and(|f| f.active_p2p_stream_id().is_some());
+    can_suspend_webview_flags(player_active, pip_active, party_active, p2p_active)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn sync_windows_webview2_memory_level(window: &WebviewWindow, state: &Arc<AppState>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    if state.window_destroyed.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let st = Arc::clone(state);
+    let _ = window.with_webview(move |wv| {
+        if st.window_destroyed.load(Ordering::SeqCst) || st.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        let low = st.webview_hidden_to_tray.load(Ordering::SeqCst)
+            || st
+                .player
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let controller = wv.controller();
+        unsafe {
+            if let Ok(core) = controller.CoreWebView2()
+                && let Ok(wv19) = core.cast::<ICoreWebView2_19>()
+            {
+                let _ = wv19.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn sync_windows_webview2_memory_level(_window: &WebviewWindow, _state: &Arc<AppState>) {}
+
+pub(crate) fn hide_main_window_to_tray(
+    window: &WebviewWindow,
+    state: &Arc<AppState>,
+) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())?;
+    let was_hidden = state.webview_hidden_to_tray.swap(true, Ordering::SeqCst);
+    if was_hidden {
+        return Ok(());
+    }
+    if !can_suspend_webview(state)
+        || state.window_destroyed.load(Ordering::SeqCst)
+        || state.quitting.load(Ordering::SeqCst)
+    {
+        return Ok(());
+    }
+    let my_gen = state.webview_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+
+        let app = window.app_handle().clone();
+        let st = Arc::clone(state);
+        let _ = window.with_webview(move |wv| {
+            if st.webview_suspend_gen.load(Ordering::SeqCst) != my_gen
+                || !st.webview_hidden_to_tray.load(Ordering::SeqCst)
+                || !can_suspend_webview(&st)
+                || st.window_destroyed.load(Ordering::SeqCst)
+                || st.quitting.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let controller = wv.controller();
+            unsafe {
+                if let Ok(core) = controller.CoreWebView2() {
+                    if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                        let _ = wv19.SetMemoryUsageTargetLevel(
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                        );
+                    }
+                    let _ = controller.SetIsVisible(false);
+                    if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                            if st.webview_suspend_gen.load(Ordering::SeqCst) != my_gen {
+                                if !st.webview_hidden_to_tray.load(Ordering::SeqCst) {
+                                    resume_main_window_webview(&app);
+                                }
+                            } else if hr.is_err() || !ok {
+                                tracing::debug!(?hr, ok, "WebView2 TrySuspend did not suspend");
+                            }
+                            Ok(())
+                        }));
+                        let _ = wv3.TrySuspend(&handler);
+                    }
+                } else {
+                    let _ = controller.SetIsVisible(false);
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = my_gen;
+    Ok(())
+}
+
+pub(crate) fn resume_main_window_webview(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    if state.window_destroyed.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let my_gen = state.webview_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.webview_hidden_to_tray.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+
+        let st = Arc::clone(&state);
+        let _ = window.with_webview(move |wv| {
+            if st.webview_suspend_gen.load(Ordering::SeqCst) != my_gen
+                || st.webview_hidden_to_tray.load(Ordering::SeqCst)
+                || st.window_destroyed.load(Ordering::SeqCst)
+                || st.quitting.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let player_active = st
+                .player
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            let level = if player_active {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let controller = wv.controller();
+            unsafe {
+                let _ = controller.SetIsVisible(true);
+                if let Ok(core) = controller.CoreWebView2() {
+                    if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                        let _ = wv3.Resume();
+                    }
+                    if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                        let _ = wv19.SetMemoryUsageTargetLevel(level);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, my_gen);
+}
+
 fn forward_deep_links<'a>(state: &AppState, args: impl IntoIterator<Item = &'a str>) {
     let Ok(facade) = state.facade() else {
         return;
@@ -3639,8 +4128,12 @@ fn main() {
         window_destroyed: AtomicBool::new(false),
         quitting: Arc::new(AtomicBool::new(false)),
         tray_available: AtomicBool::new(false),
+        webview_suspend_gen: AtomicU64::new(0),
+        webview_hidden_to_tray: AtomicBool::new(false),
         saved_rect: Mutex::new(None),
         fullscreen: AtomicBool::new(false),
+        maximized: AtomicBool::new(false),
+        pip_active: AtomicBool::new(false),
         pending_bounds: Mutex::new(None),
         last_bounds_save: Mutex::new(Instant::now()),
         facade: OnceLock::new(),
@@ -3648,6 +4141,7 @@ fn main() {
             Arc::new(PipAspectLock::default()),
             current_pip_capability(),
         )),
+        pip_transition_lock: Mutex::new(()),
         trailer_frame_channel: Arc::new(Mutex::new(None)),
         trailer_reap_task: Mutex::new(None),
         p2p_stats_task: Mutex::new(None),
@@ -3835,7 +4329,12 @@ fn main() {
             }
 
             if let Some(window) = app.get_webview_window("main") {
-                restore_window_bounds(&window, &facade);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window.set_decorations(false);
+                    let _ = window.set_shadow(true);
+                }
+                let should_maximize = restore_window_bounds(&window, &facade);
                 apply_chrome_for_theme(&window, &initial_theme);
                 let _ = update_tray_and_window_icon(app.handle(), initial_icon);
                 #[cfg(target_os = "windows")]
@@ -3845,6 +4344,11 @@ fn main() {
                         if let Err(err) = facade.os_attach_media_controls_hwnd(hwnd.0 as isize) {
                             tracing::warn!(%err, "failed to attach Windows SMTC to main HWND");
                         }
+                        setup_state.maximized.store(should_maximize, Ordering::SeqCst);
+                        nuvio_mpv::surface::windows::apply_window_corner_preference(
+                            hwnd.0 as isize,
+                            !should_maximize,
+                        );
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -3852,6 +4356,12 @@ fn main() {
                     if let Err(err) = facade.os_attach_media_controls_hwnd(0) {
                         tracing::warn!(%err, "failed to initialize OS media controls");
                     }
+                }
+                if should_maximize {
+                    let _ = window.maximize();
+                }
+                if !window.is_visible().unwrap_or(false) {
+                    let _ = window.show();
                 }
             }
             let mut media_rx = facade.os_subscribe_media_commands();
@@ -3878,12 +4388,12 @@ fn main() {
                         size.height as i32,
                     );
                 }
-                let pip_correction = {
+                let (pip_active, pip_correction) = {
                     let mut pip = event_state
                         .pip_state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if pip.active {
+                    let correction = if pip.active {
                         if size.width > 0 && size.height > 0 {
                             let aspect = f64::from(pip.aspect_lock().load());
                             let target_h = (f64::from(size.width) / aspect).round().max(1.0) as i32;
@@ -3901,10 +4411,25 @@ fn main() {
                         }
                     } else {
                         None
-                    }
+                    };
+                    (pip.active, correction)
                 };
                 if let Some(corrected) = pip_correction {
                     let _ = window.set_size(corrected);
+                }
+                if !event_state.fullscreen.load(Ordering::SeqCst) && !pip_active {
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let prev = event_state.maximized.swap(is_max, Ordering::SeqCst);
+                    if prev != is_max {
+                        #[cfg(target_os = "windows")]
+                        if let Ok(hwnd) = window.hwnd() {
+                            nuvio_mpv::surface::windows::apply_window_corner_preference(
+                                hwnd.0 as isize,
+                                !is_max,
+                            );
+                        }
+                        let _ = window.emit("window:maximized-changed", is_max);
+                    }
                 }
                 record_floating_bounds(window, &event_state);
             }
@@ -3923,6 +4448,9 @@ fn main() {
                     poller.set_window_focused(*focused);
                 }
                 if *focused {
+                    if event_state.webview_hidden_to_tray.load(Ordering::SeqCst) {
+                        resume_main_window_webview(window.app_handle());
+                    }
                     if let Ok(facade) = event_state.facade() {
                         tauri::async_runtime::spawn(async move {
                             facade.run_foreground_refresh_throttled().await;
@@ -3943,7 +4471,11 @@ fn main() {
                     && !event_state.quitting.load(Ordering::SeqCst)
                 {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                        let _ = hide_main_window_to_tray(&wv_win, &event_state);
+                    } else {
+                        let _ = window.hide();
+                    }
                 } else {
                     event_state.quitting.store(true, Ordering::SeqCst);
                     teardown_player(window.app_handle(), &event_state);
@@ -3987,6 +4519,9 @@ fn main() {
             copy_clipboard,
             window_toggle_fullscreen,
             window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_start_dragging,
             window_close_or_hide,
             pick_media_file,
             player_open,
@@ -4129,6 +4664,8 @@ fn main() {
             p2p_set_consent,
             p2p_set_settings,
             p2p_clear_cache,
+            p2p_open_stream,
+            p2p_close_stream,
             p2p_subscribe_stats,
             usenet_status,
             usenet_install_sidecar,
@@ -4170,6 +4707,8 @@ fn main() {
             party_create,
             party_join,
             party_leave,
+            party_end,
+            party_check_enabled,
             party_set_host_only,
             party_set_sharing,
             party_kick_member,
@@ -4224,4 +4763,48 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{can_suspend_webview_flags, validate_player_open_target};
+
+    #[test]
+    fn can_suspend_webview_flags_requires_all_activity_inactive() {
+        assert!(can_suspend_webview_flags(false, false, false, false));
+        assert!(!can_suspend_webview_flags(true, false, false, false));
+        assert!(!can_suspend_webview_flags(false, true, false, false));
+        assert!(!can_suspend_webview_flags(false, false, true, false));
+        assert!(!can_suspend_webview_flags(false, false, false, true));
+    }
+
+    #[test]
+    fn validate_player_open_target_allows_http_and_local_paths_and_rejects_other_schemes() {
+        assert!(validate_player_open_target("http://127.0.0.1:12345/stream").is_ok());
+        assert!(validate_player_open_target("https://cdn.example.com/movie.mkv").is_ok());
+        assert!(validate_player_open_target(r"C:\Movies\test.mkv").is_ok());
+        assert!(validate_player_open_target("C:/Movies/test.mkv").is_ok());
+        assert!(validate_player_open_target("/tmp/test.mkv").is_ok());
+        assert!(validate_player_open_target("/tmp/dir:name/test.mkv").is_ok());
+
+        for bad in [
+            "",
+            "http://",
+            "https://",
+            "magnet:?xt=urn:btih:f8fbe0647f697440692205118faf01c179686427",
+            "MAGNET:?xt=urn:btih:abc",
+            "a://foo",
+            "stremio://detail/movie/tt0111070",
+            "javascript:alert(1)",
+            "file:///C:/Movies/test.mkv",
+            "http:///no-host",
+            "http://example.com/\nfoo",
+            "C:\\Movies\\bad\x07.mkv",
+        ] {
+            assert!(
+                validate_player_open_target(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
 }

@@ -1,5 +1,64 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+fn validate_external_subtitle_target(raw: &str) -> Result<(), &'static str> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("invalid subtitle path or url");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid subtitle path or url");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = trimmed
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("invalid subtitle url");
+        }
+        let Ok(parsed) = url::Url::parse(trimmed) else {
+            return Err("invalid subtitle url");
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err("invalid subtitle url");
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"/\")
+        || trimmed.starts_with(r"\/")
+    {
+        return Err("unc or device subtitle paths are not allowed");
+    }
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        let after_colon = &trimmed[colon_idx + 1..];
+        let has_sep_before_colon = prefix.contains('/') || prefix.contains('\\');
+        if !has_sep_before_colon && (prefix.len() >= 2 || after_colon.starts_with("//")) {
+            return Err("unsupported subtitle uri scheme");
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let is_unix_abs = trimmed.starts_with('/');
+    if !is_windows_abs && !is_unix_abs {
+        return Err("subtitle path must be absolute or http(s) url");
+    }
+    Ok(())
+}
+
 /// Execution lane for 3-lane non-blocking action dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -334,7 +393,12 @@ pub enum PlayerAction {
     SelectAddonSubtitle { index: i64 },
     AddExternalSubtitle {
         path_or_url: String,
+        #[serde(default = "default_true")]
         select: bool,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        lang: Option<String>,
     },
     ClearExternalSubtitles,
     SubtitleVisibility { visible: bool },
@@ -653,9 +717,24 @@ impl PlayerAction {
                 }
                 Ok(())
             }
-            Self::AddExternalSubtitle { path_or_url, .. } => {
-                if path_or_url.trim().is_empty() || path_or_url.contains('\0') {
-                    return Err("invalid subtitle path or url");
+            Self::AddExternalSubtitle {
+                path_or_url,
+                title,
+                lang,
+                ..
+            } => {
+                validate_external_subtitle_target(path_or_url)?;
+                if title
+                    .as_deref()
+                    .is_some_and(|s| s.chars().any(|c| c.is_control()))
+                {
+                    return Err("invalid subtitle title");
+                }
+                if lang
+                    .as_deref()
+                    .is_some_and(|s| s.chars().any(|c| c.is_control()))
+                {
+                    return Err("invalid subtitle lang");
                 }
                 Ok(())
             }
@@ -680,4 +759,66 @@ pub enum DispatchOutcome {
     ForwardAppHost,
     /// Rejected because the player handle is shutting down or input failed validation.
     Rejected(&'static str),
+}
+
+#[cfg(test)]
+mod sub_validation_tests {
+    use super::PlayerAction;
+
+    #[test]
+    fn add_external_subtitle_validation_allows_http_and_abs_paths_and_rejects_unsafe() {
+        for ok in [
+            "https://subs5.strem.io/en/download/file/1952253562",
+            "http://127.0.0.1:8080/sub.srt",
+            r"C:\Subs\movie.srt",
+            "C:/Subs/movie.ass",
+            "/tmp/movie.vtt",
+        ] {
+            let act = PlayerAction::AddExternalSubtitle {
+                path_or_url: ok.to_owned(),
+                select: true,
+                title: Some("English".to_owned()),
+                lang: Some("eng".to_owned()),
+            };
+            assert!(act.validate().is_ok(), "expected ok for {ok}");
+        }
+
+        for bad in [
+            "",
+            "relative.srt",
+            r"\\host\share\movie.srt",
+            r"\\?\C:\movie.srt",
+            "//host/share/movie.srt",
+            r"/\host/share/movie.srt",
+            r"\/host/share/movie.srt",
+            "av://lavfi:test",
+            "edl://foo",
+            "file:///tmp/movie.srt",
+            "magnet:?xt=urn:btih:abc",
+            "a://foo",
+            "https:///no-host",
+            "https://?x=1",
+            "https://#frag",
+            "https://:8080/a.srt",
+            "https://example.com/a.srt\n",
+            "https://example.com/a b.srt",
+            "https://example.com/a\nb.srt",
+        ] {
+            let act = PlayerAction::AddExternalSubtitle {
+                path_or_url: bad.to_owned(),
+                select: true,
+                title: None,
+                lang: None,
+            };
+            assert!(act.validate().is_err(), "expected reject for {bad:?}");
+        }
+
+        let bad_title = PlayerAction::AddExternalSubtitle {
+            path_or_url: "https://example.com/a.srt".to_owned(),
+            select: true,
+            title: Some("Bad\nTitle".to_owned()),
+            lang: None,
+        };
+        assert!(bad_title.validate().is_err());
+    }
 }

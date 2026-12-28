@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { LoadingArc, NuvioChip, NuvioScreen, primitiveStyles } from "../components/Primitives";
+import { isPreblurredImageUrl } from "../core/discoveryIpc";
 import { normalizeError } from "../core/ipc";
 import {
   librarySourcesIpc,
@@ -74,13 +75,22 @@ export function FolderDetailScreen(props: FolderDetailScreenProps) {
     void fetchPage(idx, 0, false);
   };
 
-  const backdropUrl = () => resolveArtworkUrl(data()?.cover_image_url, 2048);
+  const blurredBackdropUrl = () => resolveArtworkUrl(data()?.cover_image_url, 160, true);
+  const heroBannerUrl = () => resolveArtworkUrl(data()?.cover_image_url, 1280);
 
   return (
     <div class={styles.shell}>
       <div class={styles.backdropLayer} aria-hidden="true">
-        <Show when={backdropUrl()}>
-          {(src) => <img class={styles.backdropImg} src={src()} alt="" />}
+        <Show when={blurredBackdropUrl()}>
+          {(src) => (
+            <img
+              class={styles.backdropImg}
+              src={src()}
+              data-preblurred={isPreblurredImageUrl(src()) ? "true" : undefined}
+              alt=""
+              decoding="async"
+            />
+          )}
         </Show>
         <div class={styles.backdropScrim} />
       </div>
@@ -95,10 +105,10 @@ export function FolderDetailScreen(props: FolderDetailScreenProps) {
           {(msg) => <div class={styles.errorBox} role="alert">{msg()}</div>}
         </Show>
 
-        <Show when={backdropUrl()}>
+        <Show when={heroBannerUrl()}>
           {(src) => (
             <div class={`${styles.heroBanner} nuvio-card-depth`}>
-              <img class={styles.heroBannerImg} src={src()} alt="" loading="lazy" />
+              <img class={styles.heroBannerImg} src={src()} alt="" loading="lazy" decoding="async" />
               <div class={styles.heroBannerScrim} aria-hidden="true" />
             </div>
           )}

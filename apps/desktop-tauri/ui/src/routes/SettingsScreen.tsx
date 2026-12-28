@@ -12,6 +12,7 @@ import {
 } from "solid-js";
 import { AccountSyncPanel, type AccountSyncPanelProps } from "../components/AccountSyncPanel";
 import { BrandWordmark } from "../components/BrandWordmark";
+import { CustomThemeEditorSheet } from "../components/CustomThemeEditorSheet";
 import { P2pUsenetPanel } from "../components/P2pUsenetPanel";
 import {
   LoadingArc,
@@ -25,7 +26,12 @@ import { AboutPanel } from "../components/settings/AboutPanel";
 import { DiagnosticsPanel } from "../components/settings/DiagnosticsPanel";
 import panelStyles from "../components/settings/SettingsPanels.module.css";
 import { TrackersPanel } from "../components/settings/TrackersPanel";
-import { CUSTOM_COLOR_SWATCHES, DEFAULT_CUSTOM_GRADIENT, safeHexColor } from "../core/customTheme";
+import {
+  computeCustomPalette,
+  DEFAULT_CUSTOM_GRADIENT,
+  resolveCustomGradientForTier,
+  safeHexColor,
+} from "../core/customTheme";
 import {
   discoveryIpc,
   type EpisodeRatingsVisibility,
@@ -134,6 +140,7 @@ export interface SettingsScreenProps {
   onSelectLocale: (code: string) => void;
   onUpdateShellPrefs: (patch: Partial<ShellPrefs>) => void;
   onSelectIcon: (key: AppIconOption) => void;
+  onReplayIntro?: () => void;
   onRememberLastChange: (enabled: boolean) => void;
   onWipeData: () => void;
 }
@@ -262,6 +269,7 @@ function NavPageIcon(props: { page: SettingsSubPageId }): JSX.Element {
     case "playback_video":
     case "playback_p2p":
       return <IconPlayArrow size={18} />;
+    case "debrid":
     case "integrations":
       return <IconLink size={18} />;
     case "tracking":
@@ -576,10 +584,7 @@ function packPercent(ev: PackProgressEvent | null): number {
 export function SettingsScreen(props: SettingsScreenProps) {
   const hasExplicitDeepLink = Boolean(props.initialSubPage || props.initialDestination);
   const initialTarget = props.initialSubPage
-    ? SETTINGS_SEARCH_INDEX.find((e) => e.page === props.initialSubPage) ?? {
-        root: "look" as SettingsRootId,
-        page: "appearance" as SettingsSubPageId,
-      }
+    ? resolveSettingsDestination("page", props.initialSubPage)
     : props.initialDestination
       ? resolveSettingsDestination(props.initialDestination, props.initialPageName)
       : { root: "look" as SettingsRootId, page: "appearance" as SettingsSubPageId };
@@ -591,8 +596,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [searchQuery, setSearchQuery] = createSignal("");
   const [settings, setSettings] = createSignal<FullSettingsDto>(DEFAULT_SETTINGS);
   const [settingsError, setSettingsError] = createSignal<string | null>(null);
-  const [activeStopIdx, setActiveStopIdx] = createSignal<0 | 1 | 2>(1);
-  const [iconPickerOpen, setIconPickerOpen] = createSignal(false);
+  const [iconPickerOpen, setIconPickerOpen] = createSignal(true);
   const [languageDialogOpen, setLanguageDialogOpen] = createSignal(false);
   const [customEditorOpen, setCustomEditorOpen] = createSignal(false);
   const [recentSearchesEnabled, setRecentSearchesEnabled] = createSignal(readRecentSearchesPref());
@@ -701,6 +705,10 @@ export function SettingsScreen(props: SettingsScreenProps) {
   });
 
   const canCustomGradient = createMemo(() => Boolean(props.memberAccess.tier));
+  const effectiveCustomGradient = createMemo<[string, string, string]>(() =>
+    resolveCustomGradientForTier(safeGradient(), canCustomGradient()),
+  );
+  const customChipPalette = createMemo(() => computeCustomPalette(effectiveCustomGradient()));
 
   const searchResults = createMemo(() => filterSettingsSearch(searchQuery()));
 
@@ -824,9 +832,9 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // React to deep-link prop updates when navigating between SettingsDestination entries
   createEffect(() => {
     if (props.initialSubPage) {
-      const found = SETTINGS_SEARCH_INDEX.find((e) => e.page === props.initialSubPage);
-      if (found) setActiveRoot(found.root);
-      setActivePage(props.initialSubPage);
+      const resolved = resolveSettingsDestination("page", props.initialSubPage);
+      setActiveRoot(resolved.root);
+      setActivePage(resolved.page);
     } else if (props.initialDestination) {
       const resolved = resolveSettingsDestination(props.initialDestination, props.initialPageName);
       setActiveRoot(resolved.root);
@@ -1502,8 +1510,12 @@ export function SettingsScreen(props: SettingsScreenProps) {
               </div>
             </Match>
 
-            <Match when={activePage() === "integration_tmdb" || activePage() === "integration_mdblist"}>
-              <AccountSyncPanel {...props.accountPanel} />
+            <Match when={activePage() === "integration_tmdb"}>
+              <AccountSyncPanel {...props.accountPanel} section="tmdb" />
+            </Match>
+
+            <Match when={activePage() === "integration_mdblist"}>
+              <AccountSyncPanel {...props.accountPanel} section="mdblist" />
             </Match>
 
             <Match when={activePage() === "debrid"}>
@@ -1511,7 +1523,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
             </Match>
 
             <Match when={activePage() === "usenet"}>
-              <P2pUsenetPanel />
+              <P2pUsenetPanel section="usenet" />
             </Match>
 
             <Match when={activePage() === "root" && activeRoot() === "system"}>
@@ -1535,7 +1547,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
             {/* ================= 1. YOU ================= */}
             <Match when={activePage() === "account"}>
               <div class={panelStyles.panelStack}>
-                <AccountSyncPanel {...props.accountPanel} />
+                <AccountSyncPanel {...props.accountPanel} section="account" />
                 <div class={panelStyles.sectionBlock}>
                   <span class={panelStyles.sectionLabel}>MEMBERSHIP</span>
                   <div class={styles.navGroupCard}>
@@ -1774,12 +1786,12 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         {(item) => {
                           const active = () => props.theme === item.id;
                           const ringColor = () =>
-                            item.id === "custom" ? safeGradient()[1] : THEME_FOCUS_RING[item.id];
+                            item.id === "custom"
+                              ? customChipPalette().focusRing
+                              : THEME_FOCUS_RING[item.id];
                           const accentFill = () =>
                             item.id === "custom"
-                              ? canCustomGradient()
-                                ? `linear-gradient(135deg, ${safeGradient().join(",")})`
-                                : item.swatch
+                              ? customChipPalette().accentGradient
                               : item.gradient
                                 ? `linear-gradient(135deg, ${item.gradient.join(",")})`
                                 : item.swatch;
@@ -1808,7 +1820,13 @@ export function SettingsScreen(props: SettingsScreenProps) {
                               >
                                 <span
                                   class={styles.themeSwatch}
-                                  style={{ background: accentFill() }}
+                                  style={{
+                                    background: accentFill(),
+                                    color:
+                                      item.id === "custom"
+                                        ? customChipPalette().onAccent
+                                        : undefined,
+                                  }}
                                 >
                                   <Show when={active()}>
                                     <IconCheck size={22} />
@@ -1850,7 +1868,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       <span class={panelStyles.rowInfo}>
                         <span class={panelStyles.rowLabel}>App Icon</span>
                         <span class={panelStyles.rowDesc}>
-                          {activeIconMeta()?.display_name ?? "Original"}
+                          {activeIconMeta()?.display_name ?? "Arctic Blue"}
                         </span>
                       </span>
                       <img
@@ -1906,6 +1924,38 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         </div>
                       </div>
                     </Show>
+
+                    <div class={styles.groupDividerPlain} aria-hidden="true" />
+
+                    <div class={styles.displayCardRow}>
+                      <div class={`${panelStyles.row} ${panelStyles.switchRow}`}>
+                        <div class={panelStyles.rowInfo}>
+                          <span class={panelStyles.rowLabel}>Launch Intro</span>
+                          <span class={panelStyles.rowDesc}>
+                            Play the animated nuvioAir intro when opening the app.
+                          </span>
+                        </div>
+                        <div class={styles.launchIntroControls}>
+                          <button
+                            type="button"
+                            class={styles.replayIntroBtn}
+                            onClick={() => props.onReplayIntro?.()}
+                          >
+                            <IconPlayArrow size={15} />
+                            <span>Replay</span>
+                          </button>
+                          <NuvioSwitch
+                            checked={props.shellPrefs.launch_intro_enabled}
+                            ariaLabel="Launch Intro"
+                            onChange={() =>
+                              props.onUpdateShellPrefs({
+                                launch_intro_enabled: !props.shellPrefs.launch_intro_enabled,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
 
                     <div class={styles.groupDividerPlain} aria-hidden="true" />
 
@@ -3368,7 +3418,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
             </Match>
 
             <Match when={activePage() === "playback_p2p"}>
-              <P2pUsenetPanel />
+              <P2pUsenetPanel section="p2p" />
             </Match>
 
             {/* ================= 4. SERVICES ================= */}
@@ -3691,7 +3741,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
           <Show when={!isSearching() && activePage() === "root"}>
             <footer class={styles.brandFooter}>
-              <BrandWordmark themeReactive={false} class={styles.brandFooterWordmark} />
+              <BrandWordmark class={styles.brandFooterWordmark} />
               <p class={styles.brandFooterMeta}>
                 <bdi dir="ltr">nuvioAir · Made with ♥</bdi>
               </p>
@@ -3809,106 +3859,14 @@ export function SettingsScreen(props: SettingsScreenProps) {
         </p>
       </NuvioDialog>
 
-      {/* Custom 3-stop gradient editor modal (AppearanceThemePicker.kt:103-110) */}
-      <NuvioDialog
+      {/* Custom theme editor sheet (CustomThemeEditor.kt / ThemeColorPicker.kt / CustomThemePreview.kt) */}
+      <CustomThemeEditorSheet
         open={customEditorOpen()}
-        title="Custom theme"
+        initialColors={safeGradient()}
+        allowGradient={canCustomGradient()}
+        onSave={(colors) => props.onCustomGradientChange(colors)}
         onClose={() => setCustomEditorOpen(false)}
-        actions={
-          <>
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              onClick={() => setCustomEditorOpen(false)}
-            >
-              Close
-            </button>
-            <button
-              type="button"
-              class={primitiveStyles.btnPrimary}
-              onClick={() => {
-                props.onSelectTheme("custom");
-                setCustomEditorOpen(false);
-              }}
-            >
-              Apply Custom Theme
-            </button>
-          </>
-        }
-      >
-        <div class={styles.customEditorStack}>
-          <Show when={!canCustomGradient()}>
-            <span class={`${panelStyles.badge} ${panelStyles.badgeWarn}`}>
-              <IconLock size={11} />
-              Supporter Required for Gradient Stops
-            </span>
-          </Show>
-          <div class={styles.customPreviewBox}>
-            <div
-              class={styles.customPreviewBar}
-              style={{
-                background: `linear-gradient(135deg, ${safeGradient()[0]}, ${safeGradient()[1]}, ${safeGradient()[2]})`,
-              }}
-            />
-            <div class={styles.customPreviewCaption}>
-              <span>Live accent preview</span>
-              <span class={styles.stopHex}>{safeGradient().join(" → ")}</span>
-            </div>
-          </div>
-
-          <div class={styles.customStops}>
-            <For each={[0, 1, 2] as const}>
-              {(idx) => (
-                <label
-                  class={`${styles.stopField} ${
-                    activeStopIdx() === idx ? styles.stopFieldActive : ""
-                  }`}
-                >
-                  <div class={styles.stopTopRow}>
-                    <span class={panelStyles.rowDesc}>Stop {idx + 1}</span>
-                    <span class={styles.stopHex}>{safeGradient()[idx]}</span>
-                  </div>
-                  <input
-                    type="color"
-                    class={styles.colorPicker}
-                    disabled={!canCustomGradient()}
-                    value={safeGradient()[idx]}
-                    onFocus={() => setActiveStopIdx(idx)}
-                    onClick={() => setActiveStopIdx(idx)}
-                    onInput={(e) => {
-                      const next: [string, string, string] = [...safeGradient()];
-                      next[idx] = e.currentTarget.value.toUpperCase();
-                      props.onCustomGradientChange(next);
-                    }}
-                  />
-                </label>
-              )}
-            </For>
-          </div>
-
-          <div class={styles.swatchRow}>
-            <span class={panelStyles.rowDesc} style={{ "margin-inline-end": "4px" }}>
-              Quick swatches (Stop {activeStopIdx() + 1}):
-            </span>
-            <For each={CUSTOM_COLOR_SWATCHES}>
-              {(hex) => (
-                <button
-                  type="button"
-                  disabled={!canCustomGradient()}
-                  class={styles.miniSwatch}
-                  aria-label={`Set Stop ${activeStopIdx() + 1} to ${hex}`}
-                  style={{ background: hex }}
-                  onClick={() => {
-                    const next: [string, string, string] = [...safeGradient()];
-                    next[activeStopIdx()] = hex;
-                    props.onCustomGradientChange(next);
-                  }}
-                />
-              )}
-            </For>
-          </div>
-        </div>
-      </NuvioDialog>
+      />
 
       {/* Sentry confirmation modal */}
       <NuvioDialog

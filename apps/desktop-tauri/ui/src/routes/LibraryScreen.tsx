@@ -1,9 +1,11 @@
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { createEffect, createMemo, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   LoadingArc,
   NuvioChip,
   NuvioDialog,
+  NuvioDropdownChip,
   NuvioScreen,
   primitiveStyles,
   showToast,
@@ -121,6 +123,86 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const [disintegratingKeys, setDisintegratingKeys] = createSignal<Set<string>>(new Set());
+  const [cardMenu, setCardMenu] = createSignal<{
+    item: LibraryItemDto;
+    x: number;
+    y: number;
+    triggerEl: HTMLButtonElement | null;
+    viaKeyboard: boolean;
+  } | null>(null);
+  let menuRef: HTMLDivElement | undefined;
+
+  const openCardMenu = (
+    item: LibraryItemDto,
+    triggerEl: HTMLButtonElement | null,
+    clientX: number,
+    clientY: number,
+    viaKeyboard: boolean,
+  ) => {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 820;
+    let rawX = clientX;
+    let rawY = clientY;
+    if ((viaKeyboard || (clientX === 0 && clientY === 0)) && triggerEl) {
+      const rect = triggerEl.getBoundingClientRect();
+      rawX = rect.left + rect.width * 0.5;
+      rawY = rect.top + rect.height * 0.5;
+    }
+    const menuW = 264;
+    const menuH = 400;
+    const x = Math.max(12, Math.min(rawX, Math.max(12, vw - menuW - 12)));
+    const y = Math.max(12, Math.min(rawY, Math.max(12, vh - menuH - 12)));
+    setCardMenu({ item, x, y, triggerEl, viaKeyboard });
+  };
+
+  const closeCardMenu = (restoreFocus = false) => {
+    const prev = cardMenu();
+    setCardMenu(null);
+    if (restoreFocus && prev?.viaKeyboard && prev.triggerEl?.isConnected) {
+      prev.triggerEl.focus();
+    }
+  };
+
+  createEffect(() => {
+    const active = props.active ?? true;
+    const vm = viewMode();
+    void layoutMode();
+    if (!active || vm !== "SAVED") {
+      setCardMenu(null);
+      return;
+    }
+    setCardMenu(null);
+  });
+
+  createEffect(() => {
+    const menu = cardMenu();
+    if (!menu) return;
+    if (menu.viaKeyboard) {
+      queueMicrotask(() => {
+        const first = menuRef?.querySelector<HTMLButtonElement>('[role^="menuitem"]');
+        first?.focus();
+      });
+    }
+    const unregister = router.registerBackHandler(() => {
+      closeCardMenu(true);
+      return true;
+    });
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-library-card-menu="true"]')) return;
+      closeCardMenu(false);
+    };
+    const onScrollOrResize = () => closeCardMenu(false);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScrollOrResize, { capture: true, passive: true });
+    window.addEventListener("resize", onScrollOrResize);
+    onCleanup(() => {
+      unregister();
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+    });
+  });
 
   const isCleanEmptyLocal = createMemo(
     () =>
@@ -180,7 +262,7 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
     const el = scrollEl();
     const updateCols = () => {
       const w = el?.clientWidth || window.innerWidth - 120;
-      setGridCols(Math.max(2, Math.floor((w + 16) / 186)));
+      setGridCols(Math.max(2, Math.floor((w + 16) / 192)));
     };
     updateCols();
     window.addEventListener("resize", updateCols);
@@ -280,7 +362,7 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
       return gridRows().length;
     },
     getScrollElement: () => scrollEl(),
-    estimateSize: () => 328,
+    estimateSize: () => 352,
     overscan: 3,
   });
 
@@ -395,22 +477,83 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
 
   const renderCard = (item: LibraryItemDto, focusPrefix: string) => {
     const key = `${item.type}:${item.id}`;
-    const art = resolveArtworkUrl(item.poster ?? item.banner);
+    const art = resolveArtworkUrl(item.poster ?? item.banner, 500);
     const watched = isItemWatched(item);
+    let btnRef: HTMLButtonElement | undefined;
+    let longPressTimer = 0;
+    let lpStartX = 0;
+    let lpStartY = 0;
+    let suppressNextClick = false;
+    const clearLongPress = () => {
+      if (longPressTimer) {
+        window.clearTimeout(longPressTimer);
+        longPressTimer = 0;
+      }
+    };
+    onCleanup(clearLongPress);
+    const isDisintegrating = () => disintegratingKeys().has(key);
+
     return (
-      <DisintegratingContainer disintegrating={disintegratingKeys().has(key)}>
+      <DisintegratingContainer disintegrating={isDisintegrating()}>
         <button
+          ref={btnRef}
           type="button"
           class={`${styles.posterBtn} nuvio-card-depth`}
           data-focus-id={`${focusPrefix}-${item.type}-${item.id}`}
-          onClick={() =>
+          disabled={isDisintegrating()}
+          onClick={(e) => {
+            if (suppressNextClick) {
+              suppressNextClick = false;
+              e.preventDefault();
+              return;
+            }
             router.push({
               name: "Detail",
               type: item.type,
               id: item.id,
               title: item.name,
-            })
-          }
+            });
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isDisintegrating()) {
+              openCardMenu(item, btnRef ?? null, e.clientX, e.clientY, e.clientX === 0 && e.clientY === 0);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isDisintegrating()) {
+                openCardMenu(item, btnRef ?? null, 0, 0, true);
+              }
+            }
+          }}
+          onPointerDown={(e) => {
+            if (e.pointerType !== "touch" || isDisintegrating()) return;
+            clearLongPress();
+            suppressNextClick = false;
+            lpStartX = e.clientX;
+            lpStartY = e.clientY;
+            longPressTimer = window.setTimeout(() => {
+              longPressTimer = 0;
+              suppressNextClick = true;
+              openCardMenu(item, btnRef ?? null, lpStartX, lpStartY, false);
+            }, 520);
+          }}
+          onPointerMove={(e) => {
+            if (!longPressTimer || e.pointerType !== "touch") return;
+            if (Math.hypot(e.clientX - lpStartX, e.clientY - lpStartY) > 10) {
+              clearLongPress();
+            }
+          }}
+          onPointerUp={clearLongPress}
+          onPointerCancel={() => {
+            clearLongPress();
+            suppressNextClick = false;
+          }}
+          onPointerLeave={clearLongPress}
         >
           <Show
             when={art}
@@ -425,55 +568,18 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
           >
             {(src) => <img class={styles.posterImg} src={src()} alt={item.name} loading="lazy" />}
           </Show>
-          <Show when={item.imdb_rating}>
-            <span class={styles.ratingPill}>IMDb {item.imdb_rating}</span>
-          </Show>
           <Show when={watched}>
             <span class={styles.watchedBadge} aria-label="Watched">
-              <IconCheck size={14} />
+              <IconCheck size={12} />
             </span>
           </Show>
         </button>
 
         <div class={styles.cardMeta}>
           <span class={styles.cardTitle}>{item.name}</span>
-          <div class={styles.cardSub}>
-            <span class={styles.cardSubYear}>{item.release_info ?? item.type}</span>
-            <span class={styles.cardSubStatus}>{(item.status ?? "PLAN_TO_WATCH").replace(/_/g, " ")}</span>
-          </div>
-        </div>
-        <div class={styles.cardActions}>
-          <select
-            class={styles.cardStatusSelect}
-            aria-label={`Status for ${item.name}`}
-            value={item.status ?? "PLAN_TO_WATCH"}
-            onChange={(e) => void handleSetStatus(item, e.currentTarget.value as TrackingListStatusDto)}
-          >
-            <option value="WATCHING">Watching</option>
-            <option value="PLAN_TO_WATCH">Plan to Watch</option>
-            <option value="ON_HOLD">On Hold</option>
-            <option value="COMPLETED">Completed</option>
-            <option value="DROPPED">Dropped</option>
-          </select>
-          <button
-            type="button"
-            class={`${styles.miniBtn} ${styles.miniIconBtn} ${watched ? styles.miniBtnWatched : ""}`}
-            aria-label={watched ? `Mark ${item.name} unwatched` : `Mark ${item.name} watched`}
-            aria-pressed={watched}
-            title={watched ? "Unwatch" : "Watch"}
-            onClick={() => void handleToggleWatched(item)}
-          >
-            <IconCheck size={12} />
-          </button>
-          <button
-            type="button"
-            class={`${styles.miniBtn} ${styles.miniIconBtn} ${styles.miniBtnDanger}`}
-            aria-label={`Remove ${item.name}`}
-            title={`Remove ${item.name}`}
-            onClick={() => handleRemoveItem(item)}
-          >
-            <IconTrash size={12} />
-          </button>
+          <Show when={item.release_info}>
+            <span class={styles.cardYear}>{item.release_info}</span>
+          </Show>
         </div>
       </DisintegratingContainer>
     );
@@ -492,7 +598,11 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
               data-focus-id={layoutMode() === "HORIZONTAL" ? "library-layout-vertical" : "library-layout-horizontal"}
               aria-label={layoutMode() === "HORIZONTAL" ? "Switch to grid view" : "Switch to shelves view"}
               title={layoutMode() === "HORIZONTAL" ? "Grid view" : "Shelves view"}
-              onClick={() => setLayoutMode((m) => (m === "HORIZONTAL" ? "VERTICAL" : "HORIZONTAL"))}
+              onClick={() => {
+                const next = layoutMode() === "HORIZONTAL" ? "VERTICAL" : "HORIZONTAL";
+                setLayoutMode(next);
+                if (next === "HORIZONTAL") setStatusFilter("ALL");
+              }}
             >
               <Show when={layoutMode() === "HORIZONTAL"} fallback={<IconRows />}>
                 <IconGrid />
@@ -519,7 +629,7 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
           >
             <IconDownload />
           </button>
-          <Show when={viewMode() === "SAVED"}>
+          <Show when={viewMode() === "SAVED" && (sourceMode() !== "LOCAL" || (state()?.custom_lists.length ?? 0) > 0)}>
             <button
               type="button"
               class={styles.headerIconBtn}
@@ -535,7 +645,7 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
       }
     >
       <div class={styles.container} data-focus-group="library_root">
-        {/* Source switch strip matching LibraryScreen.kt & ref/library_1280.png */}
+        {/* Source switch strip matching official Nuvio Library */}
         <div class={styles.sourceRow}>
           <div class={styles.chipStrip} role="tablist" aria-label="Library view mode">
             <For each={visibleViewModes()}>
@@ -553,41 +663,13 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
               )}
             </For>
           </div>
-
-          <Show when={viewMode() === "SAVED" && !isCleanEmptyLocal()}>
-            <div class={styles.controlsRow}>
-              <select
-                class={styles.filterSelect}
-                aria-label="Tracking source"
-                value={sourceMode()}
-                onChange={(e) => setSourceMode(e.currentTarget.value as LibrarySourceModeDto)}
-              >
-                <For each={SOURCE_MODES}>
-                  {(m) => <option value={m}>{m}</option>}
-                </For>
-              </select>
-
-              <select
-                class={styles.filterSelect}
-                aria-label="Sort library"
-                value={sortOption()}
-                onChange={(e) => setSortOption(e.currentTarget.value as LibrarySortOptionDto)}
-              >
-                <For
-                  each={
-                    state()?.available_sorts ??
-                    (["ADDED_DESC", "ADDED_ASC", "TITLE_ASC", "TITLE_DESC"] as const)
-                  }
-                >
-                  {(opt) => <option value={opt}>{SORT_LABELS[opt]}</option>}
-                </For>
-              </select>
-            </div>
-          </Show>
         </div>
 
         <Show when={viewMode() === "CLOUD"}>
-          <DebridPanel mode="cloud" />
+          <DebridPanel
+            mode="cloud"
+            active={Boolean((props.active ?? true) && viewMode() === "CLOUD")}
+          />
         </Show>
 
         <Show when={viewMode() === "SERVERS"}>
@@ -614,8 +696,37 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
             {(msg) => <div class={styles.errorBox} role="alert">{msg()}</div>}
           </Show>
 
-          {/* Status filter chips (hidden in clean empty state per ref/library_1280.png) */}
+          {/* Compact sort pill row (plus source selector only when a tracker is connected) */}
           <Show when={!isCleanEmptyLocal()}>
+            <div class={styles.sortBarRow}>
+              <Show when={hasConnectedTracker() || sourceMode() !== "LOCAL"}>
+                <NuvioDropdownChip
+                  ariaLabel="Tracking source"
+                  label={sourceMode()}
+                  selectedKey={sourceMode()}
+                  options={SOURCE_MODES.map((m) => ({ key: m, label: m }))}
+                  onSelect={(val) => setSourceMode(val as LibrarySourceModeDto)}
+                />
+              </Show>
+
+              <NuvioDropdownChip
+                ariaLabel="Sort library"
+                label={SORT_LABELS[sortOption()]}
+                selectedKey={sortOption()}
+                options={(
+                  state()?.available_sorts ??
+                  (["ADDED_DESC", "ADDED_ASC", "TITLE_ASC", "TITLE_DESC"] as const)
+                ).map((opt) => ({
+                  key: opt,
+                  label: SORT_LABELS[opt],
+                }))}
+                onSelect={(val) => setSortOption(val as LibrarySortOptionDto)}
+              />
+            </div>
+          </Show>
+
+          {/* Status filter chips (grid mode only; shelves already group by status) */}
+          <Show when={layoutMode() === "VERTICAL" && !isCleanEmptyLocal()}>
             <div class={styles.chipStrip} role="tablist" aria-label="Library status tabs">
               <For each={STATUS_TABS}>
                 {(tab) => {
@@ -640,64 +751,68 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
           {/* Faceted filters in grid mode */}
           <Show when={layoutMode() === "VERTICAL"}>
             <div class={styles.controlsRow}>
-              <select
-                class={styles.filterSelect}
-                aria-label="Filter by type"
-                value={selectedType()}
-                onChange={(e) => setSelectedType(e.currentTarget.value)}
-              >
-                <option value="">All Types ({state()?.total_count ?? 0})</option>
-                <For each={state()?.available_types ?? []}>
-                  {(opt) => (
-                    <option value={opt.key}>
-                      {opt.key} ({opt.count})
-                    </option>
-                  )}
-                </For>
-              </select>
+              <NuvioDropdownChip
+                ariaLabel="Filter by type"
+                label={selectedType() || `All Types (${state()?.total_count ?? 0})`}
+                selectedKey={selectedType()}
+                options={[
+                  { key: "", label: `All Types (${state()?.total_count ?? 0})` },
+                  ...(state()?.available_types ?? []).map((opt) => ({
+                    key: opt.key,
+                    label: `${opt.key} (${opt.count})`,
+                  })),
+                ]}
+                onSelect={setSelectedType}
+              />
 
-              <select
-                class={styles.filterSelect}
-                aria-label="Filter by genre"
-                value={selectedGenre()}
-                onChange={(e) => setSelectedGenre(e.currentTarget.value)}
-              >
-                <option value="">All Genres</option>
-                <For each={state()?.available_genres ?? []}>
-                  {(opt) => (
-                    <option value={opt.key}>
-                      {opt.key} ({opt.count})
-                    </option>
-                  )}
-                </For>
-              </select>
+              <NuvioDropdownChip
+                ariaLabel="Filter by genre"
+                label={selectedGenre() || "All Genres"}
+                selectedKey={selectedGenre()}
+                options={[
+                  { key: "", label: "All Genres" },
+                  ...(state()?.available_genres ?? []).map((opt) => ({
+                    key: opt.key,
+                    label: `${opt.key} (${opt.count})`,
+                  })),
+                ]}
+                onSelect={setSelectedGenre}
+              />
 
-              <select
-                class={styles.filterSelect}
-                aria-label="Filter by year"
-                value={selectedYear()}
-                onChange={(e) => setSelectedYear(e.currentTarget.value)}
-              >
-                <option value="">All Years</option>
-                <For each={state()?.available_years ?? []}>
-                  {(opt) => (
-                    <option value={opt.key}>
-                      {opt.key} ({opt.count})
-                    </option>
-                  )}
-                </For>
-              </select>
+              <NuvioDropdownChip
+                ariaLabel="Filter by year"
+                label={selectedYear() || "All Years"}
+                selectedKey={selectedYear()}
+                options={[
+                  { key: "", label: "All Years" },
+                  ...(state()?.available_years ?? []).map((opt) => ({
+                    key: opt.key,
+                    label: `${opt.key} (${opt.count})`,
+                  })),
+                ]}
+                onSelect={setSelectedYear}
+              />
 
-              <select
-                class={styles.filterSelect}
-                aria-label="Filter by watched state"
-                value={watchedFilter()}
-                onChange={(e) => setWatchedFilter(e.currentTarget.value as LibraryWatchedFilterDto)}
-              >
-                <option value="ALL">All ({state()?.watched_counts.all ?? 0})</option>
-                <option value="WATCHED">Watched ({state()?.watched_counts.watched ?? 0})</option>
-                <option value="UNWATCHED">Unwatched ({state()?.watched_counts.unwatched ?? 0})</option>
-              </select>
+              <NuvioDropdownChip
+                ariaLabel="Filter by watched state"
+                label={
+                  watchedFilter() === "WATCHED"
+                    ? `Watched (${state()?.watched_counts.watched ?? 0})`
+                    : watchedFilter() === "UNWATCHED"
+                      ? `Unwatched (${state()?.watched_counts.unwatched ?? 0})`
+                      : `All (${state()?.watched_counts.all ?? 0})`
+                }
+                selectedKey={watchedFilter()}
+                options={[
+                  { key: "ALL", label: `All (${state()?.watched_counts.all ?? 0})` },
+                  { key: "WATCHED", label: `Watched (${state()?.watched_counts.watched ?? 0})` },
+                  {
+                    key: "UNWATCHED",
+                    label: `Unwatched (${state()?.watched_counts.unwatched ?? 0})`,
+                  },
+                ]}
+                onSelect={(val) => setWatchedFilter(val as LibraryWatchedFilterDto)}
+              />
             </div>
           </Show>
 
@@ -758,8 +873,7 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
                     <section class={styles.shelf}>
                       <div class={styles.shelfHeader}>
                         <div class={styles.shelfTitleRow}>
-                          <h2 class="type-title-large">{shelf.display_title}</h2>
-                          <span class={styles.shelfCount}>{shelf.total_count}</span>
+                          <h2 class={styles.shelfTitle}>{shelf.display_title}</h2>
                         </div>
                         <Show when={shelf.has_more}>
                           <NuvioChip onClick={() => setLayoutMode("VERTICAL")}>
@@ -883,6 +997,118 @@ export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: ()
           </div>
         </form>
       </NuvioDialog>
+
+      <Show when={cardMenu()}>
+        {(menu) => {
+          const item = () => menu().item;
+          const watched = () => isItemWatched(item());
+          return (
+            <Portal>
+              <div
+                ref={menuRef}
+                class={styles.contextMenu}
+                role="menu"
+                aria-label={`Actions for ${item().name}`}
+                data-library-card-menu="true"
+                style={{
+                  top: `${menu().y}px`,
+                  left: `${menu().x}px`,
+                }}
+                onKeyDown={(e) => {
+                  const items = Array.from(
+                    menuRef?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]') ?? [],
+                  );
+                  if (items.length === 0) return;
+                  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    items[(idx + 1) % items.length]?.focus();
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    items[(idx - 1 + items.length) % items.length]?.focus();
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    items[0]?.focus();
+                  } else if (e.key === "End") {
+                    e.preventDefault();
+                    items[items.length - 1]?.focus();
+                  }
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={styles.contextMenuItem}
+                  onClick={() => {
+                    const target = item();
+                    closeCardMenu(false);
+                    router.push({
+                      name: "Detail",
+                      type: target.type,
+                      id: target.id,
+                      title: target.name,
+                    });
+                  }}
+                >
+                  <span>Open details</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={styles.contextMenuItem}
+                  onClick={() => {
+                    const target = item();
+                    closeCardMenu(true);
+                    void handleToggleWatched(target);
+                  }}
+                >
+                  <span>{watched() ? "Mark as unwatched" : "Mark as watched"}</span>
+                </button>
+
+                <div class={styles.contextMenuDivider} role="separator" />
+                <span class={styles.contextMenuLabel}>Status</span>
+                <For each={STATUS_TABS.filter((t) => t.value !== "ALL")}>
+                  {(st) => {
+                    const active = () => (item().status ?? "PLAN_TO_WATCH") === st.value;
+                    return (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active()}
+                        class={`${styles.contextMenuItem} ${active() ? styles.contextMenuItemActive : ""}`}
+                        onClick={() => {
+                          const target = item();
+                          closeCardMenu(true);
+                          void handleSetStatus(target, st.value as TrackingListStatusDto);
+                        }}
+                      >
+                        <span>{st.label}</span>
+                        <Show when={active()}>
+                          <IconCheck size={13} />
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+
+                <div class={styles.contextMenuDivider} role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={`${styles.contextMenuItem} ${styles.contextMenuItemDanger}`}
+                  onClick={() => {
+                    const target = item();
+                    closeCardMenu(false);
+                    handleRemoveItem(target);
+                  }}
+                >
+                  <span>Remove from Library</span>
+                </button>
+              </div>
+            </Portal>
+          );
+        }}
+      </Show>
     </NuvioScreen>
   );
 }

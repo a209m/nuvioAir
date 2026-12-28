@@ -173,7 +173,13 @@ export type PlayerAction =
   | { type: "selectSubtitleTrack"; id: number }
   | { type: "selectSecondarySubtitleTrack"; id: number | null }
   | { type: "selectAddonSubtitle"; index: number }
-  | { type: "addExternalSubtitle"; path_or_url: string; select: boolean }
+  | {
+      type: "addExternalSubtitle";
+      path_or_url: string;
+      select: boolean;
+      title?: string;
+      lang?: string;
+    }
   | { type: "clearExternalSubtitles" }
   | { type: "subtitleVisibility"; visible: boolean }
   | { type: "subtitleDelayDelta"; delta_ms: number }
@@ -493,8 +499,10 @@ export interface OnlineSubtitlesRequestDto {
   media_type: string;
   id: string;
   video_url?: string | null;
+  video_size_bytes?: number | null;
   season?: number | null;
   episode?: number | null;
+  filename?: string | null;
   language?: string | null;
   headers?: Record<string, string>;
 }
@@ -528,6 +536,7 @@ export interface PlayerTrackItem {
   selected?: boolean;
   forced?: boolean;
   external?: boolean;
+  external_filename?: string;
 }
 
 export interface PlayerSourceItem {

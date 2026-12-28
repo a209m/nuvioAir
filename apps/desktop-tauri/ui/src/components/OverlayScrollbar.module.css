@@ -1,0 +1,44 @@
+/* Floating 6dp rounded pill overlay scrollbar (DesktopScrollbar.desktop.kt parity; zero layout gutter) */
+
+.track {
+  position: fixed;
+  inset-block-start: calc(var(--window-controls-inset-top, 0px) + 8 * var(--dp));
+  inset-block-end: calc(8 * var(--dp));
+  inset-inline-end: 0;
+  width: calc(12 * var(--dp));
+  z-index: var(--z-nav);
+  background: transparent;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+:global(html[dir="rtl"]) .track {
+  inset-block-start: calc(8 * var(--dp));
+}
+
+.trackHidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.thumb {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: calc(3 * var(--dp));
+  width: calc(6 * var(--dp));
+  border-radius: var(--radius-full);
+  background-color: var(--scrollbar-thumb);
+  will-change: transform;
+  cursor: default;
+  transition: background-color 180ms var(--ease-standard);
+}
+
+.track:hover .thumb,
+.thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+.thumbDragging {
+  background-color: var(--accent) !important;
+  transition: none;
+}

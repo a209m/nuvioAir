@@ -52,6 +52,16 @@ export function formatPartyCode(code: string): string {
   return cleaned;
 }
 
+/** Builds upstream-parity Watch Party invite copy (`ABC DEF` + invite URL). */
+export function buildPartyInviteMessage(code: string, isCustomServer = false): string {
+  const clean =
+    normalizePartyCode(code) ??
+    code.replace(/[\s-]+/g, "").toUpperCase().slice(0, PARTY_CODE_LENGTH);
+  const spaced = clean.length > 3 ? `${clean.slice(0, 3)} ${clean.slice(3)}` : clean;
+  const url = isCustomServer ? `nuvio://party/${clean}` : `https://nuvio.tv/party/${clean}`;
+  return `Join my Nuvio watch party with code ${spaced}\n${url}`;
+}
+
 export interface ChatValidationResult {
   ok: boolean;
   text: string;
@@ -118,6 +128,7 @@ export type SettingsSubPageId =
   | "playback_video"
   | "playback_p2p"
   | "integrations"
+  | "debrid"
   | "tracking"
   | "advanced"
   | "diagnostics"
@@ -182,8 +193,8 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
     rootLabel: "Look",
     page: "appearance",
     title: "Appearance",
-    description: "13 palettes, AMOLED #000000, custom 3-stop gradient, app icon & 31 locales",
-    keywords: ["theme", "palette", "amoled", "custom", "gradient", "icon", "language", "locale", "rtl"],
+    description: "13 palettes, AMOLED #000000, custom 3-stop gradient, app icon & logo color, launch intro, 31 locales",
+    keywords: ["theme", "palette", "amoled", "custom", "gradient", "icon", "logo", "color", "intro", "splash", "launch", "animation", "language", "locale", "rtl"],
   },
   {
     root: "look",
@@ -421,6 +432,13 @@ export function resolveSettingsDestination(
       return { root: "system", page: "licenses_attributions" };
     case "page": {
       const normalized = (pageName || "").trim().toLowerCase();
+      if (
+        normalized === "debrid" ||
+        normalized === "connected_services" ||
+        normalized === "connected services"
+      ) {
+        return { root: "services", page: "debrid" };
+      }
       const match = SETTINGS_SEARCH_INDEX.find(
         (e) => e.page === normalized || e.title.toLowerCase() === normalized,
       );
@@ -524,6 +542,18 @@ export interface WatchPartyStateDto {
   drift_ms: number;
   buffering_peers: string[];
   can_use_external_player: boolean;
+}
+
+export interface PartyCreateMediaInput {
+  media_type?: string | null;
+  meta_id?: string | null;
+  meta_type?: string | null;
+  video_id?: string | null;
+  season?: number | null;
+  episode?: number | null;
+  title?: string | null;
+  episode_title?: string | null;
+  filename?: string | null;
 }
 
 export interface ShareTargetValidationDto {
@@ -887,9 +917,13 @@ export const partyGetState = (): Promise<WatchPartyStateDto> =>
     ? invoke<WatchPartyStateDto>("party_get_state")
     : Promise.resolve(structuredClone(mockParty));
 
-export const partyCreate = (maxMembers?: number): Promise<WatchPartyStateDto> => {
+export const partyCreate = (
+  maxMembers?: number,
+  media?: PartyCreateMediaInput,
+): Promise<WatchPartyStateDto> => {
   if (!hasTauri()) {
     const cap = Math.min(PARTY_MAX_MEMBERS, Math.max(PARTY_MIN_MEMBERS, Math.round(maxMembers ?? PARTY_DEFAULT_MAX_MEMBERS)));
+    const trimmedTitle = media?.title?.trim() || "";
     mockParty = {
       active: true,
       party_id: "preview-room",
@@ -909,7 +943,19 @@ export const partyCreate = (maxMembers?: number): Promise<WatchPartyStateDto> =>
         },
       ],
       messages: [],
-      playback: null,
+      playback: trimmedTitle
+        ? {
+            title: trimmedTitle,
+            content_id: media?.meta_id?.trim() || "home",
+            content_type: media?.meta_type?.trim() || "movie",
+            season: media?.season ?? null,
+            episode: media?.episode ?? null,
+            position_ms: 0,
+            paused: false,
+            rate: 1,
+            state_seq: 1,
+          }
+        : null,
       clock_offset_ms: 0,
       drift_ms: 12,
       buffering_peers: [],
@@ -920,6 +966,7 @@ export const partyCreate = (maxMembers?: number): Promise<WatchPartyStateDto> =>
   }
   return invoke<WatchPartyStateDto>("party_create", {
     maxMembers: maxMembers ?? null,
+    media: media ?? null,
   });
 };
 
@@ -991,6 +1038,33 @@ export const partyLeave = (): Promise<WatchPartyStateDto> => {
   }
   return invoke<WatchPartyStateDto>("party_leave");
 };
+
+export const partyEnd = (): Promise<WatchPartyStateDto> => {
+  if (!hasTauri()) {
+    mockParty = {
+      active: false,
+      party_id: null,
+      code: null,
+      is_host: false,
+      host_only: true,
+      sharing_enabled: true,
+      max_members: PARTY_DEFAULT_MAX_MEMBERS,
+      members: [],
+      messages: [],
+      playback: null,
+      clock_offset_ms: 0,
+      drift_ms: 0,
+      buffering_peers: [],
+      can_use_external_player: true,
+    };
+    emitMockPartyState();
+    return Promise.resolve(structuredClone(mockParty));
+  }
+  return invoke<WatchPartyStateDto>("party_end");
+};
+
+export const partyCheckEnabled = (): Promise<boolean> =>
+  hasTauri() ? invoke<boolean>("party_check_enabled") : Promise.resolve(true);
 
 export const partySetHostOnly = (enabled: boolean): Promise<WatchPartyStateDto> => {
   if (!hasTauri()) {
@@ -1366,6 +1440,9 @@ export const phase78Ipc = {
   partyCreate,
   partyJoin,
   partyLeave,
+  partyEnd,
+  partyCheckEnabled,
+  buildPartyInviteMessage,
   partySetHostOnly,
   partySetSharing,
   partyKickMember,

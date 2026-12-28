@@ -18,7 +18,9 @@
         "minHeight": 520,
         "transparent": false,
         "resizable": true,
-        "center": true
+        "center": true,
+        "visible": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,msEdgeSidebar,msEdgeCollections --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --no-pings --autoplay-policy=no-user-gesture-required --force-color-profile=srgb"
       }
     ],
     "security": {

@@ -110,49 +110,6 @@
   flex-wrap: wrap;
 }
 
-/* Logical RTL-safe select with caret positioned relative to inline-end */
-.filterSelect {
-  min-height: calc(36 * var(--dp));
-  padding-block: calc(6 * var(--dp));
-  padding-inline-start: calc(14 * var(--dp));
-  padding-inline-end: calc(28 * var(--dp));
-  border-radius: calc(18 * var(--dp));
-  border: calc(1 * var(--dp)) solid var(--border-strong);
-  background-color: var(--surface-elevated);
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
-    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position:
-    calc(100% - calc(14 * var(--dp))) 50%,
-    calc(100% - calc(9 * var(--dp))) 50%;
-  background-size: calc(5 * var(--dp)) calc(5 * var(--dp)), calc(5 * var(--dp)) calc(5 * var(--dp));
-  background-repeat: no-repeat;
-  appearance: none;
-  color: var(--text-primary);
-  font-size: calc(12 * var(--sp));
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease-standard),
-    border-color var(--dur-fast) var(--ease-standard);
-}
-
-:global(html[dir="rtl"]) .filterSelect {
-  background-position:
-    calc(9 * var(--dp)) 50%,
-    calc(14 * var(--dp)) 50%;
-}
-
-.filterSelect:hover {
-  background-color: var(--surface-card);
-  border-color: var(--border-selected);
-}
-
-.filterSelect:focus-visible {
-  outline: calc(2 * var(--dp)) solid var(--focus-ring);
-  outline-offset: calc(2 * var(--dp));
-}
-
 .shelf {
   display: flex;
   flex-direction: column;
@@ -173,12 +130,19 @@
   min-width: 0;
 }
 
-.shelfCount {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: calc(12 * var(--sp));
-  font-weight: 600;
-  color: var(--text-muted);
+.sortBarRow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
+  flex-wrap: wrap;
+}
+
+.shelfTitle {
+  margin: 0;
+  font-size: calc(18 * var(--sp));
+  line-height: calc(24 * var(--sp));
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .shelfRow {
@@ -189,8 +153,8 @@
 }
 
 .shelfCardWrap {
-  flex: 0 0 calc(168 * var(--dp));
-  min-width: calc(168 * var(--dp));
+  flex: 0 0 calc(176 * var(--dp));
+  min-width: calc(176 * var(--dp));
 }
 
 .virtualViewport {
@@ -281,34 +245,21 @@
   background: linear-gradient(160deg, var(--surface-card), var(--surface-elevated));
 }
 
+/* Exact PosterCard.cornerBadge: 20dp accent circle, 6dp inset, dark check */
 .watchedBadge {
   position: absolute;
-  inset-block-start: calc(8 * var(--dp));
-  inset-inline-end: calc(8 * var(--dp));
-  width: calc(22 * var(--dp));
-  height: calc(22 * var(--dp));
+  inset-block-start: calc(6 * var(--dp));
+  inset-inline-end: calc(6 * var(--dp));
+  width: calc(20 * var(--dp));
+  height: calc(20 * var(--dp));
   border-radius: calc(999 * var(--dp));
-  background: color-mix(in srgb, var(--color-success) 92%, var(--color-black));
-  color: var(--text-inverse);
+  background: var(--accent-gradient);
+  color: var(--on-accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   z-index: 4;
-}
-
-.ratingPill {
-  position: absolute;
-  inset-block-start: calc(8 * var(--dp));
-  inset-inline-start: calc(8 * var(--dp));
-  padding: calc(3 * var(--dp)) calc(7 * var(--dp));
-  border-radius: calc(6 * var(--dp));
-  background: rgb(0 0 0 / 0.72);
-  color: var(--color-warning);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: calc(10.5 * var(--sp));
-  font-weight: 700;
-  z-index: 4;
+  pointer-events: none;
 }
 
 .cardMeta {
@@ -319,89 +270,24 @@
 }
 
 .cardTitle {
-  font-size: calc(13.5 * var(--sp));
-  font-weight: 600;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 * var(--sp));
+  font-weight: 400;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.cardSub {
+.cardYear {
   font-size: calc(11.5 * var(--sp));
+  line-height: calc(16 * var(--sp));
+  font-weight: 400;
   color: var(--text-muted);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: calc(6 * var(--dp));
-  min-width: 0;
-}
-
-.cardSubYear {
-  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-}
-
-.cardSubStatus {
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  text-align: end;
-}
-
-.cardActions {
-  display: flex;
-  align-items: center;
-  gap: calc(4 * var(--dp));
-  flex-wrap: nowrap;
-  min-width: 0;
-}
-
-.cardStatusSelect {
-  flex: 1 1 0;
-  min-width: 0;
-  height: calc(26 * var(--dp));
-  padding-block: 0;
-  padding-inline-start: calc(8 * var(--dp));
-  padding-inline-end: calc(20 * var(--dp));
-  border-radius: calc(8 * var(--dp));
-  border: none;
-  background-color: var(--overlay-subtle);
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
-    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position:
-    calc(100% - calc(10 * var(--dp))) 50%,
-    calc(100% - calc(6 * var(--dp))) 50%;
-  background-size: calc(4 * var(--dp)) calc(4 * var(--dp)), calc(4 * var(--dp)) calc(4 * var(--dp));
-  background-repeat: no-repeat;
-  appearance: none;
-  color: var(--text-secondary);
-  font-size: calc(10.5 * var(--sp));
-  line-height: 1;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-fast) var(--ease-standard),
-    color var(--dur-fast) var(--ease-standard);
-}
-
-:global(html[dir="rtl"]) .cardStatusSelect {
-  background-position:
-    calc(6 * var(--dp)) 50%,
-    calc(10 * var(--dp)) 50%;
-}
-
-.cardStatusSelect:hover {
-  background-color: var(--overlay-selected);
-  color: var(--text-primary);
-}
-
-.cardStatusSelect:focus-visible {
-  outline: calc(2 * var(--dp)) solid var(--focus-ring);
-  outline-offset: calc(1 * var(--dp));
 }
 
 .miniBtn {
@@ -423,29 +309,81 @@
     color var(--dur-fast) var(--ease-standard);
 }
 
-.miniIconBtn {
-  flex: 0 0 calc(26 * var(--dp));
-  width: calc(26 * var(--dp));
-  height: calc(26 * var(--dp));
-  padding-inline: 0;
-}
-
-.miniBtnWatched {
-  background: color-mix(in srgb, var(--color-success) 20%, transparent);
-  color: var(--color-success);
-}
-
 .miniBtn:hover {
   background: var(--overlay-selected);
   color: var(--text-primary);
 }
 
-.miniBtnWatched:hover {
-  background: color-mix(in srgb, var(--color-success) 30%, transparent);
-  color: var(--color-success);
+.miniBtnDanger:hover {
+  background: var(--danger-surface);
+  color: var(--color-on-danger);
 }
 
-.miniBtnDanger:hover {
+.contextMenu {
+  position: fixed;
+  z-index: 200;
+  width: calc(224 * var(--dp));
+  padding: calc(6 * var(--dp));
+  border-radius: calc(14 * var(--dp));
+  border: calc(1 * var(--dp)) solid var(--border-subtle);
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--dp));
+}
+
+.contextMenuLabel {
+  padding: calc(4 * var(--dp)) calc(10 * var(--dp)) calc(2 * var(--dp));
+  font-size: calc(11 * var(--sp));
+  line-height: calc(14 * var(--sp));
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.contextMenuDivider {
+  height: calc(1 * var(--dp));
+  margin-block: calc(4 * var(--dp));
+  background: var(--border-subtle);
+}
+
+.contextMenuItem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8 * var(--dp));
+  padding: calc(8 * var(--dp)) calc(10 * var(--dp));
+  border: none;
+  border-radius: calc(8 * var(--dp));
+  background: transparent;
+  color: var(--text-primary);
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 * var(--sp));
+  font-weight: 500;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+.contextMenuItem:hover,
+.contextMenuItem:focus-visible {
+  background: var(--overlay-hover);
+  outline: none;
+}
+
+.contextMenuItemActive {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.contextMenuItemDanger {
+  color: var(--color-danger);
+}
+
+.contextMenuItemDanger:hover,
+.contextMenuItemDanger:focus-visible {
   background: var(--danger-surface);
   color: var(--color-on-danger);
 }

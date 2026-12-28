@@ -68,6 +68,75 @@ export function parseAppDeepLinkPayload(payload: unknown): AppDeepLink | null {
   }
 }
 
+export interface ShellPrefsTracker {
+  begin: (prev: ShellPrefs, patch: Partial<ShellPrefs>) => Partial<Record<keyof ShellPrefs, number>>;
+  invalidate: (keys: ReadonlyArray<keyof ShellPrefs>) => void;
+  resolve: (
+    cur: ShellPrefs,
+    seqs: Partial<Record<keyof ShellPrefs, number>>,
+    saved: ShellPrefs,
+  ) => ShellPrefs;
+  reject: (
+    cur: ShellPrefs,
+    prev: ShellPrefs,
+    seqs: Partial<Record<keyof ShellPrefs, number>>,
+  ) => ShellPrefs;
+}
+
+export function createShellPrefsTracker(): ShellPrefsTracker {
+  const latestSeq: Partial<Record<keyof ShellPrefs, number>> = {};
+  const ackedSeq: Partial<Record<keyof ShellPrefs, number>> = {};
+  const rollback: Partial<ShellPrefs> = {};
+  const setField = <K extends keyof ShellPrefs>(obj: Partial<ShellPrefs>, key: K, val: ShellPrefs[K]) => {
+    obj[key] = val;
+  };
+  return {
+    begin(prev, patch) {
+      const seqs: Partial<Record<keyof ShellPrefs, number>> = {};
+      for (const k of Object.keys(patch) as Array<keyof ShellPrefs>) {
+        const next = (latestSeq[k] ?? 0) + 1;
+        latestSeq[k] = next;
+        seqs[k] = next;
+        if (!(k in rollback)) setField(rollback, k, prev[k]);
+      }
+      return seqs;
+    },
+    invalidate(keys) {
+      for (const k of keys) {
+        const next = (latestSeq[k] ?? 0) + 1;
+        latestSeq[k] = next;
+        ackedSeq[k] = next;
+        delete rollback[k];
+      }
+    },
+    resolve(cur, seqs, saved) {
+      const merged: ShellPrefs = { ...cur };
+      for (const k of Object.keys(seqs) as Array<keyof ShellPrefs>) {
+        const seq = seqs[k]!;
+        if (seq > (ackedSeq[k] ?? 0)) {
+          ackedSeq[k] = seq;
+          setField(rollback, k, saved[k]);
+        }
+        if (latestSeq[k] === seq) {
+          setField(merged, k, saved[k]);
+          delete rollback[k];
+        }
+      }
+      return merged;
+    },
+    reject(cur, prev, seqs) {
+      const restored: ShellPrefs = { ...cur };
+      for (const k of Object.keys(seqs) as Array<keyof ShellPrefs>) {
+        if (latestSeq[k] === seqs[k]) {
+          setField(restored, k, k in rollback ? (rollback[k] as ShellPrefs[typeof k]) : prev[k]);
+          delete rollback[k];
+        }
+      }
+      return restored;
+    },
+  };
+}
+
 export function normalizeError(err: unknown): string {
   if (typeof err === "string" && err.trim().length > 0) return err;
   if (err instanceof Error && err.message.trim().length > 0) return err.message;
@@ -112,6 +181,48 @@ export function protocolUrl(
   return win
     ? `http://${scheme}.localhost/${clean}`
     : `${scheme}://localhost/${clean}`;
+}
+
+export interface WindowDragCandidateInput {
+  button: number;
+  hasModifier: boolean;
+  clientY: number;
+  uiScale: number;
+  isInteractiveTarget: boolean;
+  modalOpen: boolean;
+}
+
+export function isWindowDragCandidate(input: WindowDragCandidateInput): boolean {
+  if (
+    input.button !== 0 ||
+    input.hasModifier ||
+    input.isInteractiveTarget ||
+    input.modalOpen
+  ) {
+    return false;
+  }
+  const scale =
+    Number.isFinite(input.uiScale) && input.uiScale > 0
+      ? Math.max(1, input.uiScale)
+      : 1;
+  const maxY = Math.round(44 * scale);
+  return Number.isFinite(input.clientY) && input.clientY >= 6 && input.clientY <= maxY;
+}
+
+export interface TopBandTap {
+  timeMs: number;
+  x: number;
+  y: number;
+}
+
+export function isTopBandDoubleClick(
+  prev: TopBandTap | null,
+  next: TopBandTap,
+): boolean {
+  if (!prev) return false;
+  const dt = next.timeMs - prev.timeMs;
+  if (!Number.isFinite(dt) || dt < 0 || dt > 400) return false;
+  return Math.hypot(next.x - prev.x, next.y - prev.y) <= 6;
 }
 
 export const ipc = {
@@ -249,6 +360,9 @@ export const ipc = {
   copyClipboard: (text: string) => invoke<void>("copy_clipboard", { text }),
   toggleFullscreen: () => invoke<boolean>("window_toggle_fullscreen"),
   windowMinimize: () => invoke<void>("window_minimize"),
+  windowToggleMaximize: () => invoke<boolean>("window_toggle_maximize"),
+  windowIsMaximized: () => invoke<boolean>("window_is_maximized"),
+  windowStartDragging: () => invoke<void>("window_start_dragging"),
   windowCloseOrHide: () => invoke<void>("window_close_or_hide"),
   pickMediaFile: () => invoke<string | null>("pick_media_file"),
 
@@ -256,12 +370,19 @@ export const ipc = {
   playerOpen: (
     path: string,
     onTelemetry: (snap: TelemetrySnapshot) => void,
-    options?: { rtxVsr?: boolean; rtxHdr?: boolean },
+    options?: {
+      rtxVsr?: boolean;
+      rtxHdr?: boolean;
+      title?: string;
+      p2pStreamId?: string | null;
+    },
   ) => {
     const channel = new Channel<TelemetrySnapshot>();
     channel.onmessage = onTelemetry;
     return invoke<TelemetrySnapshot>("player_open", {
       path,
+      title: options?.title ?? null,
+      p2pStreamId: options?.p2pStreamId ?? null,
       rtxVsr: options?.rtxVsr ?? false,
       rtxHdr: options?.rtxHdr ?? false,
       onTelemetry: channel,

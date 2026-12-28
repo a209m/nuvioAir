@@ -301,7 +301,7 @@ def _is_intentional_icon_mirror(a: Path, b: Path) -> bool:
         (b.parent.name, b.name),
     }
     for ext in ("png", "ico", "icns"):
-        if pair == {("icons", f"icon.{ext}"), ("icons", f"app-icon-original-transparent.{ext}")}:
+        if pair == {("icons", f"icon.{ext}"), ("icons", f"app-icon-arctic_blue-transparent.{ext}")}:
             return True
     return False
 
@@ -525,7 +525,7 @@ def run_self_test() -> int:
         r1.mkdir(parents=True)
         r2.mkdir(parents=True)
         (r1 / "icon.icns").write_bytes(b"orig-icns")
-        (r2 / "app-icon-original-transparent.icns").write_bytes(b"orig-icns")
+        (r2 / "app-icon-arctic_blue-transparent.icns").write_bytes(b"orig-icns")
         expect(not check_duplicate_assets([r1, r2]), "intentional icon mirror allowed")
         (r2 / "dup.png").write_bytes(b"dup-bytes")
         (r2 / "dup2.png").write_bytes(b"dup-bytes")

@@ -1420,10 +1420,14 @@ impl AppFacade {
         let profile = self.active_profile_index();
         let mut evicted = 0u64;
         if let Ok(mut cache) = self.home_cache.lock() {
-            if cache.remove(&profile).is_some() {
+            self.home_cache_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if cache.contains_key(&profile) {
                 evicted += 1;
             }
+            cache.clear();
         }
+        self.invalidate_cw_enrichment_cache();
         let kv_deleted = self.storage.with_conn(|conn| {
             let n = conn.execute(
                 "DELETE FROM kv_global WHERE key LIKE 'cw_cache:%'",
