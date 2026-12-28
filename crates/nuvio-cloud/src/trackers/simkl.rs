@@ -331,19 +331,20 @@ impl RateSpacer {
         }
     }
 
-    async fn acquire(&self, is_write: bool) {
+    fn reserve_slot(&self, is_write: bool, now: Instant) -> Instant {
         let (slot, spacing) = if is_write {
             (&self.next_write, self.write_spacing)
         } else {
             (&self.next_get, self.get_spacing)
         };
-        let target = {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            let scheduled = guard.map_or(now, |prev| prev.max(now));
-            *guard = Some(scheduled + spacing);
-            scheduled
-        };
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let scheduled = guard.map_or(now, |prev| prev.max(now));
+        *guard = Some(scheduled + spacing);
+        scheduled
+    }
+
+    async fn acquire(&self, is_write: bool) {
+        let target = self.reserve_slot(is_write, Instant::now());
         if target > Instant::now() {
             tokio::time::sleep_until(target.into()).await;
         }
@@ -983,5 +984,41 @@ fn build_simkl_scrobble_body(item: &TrackerMediaItem, progress: f64) -> Value {
             },
             "progress": progress,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_spacer_reserves_exact_independent_slots_and_resets_after_idle() {
+        let spacer = RateSpacer::new(SIMKL_GET_SPACING, SIMKL_POST_SPACING);
+        let t0 = Instant::now();
+
+        let gets: Vec<Duration> = (0..4)
+            .map(|_| spacer.reserve_slot(false, t0).duration_since(t0))
+            .collect();
+        assert_eq!(
+            gets,
+            vec![
+                Duration::ZERO,
+                SIMKL_GET_SPACING,
+                SIMKL_GET_SPACING * 2,
+                SIMKL_GET_SPACING * 3,
+            ]
+        );
+
+        let writes: Vec<Duration> = (0..3)
+            .map(|_| spacer.reserve_slot(true, t0).duration_since(t0))
+            .collect();
+        assert_eq!(
+            writes,
+            vec![Duration::ZERO, SIMKL_POST_SPACING, SIMKL_POST_SPACING * 2]
+        );
+
+        let after_idle = t0 + Duration::from_secs(10);
+        assert_eq!(spacer.reserve_slot(false, after_idle), after_idle);
+        assert_eq!(spacer.reserve_slot(true, after_idle), after_idle);
     }
 }

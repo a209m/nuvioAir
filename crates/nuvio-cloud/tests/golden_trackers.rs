@@ -661,9 +661,14 @@ async fn simkl_pin_spacing_quota_wipe_guard_and_rewatch() {
         .collect();
     get_times.sort();
     assert_eq!(get_times.len(), 4);
+    assert!(
+        get_times[3].duration_since(get_times[0]) >= Duration::from_millis(270),
+        "GET total span too tight: {:?}",
+        get_times[3].duration_since(get_times[0])
+    );
     for pair in get_times.windows(2) {
         assert!(
-            pair[1].duration_since(pair[0]) >= Duration::from_millis(85),
+            pair[1].duration_since(pair[0]) >= Duration::from_millis(55),
             "GET spacing too tight: {:?}",
             pair[1].duration_since(pair[0])
         );
@@ -695,6 +700,11 @@ async fn simkl_pin_spacing_quota_wipe_guard_and_rewatch() {
         .collect();
     post_times.sort();
     assert_eq!(post_times.len(), 3);
+    assert!(
+        post_times[2].duration_since(post_times[0]) >= Duration::from_millis(1_850),
+        "POST total span too tight: {:?}",
+        post_times[2].duration_since(post_times[0])
+    );
     for pair in post_times.windows(2) {
         assert!(
             pair[1].duration_since(pair[0]) >= Duration::from_millis(900),
