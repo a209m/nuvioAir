@@ -1,21 +1,6 @@
 name: Phase 0 Spikes
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "apps/desktop-tauri/**"
-      - ".github/workflows/phase0-spikes.yml"
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "apps/desktop-tauri/**"
-      - ".github/workflows/phase0-spikes.yml"
   workflow_dispatch:
 
 jobs:
