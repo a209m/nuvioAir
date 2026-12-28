@@ -111,8 +111,8 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-14
-          # Switch to macos-14 cross-compile if macos-15-intel is unavailable on org plan.
+            runner: macos-15
+          # Switch to macos-15 cross-compile if macos-15-intel is unavailable on org plan.
           - arch: x86_64
             runner: macos-15-intel
     env:

@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14, ubuntu-24.04]
+        os: [windows-latest, macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -44,6 +44,7 @@ jobs:
             libxcomposite-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libdbus-1-dev \
             libudev-dev \
             libasound2-dev
 
@@ -51,7 +52,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
 
       - uses: actions/setup-node@v4
         with:
@@ -61,7 +62,7 @@ jobs:
 
       - name: Build SolidJS UI
         run: |
-          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile || pnpm --dir apps/desktop-tauri/ui install
+          pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui build
 
       - name: Run workspace unit tests

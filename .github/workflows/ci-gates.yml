@@ -19,8 +19,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install cryptography for checksum self-test
-        run: python3 -m pip install --quiet cryptography
+      - name: Install cryptography and PyYAML
+        run: python3 -m pip install --quiet cryptography pyyaml
 
       - name: Run release hygiene & self-tests
         run: |
@@ -35,7 +35,7 @@ jobs:
           import pathlib, xml.etree.ElementTree as ET, yaml
           for xf in ('packaging/windows/wix-fragment.wxs', 'packaging/linux/com.nuvio.media.desktop.metainfo.xml'):
               ET.parse(xf)
-          for yf in ('.github/workflows/ci-gates.yml', '.github/workflows/release.yml', 'packaging/linux/com.nuvio.media.desktop.yml'):
+          for yf in ('.github/workflows/ci-gates.yml', '.github/workflows/libmpv-build.yml', '.github/workflows/phase0-spikes.yml', '.github/workflows/release.yml', 'packaging/linux/com.nuvio.media.desktop.yml'):
               yaml.safe_load(pathlib.Path(yf).read_text(encoding='utf-8'))
           print('OK: XML and YAML valid.')
           "
@@ -52,7 +52,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 11
 
       - uses: actions/setup-node@v4
         with:
@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14, ubuntu-24.04]
+        os: [windows-latest, macos-15, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
 
@@ -83,11 +83,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libdbus-1-dev libsecret-1-dev libmpv-dev libmpv2 libssl-dev
+            librsvg2-dev libxdo-dev libx11-dev libxcomposite-dev libdbus-1-dev libsecret-1-dev \
+            libudev-dev libasound2-dev libmpv-dev libmpv2 libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Ensure placeholder frontendDist for Tauri compile check
+        shell: bash
+        run: |
+          mkdir -p apps/desktop-tauri/ui/dist
+          printf '<!doctype html><html><body></body></html>\n' > apps/desktop-tauri/ui/dist/index.html
 
       - name: Cross-platform compile check (incl. Linux zbus MPRIS2 & Keep-Awake)
         run: cargo check --workspace --all-targets
