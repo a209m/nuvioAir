@@ -120,13 +120,71 @@ jobs:
           run-id: ${{ inputs.libmpv_run_id }}
           github-token: ${{ github.token }}
 
-      - name: Verify libmpv payload exists
+      - name: Resolve & stage libmpv-2.dll payload
         shell: pwsh
         run: |
-          $dll = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER/libmpv-2.dll"
-          if (-not (Test-Path $dll)) {
-            Write-Warning "libmpv-2.dll not cached/downloaded; continuing without bundled libmpv payload."
+          $cachedDll = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER/libmpv-2.dll"
+          $stagedDll = "apps/desktop-tauri/libmpv-2.dll"
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
           }
+
+          if (Test-Path -LiteralPath $cachedDll) {
+            Copy-Item -LiteralPath $cachedDll -Destination $stagedDll -Force
+            $libmpvSource = "trimmed"
+          } else {
+            Write-Warning "Trimmed libmpv-2.dll not cached/downloaded; falling back to pinned upstream shinchiro mpv-dev x86_64 release."
+            if (-not $sevenZip) {
+              throw "7z.exe not found on PATH or at C:\Program Files\7-Zip\7z.exe."
+            }
+            $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+            $expectedSha256 = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+            $archive = Join-Path $env:RUNNER_TEMP "mpv-dev-x86_64-20261210.7z"
+            $extractDir = Join-Path $env:RUNNER_TEMP "mpv-dev-extract"
+
+            Invoke-WebRequest -Uri $url -OutFile $archive
+            $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -ne $expectedSha256) {
+              throw "SHA-256 mismatch for $archive (expected $expectedSha256, got $actualSha256)."
+            }
+
+            if (Test-Path -LiteralPath $extractDir) {
+              Remove-Item -LiteralPath $extractDir -Recurse -Force
+            }
+            & $sevenZip x -y "-o$extractDir" $archive
+            if ($LASTEXITCODE -ne 0) {
+              throw "7z extraction failed with exit code $LASTEXITCODE."
+            }
+
+            $found = Get-ChildItem -Path $extractDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+            if (-not $found) {
+              throw "libmpv-2.dll not found inside $archive."
+            }
+            Copy-Item -LiteralPath $found.FullName -Destination $stagedDll -Force
+            $libmpvSource = "shinchiro"
+          }
+
+          if (-not (Test-Path -LiteralPath $stagedDll)) {
+            throw "Staged libmpv-2.dll missing at $stagedDll."
+          }
+          $dllSize = (Get-Item -LiteralPath $stagedDll).Length
+          if ($dllSize -le 1048576) {
+            throw "Staged libmpv-2.dll is unexpectedly small ($dllSize bytes)."
+          }
+          $fs = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $stagedDll).Path)
+          try {
+            $header = New-Object byte[] 2
+            $read = $fs.Read($header, 0, 2)
+          } finally {
+            $fs.Dispose()
+          }
+          if ($read -ne 2 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+            throw "Staged libmpv-2.dll is not a valid PE binary (missing MZ header)."
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "LIBMPV_SOURCE=$libmpvSource"
+          Write-Host "Staged $stagedDll ($dllSize bytes, source=$libmpvSource)."
 
       - name: Install Tauri CLI
         uses: taiki-e/install-action@v2
@@ -140,9 +198,12 @@ jobs:
           pnpm --dir apps/desktop-tauri/ui run build
           Push-Location apps/desktop-tauri
           try {
-            cargo tauri build --bundles msi,nsis
+            $cfgPath = Join-Path (Get-Location).Path "tauri.release-win.conf.json"
+            [System.IO.File]::WriteAllText($cfgPath, '{"bundle":{"resources":{"libmpv-2.dll":"libmpv-2.dll"}}}')
+            cargo tauri build --bundles msi,nsis --config tauri.release-win.conf.json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            Remove-Item -LiteralPath "tauri.release-win.conf.json" -ErrorAction SilentlyContinue
             Pop-Location
           }
 
@@ -156,10 +217,71 @@ jobs:
           } else {
             Write-Warning "Windows signing secrets unset; publishing unsigned installers."
           }
+
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          }
+
           New-Item -ItemType Directory -Path "dist/release/windows" -Force | Out-Null
           foreach ($f in $installers) {
+            if ($f -like "*.msi") {
+              $msiDir = Join-Path $env:RUNNER_TEMP ("msi-verify-" + [guid]::NewGuid().ToString("N"))
+              try {
+                New-Item -ItemType Directory -Path $msiDir -Force | Out-Null
+                $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/a `"$f`" /qn TARGETDIR=`"$msiDir`"" -Wait -PassThru -NoNewWindow
+                if ($proc.ExitCode -ne 0) {
+                  throw "msiexec /a failed for $f with exit code $($proc.ExitCode)."
+                }
+                $exe = Get-ChildItem -Path $msiDir -Recurse -File | Where-Object { $_.Name -in @("nuvio-desktop-tauri.exe", "nuvioAir.exe") } | Select-Object -First 1
+                if (-not $exe) {
+                  throw "Main executable not found inside MSI $f."
+                }
+                $siblingDll = Join-Path $exe.DirectoryName "libmpv-2.dll"
+                if (-not (Test-Path -LiteralPath $siblingDll) -or (Get-Item -LiteralPath $siblingDll).Length -le 1048576) {
+                  throw "Bundled libmpv-2.dll missing or too small next to $($exe.FullName) in MSI $f."
+                }
+                Write-Host "Verified libmpv-2.dll sibling inside MSI $(Split-Path -Leaf $f)."
+              } finally {
+                Remove-Item -LiteralPath $msiDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            } elseif ($f -like "*.exe") {
+              if (-not $sevenZip) {
+                throw "7z.exe not found on PATH or at C:\Program Files\7-Zip\7z.exe."
+              }
+              $listing = & $sevenZip l -slt -- $f
+              if ($LASTEXITCODE -ne 0) {
+                throw "7z listing failed for NSIS installer $f with exit code $LASTEXITCODE."
+              }
+              $inEntries = $false
+              $paths = foreach ($line in $listing) {
+                if (-not $inEntries) {
+                  if ($line -match '^-{10,}$') { $inEntries = $true }
+                  continue
+                }
+                if ($line -match '^Path = (.+)$') { $Matches[1] }
+              }
+              $exePath = $paths | Where-Object { [System.IO.Path]::GetFileName($_) -in @("nuvio-desktop-tauri.exe", "nuvioAir.exe") } | Select-Object -First 1
+              $dllPath = $paths | Where-Object { [System.IO.Path]::GetFileName($_) -ieq "libmpv-2.dll" } | Select-Object -First 1
+              if (-not $exePath -or -not $dllPath) {
+                throw "Missing executable ($exePath) or libmpv-2.dll ($dllPath) inside NSIS installer $f."
+              }
+              if ([System.IO.Path]::GetDirectoryName($dllPath) -ine [System.IO.Path]::GetDirectoryName($exePath)) {
+                throw "libmpv-2.dll ($dllPath) is not beside executable ($exePath) inside NSIS installer $f."
+              }
+              Write-Host "Verified libmpv-2.dll sibling inside NSIS $(Split-Path -Leaf $f)."
+            }
+
             Copy-Item -LiteralPath $f -Destination "dist/release/windows/" -Force
             python scripts/size-budget-check.py --installer $f --platform win-x64 --p2p lazy
+            $budgetExit = $LASTEXITCODE
+            if ($budgetExit -ne 0) {
+              if ($env:LIBMPV_SOURCE -eq "trimmed") {
+                exit $budgetExit
+              }
+              Write-Warning "Size budget exceeded on $(Split-Path -Leaf $f) because full upstream shinchiro libmpv-2.dll (~123 MB raw) fallback was bundled; run libmpv-build.yml for the trimmed DLL."
+              $global:LASTEXITCODE = 0
+            }
           }
 
       - uses: actions/upload-artifact@v4
