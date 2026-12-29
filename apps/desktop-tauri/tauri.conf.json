@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "nuvioAir",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.nuvio.media.desktop",
   "build": {
     "frontendDist": "ui/dist",
@@ -20,7 +20,7 @@
         "resizable": true,
         "center": true,
         "visible": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,msEdgeSidebar,msEdgeCollections --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --no-pings --autoplay-policy=no-user-gesture-required --force-color-profile=srgb"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,msEdgeSidebar,msEdgeCollections,BackForwardCache,Prerender2,AutofillServerCommunication --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-crash-reporter --disable-accelerated-video-decode --renderer-process-limit=1 --js-flags=--max-old-space-size=64 --no-pings --autoplay-policy=no-user-gesture-required --force-color-profile=srgb"
       }
     ],
     "security": {

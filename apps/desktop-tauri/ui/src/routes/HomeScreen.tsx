@@ -35,6 +35,7 @@ import {
   modIndex,
   normalizeDiscoveryError,
   posterFallbackHue,
+  posterShelfWidthHint,
   resolveDiscoveryImageUrl,
   resolveHeroTargetPage,
   stableMetaKey,
@@ -57,6 +58,7 @@ import { router } from "../core/router";
 import styles from "./HomeScreen.module.css";
 
 export interface HomeScreenProps {
+  active?: boolean;
   mediaPath?: string;
   onMediaPathChange?: (val: string) => void;
   onPickMedia?: () => void;
@@ -66,8 +68,8 @@ export interface HomeScreenProps {
   syncRevision?: number;
 }
 
-const INITIAL_EAGER_SHELVES = 3;
-const SHELF_INITIAL_SLICE = 14;
+const INITIAL_EAGER_SHELVES = 2;
+const SHELF_INITIAL_SLICE = 9;
 const SHELF_SLICE_STEP = 14;
 const HERO_AUTO_ROTATE_MS = 8000;
 const HERO_MAX_ITEMS = 8;
@@ -371,7 +373,7 @@ function ShelfRow(props: {
           io.disconnect();
         }
       },
-      { rootMargin: "450px 0px" },
+      { rootMargin: "200px 0px" },
     );
     io.observe(sectionRef);
     onCleanup(() => io.disconnect());
@@ -405,7 +407,7 @@ function ShelfRow(props: {
   return (
     <section
       ref={sectionRef}
-      class={styles.section}
+      class={`${styles.section} ${props.landscape ? styles.sectionLandscape : ""}`}
       aria-label={props.row.title}
       onFocusIn={() => props.onRequestNearbyRows(props.rowIndex)}
     >
@@ -574,7 +576,10 @@ function ContinueWatchingShelf(props: {
                   return item.episode_thumbnail ?? item.background ?? item.poster ?? item.image_url;
                 };
                 const imgUrl = () =>
-                  resolveDiscoveryImageUrl(rawImgUrl(), props.cardStyle === "poster" ? 500 : 1280);
+                  resolveDiscoveryImageUrl(
+                    rawImgUrl(),
+                    props.cardStyle === "poster" ? posterShelfWidthHint() : 780,
+                  );
                 createEffect(() => {
                   imgUrl();
                   setImgFailed(false);
@@ -838,6 +843,9 @@ export function HomeScreen(props: HomeScreenProps) {
   const [docHidden, setDocHidden] = createSignal(
     typeof document !== "undefined" ? document.hidden : false,
   );
+  const [windowFocused, setWindowFocused] = createSignal(
+    typeof document === "undefined" || document.hasFocus(),
+  );
 
   const [heroLayout, setHeroLayout] = createSignal<HeroLayoutMetrics>(computeHeroLayout());
   const [pagerPos, setPagerPos] = createSignal(0);
@@ -1047,12 +1055,16 @@ export function HomeScreen(props: HomeScreenProps) {
 
     const onDocClick = () => setCwContextMenu(null);
     const onVisibilityChange = () => setDocHidden(document.hidden);
+    const onFocus = () => setWindowFocused(true);
+    const onBlur = () => setWindowFocused(false);
 
     window.addEventListener("resize", updateLayout, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("wheel", onWheel, { passive: true });
     window.addEventListener("keydown", onKey);
     window.addEventListener("click", onDocClick);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibilityChange);
     onCleanup(() => {
       alive = false;
@@ -1065,6 +1077,8 @@ export function HomeScreen(props: HomeScreenProps) {
       window.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("click", onDocClick);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     });
   });
@@ -1246,7 +1260,9 @@ export function HomeScreen(props: HomeScreenProps) {
       heroAnimating() ||
       scrollY() > 0 ||
       heroTrailerActive() ||
-      docHidden();
+      docHidden() ||
+      !windowFocused() ||
+      props.active === false;
     if (paused) return;
     const tid = window.setInterval(() => {
       animateToPage(settledPage() + 1, 0);
@@ -1281,7 +1297,7 @@ export function HomeScreen(props: HomeScreenProps) {
   };
 
   const heroLogoUrlFor = (item: HeroEnrichedItemDto | null) =>
-    resolveDiscoveryImageUrl(item?.preview.logo, 1280);
+    resolveDiscoveryImageUrl(item?.preview.logo, 780);
 
   // Exact ThemeColors.kt dominantBackdropBlendColor: 42% blend over --color-bg.
   const dominantBlendFor = (item: HeroEnrichedItemDto | null) => {
@@ -1823,6 +1839,7 @@ export function HomeScreen(props: HomeScreenProps) {
                         {(item) => (
                           <div
                             class={styles.heroBackdropSlide}
+                            data-animating={heroDragging() || heroAnimating() ? "true" : undefined}
                             style={{
                               opacity: vis().toFixed(4),
                               "z-index": Math.abs(pageOffset()) < 0.5 ? "2" : "1",
@@ -1943,6 +1960,7 @@ export function HomeScreen(props: HomeScreenProps) {
                       {(item) => (
                         <div
                           class={styles.heroContentLayer}
+                          data-animating={heroDragging() || heroAnimating() ? "true" : undefined}
                           style={{
                             opacity: vis().toFixed(4),
                             "z-index": isDominant() ? "2" : "1",

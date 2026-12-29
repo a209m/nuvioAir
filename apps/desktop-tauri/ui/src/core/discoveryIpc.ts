@@ -504,11 +504,21 @@ const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i;
 const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
- * Returns the width bucket for full-width hero backdrops, capped at `1920`.
- * The optional viewport parameter is retained for caller compatibility.
+ * Returns the viewport- and DPR-aware width bucket for full-width hero backdrops:
+ * `1280` when physical viewport width fits within 1440px, else `1920`.
  */
-export function heroImageWidthHint(_viewportWidthPx?: number): number {
-  return 1920;
+export function heroImageWidthHint(viewportWidthPx?: number): number {
+  const cssWidth =
+    typeof viewportWidthPx === "number" && Number.isFinite(viewportWidthPx) && viewportWidthPx > 0
+      ? viewportWidthPx
+      : typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+        ? window.innerWidth
+        : 1280;
+  const dpr =
+    typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
+  return Math.ceil(cssWidth * dpr) <= 1440 ? 1280 : 1920;
 }
 
 /**

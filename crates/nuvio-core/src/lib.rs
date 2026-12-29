@@ -46,7 +46,7 @@ pub use legacy_import::{
 };
 pub use paths::AppPaths;
 pub use policy::{AppFeaturePolicy, AppVersionPolicy, TrailerPlaybackMode};
-pub use ram::{DemuxerBudget, RamTier, detect_total_ram_bytes};
+pub use ram::{DemuxerBudget, NetworkBufferMode, RamTier, detect_total_ram_bytes};
 pub use redact::{is_loopback_host, is_loopback_url, redact_sensitive};
 pub use ssrf::{
     SafeDnsResolver, build_ssrf_http_client, is_blocked_ip, is_blocked_ipv4, is_blocked_ipv6,

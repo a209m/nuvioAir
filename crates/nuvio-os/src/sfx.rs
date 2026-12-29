@@ -192,42 +192,98 @@ impl SfxDebouncer {
     }
 }
 
-/// Dedicated `rodio` SFX worker playing bundled WAVs at `-15.0 dB` with graceful no-op
-/// degradation when no audio output device is available.
+/// Dedicated lazy `rodio` SFX worker playing bundled WAVs at `-15.0 dB` with graceful no-op
+/// degradation when no audio output device is available. Spawns no worker and opens no OS audio
+/// stream until the first sound is played; releases the stream after 30s idle.
+const SFX_IDLE_DROP_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct SfxWorker {
+    tx: mpsc::SyncSender<SfxKind>,
+    handle: JoinHandle<()>,
+}
+
 pub struct SfxPlayer {
-    tx: Option<mpsc::SyncSender<SfxKind>>,
+    worker: Mutex<Option<SfxWorker>>,
     enabled: Arc<AtomicBool>,
     debouncer: Mutex<SfxDebouncer>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl SfxPlayer {
     pub fn new(enabled: bool) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<SfxKind>(16);
-        let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        Self {
+            worker: Mutex::new(None),
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            debouncer: Mutex::new(SfxDebouncer::default()),
+        }
+    }
 
-        let worker = thread::Builder::new()
+    #[cfg(test)]
+    fn has_worker(&self) -> bool {
+        self.worker.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn spawn_worker() -> Option<SfxWorker> {
+        let (tx, rx) = mpsc::sync_channel::<SfxKind>(16);
+        let handle = thread::Builder::new()
             .name("nuvio-sfx".into())
             .spawn(move || {
                 let nav = load_sfx_pcm(SfxKind::Navigate);
                 let sel = load_sfx_pcm(SfxKind::Select);
                 let back = load_sfx_pcm(SfxKind::Back);
 
-                let stream = match OutputStream::try_default() {
-                    Ok(pair) => Some(pair),
-                    Err(err) => {
-                        tracing::info!(%err, "no audio output device; SFX running as no-op sink");
-                        None
-                    }
-                };
-
+                let mut stream: Option<(OutputStream, rodio::OutputStreamHandle)> = None;
                 let mut active_sinks: Vec<Sink> = Vec::new();
-                while let Ok(kind) = rx.recv() {
+                let mut no_device_logged = false;
+                let mut next_device_probe: Option<std::time::Instant> = None;
+                loop {
+                    let next_kind = if stream.is_some() {
+                        match rx.recv_timeout(SFX_IDLE_DROP_TIMEOUT) {
+                            Ok(kind) => kind,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                active_sinks.retain(|s| !s.empty());
+                                if active_sinks.is_empty() {
+                                    // Drop OutputStream to release WASAPI audio client buffers when idle.
+                                    stream = None;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(kind) => kind,
+                            Err(_) => break,
+                        }
+                    };
+
+                    if stream.is_none() {
+                        let cooling_down = next_device_probe
+                            .is_some_and(|until| std::time::Instant::now() < until);
+                        if cooling_down {
+                            continue;
+                        }
+                        stream = match OutputStream::try_default() {
+                            Ok(pair) => {
+                                no_device_logged = false;
+                                next_device_probe = None;
+                                Some(pair)
+                            }
+                            Err(err) => {
+                                if !no_device_logged {
+                                    tracing::info!(%err, "no audio output device; SFX running as no-op sink");
+                                    no_device_logged = true;
+                                }
+                                next_device_probe =
+                                    Some(std::time::Instant::now() + SFX_IDLE_DROP_TIMEOUT);
+                                None
+                            }
+                        };
+                    }
                     active_sinks.retain(|s| !s.empty());
                     let Some((_, ref handle)) = stream else {
                         continue;
                     };
-                    let (sr, samples) = match kind {
+                    let (sr, samples) = match next_kind {
                         SfxKind::Navigate => (&nav.0, &nav.1),
                         SfxKind::Select => (&sel.0, &sel.1),
                         SfxKind::Back => (&back.0, &back.1),
@@ -240,14 +296,8 @@ impl SfxPlayer {
                     active_sinks.push(sink);
                 }
             })
-            .ok();
-
-        Self {
-            tx: Some(tx),
-            enabled: enabled_flag,
-            debouncer: Mutex::new(SfxDebouncer::default()),
-            worker,
-        }
+            .ok()?;
+        Some(SfxWorker { tx, handle })
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -270,17 +320,24 @@ impl SfxPlayer {
         if !allowed {
             return;
         }
-        if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(kind);
+        if let Ok(mut guard) = self.worker.lock() {
+            if guard.is_none() {
+                *guard = Self::spawn_worker();
+            }
+            if let Some(ref worker) = *guard {
+                let _ = worker.tx.try_send(kind);
+            }
         }
     }
 }
 
 impl Drop for SfxPlayer {
     fn drop(&mut self) {
-        self.tx.take();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(worker) = guard.take()
+        {
+            drop(worker.tx);
+            let _ = worker.handle.join();
         }
     }
 }
@@ -331,5 +388,14 @@ mod tests {
         assert!(nav.iter().any(|&s| s != 0));
         assert!(sel.iter().any(|&s| s != 0));
         assert!(back.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn sfx_player_does_not_spawn_worker_before_play() {
+        let player = SfxPlayer::new(true);
+        assert!(!player.has_worker());
+        let disabled = SfxPlayer::new(false);
+        disabled.play(SfxKind::Select);
+        assert!(!disabled.has_worker());
     }
 }

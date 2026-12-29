@@ -552,6 +552,77 @@ export function App() {
     if (!playerActive()) setPlayerChromeVisible(true);
   });
 
+  const TAB_EVICT_IDLE_MS = 30_000;
+  const tabScrollOffsets = new Map<TabName, number>();
+  const tabEvictTimers = new Map<TabName, number>();
+  let prevActiveTab: TabName | null = null;
+  let prevRouteWasTabs = false;
+  let lastTrackedProfileEpoch = untrack(() => navSnap().profileEpoch);
+
+  const clearTabEvictTimers = () => {
+    for (const tid of tabEvictTimers.values()) window.clearTimeout(tid);
+    tabEvictTimers.clear();
+  };
+
+  createEffect(() => {
+    const snap = navSnap();
+    if (snap.profileEpoch !== lastTrackedProfileEpoch) {
+      lastTrackedProfileEpoch = snap.profileEpoch;
+      clearTabEvictTimers();
+      tabScrollOffsets.clear();
+      prevActiveTab = null;
+      prevRouteWasTabs = false;
+    }
+    if (snap.current.route.name !== "Tabs") {
+      if (prevRouteWasTabs && prevActiveTab) {
+        tabScrollOffsets.set(prevActiveTab, untrack(scrollY));
+      }
+      prevRouteWasTabs = false;
+      return;
+    }
+    const activeTab = snap.activeTab;
+    const switchedTab = prevActiveTab !== activeTab;
+    const shouldRestore = switchedTab || !prevRouteWasTabs;
+    if (prevActiveTab && switchedTab && prevRouteWasTabs) {
+      // Read the last scroll-event offset rather than window.scrollY, which is already clamped after display:none.
+      tabScrollOffsets.set(prevActiveTab, untrack(scrollY));
+    }
+    const existing = tabEvictTimers.get(activeTab);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      tabEvictTimers.delete(activeTab);
+    }
+    for (const visited of snap.visitedTabs) {
+      if (visited !== activeTab && !tabEvictTimers.has(visited)) {
+        const tid = window.setTimeout(() => {
+          tabEvictTimers.delete(visited);
+          const cur = router.getSnapshot();
+          if (cur.current.route.name === "Tabs" && cur.activeTab !== visited) {
+            router.evictTab(visited);
+          }
+        }, TAB_EVICT_IDLE_MS);
+        tabEvictTimers.set(visited, tid);
+      }
+    }
+    prevActiveTab = activeTab;
+    prevRouteWasTabs = true;
+    if (shouldRestore) {
+      const savedY = tabScrollOffsets.get(activeTab) ?? 0;
+      if (typeof requestAnimationFrame !== "undefined") {
+        requestAnimationFrame(() => {
+          const cur = router.getSnapshot();
+          if (
+            cur.current.route.name === "Tabs" &&
+            cur.activeTab === activeTab &&
+            Math.abs(window.scrollY - savedY) > 2
+          ) {
+            window.scrollTo({ top: savedY, behavior: "instant" as ScrollBehavior });
+          }
+        });
+      }
+    }
+  });
+
   createEffect(() => {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
@@ -638,6 +709,14 @@ export function App() {
     setMediaPath(trimmed);
     setTelemetry(EMPTY_TELEMETRY);
     setP2pStats(null);
+    const prevSnap = router.getSnapshot();
+    if (prevSnap.current.route.name === "Tabs") {
+      const y = window.scrollY;
+      tabScrollOffsets.set(prevSnap.activeTab, y);
+      setScrollY(y);
+    }
+    clearTabEvictTimers();
+    router.evictInactiveTabs();
     router.push(
       {
         name: "Player",
@@ -1754,6 +1833,7 @@ export function App() {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onScroll);
       clearPendingFsZoom();
+      clearTabEvictTimers();
       activeFsAnim?.cancel();
       activeFsAnim = null;
       for (const fn of unlisteners.splice(0)) fn();
@@ -2072,6 +2152,7 @@ export function App() {
                     >
                       <Show when={tab === "Home"}>
                         <HomeScreen
+                          active={active()}
                           mediaPath={mediaPath()}
                           onMediaPathChange={setMediaPath}
                           onPickMedia={() => void openPicker()}
@@ -2085,6 +2166,7 @@ export function App() {
                         <Suspense fallback={<RouteFallback />}>
                           <SearchScreen
                             active={active()}
+                            profileEpoch={navSnap().profileEpoch}
                             onToggleFullscreen={() => void toggleFullscreen()}
                           />
                         </Suspense>
@@ -2093,6 +2175,7 @@ export function App() {
                         <Suspense fallback={<RouteFallback />}>
                           <LibraryScreen
                             active={active()}
+                            profileEpoch={navSnap().profileEpoch}
                             onToggleFullscreen={() => void toggleFullscreen()}
                           />
                         </Suspense>

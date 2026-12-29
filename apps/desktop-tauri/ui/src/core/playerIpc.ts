@@ -768,6 +768,17 @@ export const playerIpc = {
 
   subtitlesRemoveFont: (filename: string) =>
     invoke<SubtitleFont[]>("subtitles_remove_font", { filename }),
+
+  playerSetOverlayIdle: (
+    idle: boolean,
+    skipWindows?: Array<[number, number]>,
+  ): Promise<void> => {
+    if (!isTauriRuntime()) return Promise.resolve();
+    return invoke<void>("player_set_overlay_idle", {
+      idle,
+      skipWindows: skipWindows ?? null,
+    });
+  },
 };
 
 /* ==========================================================================

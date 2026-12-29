@@ -640,6 +640,7 @@ export interface LayoutSettingsDto {
 
 export type SkipMode = "off" | "ask" | "auto";
 export type HwDecodeMode = "auto" | "no" | "d3d11va" | "videotoolbox" | "vaapi";
+export type NetworkBufferMode = "low" | "balanced" | "large";
 
 export interface PlaybackSettingsDto {
   auto_play_next_episode: boolean;
@@ -650,6 +651,7 @@ export interface PlaybackSettingsDto {
   skip_recap_mode: SkipMode;
   skip_outro_mode: SkipMode;
   hw_decode: HwDecodeMode;
+  network_buffer_mode?: NetworkBufferMode;
   rtx_vsr_enabled: boolean;
   rtx_hdr_enabled: boolean;
   default_audio_lang: string;
@@ -825,6 +827,7 @@ let mockFullSettings: FullSettingsDto = {
     skip_recap_mode: "ask",
     skip_outro_mode: "off",
     hw_decode: "auto",
+    network_buffer_mode: "balanced",
     rtx_vsr_enabled: false,
     rtx_hdr_enabled: false,
     default_audio_lang: "en",

@@ -23,7 +23,10 @@ use nuvio_streams::downloads::{
     DEFAULT_DOWNLOAD_CONCURRENCY, DownloadEngine, DownloadEngineConfig, DownloadStore,
     P2pDownloadHook, clamp_concurrency,
 };
-use nuvio_streams::servers::{EmbyProvider, JellyfinProvider, PlexPin, PlexProvider, ServerStore, SiloProvider};
+use nuvio_streams::servers::{
+    EmbyProvider, JellyfinProvider, MediaBrowserFlavor, PlexPin, PlexProvider, ServerStore,
+    SiloProvider,
+};
 use nuvio_streams::skip::{ParentalGuideClient, SkipProviderClient};
 use nuvio_streams::{
     AddonClient, AddonManifest, AddonRefreshJobs, AddonRepository, BingeGroupCache,
@@ -752,8 +755,20 @@ impl AppFacade {
         let initial_server = load_initial_server_config(&storage, server_store.official());
         let initial_backend_url = initial_server.backend_url.clone();
         let initial_publishable_key = initial_server.publishable_key.clone();
+        let shared_http_redirect =
+            nuvio_core::build_http_client(true, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
+        let shared_http_no_redirect =
+            nuvio_core::build_http_client(false, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
+        let remote_img_http =
+            build_ssrf_http_client(false, true, Duration::from_secs(15))?;
+
         let rate_limiter = Arc::new(BackendRateLimitCoordinator::new());
-        let supabase = SupabaseClient::new(initial_server, Arc::clone(&storage), rate_limiter)?;
+        let supabase = SupabaseClient::with_http_client(
+            shared_http_no_redirect.clone(),
+            initial_server,
+            Arc::clone(&storage),
+            rate_limiter,
+        );
         let auth_repo = AuthRepository::new(
             Arc::clone(&supabase),
             Arc::clone(&storage),
@@ -773,7 +788,10 @@ impl AppFacade {
             MemberAccessRepository::new(Arc::clone(&supabase), Arc::clone(&storage));
         let profile_bg_repo =
             ProfileBackgroundRepository::new(Arc::clone(&supabase), Arc::clone(&storage));
-        let network_status = NetworkStatusService::new(network_probe_config)?;
+        let network_status = NetworkStatusService::with_http_client(
+            shared_http_no_redirect.clone(),
+            network_probe_config,
+        );
 
         let provider_credentials = ProviderCredentialSync::new(
             Arc::clone(&supabase),
@@ -846,21 +864,20 @@ impl AppFacade {
             sync_services,
         );
 
-        let asset_http =
-            nuvio_core::build_http_client(false, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
-        let remote_img_http =
-            build_ssrf_http_client(false, true, Duration::from_secs(15))?;
+        let asset_http = shared_http_no_redirect.clone();
         let tmdb_caches = Arc::new(TmdbCaches::new(Some(Arc::clone(&storage))));
         let initial_tmdb = TmdbSettings::load(&storage, active_profile_index).unwrap_or_default();
-        let tmdb_http = nuvio_core::build_http_client(true, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
         let tmdb_client = Arc::new(TmdbClient::with_http_client(
-            tmdb_http,
+            shared_http_redirect.clone(),
             tmdb_base_url,
             runtime_config.clone(),
             initial_tmdb,
             Arc::clone(&tmdb_caches),
         ));
-        let mdblist_http = Arc::new(MdbListHttpClient::new(mdblist_base_url)?);
+        let mdblist_http = Arc::new(MdbListHttpClient::with_http_client(
+            shared_http_redirect.clone(),
+            mdblist_base_url,
+        ));
         let mdblist_auth = Arc::new(MdbListAuthClient::new(
             Arc::clone(&mdblist_http),
             runtime_config.mdblist_client_id.clone(),
@@ -870,9 +887,10 @@ impl AppFacade {
             Arc::clone(&mdblist_http),
             Some(Arc::clone(&mdblist_auth)),
         ));
-        let seriesgraph_client = SeriesGraphClient::new("https://seriesgraph.com")?;
+        let seriesgraph_client =
+            SeriesGraphClient::with_http_client(shared_http_redirect.clone(), "https://seriesgraph.com");
         let seriesgraph_repo = Arc::new(ImdbEpisodeRatingsRepository::new(seriesgraph_client));
-        let addon_client = AddonClient::new()?;
+        let addon_client = AddonClient::with_http_client(shared_http_redirect.clone());
         let tracking_consent = Arc::new(TrackingAddonConsent::new());
         let addon_repo = Arc::new(AddonRepository::new(
             Arc::clone(&storage),
@@ -892,8 +910,7 @@ impl AppFacade {
         let library_store = Arc::new(LibraryStore::new(Arc::clone(&storage)));
         let collection_store = Arc::new(CollectionStore::new(Arc::clone(&storage)));
         let calendar_store = Arc::new(CalendarStore::new(Arc::clone(&storage)));
-        let debrid_http =
-            nuvio_core::build_http_client(true, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
+        let debrid_http = shared_http_redirect.clone();
 
         // Phase 5+6 engines & stores (all lazy-loaded; zero network or spawned binaries at startup).
         let introdb_base = std::env::var("NUVIO_INTRODB_BASE_URL")
@@ -901,9 +918,18 @@ impl AppFacade {
             .filter(|s| !s.trim().is_empty());
         let simkl_cid = (!runtime_config.simkl_client_id.trim().is_empty())
             .then(|| runtime_config.simkl_client_id.clone());
-        let skip_client = Arc::new(SkipProviderClient::new(introdb_base, simkl_cid)?);
-        let parental_client = Arc::new(ParentalGuideClient::new()?);
-        let trailer_extractor = Arc::new(TrailerExtractor::new()?);
+        let skip_client = Arc::new(SkipProviderClient::with_http_client(
+            shared_http_redirect.clone(),
+            introdb_base,
+            simkl_cid,
+        ));
+        let parental_client = Arc::new(ParentalGuideClient::with_http_client(
+            shared_http_redirect.clone(),
+            nuvio_streams::skip::parental::DEFAULT_PARENTAL_GUIDE_BASE_URL,
+        ));
+        let trailer_extractor = Arc::new(TrailerExtractor::with_http_client(
+            shared_http_redirect.clone(),
+        ));
         let trailer_engine = Mutex::new(TrailerEngine::new(TRAILER_IDLE_REAP_TIMEOUT));
 
         let data_dir = storage.paths().data_dir.clone();
@@ -952,20 +978,24 @@ impl AppFacade {
 
         let device_id = format!("nuvio-desktop-{}", std::env::consts::OS);
         let media_server_store = Arc::new(ServerStore::new(Arc::clone(&storage)));
-        let jellyfin_provider = Arc::new(
-            JellyfinProvider::jellyfin(device_id.clone())
-                .map_err(|e| AppError::Platform(e.to_string()))?,
-        );
-        let emby_provider = Arc::new(
-            EmbyProvider::emby(device_id.clone())
-                .map_err(|e| AppError::Platform(e.to_string()))?,
-        );
-        let plex_provider = Arc::new(
-            PlexProvider::new(device_id.clone()).map_err(|e| AppError::Platform(e.to_string()))?,
-        );
-        let silo_provider = Arc::new(
-            SiloProvider::new(device_id).map_err(|e| AppError::Platform(e.to_string()))?,
-        );
+        let jellyfin_provider = Arc::new(JellyfinProvider::with_client(
+            MediaBrowserFlavor::Jellyfin,
+            device_id.clone(),
+            shared_http_no_redirect.clone(),
+        ));
+        let emby_provider = Arc::new(EmbyProvider::with_client(
+            MediaBrowserFlavor::Emby,
+            device_id.clone(),
+            shared_http_no_redirect.clone(),
+        ));
+        let plex_provider = Arc::new(PlexProvider::with_http_client(
+            device_id.clone(),
+            shared_http_no_redirect.clone(),
+        ));
+        let silo_provider = Arc::new(SiloProvider::with_http_client(
+            device_id,
+            shared_http_no_redirect.clone(),
+        ));
 
         let downloads_root = data_dir.join("downloads");
         let download_store = Arc::new(DownloadStore::new(Arc::clone(&storage), downloads_root)?);
@@ -1005,27 +1035,24 @@ impl AppFacade {
         let party_device_id = crate::phase7::load_or_create_party_device_id(&storage);
 
         // Phase 8: Trackers, WatchProgressEngine & OS integrations (lazy; zero connections at startup).
-        let trakt_client = Arc::new(
-            TraktClient::new(
-                TraktConfig::new(
-                    runtime_config.trakt_client_id.clone(),
-                    runtime_config.trakt_client_secret.clone(),
-                ),
-                Arc::clone(&storage),
-            )
-            .map_err(|e| AppError::Platform(e.to_string()))?,
-        );
-        let simkl_client = Arc::new(
-            SimklClient::new(
-                SimklConfig::new(runtime_config.simkl_client_id.clone()),
-                Arc::clone(&storage),
-            )
-            .map_err(|e| AppError::Platform(e.to_string()))?,
-        );
-        let mdblist_tracker_client = Arc::new(
-            MdbListClient::new(MdbListConfig::new(), Arc::clone(&storage))
-                .map_err(|e| AppError::Platform(e.to_string()))?,
-        );
+        let trakt_client = Arc::new(TraktClient::with_http_client(
+            shared_http_no_redirect.clone(),
+            TraktConfig::new(
+                runtime_config.trakt_client_id.clone(),
+                runtime_config.trakt_client_secret.clone(),
+            ),
+            Arc::clone(&storage),
+        ));
+        let simkl_client = Arc::new(SimklClient::with_http_client(
+            shared_http_no_redirect.clone(),
+            SimklConfig::new(runtime_config.simkl_client_id.clone()),
+            Arc::clone(&storage),
+        ));
+        let mdblist_tracker_client = Arc::new(MdbListClient::with_http_client(
+            shared_http_no_redirect,
+            MdbListConfig::new(),
+            Arc::clone(&storage),
+        ));
         let media_controls = Arc::new(OsMediaControls::new());
         let keep_awake = KeepAwakeManager::new();
         let discord_worker = Arc::new(crate::phase8::DiscordRpcWorker::new());
@@ -1268,6 +1295,20 @@ impl AppFacade {
             self.cw_cache_epoch.fetch_add(1, Ordering::AcqRel);
             failures.clear();
         }
+    }
+
+    /// Releases non-essential browsing caches when entering playback while preserving
+    /// `home_cache`, `catalog_launches`, `stream_sessions`, and `stream_link_cache`
+    /// for instant back-stack navigation and in-player source switching.
+    pub fn trim_caches_for_playback(&self) {
+        if let Ok(mut scroll) = self.catalog_scroll_cache.lock() {
+            *scroll = CatalogScrollCache::default();
+        }
+        if let Ok(mut failures) = self.cw_enrich_failures.lock() {
+            failures.clear();
+        }
+        self.tmdb_caches.clear_all();
+        self.storage.shrink_memory();
     }
 
     pub fn active_profile_index(&self) -> i64 {
@@ -2424,6 +2465,137 @@ mod tests {
             e,
             AppEvent::LocaleChanged { .. }
         )));
+    }
+
+    #[test]
+    fn trim_caches_for_playback_preserves_home_and_stream_sessions() {
+        let (_dir, _host, facade) = setup("trim_playback");
+        facade.home_cache.lock().unwrap().insert(
+            1,
+            crate::phase3::HomeCacheSlot {
+                fetched_at: std::time::Instant::now(),
+                rows: Vec::new(),
+                continuations: std::collections::HashMap::new(),
+                descriptors_by_key: std::collections::HashMap::new(),
+                hero_items: Vec::new(),
+                continue_watching: Vec::new(),
+                upcoming: Vec::new(),
+            },
+        );
+        facade.catalog_launches.lock().unwrap().insert(
+            1,
+            crate::phase3::CatalogLaunchSlot {
+                descriptor: nuvio_catalog::discovery::CatalogDescriptor {
+                    addon_id: "test".to_owned(),
+                    addon_name: "Test".to_owned(),
+                    manifest_url: "https://example.com/manifest.json".to_owned(),
+                    manifest_version: "1.0.0".to_owned(),
+                    manifest_description: None,
+                    manifest_logo_url: None,
+                    manifest_types: vec!["movie".to_owned()],
+                    manifest_id_prefixes: Vec::new(),
+                    content_type: "movie".to_owned(),
+                    catalog_id: "popular".to_owned(),
+                    name: "Popular".to_owned(),
+                    show_in_home: Some(true),
+                    extra: Vec::new(),
+                    extra_required: Vec::new(),
+                    server_connection_id: None,
+                    configurable: false,
+                    configuration_required: false,
+                    adult: false,
+                    p2p: false,
+                },
+                genre: None,
+                search: None,
+                title: "Popular".to_owned(),
+                subtitle: None,
+                items: Vec::new(),
+                raw_item_count: 0,
+                next_skip: None,
+                has_more: false,
+                duplicate_pages: 0,
+                scroll_offset: 0.0,
+                target_cache_key: "cat:movie:popular".to_owned(),
+                genre_options: Vec::new(),
+                sort_options: Vec::new(),
+                selected_sort: None,
+            },
+        );
+        facade.cw_enrich_failures.lock().unwrap().insert(
+            (1, "tt0111070".to_owned()),
+            std::time::Instant::now(),
+        );
+        facade
+            .tmdb_caches
+            .imdb_to_tmdb_cache
+            .insert("tt0111070".to_owned(), "603".to_owned());
+
+        let sess_key = nuvio_streams::StreamSearchKey {
+            profile_index: 1,
+            source_key: "movie:tt0111070".to_owned(),
+        };
+        let group: nuvio_streams::AddonStreamGroup = serde_json::from_value(serde_json::json!({
+            "addon_name": "test",
+            "addon_id": "test",
+            "streams": [{
+                "addon_name": "test",
+                "addon_id": "test",
+                "url": "https://cdn.example.com/movie.mkv"
+            }]
+        }))
+        .unwrap();
+        facade.stream_sessions.put(sess_key.clone(), vec![group]);
+        facade.catalog_scroll_cache.lock().unwrap().save(
+            "cat:movie:popular".to_owned(),
+            nuvio_catalog::discovery::CatalogScrollPosition {
+                first_visible_item_index: 2,
+                first_visible_item_scroll_offset: 320,
+            },
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let link: nuvio_streams::CachedStreamLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example.com/movie.mkv",
+            "stream_name": "4K",
+            "addon_name": "test",
+            "addon_id": "test",
+            "cached_at_ms": now_ms
+        }))
+        .unwrap();
+        facade.stream_link_cache.lock().unwrap().save("movie|tt0111070", link, &[]);
+
+        facade.trim_caches_for_playback();
+
+        assert!(
+            facade
+                .catalog_scroll_cache
+                .lock()
+                .unwrap()
+                .restore("cat:movie:popular")
+                .is_none()
+        );
+        assert!(facade.cw_enrich_failures.lock().unwrap().is_empty());
+        assert!(
+            facade
+                .tmdb_caches
+                .imdb_to_tmdb_cache
+                .get(&"tt0111070".to_owned())
+                .is_none()
+        );
+        assert!(facade.home_cache.lock().unwrap().contains_key(&1));
+        assert!(facade.catalog_launches.lock().unwrap().contains_key(&1));
+        assert!(facade.stream_sessions.get(&sess_key).is_some());
+        assert!(
+            facade
+                .stream_link_cache
+                .lock()
+                .unwrap()
+                .get_valid("movie|tt0111070", 60_000, now_ms + 1_000)
+                .is_some()
+        );
     }
 
     #[test]

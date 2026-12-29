@@ -281,6 +281,16 @@ impl SiloProvider {
         })
     }
 
+    pub fn with_http_client(device_id: impl Into<String>, http: Client) -> Self {
+        Self {
+            client: SiloClient::with_client(device_id, http),
+            refresh_locks: StdMutex::new(HashMap::new()),
+            plays: StdMutex::new(HashMap::new()),
+            installations: StdMutex::new(HashMap::new()),
+            clock_ms: Arc::new(now_unix_ms),
+        }
+    }
+
     pub fn with_client_and_clock(
         client: SiloClient,
         clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,

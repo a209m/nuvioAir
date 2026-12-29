@@ -417,15 +417,162 @@ mod native {
         }
     }
 
+    #[derive(Debug, Clone)]
+    pub struct WindowsGpuInfo {
+        pub name: String,
+        pub is_uma: bool,
+    }
+
+    pub fn probe_primary_gpu_info() -> Option<&'static WindowsGpuInfo> {
+        use std::sync::OnceLock;
+        static GPU_INFO: OnceLock<Option<WindowsGpuInfo>> = OnceLock::new();
+        GPU_INFO
+            .get_or_init(|| unsafe {
+                use std::ffi::c_void;
+                use windows::Win32::Foundation::HMODULE;
+                use windows::Win32::Graphics::Direct3D::{
+                    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
+                };
+                use windows::Win32::Graphics::Direct3D11::{
+                    D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
+                    D3D11_SDK_VERSION, ID3D11Device,
+                };
+                use windows::Win32::Graphics::Dxgi::{
+                    DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIFactory1,
+                };
+                use windows::core::{GUID, HRESULT, Interface};
+
+                const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+                type CreateDxgiFactory1Fn =
+                    unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+                type D3d11CreateDeviceFn = unsafe extern "system" fn(
+                    *mut c_void,
+                    D3D_DRIVER_TYPE,
+                    HMODULE,
+                    u32,
+                    *const D3D_FEATURE_LEVEL,
+                    u32,
+                    u32,
+                    *mut *mut c_void,
+                    *mut D3D_FEATURE_LEVEL,
+                    *mut *mut c_void,
+                ) -> HRESULT;
+
+                // Load strictly from System32 to avoid DLL search-order hijacking, and keep
+                // loaded for process lifetime because GPU UMDs spawn async worker threads.
+                let dxgi_lib: libloading::Library =
+                    libloading::os::windows::Library::load_with_flags(
+                        "dxgi.dll",
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                    .ok()?
+                    .into();
+                let create_factory: libloading::Symbol<CreateDxgiFactory1Fn> =
+                    dxgi_lib.get(b"CreateDXGIFactory1\0").ok()?;
+
+                let mut raw_factory: *mut c_void = std::ptr::null_mut();
+                let hr = create_factory(&IDXGIFactory1::IID, &mut raw_factory);
+                if hr.is_err() || raw_factory.is_null() {
+                    std::mem::forget(dxgi_lib);
+                    return None;
+                }
+                let factory = IDXGIFactory1::from_raw(raw_factory);
+                // Pick first non-software adapter so WARP never masks the real GPU.
+                let mut chosen = None;
+                for idx in 0..8 {
+                    let Ok(adapter1) = factory.EnumAdapters1(idx) else {
+                        break;
+                    };
+                    let Ok(desc) = adapter1.GetDesc1() else {
+                        continue;
+                    };
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                        continue;
+                    }
+                    chosen = Some((adapter1, desc));
+                    break;
+                }
+                let Some((adapter1, desc)) = chosen else {
+                    std::mem::forget(dxgi_lib);
+                    return None;
+                };
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end])
+                    .trim()
+                    .to_owned();
+
+                let mut is_uma = desc.DedicatedVideoMemory <= 512 * 1024 * 1024
+                    && desc.SharedSystemMemory >= 2 * 1024 * 1024 * 1024;
+                if let Ok(adapter) = adapter1.cast::<IDXGIAdapter>()
+                    && let Ok(d3d11_win) = libloading::os::windows::Library::load_with_flags(
+                        "d3d11.dll",
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                {
+                    let d3d11_lib: libloading::Library = d3d11_win.into();
+                    if let Ok(create_device) =
+                        d3d11_lib.get::<D3d11CreateDeviceFn>(b"D3D11CreateDevice\0")
+                    {
+                        let mut raw_device: *mut c_void = std::ptr::null_mut();
+                        let hr = create_device(
+                            adapter.as_raw(),
+                            D3D_DRIVER_TYPE_UNKNOWN,
+                            HMODULE::default(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                            D3D11_SDK_VERSION,
+                            &mut raw_device,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                        if hr.is_ok() && !raw_device.is_null() {
+                            let dev = ID3D11Device::from_raw(raw_device);
+                            let mut opts2 = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+                            if dev
+                                .CheckFeatureSupport(
+                                    D3D11_FEATURE_D3D11_OPTIONS2,
+                                    (&mut opts2 as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS2).cast(),
+                                    std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+                                )
+                                .is_ok()
+                            {
+                                is_uma = opts2.UnifiedMemoryArchitecture.as_bool();
+                            }
+                            drop(dev);
+                        }
+                    }
+                    std::mem::forget(d3d11_lib);
+                }
+                drop(adapter1);
+                drop(factory);
+                std::mem::forget(dxgi_lib);
+
+                tracing::debug!(gpu = %name, is_uma, "probed primary Windows DXGI/D3D11 GPU");
+                Some(WindowsGpuInfo { name, is_uma })
+            })
+            .as_ref()
+    }
+
     pub fn detect_primary_gpu() -> Option<String> {
-        None
+        probe_primary_gpu_info().map(|g| g.name.clone())
+    }
+
+    pub fn is_primary_gpu_uma() -> bool {
+        probe_primary_gpu_info().is_some_and(|g| g.is_uma)
     }
 }
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    apply_dwm_dark_chrome, apply_window_corner_preference, create_child_video_hwnd,
-    destroy_child_hwnd, detect_primary_gpu, resize_child_hwnd, set_borderless_fullscreen,
+    WindowsGpuInfo, apply_dwm_dark_chrome, apply_window_corner_preference,
+    create_child_video_hwnd, destroy_child_hwnd, detect_primary_gpu, is_primary_gpu_uma,
+    probe_primary_gpu_info, resize_child_hwnd, set_borderless_fullscreen,
 };
 
 #[cfg(test)]

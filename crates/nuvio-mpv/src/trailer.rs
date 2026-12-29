@@ -301,12 +301,16 @@ pub struct TrailerExtractor {
 impl TrailerExtractor {
     pub fn new() -> Result<Self, AppError> {
         let client = build_http_client(true, TRAILER_REQUEST_TIMEOUT)?;
+        Ok(Self::with_http_client(client))
+    }
+
+    pub fn with_http_client(client: reqwest::Client) -> Self {
         let cap = NonZeroUsize::new(TRAILER_CACHE_CAPACITY).unwrap();
-        Ok(Self {
+        Self {
             client,
             cache: Mutex::new(LruCache::new(cap)),
             ttl: TRAILER_CACHE_TTL,
-        })
+        }
     }
 
     pub fn get_cached(&self, key: &str, now: Instant) -> Option<TrailerSource> {

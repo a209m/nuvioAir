@@ -6,6 +6,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
 } from "solid-js";
 import { ipc, isTauriRuntime, normalizeError } from "../core/ipc";
 import {
@@ -640,20 +641,30 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     void dispatchAction({ type: "toggleFullscreen", from_escape: fromEscape });
   };
 
+  const isPaused = createMemo(() => telemetry().paused);
+  const isBuffering = createMemo(() => telemetry().buffering);
+  const isEof = createMemo(() => telemetry().eof_reached);
+  const hasEndError = createMemo(() => Boolean(telemetry().end_error));
+  const roundedDurationSecs = createMemo(() =>
+    telemetry().duration > 0 ? Math.round(telemetry().duration) : null,
+  );
+  const keepChromePinned = createMemo(
+    () =>
+      (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) ||
+      isPaused() ||
+      Boolean(props.initialError) ||
+      hasEndError() ||
+      dragging() ||
+      Boolean(activeModal()) ||
+      partyDrawerOpen() ||
+      Boolean(props.stillWatchingActive),
+  );
+
   const resetHideTimer = () => {
     setChromeVisible(true);
-    if (skipAutoHiddenKey()) setSkipAutoHiddenKey(null);
+    if (untrack(skipAutoHiddenKey)) setSkipAutoHiddenKey(null);
     if (hideTimer !== undefined) window.clearTimeout(hideTimer);
-    if (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) return;
-    if (
-      !telemetry().paused &&
-      !dragging() &&
-      !activeModal() &&
-      !partyDrawerOpen() &&
-      !props.initialError &&
-      !telemetry().end_error &&
-      !props.stillWatchingActive
-    ) {
+    if (!untrack(keepChromePinned)) {
       hideTimer = window.setTimeout(() => {
         setChromeVisible(false);
       }, 3500);
@@ -696,20 +707,11 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   });
 
   createEffect(() => {
-    if (
-      (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) ||
-      telemetry().paused ||
-      props.initialError ||
-      telemetry().end_error ||
-      dragging() ||
-      activeModal() ||
-      partyDrawerOpen() ||
-      props.stillWatchingActive
-    ) {
+    if (keepChromePinned()) {
       setChromeVisible(true);
       if (hideTimer !== undefined) window.clearTimeout(hideTimer);
     } else {
-      resetHideTimer();
+      untrack(resetHideTimer);
     }
   });
 
@@ -745,7 +747,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     const imdbId = props.imdbId;
     const tmdbId = typeof props.tmdbId === "number" ? props.tmdbId : null;
     const malId = typeof props.malId === "number" ? props.malId : null;
-    const durationSecs = props.telemetry.duration > 0 ? props.telemetry.duration : null;
+    const durationSecs = roundedDurationSecs();
     if (!imdbId && tmdbId === null && malId === null) return;
 
     let cancelled = false;
@@ -827,6 +829,37 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     } else {
       setSkipProgressPct(0);
     }
+  });
+
+  const overlayIdle = createMemo(
+    () =>
+      !(import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) &&
+      !chromeVisible() &&
+      !isPaused() &&
+      !isBuffering() &&
+      !isEof() &&
+      !props.initialError &&
+      !hasEndError() &&
+      !dragging() &&
+      !activeModal() &&
+      !partyDrawerOpen() &&
+      partyState()?.active !== true &&
+      !showNextCard() &&
+      !visibleSkipInterval() &&
+      !toast() &&
+      !pipActive() &&
+      !props.p2pStats &&
+      !statsHudOpen() &&
+      !resumePrompt() &&
+      (parentalDone() || parentalWarnings().length === 0),
+  );
+
+  createEffect(() => {
+    if (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) return;
+    const windows = skipIntervals().map((iv): [number, number] => [iv.start_time, iv.end_time]);
+    void playerIpc.playerSetOverlayIdle(overlayIdle(), windows).catch((err) => {
+      console.debug("playerSetOverlayIdle failed:", describePlayerError(err));
+    });
   });
 
   const toggleMute = () => {
@@ -1259,6 +1292,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
 
   onCleanup(() => {
     disposed = true;
+    void playerIpc.playerSetOverlayIdle(false, []).catch((err) => {
+      console.debug("playerSetOverlayIdle failed:", describePlayerError(err));
+    });
     document.documentElement.classList.remove("player-active");
     document.body.classList.remove("player-active");
     window.removeEventListener("keydown", handleKeyDown);

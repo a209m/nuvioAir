@@ -2,14 +2,54 @@ use serde::{Deserialize, Serialize};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkBufferMode {
+    /// 32 MiB forward / 16 MiB back.
+    Low,
+    /// 48 MiB forward / 16 MiB back (default; safer for 4K streams).
+    #[default]
+    Balanced,
+    /// 150 MiB forward / 50 MiB back (large network buffer for slow/high-bitrate streams).
+    Large,
+}
+
+impl NetworkBufferMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "balanced" => Some(Self::Balanced),
+            "large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+
+    pub fn demuxer_budget(self) -> DemuxerBudget {
+        match self {
+            Self::Low => DemuxerBudget {
+                max_bytes_mib: 32,
+                max_back_bytes_mib: 16,
+            },
+            Self::Balanced => DemuxerBudget {
+                max_bytes_mib: 48,
+                max_back_bytes_mib: 16,
+            },
+            Self::Large => DemuxerBudget {
+                max_bytes_mib: 150,
+                max_back_bytes_mib: 50,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RamTier {
-    /// <= 8 GiB system RAM (64 MiB forward / 32 MiB back).
+    /// <= 8 GiB system RAM (32 MiB forward / 16 MiB back).
     Low,
-    /// Between 8 GiB and 16 GiB system RAM (64 MiB forward / 32 MiB back).
+    /// Between 8 GiB and 16 GiB system RAM (48 MiB forward / 16 MiB back).
     Standard,
-    /// >= 16 GiB system RAM (150 MiB forward / 50 MiB back).
+    /// >= 16 GiB system RAM (48 MiB forward / 16 MiB back).
     High,
 }
 
@@ -32,14 +72,8 @@ impl RamTier {
 
     pub fn demuxer_budget(self) -> DemuxerBudget {
         match self {
-            Self::High => DemuxerBudget {
-                max_bytes_mib: 150,
-                max_back_bytes_mib: 50,
-            },
-            Self::Low | Self::Standard => DemuxerBudget {
-                max_bytes_mib: 64,
-                max_back_bytes_mib: 32,
-            },
+            Self::Low => NetworkBufferMode::Low.demuxer_budget(),
+            Self::Standard | Self::High => NetworkBufferMode::Balanced.demuxer_budget(),
         }
     }
 }
@@ -118,12 +152,30 @@ mod tests {
         assert_eq!(
             RamTier::Low.demuxer_budget(),
             DemuxerBudget {
-                max_bytes_mib: 64,
-                max_back_bytes_mib: 32,
+                max_bytes_mib: 32,
+                max_back_bytes_mib: 16,
+            }
+        );
+        assert_eq!(
+            RamTier::Standard.demuxer_budget(),
+            DemuxerBudget {
+                max_bytes_mib: 48,
+                max_back_bytes_mib: 16,
             }
         );
         assert_eq!(
             RamTier::High.demuxer_budget(),
+            DemuxerBudget {
+                max_bytes_mib: 48,
+                max_back_bytes_mib: 16,
+            }
+        );
+        assert_eq!(NetworkBufferMode::parse("low"), Some(NetworkBufferMode::Low));
+        assert_eq!(NetworkBufferMode::parse("BALANCED"), Some(NetworkBufferMode::Balanced));
+        assert_eq!(NetworkBufferMode::parse("large"), Some(NetworkBufferMode::Large));
+        assert_eq!(NetworkBufferMode::parse("bogus"), None);
+        assert_eq!(
+            NetworkBufferMode::Large.demuxer_budget(),
             DemuxerBudget {
                 max_bytes_mib: 150,
                 max_back_bytes_mib: 50,

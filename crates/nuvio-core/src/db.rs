@@ -343,6 +343,14 @@ impl AppStorage {
         })
     }
 
+    /// Best-effort SQLite page cache shrink and passive WAL checkpoint for idle/post-teardown trim.
+    pub fn shrink_memory(&self) {
+        let _ = self.with_conn(|conn| {
+            let _ = conn.execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);");
+            Ok(())
+        });
+    }
+
     /// Crash-safe Windows `wipe()` (`P1-25`):
     /// 1. Write `<dataDir>/.wipe_pending`
     /// 2. Clear vault + OS keyring master key
@@ -392,7 +400,9 @@ fn init_db(db_path: &Path) -> Result<Connection, AppError> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -512;
+         PRAGMA temp_store = FILE;",
     )?;
     conn.execute_batch(SCHEMA_V1_SQL)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

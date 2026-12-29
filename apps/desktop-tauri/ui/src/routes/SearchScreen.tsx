@@ -119,7 +119,18 @@ function SearchSkeletonRow() {
   );
 }
 
-export function SearchScreen(props: { active?: boolean; onToggleFullscreen?: () => void }) {
+const savedSearchState: { epoch: number; query: string } = { epoch: -1, query: "" };
+
+export function SearchScreen(props: {
+  active?: boolean;
+  profileEpoch?: number;
+  onToggleFullscreen?: () => void;
+}) {
+  const epoch = props.profileEpoch ?? 0;
+  if (savedSearchState.epoch !== epoch) {
+    savedSearchState.epoch = epoch;
+    savedSearchState.query = "";
+  }
   let inputRef: HTMLInputElement | undefined;
   let sentinelEl: HTMLDivElement | undefined;
   let debounceTimer = 0;
@@ -131,7 +142,11 @@ export function SearchScreen(props: { active?: boolean; onToggleFullscreen?: () 
   let alive = true;
   let backendRecentEnabled = true;
 
-  const [query, setQuery] = createSignal("");
+  const [query, setQuery] = createSignal(savedSearchState.query);
+  createEffect(() => {
+    if ((props.profileEpoch ?? 0) !== savedSearchState.epoch) return;
+    savedSearchState.query = query();
+  });
   const [isSearchFocused, setIsSearchFocused] = createSignal(false);
   const [recent, setRecent] = createSignal<string[]>([]);
   const [recentEnabled, setRecentEnabled] = createSignal(combineRecentEnabled(true));

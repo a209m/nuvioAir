@@ -88,11 +88,27 @@ pub struct MpvEndFileEvent {
 pub struct MpvPlayerConfig {
     pub wid: Option<i64>,
     pub options: MpvOptionsConfig,
+    pub hw_decode: Option<String>,
     pub rtx_vsr: bool,
     pub rtx_hdr: bool,
     pub headers: Vec<String>,
     pub clear_key: Option<ClearKeyLavfOptions>,
     pub mac_fallback_gl: bool,
+}
+
+/// Resolves Windows `hwdec` avoiding silent `d3d11va-copy` double-buffering under `auto`.
+pub fn resolve_windows_hwdec(configured: Option<&str>, rtx_active: bool) -> String {
+    if rtx_active {
+        return "d3d11va".to_owned();
+    }
+    let trimmed = configured.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        "d3d11va,auto-safe".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("no") {
+        "no".to_owned()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 #[derive(Debug)]
@@ -145,6 +161,10 @@ struct SharedState {
     tracks: MpvTrackState,
     tracks_dirty: bool,
     active_mode: bool,
+    telemetry_paused: bool,
+    force_next_emit: bool,
+    skip_windows: Vec<(f64, f64)>,
+    skip_wake_fired: Option<usize>,
     last_emit: Instant,
     last_log_error: Option<String>,
     last_applied_vf: Option<String>,
@@ -265,6 +285,10 @@ impl MpvHandle {
             tracks: MpvTrackState::default(),
             tracks_dirty: false,
             active_mode: false,
+            telemetry_paused: false,
+            force_next_emit: false,
+            skip_windows: Vec::new(),
+            skip_wake_fired: None,
             last_emit: Instant::now() - Duration::from_secs(1),
             last_log_error: None,
             last_applied_vf: None,
@@ -445,6 +469,41 @@ impl MpvHandle {
         self.state.lock().unwrap().active_mode = active;
     }
 
+    /// Pauses or resumes periodic 4 Hz telemetry emission while keeping critical events immediate.
+    pub fn set_overlay_idle(&self, idle: bool, skip_windows: Option<Vec<(f64, f64)>>) {
+        let mut g = self.state.lock().unwrap();
+        if let Some(windows) = skip_windows {
+            let sanitized: Vec<(f64, f64)> = windows
+                .into_iter()
+                .filter(|(start, end)| {
+                    start.is_finite() && end.is_finite() && *start >= 0.0 && *end > *start
+                })
+                .take(64)
+                .collect();
+            if sanitized != g.skip_windows {
+                g.skip_windows = sanitized;
+                g.skip_wake_fired = None;
+            }
+        }
+        if idle {
+            // Avoid re-pausing during the 1.5s pre-roll right before a skip window opens.
+            let in_pending_skip = should_wake_for_skip_window(
+                g.telemetry.time_pos,
+                &g.skip_windows,
+                g.skip_wake_fired,
+                1.5,
+            )
+            .is_some()
+                || is_in_skip_preroll(g.telemetry.time_pos, &g.skip_windows, 1.5);
+            g.telemetry_paused = !in_pending_skip;
+        } else {
+            g.telemetry_paused = false;
+            g.force_next_emit = true;
+            drop(g);
+            unsafe { (self.api.wakeup)(self.ctx.0) };
+        }
+    }
+
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let g = self.state.lock().unwrap();
         let mut snap = g.telemetry.clone();
@@ -533,6 +592,14 @@ fn configure_before_init(
     ctx: *mut MpvHandleRaw,
     cfg: &MpvPlayerConfig,
 ) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    let is_uma = crate::surface::windows::is_primary_gpu_uma();
+    #[cfg(target_os = "windows")]
+    if is_uma {
+        // Apply fast profile BEFORE core options so explicit HDR/colorspace flags override it.
+        let _ = api.set_opt(ctx, "profile", "fast");
+    }
+
     for (k, v) in build_core_options(&cfg.options) {
         let _ = api.set_opt(ctx, k, &v);
     }
@@ -543,17 +610,19 @@ fn configure_before_init(
 
     #[cfg(target_os = "windows")]
     {
+        let rtx_active = cfg.rtx_vsr || cfg.rtx_hdr;
         api.set_opt(ctx, "vo", "gpu-next,gpu,")?;
         api.set_opt(ctx, "gpu-api", "d3d11")?;
-        api.set_opt(
-            ctx,
-            "hwdec",
-            if cfg.rtx_vsr || cfg.rtx_hdr {
-                "d3d11va"
-            } else {
-                "auto"
-            },
-        )?;
+        let hwdec = resolve_windows_hwdec(cfg.hw_decode.as_deref(), rtx_active);
+        api.set_opt(ctx, "hwdec", &hwdec)?;
+        if is_uma {
+            let _ = api.set_opt(ctx, "swapchain-depth", "2");
+        }
+        if rtx_active {
+            let _ = api.set_opt(ctx, "hwdec-extra-frames", "6");
+        } else if is_uma {
+            let _ = api.set_opt(ctx, "hwdec-extra-frames", "3");
+        }
         let _ = api.set_opt(ctx, "vd-lavc-threads", "4");
     }
 
@@ -691,7 +760,14 @@ fn run_event_loop(
                 force_emit = true;
             }
             MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
-                state.lock().unwrap().active_mode = false;
+                {
+                    let mut g = state.lock().unwrap();
+                    g.active_mode = false;
+                    if ev.event_id == MPV_EVENT_FILE_LOADED {
+                        g.skip_wake_fired = None;
+                        g.telemetry_paused = false;
+                    }
+                }
                 let _ = refresh_track_list(&api, ctx, &state);
                 force_emit = true;
             }
@@ -730,6 +806,32 @@ fn run_event_loop(
                     } else {
                         let mut g = state.lock().unwrap();
                         apply_property_change(&mut g, &aspect_lock, ev.reply_userdata, &name, prop);
+                        if ev.reply_userdata == 1 {
+                            if let Some(fired_idx) = g.skip_wake_fired {
+                                let still_in_fired = g
+                                    .skip_windows
+                                    .get(fired_idx)
+                                    .copied()
+                                    .is_some_and(|w| {
+                                        skip_window_contains(g.telemetry.time_pos, w, 1.5)
+                                    });
+                                if !still_in_fired {
+                                    g.skip_wake_fired = None;
+                                }
+                            }
+                            if g.telemetry_paused && !g.telemetry.paused {
+                                if let Some(idx) = should_wake_for_skip_window(
+                                    g.telemetry.time_pos,
+                                    &g.skip_windows,
+                                    g.skip_wake_fired,
+                                    1.5,
+                                ) {
+                                    g.skip_wake_fired = Some(idx);
+                                    g.telemetry_paused = false;
+                                    force_emit = true;
+                                }
+                            }
+                        }
                         if matches!(ev.reply_userdata, 3 | 4 | 5 | 8 | 9 | 10 | 13 | 14) {
                             force_emit = true;
                         }
@@ -744,13 +846,24 @@ fn run_event_loop(
         }
         let to_emit = {
             let mut g = state.lock().unwrap();
+            if force_emit
+                && g.telemetry_paused
+                && (g.telemetry.paused
+                    || g.telemetry.buffering
+                    || g.telemetry.eof_reached
+                    || g.telemetry.end_error.is_some())
+            {
+                g.telemetry_paused = false;
+            }
             let interval = if g.active_mode {
                 Duration::from_millis(66)
             } else {
                 Duration::from_millis(250)
             };
-            if force_emit || g.tracks_dirty || g.last_emit.elapsed() >= interval {
+            let forced = force_emit || g.tracks_dirty || g.force_next_emit;
+            if forced || (!g.telemetry_paused && g.last_emit.elapsed() >= interval) {
                 g.last_emit = Instant::now();
+                g.force_next_emit = false;
                 let mut snap = g.telemetry.clone();
                 if g.tracks_dirty {
                     snap.tracks = Some(g.tracks.clone());
@@ -1091,6 +1204,52 @@ fn apply_speed(api: &LibMpvApi, ctx: *mut MpvHandleRaw, speed: f64) {
     }
 }
 
+fn skip_window_contains(time_pos: f64, window: (f64, f64), lead_secs: f64) -> bool {
+    let (start, end) = window;
+    time_pos.is_finite()
+        && start.is_finite()
+        && end.is_finite()
+        && end > start
+        && start >= 0.0
+        && time_pos >= (start - lead_secs.max(0.0)).max(0.0)
+        && time_pos <= end
+}
+
+fn is_in_skip_preroll(time_pos: f64, windows: &[(f64, f64)], lead_secs: f64) -> bool {
+    if !time_pos.is_finite() {
+        return false;
+    }
+    let lead = lead_secs.max(0.0);
+    windows.iter().copied().any(|(start, end)| {
+        start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end > start
+            && time_pos >= (start - lead).max(0.0)
+            && time_pos < start
+    })
+}
+
+pub fn should_wake_for_skip_window(
+    time_pos: f64,
+    windows: &[(f64, f64)],
+    last_fired: Option<usize>,
+    lead_secs: f64,
+) -> Option<usize> {
+    if !time_pos.is_finite() {
+        return None;
+    }
+    for (idx, window) in windows.iter().copied().enumerate() {
+        if last_fired == Some(idx) {
+            continue;
+        }
+        if skip_window_contains(time_pos, window, lead_secs) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn is_hdr_gamma(gamma: &str) -> bool {
     let lower = gamma.trim().to_ascii_lowercase();
     matches!(lower.as_str(), "pq" | "hlg" | "st2084" | "arib-std-b67")
@@ -1216,4 +1375,40 @@ fn c_str_lossy(ptr: *const c_char) -> String {
         return String::new();
     }
     unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_windows_hwdec_avoids_copy_back_and_honors_rtx() {
+        assert_eq!(resolve_windows_hwdec(None, false), "d3d11va,auto-safe");
+        assert_eq!(resolve_windows_hwdec(Some(""), false), "d3d11va,auto-safe");
+        assert_eq!(resolve_windows_hwdec(Some("auto"), false), "d3d11va,auto-safe");
+        assert_eq!(resolve_windows_hwdec(Some("no"), false), "no");
+        assert_eq!(resolve_windows_hwdec(Some("NO"), true), "d3d11va");
+        assert_eq!(resolve_windows_hwdec(Some("d3d11va"), false), "d3d11va");
+        assert_eq!(resolve_windows_hwdec(Some("dxva2"), false), "dxva2");
+        assert_eq!(resolve_windows_hwdec(Some("dxva2"), true), "d3d11va");
+    }
+
+    #[test]
+    fn skip_window_wake_and_proximity_helpers() {
+        let windows = [(80.0, 120.0), (1300.0, 1380.0)];
+        assert_eq!(should_wake_for_skip_window(70.0, &windows, None, 1.5), None);
+        assert_eq!(should_wake_for_skip_window(78.5, &windows, None, 1.5), Some(0));
+        assert_eq!(should_wake_for_skip_window(79.0, &windows, Some(0), 1.5), None);
+        assert_eq!(should_wake_for_skip_window(120.1, &windows, None, 1.5), None);
+        assert_eq!(should_wake_for_skip_window(1299.0, &windows, Some(0), 1.5), Some(1));
+        assert_eq!(should_wake_for_skip_window(f64::NAN, &windows, None, 1.5), None);
+        assert!(skip_window_contains(78.5, windows[0], 1.5));
+        assert!(!skip_window_contains(78.4, windows[0], 1.5));
+        assert!(!skip_window_contains(120.1, windows[0], 1.5));
+        assert!(is_in_skip_preroll(78.5, &windows, 1.5));
+        assert!(is_in_skip_preroll(79.9, &windows, 1.5));
+        assert!(!is_in_skip_preroll(80.0, &windows, 1.5));
+        assert!(!is_in_skip_preroll(78.4, &windows, 1.5));
+        assert!(!is_in_skip_preroll(f64::NAN, &windows, 1.5));
+    }
 }

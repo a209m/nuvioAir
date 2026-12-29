@@ -247,6 +247,21 @@ test("router covers all 25 concrete routes + SettingsDestinationRoute push/pop/d
   assert.equal(r.getSnapshot().stack.length, 1);
   assert.deepEqual(r.getSnapshot().visitedTabs, ["Home"]);
 
+  // evictTab refuses active or unvisited tabs and drops inactive tabs
+  assert.equal(r.evictTab("Home"), false);
+  assert.equal(r.evictTab("Search"), false);
+  r.selectTab("Search");
+  r.selectTab("Library");
+  r.selectTab("Settings");
+  assert.deepEqual(r.getSnapshot().visitedTabs, ["Home", "Search", "Library", "Settings"]);
+  assert.equal(r.evictTab("Settings"), false);
+  assert.equal(r.evictTab("Search"), true);
+  assert.deepEqual(r.getSnapshot().visitedTabs, ["Home", "Library", "Settings"]);
+  assert.equal(r.evictTab("Search"), false);
+  assert.equal(r.evictInactiveTabs(), true);
+  assert.deepEqual(r.getSnapshot().visitedTabs, ["Settings"]);
+  assert.equal(r.evictInactiveTabs(), false);
+
   // routeHidesNav keeps left app rail visible on Tabs, SettingsDestination & Membership
   assert.equal(routeHidesNav({ name: "Tabs", tab: "Settings" }), false);
   assert.equal(
@@ -1078,16 +1093,20 @@ test("librarySourcesIpc resolveArtworkUrl and non-Tauri mock security/validation
     else (globalThis as { window?: unknown }).window = origWindow;
   }
 
-  // heroImageWidthHint is capped at 1920 regardless of viewport or DPR.
+  // heroImageWidthHint selects 1280 when physical width <= 1440px, else 1920.
   try {
     delete (globalThis as { window?: unknown }).window;
-    assert.equal(heroImageWidthHint(), 1920);
+    assert.equal(heroImageWidthHint(), 1280);
+    (globalThis as { window?: unknown }).window = { innerWidth: 1280, devicePixelRatio: 1 };
+    assert.equal(heroImageWidthHint(), 1280);
+    assert.equal(heroImageWidthHint(900), 1280);
+    (globalThis as { window?: unknown }).window = { innerWidth: 1440, devicePixelRatio: 1 };
+    assert.equal(heroImageWidthHint(), 1280);
     (globalThis as { window?: unknown }).window = { innerWidth: 1920, devicePixelRatio: 1 };
     assert.equal(heroImageWidthHint(), 1920);
     (globalThis as { window?: unknown }).window = { innerWidth: 1440, devicePixelRatio: 2 };
     assert.equal(heroImageWidthHint(), 1920);
     assert.equal(heroImageWidthHint(900), 1920);
-    // Physical px above 2048 (e.g. 2400px CSS at dpr=1) stays capped at 1920.
     (globalThis as { window?: unknown }).window = { innerWidth: 2400, devicePixelRatio: 1 };
     assert.equal(heroImageWidthHint(2400), 1920);
   } finally {
@@ -1556,6 +1575,10 @@ test("phase 7+8 Rust <-> TS frozen JSON DTO wire-contract snapshots", () => {
   const fullSettings: FullSettingsDto = JSON.parse(
     '{"layout":{"layout_mode":"sidebar","nav_bar_style":"adaptive","poster_shape":"poster","poster_radius":12,"show_poster_labels":true,"show_ratings_on_posters":true,"show_watched_badges":true,"hover_preview_enabled":true,"hover_preview_delay_ms":2000,"hover_preview_muted":true,"continue_watching_rows":1,"show_cw_progress_bar":true,"hero_autoplay":false,"meta_blur_unwatched_episodes":false,"meta_show_cast":true,"meta_show_trailers":true,"streams_auto_group":true,"streams_show_badges":true},"playback":{"auto_play_next_episode":true,"up_next_trigger_secs":45,"still_watching_enabled":false,"still_watching_episodes":3,"skip_intro_mode":"ask","skip_recap_mode":"ask","skip_outro_mode":"off","hw_decode":"auto","rtx_vsr_enabled":false,"rtx_hdr_enabled":false,"default_audio_lang":"en","default_sub_lang":"en","night_mode_default":false,"audio_boost_db":0,"keep_awake_during_playback":true,"os_media_controls_enabled":true},"system":{"minimize_to_tray":false,"start_on_boot":false,"renderer_backend":"gpu","discord_rpc_enabled":false,"sentry_enabled":true,"controller_enabled":true,"controller_sfx_enabled":true,"auto_check_updates":true,"is_flatpak":false}}',
   );
+  const fullSettingsWithBuffer: FullSettingsDto = JSON.parse(
+    '{"layout":{"layout_mode":"sidebar","nav_bar_style":"adaptive","poster_shape":"poster","poster_radius":12,"show_poster_labels":true,"show_ratings_on_posters":true,"show_watched_badges":true,"hover_preview_enabled":true,"hover_preview_delay_ms":2000,"hover_preview_muted":true,"continue_watching_rows":1,"show_cw_progress_bar":true,"hero_autoplay":false,"meta_blur_unwatched_episodes":false,"meta_show_cast":true,"meta_show_trailers":true,"streams_auto_group":true,"streams_show_badges":true},"playback":{"auto_play_next_episode":true,"up_next_trigger_secs":45,"still_watching_enabled":false,"still_watching_episodes":3,"skip_intro_mode":"ask","skip_recap_mode":"ask","skip_outro_mode":"off","hw_decode":"auto","network_buffer_mode":"low","rtx_vsr_enabled":false,"rtx_hdr_enabled":false,"default_audio_lang":"en","default_sub_lang":"en","night_mode_default":false,"audio_boost_db":0,"keep_awake_during_playback":true,"os_media_controls_enabled":true},"system":{"minimize_to_tray":false,"start_on_boot":false,"renderer_backend":"gpu","discord_rpc_enabled":false,"sentry_enabled":true,"controller_enabled":true,"controller_sfx_enabled":true,"auto_check_updates":true,"is_flatpak":false}}',
+  );
+  assert.equal(fullSettingsWithBuffer.playback.network_buffer_mode, "low");
   assert.equal(fullSettings.system.discord_rpc_enabled, false);
   assert.equal(fullSettings.system.sentry_enabled, true);
 

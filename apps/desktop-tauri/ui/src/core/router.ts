@@ -397,6 +397,20 @@ export function createRouter(options: RouterOptions = {}) {
     emit();
   };
 
+  const evictTab = (tab: TabName): boolean => {
+    if (tab === activeTab || !visitedTabs.includes(tab)) return false;
+    visitedTabs = visitedTabs.filter((t) => t !== tab);
+    emit();
+    return true;
+  };
+
+  const evictInactiveTabs = (): boolean => {
+    if (visitedTabs.length <= 1) return false;
+    visitedTabs = [activeTab];
+    emit();
+    return true;
+  };
+
   const onDispose = (cb: (route: AppRoute) => void): (() => void) => {
     disposeCallbacks.add(cb);
     return () => disposeCallbacks.delete(cb);
@@ -411,6 +425,8 @@ export function createRouter(options: RouterOptions = {}) {
     getSnapshot,
     selectTab,
     cycleTab,
+    evictTab,
+    evictInactiveTabs,
     push,
     pop,
     registerBackHandler,

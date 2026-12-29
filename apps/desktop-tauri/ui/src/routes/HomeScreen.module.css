@@ -98,7 +98,6 @@ html[dir="rtl"] .dirPrev {
   position: absolute;
   inset: 0;
   transform-origin: center top;
-  will-change: transform, opacity;
 }
 
 .heroBackdropImg {
@@ -256,6 +255,10 @@ html[dir="rtl"] .heroFadeSide {
   padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--hero-pad-x, var(--space-screen-x)));
   padding-inline-end: calc(32 * var(--dp));
   padding-block-end: var(--hero-pad-bottom, calc(40 * var(--dp)));
+}
+
+.heroBackdropSlide[data-animating="true"],
+.heroContentLayer[data-animating="true"] {
   will-change: transform, opacity;
 }
 
@@ -481,6 +484,20 @@ html[dir="rtl"] .heroLogo {
   flex-direction: column;
   gap: 0;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(376 * var(--dp));
+  padding-block: calc(14 * var(--dp));
+  margin-block: calc(-14 * var(--dp));
+}
+
+.section:hover,
+.section:focus-within {
+  position: relative;
+  z-index: 2;
+}
+
+.sectionLandscape {
+  contain-intrinsic-block-size: auto calc(234 * var(--dp));
 }
 
 .sectionHead {

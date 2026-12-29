@@ -8,7 +8,10 @@ pub mod surface;
 pub mod trailer;
 pub mod ua;
 
-pub use abi::{LibMpvApi, LibMpvProbe, init_process_locale, probe_libmpv, set_c_numeric_locale};
+pub use abi::{
+    LibMpvApi, LibMpvProbe, init_process_locale, probe_libmpv, probe_libmpv_fast,
+    set_c_numeric_locale,
+};
 pub use actions::{
     ActionLane, DeinterlaceMode, DispatchOutcome, MAX_PARTY_CHAT_CHARS, NightMode, PlayerAction,
     ResizeMode, ScreenshotMode, SubtitleStyle,
@@ -26,7 +29,8 @@ pub use options::{
     STREAM_LAVF_O, build_audio_filter_chain, build_core_options, build_edl_separate_audio,
     clamp_audio_amp_db, clamp_audio_delay_secs, clamp_pan, clamp_speed, clamp_subtitle_delay_secs,
     clamp_zoom, classify_end_file_error, codec_display_name, escape_http_header_fields,
-    extract_external_subtitle_ids, parse_track_list, seek_by_args, seek_to_args,
+    extract_external_subtitle_ids, is_local_media_target, parse_track_list, seek_by_args,
+    seek_to_args,
 };
 pub use pip::{
     DEFAULT_INSET_PX, DEFAULT_PIP_ASPECT, DEFAULT_PIP_WIDTH, MIN_PIP_HEIGHT, MIN_PIP_WIDTH,

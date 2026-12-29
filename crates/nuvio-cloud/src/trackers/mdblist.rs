@@ -113,12 +113,16 @@ pub struct MdbListClient {
 impl MdbListClient {
     pub fn new(config: MdbListConfig, storage: Arc<AppStorage>) -> Result<Self, TrackerError> {
         let http = build_http_client(false, DEFAULT_REQUEST_TIMEOUT)?;
-        Ok(Self {
+        Ok(Self::with_http_client(http, config, storage))
+    }
+
+    pub fn with_http_client(http: Client, config: MdbListConfig, storage: Arc<AppStorage>) -> Self {
+        Self {
             config,
             http,
             storage,
             clock: system_clock(),
-        })
+        }
     }
 
     pub fn with_clock(mut self, clock: TrackerClock) -> Self {

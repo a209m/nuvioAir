@@ -106,16 +106,70 @@ function DisintegratingContainer(props: {
   );
 }
 
-export function LibraryScreen(props: { active?: boolean; onToggleFullscreen?: () => void }) {
-  const [viewMode, setViewMode] = createSignal<LibraryViewModeDto>("SAVED");
-  const [sourceMode, setSourceMode] = createSignal<LibrarySourceModeDto>("LOCAL");
-  const [layoutMode, setLayoutMode] = createSignal<LibraryLayoutModeDto>("HORIZONTAL");
-  const [statusFilter, setStatusFilter] = createSignal<TrackingListStatusDto | "ALL">("ALL");
-  const [sortOption, setSortOption] = createSignal<LibrarySortOptionDto>("ADDED_DESC");
-  const [selectedType, setSelectedType] = createSignal<string>("");
-  const [selectedGenre, setSelectedGenre] = createSignal<string>("");
-  const [selectedYear, setSelectedYear] = createSignal<string>("");
-  const [watchedFilter, setWatchedFilter] = createSignal<LibraryWatchedFilterDto>("ALL");
+const savedLibraryState: {
+  epoch: number;
+  viewMode: LibraryViewModeDto;
+  sourceMode: LibrarySourceModeDto;
+  layoutMode: LibraryLayoutModeDto;
+  statusFilter: TrackingListStatusDto | "ALL";
+  sortOption: LibrarySortOptionDto;
+  selectedType: string;
+  selectedGenre: string;
+  selectedYear: string;
+  watchedFilter: LibraryWatchedFilterDto;
+} = {
+  epoch: -1,
+  viewMode: "SAVED",
+  sourceMode: "LOCAL",
+  layoutMode: "HORIZONTAL",
+  statusFilter: "ALL",
+  sortOption: "ADDED_DESC",
+  selectedType: "",
+  selectedGenre: "",
+  selectedYear: "",
+  watchedFilter: "ALL",
+};
+
+export function LibraryScreen(props: {
+  active?: boolean;
+  profileEpoch?: number;
+  onToggleFullscreen?: () => void;
+}) {
+  const epoch = props.profileEpoch ?? 0;
+  if (savedLibraryState.epoch !== epoch) {
+    savedLibraryState.epoch = epoch;
+    savedLibraryState.viewMode = "SAVED";
+    savedLibraryState.sourceMode = "LOCAL";
+    savedLibraryState.layoutMode = "HORIZONTAL";
+    savedLibraryState.statusFilter = "ALL";
+    savedLibraryState.sortOption = "ADDED_DESC";
+    savedLibraryState.selectedType = "";
+    savedLibraryState.selectedGenre = "";
+    savedLibraryState.selectedYear = "";
+    savedLibraryState.watchedFilter = "ALL";
+  }
+  const [viewMode, setViewMode] = createSignal<LibraryViewModeDto>(savedLibraryState.viewMode);
+  const [sourceMode, setSourceMode] = createSignal<LibrarySourceModeDto>(savedLibraryState.sourceMode);
+  const [layoutMode, setLayoutMode] = createSignal<LibraryLayoutModeDto>(savedLibraryState.layoutMode);
+  const [statusFilter, setStatusFilter] = createSignal<TrackingListStatusDto | "ALL">(savedLibraryState.statusFilter);
+  const [sortOption, setSortOption] = createSignal<LibrarySortOptionDto>(savedLibraryState.sortOption);
+  const [selectedType, setSelectedType] = createSignal<string>(savedLibraryState.selectedType);
+  const [selectedGenre, setSelectedGenre] = createSignal<string>(savedLibraryState.selectedGenre);
+  const [selectedYear, setSelectedYear] = createSignal<string>(savedLibraryState.selectedYear);
+  const [watchedFilter, setWatchedFilter] = createSignal<LibraryWatchedFilterDto>(savedLibraryState.watchedFilter);
+
+  createEffect(() => {
+    if ((props.profileEpoch ?? 0) !== savedLibraryState.epoch) return;
+    savedLibraryState.viewMode = viewMode();
+    savedLibraryState.sourceMode = sourceMode();
+    savedLibraryState.layoutMode = layoutMode();
+    savedLibraryState.statusFilter = statusFilter();
+    savedLibraryState.sortOption = sortOption();
+    savedLibraryState.selectedType = selectedType();
+    savedLibraryState.selectedGenre = selectedGenre();
+    savedLibraryState.selectedYear = selectedYear();
+    savedLibraryState.watchedFilter = watchedFilter();
+  });
 
   const [state, setState] = createSignal<LibraryStateDto | null>(null);
   const [hasEnabledServers, setHasEnabledServers] = createSignal(false);

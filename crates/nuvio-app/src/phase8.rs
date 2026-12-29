@@ -386,6 +386,9 @@ pub struct LayoutSettingsPatch {
     pub streams_show_badges: Option<bool>,
 }
 
+fn default_network_buffer_mode() -> String {
+    "balanced".to_owned()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSettingsDto {
@@ -397,6 +400,8 @@ pub struct PlaybackSettingsDto {
     pub skip_recap_mode: String,
     pub skip_outro_mode: String,
     pub hw_decode: String,
+    #[serde(default = "default_network_buffer_mode")]
+    pub network_buffer_mode: String,
     pub rtx_vsr_enabled: bool,
     pub rtx_hdr_enabled: bool,
     pub default_audio_lang: String,
@@ -418,6 +423,7 @@ impl Default for PlaybackSettingsDto {
             skip_recap_mode: "ask".to_owned(),
             skip_outro_mode: "off".to_owned(),
             hw_decode: "auto".to_owned(),
+            network_buffer_mode: default_network_buffer_mode(),
             rtx_vsr_enabled: false,
             rtx_hdr_enabled: false,
             default_audio_lang: "en".to_owned(),
@@ -440,6 +446,7 @@ pub struct PlaybackSettingsPatch {
     pub skip_recap_mode: Option<String>,
     pub skip_outro_mode: Option<String>,
     pub hw_decode: Option<String>,
+    pub network_buffer_mode: Option<String>,
     pub rtx_vsr_enabled: Option<bool>,
     pub rtx_hdr_enabled: Option<bool>,
     pub default_audio_lang: Option<String>,
@@ -610,6 +617,8 @@ impl Default for CloudPlaybackSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LocalPlaybackSettings {
     hw_decode: String,
+    #[serde(default = "default_network_buffer_mode")]
+    network_buffer_mode: String,
     rtx_vsr_enabled: bool,
     rtx_hdr_enabled: bool,
     keep_awake_during_playback: bool,
@@ -621,6 +630,7 @@ impl Default for LocalPlaybackSettings {
         let d = PlaybackSettingsDto::default();
         Self {
             hw_decode: d.hw_decode,
+            network_buffer_mode: d.network_buffer_mode,
             rtx_vsr_enabled: d.rtx_vsr_enabled,
             rtx_hdr_enabled: d.rtx_hdr_enabled,
             keep_awake_during_playback: d.keep_awake_during_playback,
@@ -676,6 +686,16 @@ fn validate_hw_decode(mode: &str) -> Result<String, AppError> {
     }
 }
 
+fn validate_network_buffer_mode(mode: &str) -> Result<String, AppError> {
+    let trimmed = mode.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "low" | "balanced" | "large") {
+        Ok(trimmed)
+    } else {
+        Err(AppError::InvalidArgument(format!(
+            "unsupported network_buffer_mode '{mode}' (expected low, balanced, or large)"
+        )))
+    }
+}
 
 fn validate_renderer_backend(mode: &str) -> Result<String, AppError> {
     let trimmed = mode.trim().to_ascii_lowercase();
@@ -755,6 +775,8 @@ fn load_playback_settings_sync(storage: &AppStorage, profile: i64) -> PlaybackSe
         skip_recap_mode: cloud.skip_recap_mode,
         skip_outro_mode: cloud.skip_outro_mode,
         hw_decode: local.hw_decode,
+        network_buffer_mode: validate_network_buffer_mode(&local.network_buffer_mode)
+            .unwrap_or_else(|_| default_network_buffer_mode()),
         rtx_vsr_enabled: local.rtx_vsr_enabled,
         rtx_hdr_enabled: local.rtx_hdr_enabled,
         default_audio_lang: cloud.default_audio_lang,
@@ -1304,6 +1326,10 @@ impl AppFacade {
         }
 
         if let Some(v) = patch.hw_decode { current.hw_decode = validate_hw_decode(&v)?; local_dirty = true; }
+        if let Some(v) = patch.network_buffer_mode {
+            current.network_buffer_mode = validate_network_buffer_mode(&v)?;
+            local_dirty = true;
+        }
         if let Some(v) = patch.rtx_vsr_enabled { current.rtx_vsr_enabled = v; local_dirty = true; }
         if let Some(v) = patch.rtx_hdr_enabled { current.rtx_hdr_enabled = v; local_dirty = true; }
         if let Some(v) = patch.keep_awake_during_playback {
@@ -1347,6 +1373,7 @@ impl AppFacade {
         if local_dirty {
             let local = LocalPlaybackSettings {
                 hw_decode: current.hw_decode.clone(),
+                network_buffer_mode: current.network_buffer_mode.clone(),
                 rtx_vsr_enabled: current.rtx_vsr_enabled,
                 rtx_hdr_enabled: current.rtx_hdr_enabled,
                 keep_awake_during_playback: current.keep_awake_during_playback,
@@ -2036,12 +2063,6 @@ impl AppFacade {
                 url: "https://tanstack.com/virtual".to_owned(),
             },
             LicenseNoticeDto {
-                name: "lottie-web".to_owned(),
-                license: "MIT".to_owned(),
-                copyright: "Airbnb / lottie-web Contributors".to_owned(),
-                url: "https://github.com/airbnb/lottie-web".to_owned(),
-            },
-            LicenseNoticeDto {
                 name: "SQLite".to_owned(),
                 license: "Public Domain".to_owned(),
                 copyright: "SQLite Consortium".to_owned(),
@@ -2231,6 +2252,7 @@ mod tests {
         assert_eq!(v["system"]["sentry_enabled"], false);
         assert_eq!(v["playback"]["keep_awake_during_playback"], true);
         assert_eq!(v["playback"]["hw_decode"], "auto");
+        assert_eq!(v["playback"]["network_buffer_mode"], "balanced");
         assert_eq!(v["layout"]["poster_shape"], "poster");
 
         let round: FullSettingsDto = serde_json::from_value(v).unwrap();
@@ -2258,11 +2280,18 @@ mod tests {
             facade
                 .settings_update_playback(PlaybackSettingsPatch {
                     hw_decode: Some("d3d11va".to_owned()),
+                    network_buffer_mode: Some("large".to_owned()),
                     skip_intro_mode: Some("auto".to_owned()),
                     audio_boost_db: Some(6.0),
                     ..Default::default()
                 })
                 .unwrap();
+            assert!(facade
+                .settings_update_playback(PlaybackSettingsPatch {
+                    network_buffer_mode: Some("invalid".to_owned()),
+                    ..Default::default()
+                })
+                .is_err());
             facade
                 .settings_update_system(SystemSettingsPatch {
                     renderer_backend: Some("gpu-next".to_owned()),
@@ -2278,6 +2307,7 @@ mod tests {
         assert_eq!(all.layout.poster_shape, "landscape");
         assert_eq!(all.layout.hover_preview_delay_ms, 1500);
         assert_eq!(all.playback.hw_decode, "d3d11va");
+        assert_eq!(all.playback.network_buffer_mode, "large");
         assert_eq!(all.playback.skip_intro_mode, "auto");
         assert_eq!(all.playback.audio_boost_db, 6.0);
         assert_eq!(all.system.renderer_backend, "gpu-next");

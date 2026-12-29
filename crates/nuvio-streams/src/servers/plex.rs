@@ -268,6 +268,15 @@ impl PlexProvider {
         })
     }
 
+    pub fn with_http_client(client_id: impl Into<String>, http: Client) -> Self {
+        Self {
+            client: PlexClient::with_client(client_id, http),
+            account_base: PLEX_ACCOUNT_BASE.to_owned(),
+            clients_base: PLEX_CLIENTS_BASE.to_owned(),
+            plays: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn with_bases(
         client: PlexClient,
         account_base: impl Into<String>,

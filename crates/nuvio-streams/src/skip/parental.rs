@@ -117,6 +117,7 @@ impl ParentalGuideClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(PARENTAL_GUIDE_TIMEOUT)
             .header(ACCEPT, "application/json")
             .send()
             .await

@@ -295,7 +295,11 @@ pub struct TraktClient {
 impl TraktClient {
     pub fn new(config: TraktConfig, storage: Arc<AppStorage>) -> Result<Self, TrackerError> {
         let http = build_http_client(false, DEFAULT_REQUEST_TIMEOUT)?;
-        Ok(Self {
+        Ok(Self::with_http_client(http, config, storage))
+    }
+
+    pub fn with_http_client(http: Client, config: TraktConfig, storage: Arc<AppStorage>) -> Self {
+        Self {
             config,
             http,
             storage,
@@ -303,7 +307,7 @@ impl TraktClient {
             scrobble_state: Mutex::new(ScrobbleState::default()),
             clock: system_clock(),
             stop_retry_base_ms: 1_500,
-        })
+        }
     }
 
     pub fn with_clock(mut self, clock: TrackerClock) -> Self {

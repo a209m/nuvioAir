@@ -66,13 +66,17 @@ pub struct NetworkStatusService {
 impl NetworkStatusService {
     pub fn new(config: NetworkProbeConfig) -> Result<Arc<Self>, nuvio_core::AppError> {
         let http = build_http_client(false, config.request_timeout)?;
+        Ok(Self::with_http_client(http, config))
+    }
+
+    pub fn with_http_client(http: Client, config: NetworkProbeConfig) -> Arc<Self> {
         let (tx, rx) = watch::channel(NetworkCondition::Unknown);
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             http,
             config,
             tx,
             rx,
-        }))
+        })
     }
 
     pub fn condition(&self) -> NetworkCondition {

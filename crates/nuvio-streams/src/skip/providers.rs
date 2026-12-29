@@ -369,6 +369,7 @@ impl SkipProviderClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(SKIP_PROVIDER_TIMEOUT)
             .header(AUTHORIZATION, format!("Bearer {key}"))
             .header(CONTENT_TYPE, "application/json")
             .body(payload)
@@ -397,6 +398,7 @@ impl SkipProviderClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(SKIP_PROVIDER_TIMEOUT)
             .header(AUTHORIZATION, format!("Bearer {key}"))
             .header(CONTENT_TYPE, "application/json")
             .body("{}")
@@ -460,6 +462,7 @@ impl SkipProviderClient {
         let resp = self
             .http
             .post(&url)
+            .timeout(SKIP_PROVIDER_TIMEOUT)
             .header("X-Client-ID", cid)
             .header(CONTENT_TYPE, "application/json")
             .body(body)
@@ -791,7 +794,13 @@ impl SkipProviderClient {
     }
 
     async fn get_text(&self, url: &str) -> Result<String, AppError> {
-        let resp = self.http.get(url).send().await.map_err(|e| {
+        let resp = self
+            .http
+            .get(url)
+            .timeout(SKIP_PROVIDER_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
             AppError::Network(format!(
                 "skip provider request failed: {}",
                 redact_sensitive(&e.to_string())

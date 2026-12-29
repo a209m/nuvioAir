@@ -47,12 +47,12 @@ use nuvio_app::{
     TrackerSyncSettingsPatch, TrackersStatusDto, UpdateCheckDto, UpdateInstallResultDto,
     WatchPartyStateDto,
 };
-use nuvio_core::AppPaths;
+use nuvio_core::{AppPaths, NetworkBufferMode};
 use nuvio_mpv::pip::{PipAspectLock, PipBounds, WorkArea, current_pip_capability};
 use nuvio_mpv::surface::windows::{NUVIO_CHROME_TEXT_RGB, SavedWindowRect, VideoHostMode};
 use nuvio_mpv::{
-    ActionLane, MpvHandle, MpvPlayerConfig, TelemetrySnapshot, VLC_DEFAULT_POLL_INTERVAL,
-    monitor_mpv_ipc, monitor_vlc_telnet,
+    ActionLane, MpvHandle, MpvOptionsConfig, MpvPlayerConfig, TelemetrySnapshot,
+    VLC_DEFAULT_POLL_INTERVAL, is_local_media_target, monitor_mpv_ipc, monitor_vlc_telnet,
 };
 use nuvio_os::{
     AppIconMetadata, AppIconOption, GamepadEvent, GamepadPoller, IconApplyResult,
@@ -298,6 +298,47 @@ fn set_custom_theme_gradient(
     Ok(settings)
 }
 
+fn sync_gamepad_poller(state: &Arc<AppState>, enabled: bool) {
+    let mut slot = state.gamepad_poller.lock().unwrap_or_else(|e| e.into_inner());
+    if enabled {
+        if slot.is_none() {
+            let pad_channel = Arc::clone(&state.gamepad_channel);
+            let poller = GamepadPoller::start(move |ev| {
+                let mut guard = pad_channel.lock().unwrap();
+                if let Some(ch) = guard.as_ref() {
+                    if ch.send(ev).is_err() {
+                        *guard = None;
+                    }
+                }
+            });
+            poller.set_enabled(true);
+            *slot = Some(poller);
+        } else if let Some(poller) = slot.as_ref() {
+            poller.set_enabled(true);
+        }
+    } else {
+        let old = slot.take();
+        drop(slot);
+        drop(old);
+    }
+}
+
+fn trim_host_memory_after_idle_or_teardown(state: &AppState) {
+    if let Ok(facade) = state.facade() {
+        facade.storage().shrink_memory();
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 #[tauri::command]
 fn set_shell_prefs(
     state: State<'_, Arc<AppState>>,
@@ -307,9 +348,7 @@ fn set_shell_prefs(
         .facade()?
         .set_shell_prefs(prefs)
         .map_err(|e| e.to_string())?;
-    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
-        poller.set_enabled(updated.controller_enabled);
-    }
+    sync_gamepad_poller(&state, updated.controller_enabled);
     Ok(updated)
 }
 
@@ -1558,9 +1597,7 @@ async fn wipe_local_data(
         .pending_bounds
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
-        poller.set_enabled(true);
-    }
+    sync_gamepad_poller(&state, true);
     apply_chrome_for_theme(&window, &ThemeSettings::default());
     let _ = update_tray_and_window_icon(&app, AppIconOption::default());
     Ok(())
@@ -1821,10 +1858,30 @@ fn player_open_blocking(
             return Err(e);
         }
     };
+    let playback_cfg = state
+        .facade()
+        .ok()
+        .map(|f| f.playback_settings())
+        .unwrap_or_default();
+    let demuxer_budget = NetworkBufferMode::parse(&playback_cfg.network_buffer_mode)
+        .unwrap_or_default()
+        .demuxer_budget();
+    let gpu_shader_cache_dir = state.facade().ok().map(|f| {
+        let dir = f.storage().paths().cache_dir.join("mpv-shaders");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.to_string_lossy().into_owned()
+    });
     let cfg = MpvPlayerConfig {
         wid,
-        rtx_vsr: rtx_vsr.unwrap_or(false),
-        rtx_hdr: rtx_hdr.unwrap_or(false),
+        options: MpvOptionsConfig {
+            demuxer_override: Some(demuxer_budget),
+            is_local_media: is_local_media_target(&trimmed),
+            gpu_shader_cache_dir,
+            ..Default::default()
+        },
+        hw_decode: Some(playback_cfg.hw_decode),
+        rtx_vsr: rtx_vsr.unwrap_or(playback_cfg.rtx_vsr_enabled),
+        rtx_hdr: rtx_hdr.unwrap_or(playback_cfg.rtx_hdr_enabled),
         ..Default::default()
     };
 
@@ -1893,6 +1950,7 @@ fn player_open_blocking(
     }
     sync_windows_webview2_memory_level(&window, &state);
     if let Ok(facade) = state.facade() {
+        facade.trim_caches_for_playback();
         let lower = trimmed.to_ascii_lowercase();
         let is_url = lower.starts_with("http://") || lower.starts_with("https://");
         let fallback_title = if is_url {
@@ -1911,6 +1969,22 @@ fn player_open_blocking(
         facade.os_on_playback_state(true, Some(display_title), 0, None);
     }
     Ok(initial)
+}
+
+#[tauri::command]
+fn player_set_overlay_idle(
+    state: State<'_, Arc<AppState>>,
+    idle: bool,
+    skip_windows: Option<Vec<(f64, f64)>>,
+) {
+    if let Some(player) = state
+        .player
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        player.set_overlay_idle(idle, skip_windows);
+    }
 }
 
 #[tauri::command]
@@ -3521,9 +3595,7 @@ fn settings_update_system(
         .facade()?
         .settings_update_system(patch)
         .map_err(|e| e.to_string())?;
-    if let Some(poller) = state.gamepad_poller.lock().unwrap().as_ref() {
-        poller.set_enabled(updated.controller_enabled);
-    }
+    sync_gamepad_poller(&state, updated.controller_enabled);
     Ok(updated)
 }
 
@@ -3734,6 +3806,9 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
             let _ = window.emit("window:pip-changed", false);
         }
         sync_windows_webview2_memory_level(&window, state);
+    }
+    if !state.quitting.load(Ordering::SeqCst) {
+        trim_host_memory_after_idle_or_teardown(state);
     }
 }
 
@@ -3994,6 +4069,7 @@ pub(crate) fn hide_main_window_to_tray(
     {
         return Ok(());
     }
+    trim_host_memory_after_idle_or_teardown(state);
     let my_gen = state.webview_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(target_os = "windows")]
     {
@@ -4117,6 +4193,14 @@ fn main() {
     // Set C numeric locale once before any threads (Tauri/Tokio/tracing) start (MT-Safety).
     nuvio_mpv::init_process_locale();
     nuvio_core::ensure_rustls_ring_provider();
+    let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .thread_name("nuvio-tokio")
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    tauri::async_runtime::set(_tokio_rt.handle().clone());
     let started_at = Instant::now();
     let cli = CliArgs::parse();
 
@@ -4316,17 +4400,7 @@ fn main() {
             let initial_prefs = facade.get_shell_prefs().unwrap_or_default();
             let initial_icon = facade.get_active_icon();
 
-            let pad_channel = Arc::clone(&setup_state.gamepad_channel);
-            let poller = GamepadPoller::start(move |ev| {
-                let mut guard = pad_channel.lock().unwrap();
-                if let Some(ch) = guard.as_ref() {
-                    if ch.send(ev).is_err() {
-                        *guard = None;
-                    }
-                }
-            });
-            poller.set_enabled(initial_prefs.controller_enabled);
-            *setup_state.gamepad_poller.lock().unwrap() = Some(poller);
+            sync_gamepad_poller(&setup_state, initial_prefs.controller_enabled);
 
             let quit_app = app.handle().clone();
             let quit_state = Arc::clone(&setup_state);
@@ -4548,6 +4622,7 @@ fn main() {
             window_close_or_hide,
             pick_media_file,
             player_open,
+            player_set_overlay_idle,
             player_command,
             // Phase 2: Auth & Server (16)
             auth_get_state,

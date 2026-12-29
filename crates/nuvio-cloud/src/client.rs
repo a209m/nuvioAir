@@ -370,7 +370,16 @@ impl SupabaseClient {
         rate_limiter: Arc<BackendRateLimitCoordinator>,
     ) -> Result<Arc<Self>, AppError> {
         let http = build_http_client(false, DEFAULT_REQUEST_TIMEOUT)?;
-        Ok(Arc::new(Self {
+        Ok(Self::with_http_client(http, config, storage, rate_limiter))
+    }
+
+    pub fn with_http_client(
+        http: Client,
+        config: ServerConfiguration,
+        storage: Arc<AppStorage>,
+        rate_limiter: Arc<BackendRateLimitCoordinator>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             http,
             config: RwLock::new(config),
             rate_limiter,
@@ -379,7 +388,7 @@ impl SupabaseClient {
             origin_client_id: RwLock::new(None),
             token_refresher: std::sync::RwLock::new(None),
             supports_plugins_origin_client_id: AtomicBool::new(true),
-        }))
+        })
     }
 
     pub fn with_timeout(

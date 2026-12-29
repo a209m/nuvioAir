@@ -49,9 +49,7 @@ impl AddonClient {
         if force_refresh {
             req = req.header(CACHE_CONTROL, "no-cache");
         }
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
+        req = req.timeout(timeout.unwrap_or(ADDON_CLIENT_TIMEOUT));
         let resp = req.send().await.map_err(|e| {
             AppError::Network(format!(
                 "addon request failed: {}",

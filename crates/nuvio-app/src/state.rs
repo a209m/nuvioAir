@@ -1,6 +1,6 @@
 use nuvio_core::{DemuxerBudget, RamTier, detect_total_ram_bytes};
 use nuvio_mpv::surface::LinuxBootPlan;
-use nuvio_mpv::{LibMpvProbe, probe_libmpv};
+use nuvio_mpv::{LibMpvProbe, probe_libmpv_fast};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +59,7 @@ impl RuntimeInfo {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             gpu_summary,
-            libmpv: probe_libmpv(),
+            libmpv: probe_libmpv_fast(),
             ram_total_gib,
             ram_tier,
             demuxer_budget: ram_tier.demuxer_budget(),

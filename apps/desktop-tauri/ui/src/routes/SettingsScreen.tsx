@@ -88,6 +88,7 @@ import {
   type AutoSyncSettingsPatch,
   type FullSettingsDto,
   type HwDecodeMode,
+  type NetworkBufferMode,
   type LayoutSettingsDto,
   type MembershipOverviewDto,
   type PlaybackSettingsDto,
@@ -175,6 +176,7 @@ const DEFAULT_SETTINGS: FullSettingsDto = {
     skip_recap_mode: "ask",
     skip_outro_mode: "off",
     hw_decode: "auto",
+    network_buffer_mode: "balanced",
     rtx_vsr_enabled: false,
     rtx_hdr_enabled: false,
     default_audio_lang: "en",
@@ -228,6 +230,12 @@ const HW_DECODE_OPTIONS: readonly { value: HwDecodeMode; label: string }[] = [
   { value: "d3d11va", label: "D3D11VA (Windows)" },
   { value: "videotoolbox", label: "VideoToolbox (macOS)" },
   { value: "vaapi", label: "VAAPI (Linux)" },
+];
+
+const NETWORK_BUFFER_OPTIONS: readonly { value: NetworkBufferMode; label: string }[] = [
+  { value: "low", label: "Low RAM (32 / 16 MiB)" },
+  { value: "balanced", label: "Balanced — 4K Default (48 / 16 MiB)" },
+  { value: "large", label: "Large Network Buffer (150 / 50 MiB)" },
 ];
 
 const SKIP_MODES: readonly { value: SkipMode; label: string }[] = [
@@ -2948,6 +2956,26 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       }
                     >
                       <For each={HW_DECODE_OPTIONS}>
+                        {(opt) => <option value={opt.value}>{opt.label}</option>}
+                      </For>
+                    </select>
+                  </div>
+                  <div class={panelStyles.row}>
+                    <div class={panelStyles.rowInfo}>
+                      <span class={panelStyles.rowLabel}>Network Buffer</span>
+                      <span class={panelStyles.rowDesc}>Demuxer cache for remote streams (local files always bypass cache)</span>
+                    </div>
+                    <select
+                      class={panelStyles.select}
+                      aria-label="Network buffer"
+                      value={settings().playback.network_buffer_mode ?? "balanced"}
+                      onChange={(e) =>
+                        void patchPlayback({
+                          network_buffer_mode: e.currentTarget.value as NetworkBufferMode,
+                        })
+                      }
+                    >
+                      <For each={NETWORK_BUFFER_OPTIONS}>
                         {(opt) => <option value={opt.value}>{opt.label}</option>}
                       </For>
                     </select>

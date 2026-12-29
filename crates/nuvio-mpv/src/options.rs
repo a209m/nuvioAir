@@ -13,8 +13,64 @@ pub const STREAM_LAVF_O: &str = "reconnect=1,reconnect_on_network_error=1,reconn
 pub struct MpvOptionsConfig {
     pub ram_tier: Option<RamTier>,
     pub demuxer_override: Option<DemuxerBudget>,
+    pub is_local_media: bool,
     pub gpu_shader_cache_dir: Option<String>,
     pub audio_device: Option<String>,
+}
+
+/// Returns `true` for local filesystem paths and `file://` URIs without a remote host, and
+/// `false` for empty strings, UNC/SMB shares (`\\server\share`, `//server/share`), remote
+/// `file://host/...` URIs, and network/virtual stream URLs (`http://`, `https://`, `rtsp://`,
+/// `edl://`, `magnet:`, etc.).
+pub fn is_local_media_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("file://") {
+        let (authority, path) = match rest.find(['/', '\\']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if !(authority.is_empty() || authority == "localhost") {
+            return false;
+        }
+        // Require a single root separator followed by a non-separator path
+        // (rejects UNC forms like `file:////nas/...`, `file:///\\nas\...`,
+        // `file://\\nas\...`, `file://localhost//nas/...`, and empty `file:///`).
+        let after_root = path.strip_prefix('/').or_else(|| path.strip_prefix('\\'));
+        return matches!(after_root, Some(p) if !p.is_empty() && !p.starts_with(['/', '\\']));
+    }
+    // UNC/SMB network shares (`\\server\share`, `//server/share`, or mixed slashes) keep caching enabled.
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[..2]
+            .iter()
+            .all(|b| matches!(b, b'\\' | b'/'))
+    {
+        return false;
+    }
+    // Windows drive-letter path (`C:\...` or `C:/...`).
+    if trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if trimmed.starts_with('/') {
+        return true;
+    }
+    // Any remaining URI scheme (`http://`, `https://`, `rtsp://`, `edl://`, `magnet:`, etc.) is non-local.
+    if let Some(pos) = lower.find(':')
+        && pos > 1
+        && lower[..pos]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    true
 }
 
 impl MpvOptionsConfig {
@@ -52,16 +108,23 @@ pub fn build_core_options(cfg: &MpvOptionsConfig) -> Vec<(&'static str, String)>
         ("hdr-compute-peak", "no".to_owned()),
         ("hwdec-codecs", "all".to_owned()),
         ("gpu-hwdec-interop", "auto".to_owned()),
-        ("demuxer-max-bytes", format!("{}MiB", demuxer.max_bytes_mib)),
-        (
+    ];
+    if cfg.is_local_media {
+        opts.push(("cache", "no".to_owned()));
+        opts.push(("demuxer-seekable-cache", "no".to_owned()));
+    } else {
+        opts.push(("demuxer-max-bytes", format!("{}MiB", demuxer.max_bytes_mib)));
+        opts.push((
             "demuxer-max-back-bytes",
             format!("{}MiB", demuxer.max_back_bytes_mib),
-        ),
-        ("demuxer-seekable-cache", "yes".to_owned()),
+        ));
+        opts.push(("demuxer-seekable-cache", "yes".to_owned()));
+    }
+    opts.extend([
         ("stream-lavf-o", STREAM_LAVF_O.to_owned()),
         ("audio-channels", "auto".to_owned()),
         ("volume-max", "200".to_owned()),
-    ];
+    ]);
     if let Some(dir) = cfg
         .gpu_shader_cache_dir
         .as_deref()
@@ -658,14 +721,16 @@ mod tests {
         assert_eq!(find("force-window"), Some("immediate"));
         assert_eq!(find("tone-mapping"), Some("bt.2390"));
         assert_eq!(find("volume-max"), Some("200"));
-        assert_eq!(find("demuxer-max-bytes"), Some("64MiB"));
-        assert_eq!(find("demuxer-max-back-bytes"), Some("32MiB"));
+        assert_eq!(find("demuxer-max-bytes"), Some("32MiB"));
+        assert_eq!(find("demuxer-max-back-bytes"), Some("16MiB"));
+        assert_eq!(find("demuxer-seekable-cache"), Some("yes"));
         let lavf = find("stream-lavf-o").unwrap();
         assert!(lavf.contains("reconnect_on_http_error=408,429,500,502,503,504"));
         assert!(!lavf.contains("%23%408"));
 
         let high_opts = build_core_options(&MpvOptionsConfig {
             ram_tier: Some(RamTier::High),
+            gpu_shader_cache_dir: Some("C:/cache/mpv-shaders".to_owned()),
             ..Default::default()
         });
         assert_eq!(
@@ -673,15 +738,57 @@ mod tests {
                 .iter()
                 .find(|(k, _)| *k == "demuxer-max-bytes")
                 .map(|(_, v)| v.as_str()),
-            Some("150MiB")
+            Some("48MiB")
         );
         assert_eq!(
             high_opts
                 .iter()
                 .find(|(k, _)| *k == "demuxer-max-back-bytes")
                 .map(|(_, v)| v.as_str()),
-            Some("50MiB")
+            Some("16MiB")
         );
+        assert_eq!(
+            high_opts
+                .iter()
+                .find(|(k, _)| *k == "gpu-shader-cache-dir")
+                .map(|(_, v)| v.as_str()),
+            Some("C:/cache/mpv-shaders")
+        );
+
+        let local_opts = build_core_options(&MpvOptionsConfig {
+            ram_tier: Some(RamTier::High),
+            is_local_media: true,
+            ..Default::default()
+        });
+        let find_local = |k: &str| {
+            local_opts
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find_local("cache"), Some("no"));
+        assert_eq!(find_local("demuxer-seekable-cache"), Some("no"));
+        assert_eq!(find_local("demuxer-max-bytes"), None);
+        assert_eq!(find_local("demuxer-max-back-bytes"), None);
+
+        assert!(is_local_media_target(r"C:\Movies\sample.mkv"));
+        assert!(is_local_media_target("C:/Movies/sample.mkv"));
+        assert!(is_local_media_target("/tmp/sample.mkv"));
+        assert!(is_local_media_target("file:///C:/Movies/sample.mkv"));
+        assert!(is_local_media_target("file://localhost/C:/Movies/sample.mkv"));
+        assert!(!is_local_media_target(r"\\nas\media\sample.mkv"));
+        assert!(!is_local_media_target("//nas/media/sample.mkv"));
+        assert!(!is_local_media_target("file://nas/media/sample.mkv"));
+        assert!(!is_local_media_target("file:////nas/media/sample.mkv"));
+        assert!(!is_local_media_target(r"file:///\\nas\media\sample.mkv"));
+        assert!(!is_local_media_target(r"file://\\nas\media\sample.mkv"));
+        assert!(!is_local_media_target("file://localhost//nas/media/sample.mkv"));
+        assert!(!is_local_media_target("file:///"));
+        assert!(!is_local_media_target("magnet:?xt=urn:btih:0123456789"));
+        assert!(!is_local_media_target("http://127.0.0.1:12345/stream.mkv"));
+        assert!(!is_local_media_target("https://cdn.example.com/movie.mkv"));
+        assert!(!is_local_media_target("edl://!no_clip;%5%a.mkv"));
+        assert!(!is_local_media_target(""));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 
 use libloading::Library;
 use nuvio_core::AppError;
@@ -173,12 +173,18 @@ pub struct LibMpvApi {
 unsafe impl Send for LibMpvApi {}
 unsafe impl Sync for LibMpvApi {}
 
+static LOADED_MPV_INFO: OnceLock<(String, String)> = OnceLock::new();
+
 impl LibMpvApi {
     pub fn load_default() -> Result<Arc<Self>, AppError> {
         let mut errors = Vec::new();
         for candidate in candidate_library_paths() {
             match Self::load_from_candidate(&candidate) {
-                Ok(api) => return Ok(Arc::new(api)),
+                Ok(api) => {
+                    let _ = LOADED_MPV_INFO
+                        .set((api.loaded_path.clone(), api.api_version_string()));
+                    return Ok(Arc::new(api));
+                }
                 Err(e) => errors.push(format!("{}: {e}", candidate.display())),
             }
         }
@@ -463,6 +469,48 @@ pub fn probe_libmpv() -> LibMpvProbe {
     }
 }
 
+/// Checks for `libmpv` without calling `LoadLibrary`/`dlopen` at app startup.
+pub fn probe_libmpv_fast() -> LibMpvProbe {
+    if let Some((path, ver)) = LOADED_MPV_INFO.get() {
+        return LibMpvProbe {
+            loaded: true,
+            path: Some(path.clone()),
+            api_version: Some(ver.clone()),
+            error: None,
+        };
+    }
+    for candidate in candidate_library_paths() {
+        if candidate.is_absolute() {
+            if candidate.is_file() {
+                return LibMpvProbe {
+                    loaded: true,
+                    path: Some(candidate.display().to_string()),
+                    api_version: Some("lazy".to_owned()),
+                    error: None,
+                };
+            }
+        } else if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let probed = dir.join(&candidate);
+                if probed.is_file() {
+                    return LibMpvProbe {
+                        loaded: true,
+                        path: Some(probed.display().to_string()),
+                        api_version: Some("lazy".to_owned()),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+    LibMpvProbe {
+        loaded: false,
+        path: None,
+        api_version: None,
+        error: Some("libmpv library not found in candidate paths".to_owned()),
+    }
+}
+
 pub fn default_lib_filename() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -530,4 +578,31 @@ unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
 #[cfg(not(target_os = "windows"))]
 unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
     unsafe { Library::new(path) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_libmpv_fast_reports_lazy_without_loading_dll() {
+        assert!(
+            LOADED_MPV_INFO.get().is_none(),
+            "probe_libmpv_fast must run before libmpv is loaded"
+        );
+        let probe = probe_libmpv_fast();
+        assert!(
+            LOADED_MPV_INFO.get().is_none(),
+            "probe_libmpv_fast must not load libmpv"
+        );
+        if probe.loaded {
+            assert!(probe.path.is_some());
+            assert_eq!(probe.api_version.as_deref(), Some("lazy"));
+            assert!(probe.error.is_none());
+        } else {
+            assert!(probe.path.is_none());
+            assert!(probe.api_version.is_none());
+            assert!(probe.error.is_some());
+        }
+    }
 }
