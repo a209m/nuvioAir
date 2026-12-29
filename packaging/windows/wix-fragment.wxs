@@ -28,16 +28,16 @@
         <RegistryKey Root="HKMU" Key="Software\Classes\nuvio">
           <RegistryValue Type="string" Value="URL:NuvioAir Protocol" KeyPath="yes" />
           <RegistryValue Type="string" Name="URL Protocol" Value="" />
-          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[#mainbinary]&quot;,0" />
-          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[#mainbinary]&quot; &quot;%1&quot;" />
+          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[!Path]&quot;,0" />
+          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[!Path]&quot; &quot;%1&quot;" />
         </RegistryKey>
 
         <!-- stremio:// custom URI scheme handler -->
         <RegistryKey Root="HKMU" Key="Software\Classes\stremio">
           <RegistryValue Type="string" Value="URL:Stremio Protocol" />
           <RegistryValue Type="string" Name="URL Protocol" Value="" />
-          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[#mainbinary]&quot;,0" />
-          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[#mainbinary]&quot; &quot;%1&quot;" />
+          <RegistryValue Type="string" Key="DefaultIcon" Value="&quot;[!Path]&quot;,0" />
+          <RegistryValue Type="string" Key="shell\open\command" Value="&quot;[!Path]&quot; &quot;%1&quot;" />
         </RegistryKey>
       </Component>
     </DirectoryRef>
