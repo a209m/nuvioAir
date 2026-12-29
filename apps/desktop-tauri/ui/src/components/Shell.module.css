@@ -702,6 +702,7 @@
   max-width: min(calc(336 * var(--dp)), calc(100vw - calc(32 * var(--dp))));
   max-height: min(65vh, calc(420 * var(--dp)));
   overflow-y: auto;
+  overscroll-behavior: none;
   padding: calc(12 * var(--dp));
   border-radius: calc(22 * var(--dp));
   background: rgb(28 28 30 / 0.55);

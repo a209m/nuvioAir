@@ -17,6 +17,7 @@
   max-width: calc(520 * var(--dp));
   max-height: calc(100vh - calc(20 * var(--dp)));
   overflow-y: auto;
+  overscroll-behavior: none;
   display: flex;
   flex-direction: column;
   gap: calc(14 * var(--dp));

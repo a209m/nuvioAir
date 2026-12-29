@@ -84,6 +84,7 @@
   flex-shrink: 0;
   max-height: 100dvh;
   overflow-y: auto;
+  overscroll-behavior: none;
   padding-inline-start: calc(40 * var(--dp));
   padding-inline-end: calc(36 * var(--dp));
   padding-block-start: calc(72 * var(--dp));

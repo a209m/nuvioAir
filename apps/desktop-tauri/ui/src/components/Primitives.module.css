@@ -360,6 +360,7 @@
   max-width: calc(460 * var(--dp));
   max-height: calc(100vh - calc(40 * var(--dp)));
   overflow-y: auto;
+  overscroll-behavior: none;
   display: flex;
   flex-direction: column;
   gap: calc(12 * var(--dp));
@@ -405,6 +406,7 @@
   max-width: calc(520 * var(--dp));
   max-height: calc(100vh - calc(28 * var(--dp)));
   overflow-y: auto;
+  overscroll-behavior: none;
   display: flex;
   flex-direction: column;
   gap: calc(12 * var(--dp));
@@ -539,7 +541,7 @@
   min-width: calc(188 * var(--dp));
   max-width: min(calc(360 * var(--dp)), calc(100vw - 24px));
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: none;
   padding: calc(8 * var(--dp));
   border-radius: calc(16 * var(--dp));
   background-color: var(--surface-popover);
