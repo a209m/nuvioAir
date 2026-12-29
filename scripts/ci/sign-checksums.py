@@ -105,6 +105,14 @@ def _read_hex_key(raw: str, label: str) -> bytes:
     return bytes.fromhex(cleaned)
 
 
+def generate_keypair() -> tuple[str, str]:
+    Ed25519PrivateKey, _Pub, Encoding, PublicFormat, _Inv = _load_ed25519()
+    priv = Ed25519PrivateKey.generate()
+    seed_hex = priv.private_bytes_raw().hex()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    return seed_hex, pub_hex
+
+
 def sign_file(input_path: Path, sig_out: Path, private_key_hex: str) -> str:
     Ed25519PrivateKey, _Ed25519PublicKey, Encoding, PublicFormat, _Invalid = _load_ed25519()
     seed = _read_hex_key(private_key_hex, "Ed25519 private key seed")
@@ -119,15 +127,25 @@ def sign_file(input_path: Path, sig_out: Path, private_key_hex: str) -> str:
 
 def verify_signature(input_path: Path, sig_path: Path, public_key_hex: str) -> None:
     _Priv, Ed25519PublicKey, _Enc, _Fmt, InvalidSignature = _load_ed25519()
-    pub_bytes = _read_hex_key(public_key_hex, "Ed25519 public key")
+    raw_keys = [part.strip() for part in public_key_hex.split(",") if part.strip()]
+    if not raw_keys:
+        raise ValueError("Ed25519 public key list is empty")
+    pub_keys = [
+        Ed25519PublicKey.from_public_bytes(_read_hex_key(k, "Ed25519 public key"))
+        for k in raw_keys
+    ]
     sig_text = sig_path.read_text(encoding="utf-8").strip()
     if len(sig_text) != 128 or not all(c in "0123456789abcdefABCDEF" for c in sig_text):
         raise ValueError("Signature file must contain 128 hex chars (64 bytes)")
-    pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
-    try:
-        pub.verify(bytes.fromhex(sig_text), input_path.read_bytes())
-    except InvalidSignature as exc:
-        raise ValueError(f"Ed25519 signature verification failed for {input_path}") from exc
+    sig_bytes = bytes.fromhex(sig_text)
+    payload = input_path.read_bytes()
+    for pub in pub_keys:
+        try:
+            pub.verify(sig_bytes, payload)
+            return
+        except InvalidSignature:
+            continue
+    raise ValueError(f"Ed25519 signature verification failed for {input_path}")
 
 
 def verify_checksums_against_dir(manifest_path: Path, artifacts_dir: Path) -> int:
@@ -215,14 +233,17 @@ def run_self_test() -> int:
         lines = sums.read_text(encoding="utf-8").splitlines()
         expect(lines[0].endswith("NuvioAir-Linux-x86_64.AppImage"), "SHA256SUMS sorted by basename")
 
-        priv = Ed25519PrivateKey.generate()
-        seed_hex = priv.private_bytes_raw().hex()
-        pub_hex = sign_file(sums, sig, seed_hex)
+        seed_hex, pub_hex = generate_keypair()
+        expect(len(seed_hex) == 64 and len(pub_hex) == 64, "keygen emits 64-hex Ed25519 keypair")
+        signed_pub = sign_file(sums, sig, seed_hex)
+        expect(signed_pub == pub_hex, "keygen pubkey matches signed pubkey")
         verify_signature(sums, sig, pub_hex)
         expect(True, "Ed25519 sign + verify succeeds")
 
-        # Wrong public key must fail
-        wrong_pub = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        # Wrong public key must fail; comma-separated rotation list must succeed.
+        _wrong_seed, wrong_pub = generate_keypair()
+        verify_signature(sums, sig, f"{wrong_pub}, {pub_hex}")
+        expect(True, "comma-separated rotated Ed25519 pubkey list verified")
         failed_wrong_key = False
         try:
             verify_signature(sums, sig, wrong_pub)
@@ -285,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="Run round-trip and tamper tests")
     sub = parser.add_subparsers(dest="cmd")
 
+    sub.add_parser("keygen", help="Generate a new Ed25519 keypair (64-hex seed and 64-hex pubkey)")
+
     p_gen = sub.add_parser("generate", help="Generate deterministic SHA256SUMS.txt")
     p_gen.add_argument("--out", type=Path, required=True)
     p_gen.add_argument("files", nargs="+", type=Path)
@@ -314,7 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.cmd:
         parser.error("specify a subcommand or --self-test")
 
-    if args.cmd == "generate":
+    if args.cmd == "keygen":
+        seed_hex, pub_hex = generate_keypair()
+        print(f"UPDATER_ED25519_PRIVATE_KEY_HEX={seed_hex}")
+        print(f"UPDATER_ED25519_PUBLIC_KEY_HEX={pub_hex}")
+    elif args.cmd == "generate":
         generate_checksums(args.files, args.out)
         print(f"OK: Wrote {args.out} ({len(args.files)} files)")
     elif args.cmd == "sign":

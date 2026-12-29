@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use crate::AppPaths;
 
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/a209m/nuvioAir/releases/latest/download/SHA256SUMS.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeConfig {
@@ -25,6 +27,9 @@ pub struct RuntimeConfig {
     pub simkl_client_id: String,
     pub simkl_redirect_uri: String,
     pub simkl_app_name: String,
+    pub update_manifest_url: String,
+    pub update_sig_url: String,
+    pub update_pubkey: String,
 }
 
 impl RuntimeConfig {
@@ -104,6 +109,45 @@ impl RuntimeConfig {
                 option_env!("NUVIO_SIMKL_APP_NAME"),
                 &file_vars,
                 "nuvio",
+            ),
+            #[cfg(not(debug_assertions))]
+            update_manifest_url: option_env!("NUVIO_UPDATE_MANIFEST_URL")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_UPDATE_MANIFEST_URL)
+                .to_owned(),
+            #[cfg(debug_assertions)]
+            update_manifest_url: resolve_var(
+                "NUVIO_UPDATE_MANIFEST_URL",
+                option_env!("NUVIO_UPDATE_MANIFEST_URL"),
+                &file_vars,
+                DEFAULT_UPDATE_MANIFEST_URL,
+            ),
+            #[cfg(not(debug_assertions))]
+            update_sig_url: option_env!("NUVIO_UPDATE_SIG_URL")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_owned(),
+            #[cfg(debug_assertions)]
+            update_sig_url: resolve_var(
+                "NUVIO_UPDATE_SIG_URL",
+                option_env!("NUVIO_UPDATE_SIG_URL"),
+                &file_vars,
+                "",
+            ),
+            #[cfg(not(debug_assertions))]
+            update_pubkey: option_env!("NUVIO_UPDATE_PUBKEY")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_owned(),
+            #[cfg(debug_assertions)]
+            update_pubkey: resolve_var(
+                "NUVIO_UPDATE_PUBKEY",
+                option_env!("NUVIO_UPDATE_PUBKEY"),
+                &file_vars,
+                "",
             ),
         }
     }
@@ -335,5 +379,17 @@ NO_EQUALS_LINE\r\n";
             resolve_var("NUVIO_TEST_CONFIG_MISSING_VAR", None, &files, "fallback"),
             "fallback"
         );
+    }
+
+    #[test]
+    fn default_update_manifest_url_targets_nuvioair_releases() {
+        assert_eq!(
+            DEFAULT_UPDATE_MANIFEST_URL,
+            "https://github.com/a209m/nuvioAir/releases/latest/download/SHA256SUMS.txt"
+        );
+        let cfg = RuntimeConfig::default();
+        assert!(cfg.update_pubkey.is_empty());
+        assert!(cfg.update_manifest_url.is_empty());
+        assert!(cfg.update_sig_url.is_empty());
     }
 }

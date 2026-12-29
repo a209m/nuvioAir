@@ -20,7 +20,14 @@ import { DesktopTopBar } from "./components/DesktopTopBar";
 import { OverlayScrollbar } from "./components/OverlayScrollbar";
 import { WindowTitlebar } from "./components/WindowTitlebar";
 import { listen } from "@tauri-apps/api/event";
-import { LoadingArc, setAppFullscreen, showToast, ToastHost } from "./components/Primitives";
+import {
+  LoadingArc,
+  NuvioDialog,
+  primitiveStyles,
+  setAppFullscreen,
+  showToast,
+  ToastHost,
+} from "./components/Primitives";
 import { SplashLottie } from "./components/SplashLottie";
 import { setActiveBrandIcon, shouldShowLaunchIntro } from "./core/brandLogo";
 import {
@@ -58,6 +65,12 @@ import {
   setRuntimeOsHint,
 } from "./core/ipc";
 import { mediaEnginesIpc } from "./core/mediaEnginesIpc";
+import {
+  settingsGetAll,
+  updaterCheck,
+  updaterInstall,
+  type UpdateCheckDto,
+} from "./core/phase78Ipc";
 import type { P2pStatsSnapshot as PlayerP2pStats } from "./core/playerIpc";
 import {
   createDefaultProfileSummaries,
@@ -357,6 +370,60 @@ export function App() {
   });
   const [splashVisible, setSplashVisible] = createSignal(true);
   const [bootstrapped, setBootstrapped] = createSignal(!isTauriRuntime());
+  const [pendingUpdate, setPendingUpdate] = createSignal<UpdateCheckDto | null>(null);
+  const [updatePromptOpen, setUpdatePromptOpen] = createSignal(false);
+  const [installingUpdate, setInstallingUpdate] = createSignal(false);
+  const [updateInstallError, setUpdateInstallError] = createSignal<string | null>(null);
+  let didStartupUpdateCheck = false;
+
+  createEffect(() => {
+    if (
+      !isTauriRuntime() ||
+      !bootstrapped() ||
+      gate() !== "main" ||
+      splashVisible() ||
+      didStartupUpdateCheck
+    ) {
+      return;
+    }
+    didStartupUpdateCheck = true;
+    void (async () => {
+      try {
+        const s = await settingsGetAll();
+        if (appDisposed || !s.system.auto_check_updates || s.system.is_flatpak) return;
+        const res = await updaterCheck();
+        if (!appDisposed && res.available && res.verified_signature) {
+          setUpdateInstallError(null);
+          setPendingUpdate(res);
+          setUpdatePromptOpen(true);
+        }
+      } catch (err) {
+        console.debug("startup updaterCheck skipped:", err);
+      }
+    })();
+  });
+
+  const handleInstallPromptUpdate = async () => {
+    const info = pendingUpdate();
+    if (!info?.available || !info.verified_signature || installingUpdate()) return;
+    setInstallingUpdate(true);
+    setUpdateInstallError(null);
+    let keepLocked = false;
+    try {
+      const res = await updaterInstall(info.latest_version ?? undefined);
+      if (!appDisposed) {
+        showToast(res.message);
+        keepLocked = res.should_exit;
+        if (res.action !== "installer_launched" && res.action !== "relaunch_required") {
+          setUpdatePromptOpen(false);
+        }
+      }
+    } catch (err) {
+      if (!appDisposed) setUpdateInstallError(normalizeError(err));
+    } finally {
+      if (!appDisposed && !keepLocked) setInstallingUpdate(false);
+    }
+  };
 
   const avatarUrlsById = createMemo<ReadonlyMap<string, string>>(
     () => new Map(avatarCatalog().map((a) => [a.id, a.image_url])),
@@ -2410,6 +2477,52 @@ export function App() {
     </Show>
 
       <ToastHost />
+
+      <Show when={updatePromptOpen() && pendingUpdate()}>
+        {(info) => (
+          <NuvioDialog
+            open={true}
+            title="Update Available"
+            onClose={() => {
+              if (!installingUpdate()) setUpdatePromptOpen(false);
+            }}
+            actions={
+              <>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  disabled={installingUpdate()}
+                  onClick={() => setUpdatePromptOpen(false)}
+                >
+                  Later
+                </button>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnPrimary}
+                  disabled={installingUpdate()}
+                  onClick={() => void handleInstallPromptUpdate()}
+                >
+                  {installingUpdate() ? "Downloading & verifying…" : "Install & Restart"}
+                </button>
+              </>
+            }
+          >
+            <div style={{ display: "grid", gap: "10px" }}>
+              <p>
+                Version <strong>{info().latest_version ?? ""}</strong> is ready (current:{" "}
+                {info().current_version}). Signature verified with Ed25519 + SHA-256.
+              </p>
+              <Show when={updateInstallError()}>
+                {(err) => (
+                  <p role="alert" style={{ color: "var(--status-error, #ff6b6b)" }}>
+                    {err()}
+                  </p>
+                )}
+              </Show>
+            </div>
+          </NuvioDialog>
+        )}
+      </Show>
 
       <Show when={splashVisible()}>
         <Show

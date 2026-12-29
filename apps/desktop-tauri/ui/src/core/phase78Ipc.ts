@@ -722,6 +722,15 @@ export interface UpdateCheckDto {
   verified_signature: boolean;
 }
 
+export interface UpdateInstallResultDto {
+  action: "installer_launched" | "relaunch_required" | "dmg_opened" | "downloaded";
+  version: string;
+  filename: string;
+  installed_path: string;
+  message: string;
+  should_exit: boolean;
+}
+
 export interface LicenseNoticeDto {
   name: string;
   license: string;
@@ -1412,6 +1421,22 @@ export const updaterCheck = (): Promise<UpdateCheckDto> => {
   return invoke<UpdateCheckDto>("updater_check");
 };
 
+export const updaterInstall = (expectedVersion?: string): Promise<UpdateInstallResultDto> => {
+  if (!hasTauri()) {
+    return Promise.resolve({
+      action: "downloaded",
+      version: expectedVersion ?? "0.1.0-preview",
+      filename: "nuvioAir-preview.exe",
+      installed_path: "",
+      message: "Preview mode does not install updates.",
+      should_exit: false,
+    });
+  }
+  return invoke<UpdateInstallResultDto>("updater_install", {
+    expectedVersion: expectedVersion ?? null,
+  });
+};
+
 export const aboutGetLicenses = (): Promise<LicenseNoticeDto[]> => {
   if (!hasTauri()) {
     return Promise.resolve([
@@ -1472,6 +1497,7 @@ export const phase78Ipc = {
   diagnosticsClearLogs,
   diagnosticsExportLogs,
   updaterCheck,
+  updaterInstall,
   aboutGetLicenses,
   aboutGetSupporters,
 };

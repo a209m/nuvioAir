@@ -14,6 +14,7 @@ import {
   aboutGetLicenses,
   aboutGetSupporters,
   updaterCheck,
+  updaterInstall,
   type LicenseNoticeDto,
   type SupporterEntryDto,
   type UpdateCheckDto,
@@ -82,6 +83,8 @@ export function AboutPanel(props: AboutPanelProps) {
   const [updateInfo, setUpdateInfo] = createSignal<UpdateCheckDto | null>(null);
   const [updaterOpen, setUpdaterOpen] = createSignal(false);
   const [checkingUpdate, setCheckingUpdate] = createSignal(false);
+  const [installingUpdate, setInstallingUpdate] = createSignal(false);
+  const [installStatus, setInstallStatus] = createSignal<string | null>(null);
   const [licenses, setLicenses] = createSignal<LicenseNoticeDto[]>([]);
   const [supporters, setSupporters] = createSignal<SupporterEntryDto[]>([]);
   const [loading, setLoading] = createSignal(false);
@@ -125,6 +128,7 @@ export function AboutPanel(props: AboutPanelProps) {
   const handleCheckUpdates = async () => {
     if (props.isFlatpak) return;
     setCheckingUpdate(true);
+    setInstallStatus(null);
     setError(null);
     try {
       const res = await updaterCheck();
@@ -136,6 +140,29 @@ export function AboutPanel(props: AboutPanelProps) {
       if (!disposed) setError(normalizeError(err));
     } finally {
       if (!disposed) setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const info = updateInfo();
+    if (props.isFlatpak || !info?.available || !info.verified_signature || installingUpdate()) {
+      return;
+    }
+    setInstallingUpdate(true);
+    setInstallStatus(null);
+    setError(null);
+    let keepLocked = false;
+    try {
+      const res = await updaterInstall(info.latest_version ?? undefined);
+      if (!disposed) {
+        keepLocked = res.should_exit;
+        setInstallStatus(res.message);
+        showToast(res.message);
+      }
+    } catch (err) {
+      if (!disposed) setError(normalizeError(err));
+    } finally {
+      if (!disposed && !keepLocked) setInstallingUpdate(false);
     }
   };
 
@@ -252,7 +279,7 @@ export function AboutPanel(props: AboutPanelProps) {
                 <button
                   type="button"
                   class={primitiveStyles.btnPrimary}
-                  disabled={checkingUpdate()}
+                  disabled={checkingUpdate() || installingUpdate()}
                   onClick={() => void handleCheckUpdates()}
                 >
                   <IconRefresh size={14} />
@@ -303,7 +330,33 @@ export function AboutPanel(props: AboutPanelProps) {
                   <Show when={info().release_notes}>
                     {(notes) => <pre class={styles.releaseNotes}>{notes()}</pre>}
                   </Show>
-                  <Show when={info().available && info().download_url && /^https:\/\//i.test(info().download_url!)}>
+                  <Show when={installStatus()}>
+                    {(msg) => <div class={styles.noticeBox}>{msg()}</div>}
+                  </Show>
+                  <Show when={info().available && info().verified_signature}>
+                    <div class={styles.btnRow}>
+                      <button
+                        type="button"
+                        class={primitiveStyles.btnPrimary}
+                        disabled={installingUpdate() || checkingUpdate()}
+                        onClick={() => void handleInstallUpdate()}
+                      >
+                        {installingUpdate() ? "Downloading & verifying…" : "Install & Restart"}
+                      </button>
+                      <Show when={info().download_url && /^https:\/\//i.test(info().download_url!)}>
+                        <button
+                          type="button"
+                          class={primitiveStyles.btnSecondary}
+                          disabled={installingUpdate()}
+                          onClick={() => openSafeUrl(info().download_url!)}
+                        >
+                          <IconExternalLink size={14} />
+                          Download Manually
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+                  <Show when={info().available && !info().verified_signature && info().download_url && /^https:\/\//i.test(info().download_url!)}>
                     <div>
                       <button
                         type="button"

@@ -14,10 +14,11 @@ use nuvio_cloud::trackers::{
 use nuvio_cloud::{MemberTier, render_qr_svg};
 use nuvio_core::{AppError, AppStorage, build_ssrf_http_client, read_bounded_bytes};
 use nuvio_os::{
-    DISCORD_DEFAULT_CLIENT_ID, DISCORD_RECONNECT_BACKOFF, DiscordIpcClient, LogLevel,
-    MAX_MANIFEST_BYTES, MAX_SIG_BYTES, MediaControlCommand, MediaMetadata, MediaPlaybackStatus,
-    PresenceSnapshot, is_flatpak_environment, parse_sha256sums, scrub_sensitive_text,
-    send_ssrf_get_manual_redirects, snapshot_to_discord_activity, sync_crash_hook,
+    DEFAULT_MAX_UPDATE_BYTES, DISCORD_DEFAULT_CLIENT_ID, DISCORD_RECONNECT_BACKOFF, DiscordIpcClient,
+    LogLevel, MAX_MANIFEST_BYTES, MAX_SIG_BYTES, MediaControlCommand, MediaMetadata,
+    MediaPlaybackStatus, PresenceSnapshot, UpdateInstallerKind, download_verified_artifact_atomic,
+    is_flatpak_environment, parse_sha256sums, scrub_sensitive_text, select_best_update_artifact,
+    send_ssrf_get_manual_redirects_tracked, snapshot_to_discord_activity, sync_crash_hook,
     verify_checksums_signature,
 };
 use serde::{Deserialize, Serialize};
@@ -385,6 +386,7 @@ pub struct LayoutSettingsPatch {
     pub streams_show_badges: Option<bool>,
 }
 
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackSettingsDto {
     pub auto_play_next_episode: bool,
@@ -545,6 +547,16 @@ pub struct UpdateCheckDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInstallResultDto {
+    pub action: String,
+    pub version: String,
+    pub filename: String,
+    pub installed_path: String,
+    pub message: String,
+    pub should_exit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicenseNoticeDto {
     pub name: String,
     pub license: String,
@@ -664,6 +676,7 @@ fn validate_hw_decode(mode: &str) -> Result<String, AppError> {
     }
 }
 
+
 fn validate_renderer_backend(mode: &str) -> Result<String, AppError> {
     let trimmed = mode.trim().to_ascii_lowercase();
     if matches!(trimmed.as_str(), "gpu" | "gpu-next") {
@@ -753,26 +766,18 @@ fn load_playback_settings_sync(storage: &AppStorage, profile: i64) -> PlaybackSe
     }
 }
 
-fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let core = cleaned.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn extract_version_from_filename(name: &str) -> Option<String> {
-    for token in name.split(['_', '-', ' ']) {
-        let stripped = token
-            .trim_start_matches(['v', 'V'])
-            .trim_end_matches(|c: char| !c.is_ascii_digit());
-        if stripped.contains('.') && parse_semver_tuple(stripped).is_some() {
-            return Some(stripped.to_owned());
-        }
-    }
-    None
+pub(crate) struct UpdaterRequestEnv<'a> {
+    is_flatpak: bool,
+    manifest_url: &'a str,
+    sig_url_override: &'a str,
+    pubkey_hex: &'a str,
+    current_version: &'a str,
+    target_os: &'a str,
+    target_arch: &'a str,
+    appimage_path: Option<&'a std::path::Path>,
+    expected_version: Option<&'a str>,
+    allow_private_network: bool,
+    launch_installer: bool,
 }
 
 // ---- `AppFacade` Phase 8 Methods ----
@@ -1265,6 +1270,10 @@ impl AppFacade {
         Ok(current)
     }
 
+    pub fn playback_settings(&self) -> PlaybackSettingsDto {
+        load_playback_settings_sync(&self.storage, self.active_profile_index())
+    }
+
     pub fn settings_update_playback(
         &self,
         patch: PlaybackSettingsPatch,
@@ -1538,15 +1547,55 @@ impl AppFacade {
     // ---- Verified Ed25519 + SHA-256 Updater (`P0-03`, `P1-17`) ----
 
     pub async fn updater_check(&self) -> Result<UpdateCheckDto, AppError> {
-        self.updater_check_with_flatpak(is_flatpak_environment()).await
+        let appimage = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let env = UpdaterRequestEnv {
+            is_flatpak: is_flatpak_environment(),
+            manifest_url: &self.runtime_config.update_manifest_url,
+            sig_url_override: &self.runtime_config.update_sig_url,
+            pubkey_hex: &self.runtime_config.update_pubkey,
+            current_version: env!("CARGO_PKG_VERSION"),
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            appimage_path: appimage.as_deref(),
+            expected_version: None,
+            allow_private_network: false,
+            launch_installer: false,
+        };
+        self.updater_check_with_env(&env).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn updater_check_with_flatpak(
         &self,
         is_flatpak: bool,
     ) -> Result<UpdateCheckDto, AppError> {
-        let current_version = env!("CARGO_PKG_VERSION").to_owned();
-        if is_flatpak {
+        let appimage = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let env = UpdaterRequestEnv {
+            is_flatpak,
+            manifest_url: &self.runtime_config.update_manifest_url,
+            sig_url_override: &self.runtime_config.update_sig_url,
+            pubkey_hex: &self.runtime_config.update_pubkey,
+            current_version: env!("CARGO_PKG_VERSION"),
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            appimage_path: appimage.as_deref(),
+            expected_version: None,
+            allow_private_network: false,
+            launch_installer: false,
+        };
+        self.updater_check_with_env(&env).await
+    }
+
+    pub(crate) async fn updater_check_with_env(
+        &self,
+        env: &UpdaterRequestEnv<'_>,
+    ) -> Result<UpdateCheckDto, AppError> {
+        let current_version = env.current_version.to_owned();
+        if env.is_flatpak {
             return Ok(UpdateCheckDto {
                 available: false,
                 current_version,
@@ -1557,15 +1606,9 @@ impl AppFacade {
                 verified_signature: true,
             });
         }
-        let manifest_url = std::env::var("NUVIO_UPDATE_MANIFEST_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let pubkey_hex = std::env::var("NUVIO_UPDATE_PUBKEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let (Some(manifest_url), Some(pubkey_hex)) = (manifest_url, pubkey_hex) else {
+        let manifest_url = env.manifest_url.trim();
+        let pubkey_hex = env.pubkey_hex.trim();
+        if manifest_url.is_empty() || pubkey_hex.is_empty() {
             return Ok(UpdateCheckDto {
                 available: false,
                 current_version,
@@ -1575,38 +1618,55 @@ impl AppFacade {
                 is_flatpak: false,
                 verified_signature: false,
             });
-        };
+        }
 
-        let sig_url = std::env::var("NUVIO_UPDATE_SIG_URL")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{manifest_url}.sig"));
-
-        let client = build_ssrf_http_client(false, true, Duration::from_secs(10))?;
-        let manifest_resp = send_ssrf_get_manual_redirects(&client, &manifest_url, false).await?;
+        let client =
+            build_ssrf_http_client(env.allow_private_network, true, Duration::from_secs(10))?;
+        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked(
+            &client,
+            manifest_url,
+            env.allow_private_network,
+        )
+        .await?;
         let manifest_bytes = read_bounded_bytes(manifest_resp, MAX_MANIFEST_BYTES).await?;
-        let sig_resp = send_ssrf_get_manual_redirects(&client, &sig_url, false).await?;
+        let effective_base_dir = pinned_release
+            .as_ref()
+            .map(|(base, _)| base.as_str())
+            .unwrap_or_else(|| {
+                manifest_url
+                    .rsplit_once('/')
+                    .map(|(prefix, _)| prefix)
+                    .unwrap_or(manifest_url)
+            });
+        let sig_override = env.sig_url_override.trim();
+        let effective_sig_url = if !sig_override.is_empty() {
+            sig_override.to_owned()
+        } else if pinned_release.is_some() {
+            format!("{effective_base_dir}/SHA256SUMS.txt.sig")
+        } else {
+            format!("{manifest_url}.sig")
+        };
+        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked(
+            &client,
+            &effective_sig_url,
+            env.allow_private_network,
+        )
+        .await?;
         let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
 
-        verify_checksums_signature(&manifest_bytes, &sig_bytes, &pubkey_hex)?;
+        verify_checksums_signature(&manifest_bytes, &sig_bytes, pubkey_hex)?;
         let text = String::from_utf8(manifest_bytes)
             .map_err(|_| AppError::InvalidArgument("update manifest is not UTF-8".to_owned()))?;
         let entries = parse_sha256sums(&text)?;
-        let cur_tuple = parse_semver_tuple(&current_version).unwrap_or((0, 0, 0));
-        let mut best: Option<((u64, u64, u64), String, String)> = None;
-        for (filename, _) in entries {
-            if let Some(ver_str) = extract_version_from_filename(&filename) {
-                if let Some(ver_tuple) = parse_semver_tuple(&ver_str) {
-                    if ver_tuple > cur_tuple
-                        && best.as_ref().is_none_or(|(b, _, _)| ver_tuple > *b)
-                    {
-                        best = Some((ver_tuple, ver_str, filename));
-                    }
-                }
-            }
-        }
-        let Some((_, latest_ver, filename)) = best else {
+        let pinned_tag = pinned_release.as_ref().map(|(_, tag)| tag.as_str());
+        let Some(selected) = select_best_update_artifact(
+            &entries,
+            &current_version,
+            env.target_os,
+            env.target_arch,
+            env.appimage_path.is_some(),
+            pinned_tag,
+        ) else {
             return Ok(UpdateCheckDto {
                 available: false,
                 current_version,
@@ -1617,18 +1677,273 @@ impl AppFacade {
                 verified_signature: true,
             });
         };
-        let base_dir = manifest_url
-            .rsplit_once('/')
-            .map(|(prefix, _)| prefix)
-            .unwrap_or(&manifest_url);
         Ok(UpdateCheckDto {
             available: true,
             current_version,
-            latest_version: Some(latest_ver),
+            latest_version: Some(selected.version),
             release_notes: None,
-            download_url: Some(format!("{base_dir}/{filename}")),
+            download_url: Some(format!("{effective_base_dir}/{}", selected.filename)),
             is_flatpak: false,
             verified_signature: true,
+        })
+    }
+
+    pub async fn updater_install(
+        &self,
+        expected_version: Option<String>,
+    ) -> Result<UpdateInstallResultDto, AppError> {
+        let appimage_path = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let env = UpdaterRequestEnv {
+            is_flatpak: is_flatpak_environment(),
+            manifest_url: &self.runtime_config.update_manifest_url,
+            sig_url_override: &self.runtime_config.update_sig_url,
+            pubkey_hex: &self.runtime_config.update_pubkey,
+            current_version: env!("CARGO_PKG_VERSION"),
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            appimage_path: appimage_path.as_deref(),
+            expected_version: expected_version.as_deref(),
+            allow_private_network: false,
+            launch_installer: true,
+        };
+        self.updater_install_with_env(&env).await
+    }
+
+    pub(crate) async fn updater_install_with_env(
+        &self,
+        env: &UpdaterRequestEnv<'_>,
+    ) -> Result<UpdateInstallResultDto, AppError> {
+        if env.is_flatpak {
+            return Err(AppError::Platform(
+                "Updates are managed by Flatpak. Run `flatpak update` to update nuvioAir."
+                    .to_owned(),
+            ));
+        }
+        let _install_guard = self.updater_install_lock.try_lock().map_err(|_| {
+            AppError::InvalidArgument("An update installation is already in progress.".to_owned())
+        })?;
+        if self
+            .updater_exit_scheduled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(AppError::InvalidArgument(
+                "An update installation is already launching; please wait for restart.".to_owned(),
+            ));
+        }
+
+        let manifest_url = env.manifest_url.trim();
+        let pubkey_hex = env.pubkey_hex.trim();
+        if manifest_url.is_empty() || pubkey_hex.is_empty() {
+            return Err(AppError::Crypto(
+                "This build has no compiled-in Ed25519 updater key; install updates manually."
+                    .to_owned(),
+            ));
+        }
+
+        let client =
+            build_ssrf_http_client(env.allow_private_network, true, Duration::from_secs(15))?;
+        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked(
+            &client,
+            manifest_url,
+            env.allow_private_network,
+        )
+        .await?;
+        let manifest_bytes = read_bounded_bytes(manifest_resp, MAX_MANIFEST_BYTES).await?;
+        let effective_base_dir = pinned_release
+            .as_ref()
+            .map(|(base, _)| base.as_str())
+            .unwrap_or_else(|| {
+                manifest_url
+                    .rsplit_once('/')
+                    .map(|(prefix, _)| prefix)
+                    .unwrap_or(manifest_url)
+            });
+        let sig_override = env.sig_url_override.trim();
+        let effective_sig_url = if !sig_override.is_empty() {
+            sig_override.to_owned()
+        } else if pinned_release.is_some() {
+            format!("{effective_base_dir}/SHA256SUMS.txt.sig")
+        } else {
+            format!("{manifest_url}.sig")
+        };
+        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked(
+            &client,
+            &effective_sig_url,
+            env.allow_private_network,
+        )
+        .await?;
+        let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
+        verify_checksums_signature(&manifest_bytes, &sig_bytes, pubkey_hex)?;
+
+        let text = String::from_utf8(manifest_bytes)
+            .map_err(|_| AppError::InvalidArgument("update manifest is not UTF-8".to_owned()))?;
+        let entries = parse_sha256sums(&text)?;
+        let pinned_tag = pinned_release.as_ref().map(|(_, tag)| tag.as_str());
+        let is_appimage = env.appimage_path.is_some();
+        let selected = select_best_update_artifact(
+            &entries,
+            env.current_version,
+            env.target_os,
+            env.target_arch,
+            is_appimage,
+            pinned_tag,
+        )
+        .ok_or_else(|| {
+            AppError::NotFound("No compatible newer verified update found for this platform.".to_owned())
+        })?;
+
+        if let Some(exp) = env.expected_version.map(str::trim).filter(|s| !s.is_empty())
+            && selected.version != exp
+        {
+            return Err(AppError::InvalidArgument(format!(
+                "A newer version ({}) was published since your last check; check for updates again before installing.",
+                selected.version
+            )));
+        }
+
+        let updates_dir = self.storage.paths().cache_dir.join("updates");
+        let selected_kind = selected.kind;
+        let selected_filename = selected.filename.clone();
+        let raw_appimage = env.appimage_path.map(std::path::Path::to_path_buf);
+        let (target_path, replaced_appimage) = tokio::task::spawn_blocking(move || {
+            if let Ok(meta) = std::fs::symlink_metadata(&updates_dir)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(AppError::InvalidPath(
+                    "refusing update staging into symlinked updates directory".to_owned(),
+                ));
+            }
+            if selected_kind == UpdateInstallerKind::LinuxAppImage
+                && let Some(ai) = raw_appimage
+                && let Ok(canonical) = std::fs::canonicalize(ai)
+                && let Some(parent) = canonical.parent()
+                && parent.is_dir()
+            {
+                let probe = parent.join(format!(".nuvio-write-probe-{}", std::process::id()));
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&probe)
+                    .is_ok()
+                {
+                    let _ = std::fs::remove_file(&probe);
+                    return Ok((canonical, true));
+                }
+            }
+            std::fs::create_dir_all(&updates_dir)?;
+            Ok::<_, AppError>((updates_dir.join(&selected_filename), false))
+        })
+        .await
+        .map_err(|e| AppError::Platform(format!("update staging prep join error: {e}")))??;
+
+        let verified = download_verified_artifact_atomic(
+            &selected.filename,
+            &format!("{effective_base_dir}/{}", selected.filename),
+            &selected.sha256_hex,
+            &target_path,
+            DEFAULT_MAX_UPDATE_BYTES,
+            env.allow_private_network,
+        )
+        .await?;
+        let installed_path_str = verified.target_path.to_string_lossy().into_owned();
+        let launch_installer = env.launch_installer;
+
+        let (action, message, should_exit) = match selected.kind {
+            UpdateInstallerKind::WindowsNsis => {
+                if launch_installer {
+                    std::process::Command::new(&verified.target_path)
+                        .args(["/P", "/UPDATE", "/R"])
+                        .spawn()
+                        .map_err(|e| {
+                            AppError::Platform(format!("failed to launch NSIS updater: {e}"))
+                        })?;
+                }
+                (
+                    "installer_launched",
+                    "Update verified — launching installer and restarting nuvioAir…".to_owned(),
+                    launch_installer,
+                )
+            }
+            UpdateInstallerKind::WindowsMsi => {
+                if launch_installer {
+                    std::process::Command::new("msiexec.exe")
+                        .arg("/i")
+                        .arg(&verified.target_path)
+                        .arg("/passive")
+                        .spawn()
+                        .map_err(|e| {
+                            AppError::Platform(format!("failed to launch Windows Installer: {e}"))
+                        })?;
+                }
+                (
+                    "installer_launched",
+                    "Update verified — Windows Installer launched. Reopen nuvioAir once installation finishes.".to_owned(),
+                    launch_installer,
+                )
+            }
+            UpdateInstallerKind::LinuxAppImage if replaced_appimage => {
+                if launch_installer {
+                    // Wait until this process exits (releasing single-instance lock) before launching new AppImage.
+                    let pid = std::process::id().to_string();
+                    std::process::Command::new("sh")
+                        .args([
+                            "-c",
+                            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec \"$2\"",
+                            "_",
+                            &pid,
+                        ])
+                        .arg(&verified.target_path)
+                        .env_remove("APPIMAGE")
+                        .env_remove("APPDIR")
+                        .env_remove("ARGV0")
+                        .env_remove("OWD")
+                        .spawn()
+                        .map_err(|e| {
+                            AppError::Platform(format!("failed to relaunch AppImage: {e}"))
+                        })?;
+                }
+                (
+                    "relaunch_required",
+                    "Updated AppImage verified — restarting nuvioAir…".to_owned(),
+                    launch_installer,
+                )
+            }
+            UpdateInstallerKind::MacOsDmg => {
+                if launch_installer {
+                    std::process::Command::new("open")
+                        .arg(&verified.target_path)
+                        .spawn()
+                        .map_err(|e| AppError::Platform(format!("failed to open DMG: {e}")))?;
+                }
+                (
+                    "dmg_opened",
+                    "Verified disk image opened — drag nuvioAir to Applications to finish updating.".to_owned(),
+                    false,
+                )
+            }
+            UpdateInstallerKind::LinuxAppImage | UpdateInstallerKind::LinuxPackage => (
+                "downloaded",
+                format!(
+                    "Verified update saved to {installed_path_str}. Install it manually to finish updating."
+                ),
+                false,
+            ),
+        };
+
+        if should_exit {
+            self.updater_exit_scheduled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        Ok(UpdateInstallResultDto {
+            action: action.to_owned(),
+            version: selected.version,
+            filename: verified.filename,
+            installed_path: installed_path_str,
+            message,
+            should_exit,
         })
     }
 
@@ -1995,6 +2310,141 @@ mod tests {
         assert!(fp.is_flatpak);
         assert!(!fp.available);
         assert!(fp.download_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn updater_check_and_install_verify_ed25519_sha256_and_version_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Deterministic test-only Ed25519 vector (seed = 0x42 * 32).
+        const TEST_PUB: &str = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+        const TEST_SIG: &str = "f5abbacbfd3c56ac040c9c06b62500bfd1e7dfc2bd792ab6c2ad2db24847533dd72fc4b7c17b6ef0dfee462f167817c49404a497990eeeaf9270121157f06b03";
+        const TEST_HASH: &str = "6c75d99044c18a047b3b1436dad695ef60ef16530e67c0b60db618a848b41d8f";
+        const PAYLOAD: &[u8] = b"fake-nsis-payload";
+        let manifest = format!(
+            "{TEST_HASH}  nuvioAir_0.2.0_x64-setup.exe\n{}  nuvioAir_0.2.0_x64_en-US.msi\n{}  nuvioAir_0.2.0_amd64.AppImage\n{}  nuvioAir_0.2.0_amd64.AppImage.zsync\n",
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64),
+        );
+
+        let tamper_sig = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tamper_payload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ts = Arc::clone(&tamper_sig);
+        let tp = Arc::clone(&tamper_payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_srv = manifest.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if first_line.contains("SHA256SUMS.txt.sig") {
+                    let s = if ts.load(std::sync::atomic::Ordering::SeqCst) {
+                        format!("00{}", &TEST_SIG[2..])
+                    } else {
+                        TEST_SIG.to_owned()
+                    };
+                    ("200 OK", s.into_bytes())
+                } else if first_line.contains("SHA256SUMS.txt") {
+                    ("200 OK", manifest_srv.as_bytes().to_vec())
+                } else if first_line.contains("nuvioAir_0.2.0_x64-setup.exe") {
+                    let b = if tp.load(std::sync::atomic::Ordering::SeqCst) {
+                        b"corrupted-payload".to_vec()
+                    } else {
+                        PAYLOAD.to_vec()
+                    };
+                    ("200 OK", b)
+                } else {
+                    ("404 Not Found", b"nope".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let (_dir, facade) = setup("updater-e2e");
+        let manifest_url = format!("http://{addr}/SHA256SUMS.txt");
+
+        let base_env = UpdaterRequestEnv {
+            is_flatpak: false,
+            manifest_url: &manifest_url,
+            sig_url_override: "",
+            pubkey_hex: TEST_PUB,
+            current_version: "0.1.0",
+            target_os: "windows",
+            target_arch: "x86_64",
+            appimage_path: None,
+            expected_version: None,
+            allow_private_network: true,
+            launch_installer: false,
+        };
+
+        // 1. Valid signature selects Windows NSIS -setup.exe over .msi/.AppImage/.zsync.
+        let ok_check = facade.updater_check_with_env(&base_env).await.unwrap();
+        assert!(ok_check.available);
+        assert!(ok_check.verified_signature);
+        assert_eq!(ok_check.latest_version.as_deref(), Some("0.2.0"));
+        assert!(
+            ok_check
+                .download_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with("/nuvioAir_0.2.0_x64-setup.exe"))
+        );
+
+        // 2. Tampered .sig fails closed.
+        tamper_sig.store(true, std::sync::atomic::Ordering::SeqCst);
+        let bad_sig = facade.updater_check_with_env(&base_env).await;
+        assert!(bad_sig.is_err());
+        tamper_sig.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // 3. expected_version mismatch aborts before download (consent TOCTOU guard).
+        let mismatch_env = UpdaterRequestEnv {
+            expected_version: Some("0.1.9"),
+            ..base_env
+        };
+        let mismatch = facade.updater_install_with_env(&mismatch_env).await;
+        assert!(mismatch.is_err());
+
+        // 4. SHA-256 mismatch rejects and does not leave staged file behind.
+        let install_env = UpdaterRequestEnv {
+            expected_version: Some("0.2.0"),
+            ..base_env
+        };
+        tamper_payload.store(true, std::sync::atomic::Ordering::SeqCst);
+        let bad_sha = facade.updater_install_with_env(&install_env).await;
+        assert!(bad_sha.is_err());
+        let staged = facade
+            .storage
+            .paths()
+            .cache_dir
+            .join("updates")
+            .join("nuvioAir_0.2.0_x64-setup.exe");
+        assert!(!staged.exists());
+        tamper_payload.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // 5. Valid install stages verified artifact cleanly without launching OS installer.
+        let installed = facade.updater_install_with_env(&install_env).await.unwrap();
+        assert_eq!(installed.action, "installer_launched");
+        assert_eq!(installed.version, "0.2.0");
+        assert!(!installed.should_exit);
+        assert_eq!(std::fs::read(&installed.installed_path).unwrap(), PAYLOAD);
+
+        srv.abort();
     }
 
     #[test]

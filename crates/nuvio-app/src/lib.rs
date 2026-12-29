@@ -73,7 +73,7 @@ pub use phase8::{
     MembershipOverviewDto, PlaybackSettingsDto, PlaybackSettingsPatch, ResumePromptDto,
     SupporterEntryDto, SystemSettingsDto, SystemSettingsPatch, TrackerAccountDto,
     TrackerAuthPollDto, TrackerDeviceAuthDto, TrackerSyncSettingsDto, TrackerSyncSettingsPatch,
-    TrackersStatusDto, UpdateCheckDto,
+    TrackersStatusDto, UpdateCheckDto, UpdateInstallResultDto,
 };
 pub use nuvio_mpv::{
     DiscoveredPlayer, ExternalPlayerKind, PipCapability, PipResizeEdge, PipState, PlayerAction,

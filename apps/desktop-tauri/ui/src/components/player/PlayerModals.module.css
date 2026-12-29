@@ -1552,7 +1552,9 @@
 /* Compact opaque Stats HUD (zero blur) */
 .floatingStatsHud {
   position: absolute;
-  top: calc(var(--slider-bottom, 16px) + env(safe-area-inset-top) + 52px);
+  top: calc(
+    var(--top-bar-top, calc(var(--slider-bottom, 16px) + env(safe-area-inset-top))) + 52px
+  );
   right: var(--hp, 20px);
   z-index: 6;
   width: 300px;

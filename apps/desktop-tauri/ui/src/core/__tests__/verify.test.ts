@@ -149,6 +149,7 @@ import type {
   LogEntryDto,
   TrackersStatusDto,
   UpdateCheckDto,
+  UpdateInstallResultDto,
   WatchPartyStateDto,
 } from "../phase78Ipc.ts";
 import type {
@@ -1567,6 +1568,12 @@ test("phase 7+8 Rust <-> TS frozen JSON DTO wire-contract snapshots", () => {
     '{"available":true,"current_version":"0.1.0","latest_version":"0.2.0","release_notes":"Fixes","download_url":"https://github.com/example/r.msi","is_flatpak":false,"verified_signature":true}',
   );
   assert.equal(updateCheck.verified_signature, true);
+
+  const updateInstall: UpdateInstallResultDto = JSON.parse(
+    '{"action":"installer_launched","version":"0.2.0","filename":"nuvioAir_0.2.0_x64-setup.exe","installed_path":"C:\\\\tmp\\\\nuvioAir_0.2.0_x64-setup.exe","message":"Launching","should_exit":true}',
+  );
+  assert.equal(updateInstall.action, "installer_launched");
+  assert.equal(updateInstall.should_exit, true);
 });
 
 test("phase2Helpers resolveMediaAssetUrl rejects CSS-injection and non-DEV SVG data URIs", () => {

@@ -57,10 +57,13 @@ pub use sfx::{
 };
 pub use updater::{
     DEFAULT_MAX_UPDATE_BYTES, MAX_MANIFEST_BYTES, MAX_REDIRECT_HOPS, MAX_SIG_BYTES,
-    UpdateArtifactSpec, VerifiedUpdate, check_self_update_allowed, decode_signature_bytes,
-    is_flatpak_environment, is_flatpak_with, lookup_sha256_entry, parse_sha256sums,
-    send_ssrf_get_manual_redirects, validate_update_filename, verify_and_install_update_atomic,
-    verify_checksums_signature,
+    SelectedUpdateArtifact, UpdateArtifactSpec, UpdateInstallerKind, VerifiedUpdate,
+    check_self_update_allowed, decode_signature_bytes, download_verified_artifact_atomic,
+    extract_github_release_download_base, extract_version_from_filename, is_flatpak_environment,
+    is_flatpak_with, lookup_sha256_entry, parse_semver_info, parse_sha256sums,
+    parse_verifying_keys_hex, select_best_update_artifact, send_ssrf_get_manual_redirects,
+    send_ssrf_get_manual_redirects_tracked, validate_update_filename,
+    verify_and_install_update_atomic, verify_checksums_signature,
 };
 pub use window_bounds::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_USABLE_SIZE, MIN_WIDTH, MonitorWorkArea,

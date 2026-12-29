@@ -13,6 +13,10 @@
   --slider-touch: 22px;
   --slider-scale: 0.82;
   --overlay-bottom: calc(var(--slider-bottom) + var(--slider-touch) + 98px);
+  --top-bar-top: max(
+    calc(var(--slider-bottom) + env(safe-area-inset-top)),
+    calc(var(--window-controls-inset-top, 0px) + 12 * var(--dp, 1px) + env(safe-area-inset-top))
+  );
   --time: 12px;
   --header-icon: 22px;
   --header-button: 38px;
@@ -151,7 +155,7 @@
 /* Exact controls.css:411-419 right-only top header action strip */
 .topBar {
   position: absolute;
-  top: calc(var(--slider-bottom) + env(safe-area-inset-top));
+  top: var(--top-bar-top);
   left: var(--hp);
   right: var(--hp);
   z-index: 4;
@@ -159,7 +163,6 @@
   justify-content: flex-end;
   align-items: flex-start;
   gap: 18px;
-  padding-inline-end: var(--window-controls-inset-end, 0px);
   transition: opacity 160ms ease;
 }
 

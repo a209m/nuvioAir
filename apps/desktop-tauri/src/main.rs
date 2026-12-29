@@ -44,7 +44,8 @@ use nuvio_app::{
     PlaybackSettingsPatch,
     ResumePromptDto, ShareTargetValidationDto, SupporterEntryDto, SystemSettingsDto,
     SystemSettingsPatch, TrackerAuthPollDto, TrackerDeviceAuthDto, TrackerSyncSettingsDto,
-    TrackerSyncSettingsPatch, TrackersStatusDto, UpdateCheckDto, WatchPartyStateDto,
+    TrackerSyncSettingsPatch, TrackersStatusDto, UpdateCheckDto, UpdateInstallResultDto,
+    WatchPartyStateDto,
 };
 use nuvio_core::AppPaths;
 use nuvio_mpv::pip::{PipAspectLock, PipBounds, WorkArea, current_pip_capability};
@@ -3576,6 +3577,27 @@ async fn updater_check(state: State<'_, Arc<AppState>>) -> Result<UpdateCheckDto
 }
 
 #[tauri::command]
+async fn updater_install(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    expected_version: Option<String>,
+) -> Result<UpdateInstallResultDto, String> {
+    let res = state
+        .facade()?
+        .updater_install(expected_version)
+        .await
+        .map_err(|e| e.to_string())?;
+    if res.should_exit {
+        let exit_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            exit_handle.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn about_get_licenses(state: State<'_, Arc<AppState>>) -> Result<Vec<LicenseNoticeDto>, String> {
     Ok(state.facade()?.about_get_licenses())
 }
@@ -4738,6 +4760,7 @@ fn main() {
             diagnostics_clear_logs,
             diagnostics_export_logs,
             updater_check,
+            updater_install,
             about_get_licenses,
             about_get_supporters,
         ])

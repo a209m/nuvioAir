@@ -206,6 +206,8 @@ jobs:
           NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
+          NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
@@ -422,6 +424,8 @@ jobs:
           NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
+          NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
@@ -562,6 +566,8 @@ jobs:
           NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
+          NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
@@ -653,6 +659,7 @@ jobs:
           pattern: pack-*
 
       - name: Generate & Ed25519-sign SHA256SUMS.txt + packs-manifest.json (P0-03)
+        id: sign_manifests
         env:
           RELEASE_VERSION: ${{ needs.precheck.outputs.version }}
           RELEASE_TAG: ${{ needs.precheck.outputs.tag }}
@@ -721,8 +728,11 @@ jobs:
               --input dist/publish/packs-manifest.json \
               --sig dist/publish/packs-manifest.json.sig \
               --pubkey-env UPDATER_ED25519_PUBLIC_KEY_HEX
+
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
           else
             echo "WARNING: UPDATER_ED25519_* secrets unset; skipping Ed25519 .sig signing (unsigned release)." >&2
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -735,7 +745,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: ${{ steps.sign_manifests.outputs.signed != 'true' }}
           files: dist/publish/*
           generate_release_notes: true
           fail_on_unmatched_files: true
