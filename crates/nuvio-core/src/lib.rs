@@ -27,9 +27,10 @@ pub use db::{
 pub use deeplink::{AppDeepLink, is_desktop_app_url, parse_app_deep_link};
 pub use error::AppError;
 pub use http::{
-    API_RESPONSE_MAX_BYTES, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
-    Ipv4FirstDnsResolver, build_http_client, constant_time_eq, ensure_rustls_ring_provider,
-    parse_retry_after_ms, read_bounded_bytes, read_bounded_text, sort_ipv4_first,
+    API_RESPONSE_MAX_BYTES, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT, Ipv4FirstDnsResolver, POOL_IDLE_TIMEOUT, POOL_MAX_IDLE_PER_HOST,
+    build_http_client, constant_time_eq, ensure_rustls_ring_provider, parse_retry_after_ms,
+    read_bounded_bytes, read_bounded_text, sort_ipv4_first,
 };
 pub use i18n::{
     DEVICE_LANGUAGE_TAG, I18nCatalog, cldr_plural_category, is_rtl, normalize_locale_tag,
@@ -51,7 +52,7 @@ pub use ram::{DemuxerBudget, NetworkBufferMode, RamTier, detect_total_ram_bytes}
 pub use redact::{is_loopback_host, is_loopback_url, redact_sensitive};
 pub use ssrf::{
     SafeDnsResolver, build_ssrf_http_client, is_blocked_ip, is_blocked_ipv4, is_blocked_ipv6,
-    validate_url_for_ssrf,
+    shared_ssrf_http_client, validate_url_for_ssrf,
 };
 pub use vault::{KEYRING_SERVICE, MASTER_KEY_USER, MasterKeyProvider, OsKeyringProvider, SecretVault};
 pub use wire_compat::*;

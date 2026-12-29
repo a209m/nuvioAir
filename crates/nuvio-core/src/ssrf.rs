@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -15,7 +15,8 @@ use reqwest::Client;
 use url::Url;
 
 use crate::http::{
-    DEFAULT_CONNECT_TIMEOUT, ensure_rustls_ring_provider, sort_ipv4_first,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, POOL_IDLE_TIMEOUT, POOL_MAX_IDLE_PER_HOST,
+    ensure_rustls_ring_provider, sort_ipv4_first,
 };
 use crate::policy::AppVersionPolicy;
 use crate::AppError;
@@ -215,6 +216,38 @@ impl Resolve for SafeDnsResolver {
     }
 }
 
+static SHARED_SSRF_PUBLIC: OnceLock<Client> = OnceLock::new();
+static SHARED_SSRF_PRIVATE: OnceLock<Client> = OnceLock::new();
+
+/// Returns a process-wide pooled SSRF-guarded `reqwest::Client` (no global request timeout;
+/// callers apply per-request `.timeout(...)` for short calls while streaming transfers rely on
+/// `DEFAULT_READ_TIMEOUT`). Errors are never cached.
+pub fn shared_ssrf_http_client(allow_private_network: bool) -> Result<Client, AppError> {
+    let slot = if allow_private_network {
+        &SHARED_SSRF_PRIVATE
+    } else {
+        &SHARED_SSRF_PUBLIC
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    ensure_rustls_ring_provider();
+    let built = Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .dns_resolver(Arc::new(SafeDnsResolver::new(allow_private_network)))
+        .user_agent(AppVersionPolicy::user_agent())
+        .redirect(Policy::none())
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .read_timeout(DEFAULT_READ_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .referer(false)
+        .build()
+        .map_err(|e| AppError::Network(format!("failed to build shared SSRF HTTP client: {e}")))?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
 /// Builds a `reqwest::Client` using `rustls` (`ring`), `.no_proxy()`, and `SafeDnsResolver`.
 /// No cookie jar is used (`reqwest` is built without the `cookies` feature, so cookies never leak).
 /// Redirects are forced to `Policy::none()` whenever `!allow_private_network` (preventing
@@ -238,6 +271,9 @@ pub fn build_ssrf_http_client(
         .redirect(policy)
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(request_timeout)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .referer(false)
         .build()
         .map_err(|e| AppError::Network(format!("failed to build SSRF HTTP client: {e}")))
 }
@@ -320,5 +356,17 @@ mod tests {
         assert!(validate_url_for_ssrf("file:///etc/passwd", true).is_err());
         assert!(validate_url_for_ssrf("http://127.0.0.1:8080/ok", true).is_ok());
         assert!(validate_url_for_ssrf("https://example.com/api", false).is_ok());
+    }
+
+    #[test]
+    fn shared_ssrf_clients_initialize_independently() {
+        let public_a = shared_ssrf_http_client(false);
+        let private_a = shared_ssrf_http_client(true);
+        assert!(public_a.is_ok());
+        assert!(private_a.is_ok());
+        assert!(shared_ssrf_http_client(false).is_ok());
+        assert!(shared_ssrf_http_client(true).is_ok());
+        assert!(SHARED_SSRF_PUBLIC.get().is_some());
+        assert!(SHARED_SSRF_PRIVATE.get().is_some());
     }
 }

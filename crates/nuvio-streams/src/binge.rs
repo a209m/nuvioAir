@@ -14,10 +14,18 @@ pub struct BingeGroupEntry {
     pub info_hash: Option<String>,
 }
 
+pub const MAX_BINGE_GROUP_ENTRIES: usize = 128;
+
+#[derive(Debug, Default)]
+struct BingeGroupCacheInner {
+    seq: u64,
+    map: HashMap<String, (BingeGroupEntry, u64)>,
+}
+
 /// In-memory binge-group cache keyed by content ID, storing group, filename, and infoHash.
 #[derive(Debug, Default)]
 pub struct BingeGroupCache {
-    entries: Mutex<HashMap<String, BingeGroupEntry>>,
+    entries: Mutex<BingeGroupCacheInner>,
 }
 
 impl BingeGroupCache {
@@ -32,24 +40,45 @@ impl BingeGroupCache {
         filename: Option<&str>,
         info_hash: Option<&str>,
     ) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.insert(
-                hashed_key("binge_group_", content_id),
-                BingeGroupEntry {
-                    binge_group: binge_group.to_owned(),
-                    filename: filename.filter(|s| !s.trim().is_empty()).map(str::to_owned),
-                    info_hash: info_hash.filter(|s| !s.trim().is_empty()).map(str::to_owned),
-                },
+        if let Ok(mut inner) = self.entries.lock() {
+            let key = hashed_key("binge_group_", content_id);
+            if !inner.map.contains_key(&key)
+                && inner.map.len() >= MAX_BINGE_GROUP_ENTRIES
+                && let Some(lru_key) = inner
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                inner.map.remove(&lru_key);
+            }
+            inner.seq = inner.seq.wrapping_add(1);
+            let seq = inner.seq;
+            inner.map.insert(
+                key,
+                (
+                    BingeGroupEntry {
+                        binge_group: binge_group.to_owned(),
+                        filename: filename.filter(|s| !s.trim().is_empty()).map(str::to_owned),
+                        info_hash: info_hash.filter(|s| !s.trim().is_empty()).map(str::to_owned),
+                    },
+                    seq,
+                ),
             );
         }
     }
 
     pub fn get_entry(&self, content_id: &str) -> Option<BingeGroupEntry> {
-        self.entries
-            .lock()
-            .ok()?
-            .get(&hashed_key("binge_group_", content_id))
-            .cloned()
+        let mut inner = self.entries.lock().ok()?;
+        let key = hashed_key("binge_group_", content_id);
+        let next_seq = inner.seq.wrapping_add(1);
+        let cloned = {
+            let (entry, seq) = inner.map.get_mut(&key)?;
+            *seq = next_seq;
+            entry.clone()
+        };
+        inner.seq = next_seq;
+        Some(cloned)
     }
 
     pub fn get(&self, content_id: &str) -> Option<String> {
@@ -65,8 +94,8 @@ impl BingeGroupCache {
     }
 
     pub fn remove(&self, content_id: &str) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.remove(&hashed_key("binge_group_", content_id));
+        if let Ok(mut inner) = self.entries.lock() {
+            inner.map.remove(&hashed_key("binge_group_", content_id));
         }
     }
 }
@@ -227,4 +256,27 @@ fn replace_anime_dash_ep(filename: &str, current_episode: i32, next_episode: i32
     let version_suffix = &m.as_str()[sep.len() + e_str.len()..];
     let repl = format!("{sep}{:0e_width$}{version_suffix}", next_episode, e_width = e_str.len());
     Some(format!("{}{repl}{}", &filename[..m.start()], &filename[m.end()..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binge_group_cache_lru_keeps_hit_alive_past_cap() {
+        let cache = BingeGroupCache::new();
+        for i in 0..MAX_BINGE_GROUP_ENTRIES {
+            cache.save(&format!("id-{i}"), &format!("grp-{i}"), None, None);
+        }
+        assert_eq!(cache.get("id-0").as_deref(), Some("grp-0"));
+        cache.save("id-new", "grp-new", None, None);
+
+        assert_eq!(
+            cache.entries.lock().unwrap().map.len(),
+            MAX_BINGE_GROUP_ENTRIES
+        );
+        assert_eq!(cache.get("id-0").as_deref(), Some("grp-0"));
+        assert!(cache.get_entry("id-1").is_none());
+        assert_eq!(cache.get("id-new").as_deref(), Some("grp-new"));
+    }
 }

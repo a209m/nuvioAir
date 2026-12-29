@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { createSignal, onCleanup, onMount } from "solid-js";
+import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { ipc, isTopBandDoubleClick, isWindowDragCandidate, type TopBandTap } from "../core/ipc";
 import styles from "./WindowTitlebar.module.css";
 
@@ -138,6 +138,13 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
     lastValidDown = null;
   };
 
+  const handleVisibilityChange = () => {
+    if (document.hidden) {
+      setHovered(false);
+      setFocusWithin(false);
+    }
+  };
+
   onMount(() => {
     const initSeq = maximizeSeq;
     void ipc
@@ -170,6 +177,7 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
     document.addEventListener("pointermove", handleDocumentPointerMove);
     document.addEventListener("pointerup", clearPendingDrag);
     document.addEventListener("pointercancel", clearPendingDrag);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("blur", handleWindowBlur);
 
     onCleanup(() => {
@@ -181,6 +189,7 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
       document.removeEventListener("pointermove", handleDocumentPointerMove);
       document.removeEventListener("pointerup", clearPendingDrag);
       document.removeEventListener("pointercancel", clearPendingDrag);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleWindowBlur);
     });
   });
@@ -199,18 +208,21 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
     <div
       class={styles.stripWrap}
       data-no-drag="true"
+      style={{
+        "min-width": "calc(132 * var(--dp))",
+        "min-height": "calc(32 * var(--dp))",
+      }}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
       onFocusIn={() => setFocusWithin(true)}
       onFocusOut={handleFocusOut}
     >
-      <div
-        class={`${styles.strip} ${props.playerActive ? styles.stripPlayer : ""} ${
-          hiddenInPlayer() ? styles.stripHidden : ""
-        }`}
-        role="toolbar"
-        aria-label="Window controls"
-      >
+      <Show when={!hiddenInPlayer()}>
+        <div
+          class={`${styles.strip} ${props.playerActive ? styles.stripPlayer : ""}`}
+          role="toolbar"
+          aria-label="Window controls"
+        >
         <button
           type="button"
           class={styles.btn}
@@ -287,6 +299,7 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
           </svg>
         </button>
       </div>
+      </Show>
     </div>
   );
 }

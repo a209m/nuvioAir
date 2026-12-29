@@ -15,6 +15,9 @@ use crate::AppError;
 pub const API_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const POOL_MAX_IDLE_PER_HOST: usize = 4;
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 static RING_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
 
@@ -73,6 +76,9 @@ pub fn build_http_client(
         .redirect(policy)
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(request_timeout)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .referer(false)
         .build()
         .map_err(|e| AppError::Network(format!("failed to build HTTP client: {e}")))
 }

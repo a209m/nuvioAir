@@ -12,14 +12,14 @@ use nuvio_cloud::trackers::{
     should_store_progress,
 };
 use nuvio_cloud::{MemberTier, render_qr_svg};
-use nuvio_core::{AppError, AppStorage, build_ssrf_http_client, read_bounded_bytes};
+use nuvio_core::{AppError, AppStorage, read_bounded_bytes, shared_ssrf_http_client};
 use nuvio_os::{
     DEFAULT_MAX_UPDATE_BYTES, DISCORD_DEFAULT_CLIENT_ID, DISCORD_RECONNECT_BACKOFF, DiscordIpcClient,
     LogLevel, MAX_MANIFEST_BYTES, MAX_SIG_BYTES, MediaControlCommand, MediaMetadata,
     MediaPlaybackStatus, PresenceSnapshot, UpdateInstallerKind, download_verified_artifact_atomic,
     is_flatpak_environment, parse_sha256sums, scrub_sensitive_text, select_best_update_artifact,
-    send_ssrf_get_manual_redirects_tracked, snapshot_to_discord_activity, sync_crash_hook,
-    verify_checksums_signature,
+    snapshot_to_discord_activity, sync_crash_hook,
+    updater::send_ssrf_get_manual_redirects_tracked_with_timeout, verify_checksums_signature,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -475,7 +475,7 @@ impl Default for SystemSettingsDto {
         Self {
             minimize_to_tray: false,
             start_on_boot: false,
-            renderer_backend: "gpu".to_owned(),
+            renderer_backend: "gpu-next".to_owned(),
             discord_rpc_enabled: false,
             sentry_enabled: false,
             controller_enabled: true,
@@ -619,6 +619,8 @@ struct LocalPlaybackSettings {
     hw_decode: String,
     #[serde(default = "default_network_buffer_mode")]
     network_buffer_mode: String,
+    #[serde(default)]
+    network_buffer_mode_explicit: Option<bool>,
     rtx_vsr_enabled: bool,
     rtx_hdr_enabled: bool,
     keep_awake_during_playback: bool,
@@ -631,6 +633,7 @@ impl Default for LocalPlaybackSettings {
         Self {
             hw_decode: d.hw_decode,
             network_buffer_mode: d.network_buffer_mode,
+            network_buffer_mode_explicit: None,
             rtx_vsr_enabled: d.rtx_vsr_enabled,
             rtx_hdr_enabled: d.rtx_hdr_enabled,
             keep_awake_during_playback: d.keep_awake_during_playback,
@@ -639,10 +642,24 @@ impl Default for LocalPlaybackSettings {
     }
 }
 
+fn is_network_buffer_mode_explicit(local: &LocalPlaybackSettings) -> bool {
+    match local.network_buffer_mode_explicit {
+        Some(explicit) => explicit,
+        None => {
+            validate_network_buffer_mode(&local.network_buffer_mode)
+                .ok()
+                .as_deref()
+                != Some("balanced")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LocalSystemSettings {
     start_on_boot: bool,
     renderer_backend: String,
+    #[serde(default)]
+    renderer_backend_explicit: Option<bool>,
     discord_rpc_enabled: bool,
     sentry_enabled: bool,
     auto_check_updates: bool,
@@ -654,6 +671,7 @@ impl Default for LocalSystemSettings {
         Self {
             start_on_boot: d.start_on_boot,
             renderer_backend: d.renderer_backend,
+            renderer_backend_explicit: None,
             discord_rpc_enabled: d.discord_rpc_enabled,
             sentry_enabled: d.sentry_enabled,
             auto_check_updates: d.auto_check_updates,
@@ -731,10 +749,16 @@ pub(crate) fn load_system_settings_sync(
         .unwrap_or_default();
     let shell =
         crate::facade::load_shell_prefs_for_profile_sync(storage, profile_index).unwrap_or_default();
+    let renderer_backend = if local.renderer_backend_explicit == Some(true) {
+        validate_renderer_backend(&local.renderer_backend)
+            .unwrap_or_else(|_| "gpu-next".to_owned())
+    } else {
+        "gpu-next".to_owned()
+    };
     SystemSettingsDto {
         minimize_to_tray: shell.close_to_tray,
         start_on_boot: local.start_on_boot,
-        renderer_backend: local.renderer_backend,
+        renderer_backend,
         discord_rpc_enabled: local.discord_rpc_enabled,
         sentry_enabled: local.sentry_enabled,
         controller_enabled: shell.controller_enabled,
@@ -1296,12 +1320,39 @@ impl AppFacade {
         load_playback_settings_sync(&self.storage, self.active_profile_index())
     }
 
+    pub fn explicit_network_buffer_mode(&self) -> Option<nuvio_core::NetworkBufferMode> {
+        let local = self
+            .storage
+            .get_kv(KV_PLAYBACK_LOCAL_SETTINGS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<LocalPlaybackSettings>(&raw).ok())
+            .unwrap_or_default();
+        if is_network_buffer_mode_explicit(&local) {
+            nuvio_core::NetworkBufferMode::parse(&local.network_buffer_mode)
+        } else {
+            None
+        }
+    }
+
+    pub fn system_settings(&self) -> SystemSettingsDto {
+        load_system_settings_sync(&self.storage, self.active_profile_index())
+    }
+
     pub fn settings_update_playback(
         &self,
         patch: PlaybackSettingsPatch,
     ) -> Result<PlaybackSettingsDto, AppError> {
         let profile = self.active_profile_index();
         let mut current = load_playback_settings_sync(&self.storage, profile);
+        let prev_local = self
+            .storage
+            .get_kv(KV_PLAYBACK_LOCAL_SETTINGS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<LocalPlaybackSettings>(&raw).ok())
+            .unwrap_or_default();
+        let mut buffer_explicit = is_network_buffer_mode_explicit(&prev_local);
         let mut cloud_dirty = false;
         let mut local_dirty = false;
 
@@ -1328,6 +1379,7 @@ impl AppFacade {
         if let Some(v) = patch.hw_decode { current.hw_decode = validate_hw_decode(&v)?; local_dirty = true; }
         if let Some(v) = patch.network_buffer_mode {
             current.network_buffer_mode = validate_network_buffer_mode(&v)?;
+            buffer_explicit = true;
             local_dirty = true;
         }
         if let Some(v) = patch.rtx_vsr_enabled { current.rtx_vsr_enabled = v; local_dirty = true; }
@@ -1374,6 +1426,7 @@ impl AppFacade {
             let local = LocalPlaybackSettings {
                 hw_decode: current.hw_decode.clone(),
                 network_buffer_mode: current.network_buffer_mode.clone(),
+                network_buffer_mode_explicit: Some(buffer_explicit),
                 rtx_vsr_enabled: current.rtx_vsr_enabled,
                 rtx_hdr_enabled: current.rtx_hdr_enabled,
                 keep_awake_during_playback: current.keep_awake_during_playback,
@@ -1392,6 +1445,14 @@ impl AppFacade {
         patch: SystemSettingsPatch,
     ) -> Result<SystemSettingsDto, AppError> {
         let mut current = load_system_settings_sync(&self.storage, self.active_profile_index());
+        let prev_local = self
+            .storage
+            .get_kv(KV_SYSTEM_SETTINGS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<LocalSystemSettings>(&raw).ok())
+            .unwrap_or_default();
+        let mut renderer_backend_explicit = prev_local.renderer_backend_explicit == Some(true);
         let mut shell_patch = ShellPrefsPatch::default();
         let mut shell_dirty = false;
         if let Some(v) = patch.minimize_to_tray {
@@ -1415,7 +1476,11 @@ impl AppFacade {
 
         let mut local_dirty = false;
         if let Some(v) = patch.start_on_boot { current.start_on_boot = v; local_dirty = true; }
-        if let Some(v) = patch.renderer_backend { current.renderer_backend = validate_renderer_backend(&v)?; local_dirty = true; }
+        if let Some(v) = patch.renderer_backend {
+            current.renderer_backend = validate_renderer_backend(&v)?;
+            renderer_backend_explicit = true;
+            local_dirty = true;
+        }
         if let Some(v) = patch.discord_rpc_enabled {
             current.discord_rpc_enabled = v;
             local_dirty = true;
@@ -1441,6 +1506,7 @@ impl AppFacade {
             let local = LocalSystemSettings {
                 start_on_boot: current.start_on_boot,
                 renderer_backend: current.renderer_backend.clone(),
+                renderer_backend_explicit: Some(renderer_backend_explicit),
                 discord_rpc_enabled: current.discord_rpc_enabled,
                 sentry_enabled: current.sentry_enabled,
                 auto_check_updates: current.auto_check_updates,
@@ -1647,12 +1713,13 @@ impl AppFacade {
             });
         }
 
-        let client =
-            build_ssrf_http_client(env.allow_private_network, true, Duration::from_secs(10))?;
-        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked(
+        let client = shared_ssrf_http_client(env.allow_private_network)?;
+        let req_timeout = Some(Duration::from_secs(10));
+        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked_with_timeout(
             &client,
             manifest_url,
             env.allow_private_network,
+            req_timeout,
         )
         .await?;
         let manifest_bytes = read_bounded_bytes(manifest_resp, MAX_MANIFEST_BYTES).await?;
@@ -1673,10 +1740,11 @@ impl AppFacade {
         } else {
             format!("{manifest_url}.sig")
         };
-        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked(
+        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked_with_timeout(
             &client,
             &effective_sig_url,
             env.allow_private_network,
+            req_timeout,
         )
         .await?;
         let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
@@ -1769,12 +1837,13 @@ impl AppFacade {
             ));
         }
 
-        let client =
-            build_ssrf_http_client(env.allow_private_network, true, Duration::from_secs(15))?;
-        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked(
+        let client = shared_ssrf_http_client(env.allow_private_network)?;
+        let req_timeout = Some(Duration::from_secs(15));
+        let (manifest_resp, pinned_release) = send_ssrf_get_manual_redirects_tracked_with_timeout(
             &client,
             manifest_url,
             env.allow_private_network,
+            req_timeout,
         )
         .await?;
         let manifest_bytes = read_bounded_bytes(manifest_resp, MAX_MANIFEST_BYTES).await?;
@@ -1795,10 +1864,11 @@ impl AppFacade {
         } else {
             format!("{manifest_url}.sig")
         };
-        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked(
+        let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked_with_timeout(
             &client,
             &effective_sig_url,
             env.allow_private_network,
+            req_timeout,
         )
         .await?;
         let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
@@ -2313,6 +2383,91 @@ mod tests {
         assert_eq!(all.system.renderer_backend, "gpu-next");
         assert!(all.system.discord_rpc_enabled);
         assert!(all.system.sentry_enabled);
+    }
+
+    #[test]
+    fn explicit_network_buffer_mode_tracks_user_override() {
+        let (_dir, facade) = setup("buffer-explicit");
+        assert_eq!(facade.explicit_network_buffer_mode(), None);
+
+        facade
+            .settings_update_playback(PlaybackSettingsPatch {
+                hw_decode: Some("d3d11va".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(facade.explicit_network_buffer_mode(), None);
+
+        facade
+            .settings_update_playback(PlaybackSettingsPatch {
+                network_buffer_mode: Some("balanced".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            facade.explicit_network_buffer_mode(),
+            Some(nuvio_core::NetworkBufferMode::Balanced)
+        );
+
+        facade
+            .settings_update_playback(PlaybackSettingsPatch {
+                network_buffer_mode: Some("large".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            facade.explicit_network_buffer_mode(),
+            Some(nuvio_core::NetworkBufferMode::Large)
+        );
+    }
+
+    #[test]
+    fn legacy_network_buffer_mode_preserves_non_default_selection() {
+        let (_dir, facade) = setup("buffer-legacy");
+        for (mode, expected) in [
+            ("large", Some(nuvio_core::NetworkBufferMode::Large)),
+            ("low", Some(nuvio_core::NetworkBufferMode::Low)),
+            ("balanced", None),
+        ] {
+            let legacy = serde_json::json!({
+                "hw_decode": "auto",
+                "network_buffer_mode": mode,
+                "rtx_vsr_enabled": false,
+                "rtx_hdr_enabled": false,
+                "keep_awake_during_playback": true,
+                "os_media_controls_enabled": true
+            });
+            facade
+                .storage()
+                .set_kv(KV_PLAYBACK_LOCAL_SETTINGS, &legacy.to_string())
+                .unwrap();
+            assert_eq!(facade.explicit_network_buffer_mode(), expected, "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn legacy_renderer_backend_defaults_to_gpu_next_until_explicit() {
+        let (_dir, facade) = setup("renderer-legacy");
+        let legacy = serde_json::json!({
+            "start_on_boot": false,
+            "renderer_backend": "gpu",
+            "discord_rpc_enabled": false,
+            "sentry_enabled": false,
+            "auto_check_updates": true
+        });
+        facade
+            .storage()
+            .set_kv(KV_SYSTEM_SETTINGS, &legacy.to_string())
+            .unwrap();
+        assert_eq!(facade.system_settings().renderer_backend, "gpu-next");
+
+        facade
+            .settings_update_system(SystemSettingsPatch {
+                renderer_backend: Some("gpu".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(facade.system_settings().renderer_backend, "gpu");
     }
 
     #[test]

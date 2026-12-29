@@ -1,3 +1,4 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   createEffect,
   createMemo,
@@ -130,6 +131,7 @@ export interface PlayerOverlayProps {
   telemetry: TelemetrySnapshot;
   isFullscreen: boolean;
   overlayTitlebarActive?: boolean;
+  globalOverlayOpen?: boolean;
   onChromeVisibleChange?: (visible: boolean) => void;
   onToggleFullscreen?: () => void;
   onExit: () => void;
@@ -244,6 +246,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
 
   const [chromeVisible, setChromeVisible] = createSignal(true);
   const [dragging, setDragging] = createSignal(false);
+  const [pointerInteracting, setPointerInteracting] = createSignal(false);
   const [scrubFraction, setScrubFraction] = createSignal(0);
   const [hoverFraction, setHoverFraction] = createSignal<number | null>(null);
   const [showRemaining, setShowRemaining] = createSignal(false);
@@ -624,7 +627,8 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   });
 
   let rootRef: HTMLDivElement | undefined;
-  let bottomBarRef: HTMLElement | undefined;
+  const [bottomBarEl, setBottomBarEl] = createSignal<HTMLElement | undefined>(undefined);
+  let resizeObserver: ResizeObserver | undefined;
   let trackRef: HTMLDivElement | undefined;
   let hideTimer: number | undefined;
   let toastTimer: number | undefined;
@@ -716,7 +720,11 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       rootRef.style.setProperty("--skip-prompt-lift", "90px");
       return;
     }
-    const bottomRect = bottomBarRef ? bottomBarRef.getBoundingClientRect() : null;
+    const el = bottomBarEl();
+    const bottomRect =
+      el && el.isConnected && !untrack(overlayIdle) && !untrack(pipLocked)
+        ? el.getBoundingClientRect()
+        : null;
     const distFromBottom = bottomRect
       ? Math.max(0, window.innerHeight - bottomRect.top)
       : 136;
@@ -866,6 +874,8 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       !props.initialError &&
       !hasEndError() &&
       !dragging() &&
+      !pointerInteracting() &&
+      !props.globalOverlayOpen &&
       !activeModal() &&
       !partyDrawerOpen() &&
       partyState()?.active !== true &&
@@ -878,6 +888,18 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       !resumePrompt() &&
       (parentalDone() || parentalWarnings().length === 0),
   );
+
+  const bottomBarVisible = () => !overlayIdle() && !pipLocked();
+
+  createEffect(() => {
+    const el = bottomBarVisible() ? bottomBarEl() : undefined;
+    const connected = el && el.isConnected ? el : undefined;
+    if (connected) resizeObserver?.observe(connected);
+    syncOverlayGeometry();
+    onCleanup(() => {
+      if (connected) resizeObserver?.unobserve(connected);
+    });
+  });
 
   createEffect(() => {
     if (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) return;
@@ -1168,12 +1190,30 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     }
   };
 
+  const handleRootPointerDown = (e: PointerEvent) => {
+    if (e.target !== rootRef) {
+      setPointerInteracting(true);
+    }
+  };
+
+  const clearPointerInteracting = () => {
+    setPointerInteracting(false);
+  };
+
+  const handleWindowBlur = () => {
+    stopHoldSpeed();
+    setPointerInteracting(false);
+  };
+
   onMount(() => {
     document.documentElement.classList.add("player-active");
     document.body.classList.add("player-active");
+    rootRef?.addEventListener("pointerdown", handleRootPointerDown, true);
+    window.addEventListener("pointerup", clearPointerInteracting);
+    window.addEventListener("pointercancel", clearPointerInteracting);
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
-    window.addEventListener("blur", stopHoldSpeed);
+    window.addEventListener("blur", handleWindowBlur);
     let prevDocBg = "";
     let prevBodyBg = "";
     let devStyleEl: HTMLStyleElement | undefined;
@@ -1304,11 +1344,75 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       }
     }
 
-    let resizeObserver: ResizeObserver | undefined;
+    let unlistenWake: UnlistenFn | null = null;
+    if (isTauriRuntime()) {
+      void listen<{ reason?: string; vk?: number }>("player://overlay-wake", (event) => {
+        if (disposed) return;
+        resetHideTimer();
+        rootRef?.focus({ preventScroll: true });
+        if (event.payload?.reason === "dblclick") {
+          requestToggleFullscreen(false);
+        }
+        const vk = event.payload?.vk;
+        if (typeof vk === "number") {
+          switch (vk) {
+            case 0x20: // Space
+            case 0x4b: // K
+              if (!activeModal()) {
+                void dispatchAction({ type: "keyboardToggle" });
+              }
+              break;
+            case 0x25: // ArrowLeft
+              void dispatchAction({ type: "seekBack" });
+              break;
+            case 0x27: // ArrowRight
+              void dispatchAction({ type: "seekForward" });
+              break;
+            case 0x26: // ArrowUp
+              {
+                const vol = Math.min(200, Math.round(props.telemetry.volume) + 5);
+                void dispatchAction({ type: "volumeChange", level: vol / 100 });
+                showToastMsg(`Volume ${vol}%`);
+              }
+              break;
+            case 0x28: // ArrowDown
+              {
+                const vol = Math.max(0, Math.round(props.telemetry.volume) - 5);
+                void dispatchAction({ type: "volumeChange", level: vol / 100 });
+                showToastMsg(`Volume ${vol}%`);
+              }
+              break;
+            case 0x4d: // M
+              toggleMute();
+              break;
+            case 0x46: // F
+              requestToggleFullscreen(false);
+              break;
+            case 0x1b: // Escape
+              if (props.isFullscreen) requestToggleFullscreen(true);
+              break;
+            default:
+              break;
+          }
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenWake = fn;
+          }
+        })
+        .catch((err) => {
+          console.debug("overlay-wake listen failed:", normalizeError(err));
+        });
+    }
+
     if (typeof ResizeObserver !== "undefined" && rootRef) {
       resizeObserver = new ResizeObserver(() => syncOverlayGeometry());
       resizeObserver.observe(rootRef);
-      if (bottomBarRef) resizeObserver.observe(bottomBarRef);
+      const initialBottom = untrack(() => (bottomBarVisible() ? bottomBarEl() : undefined));
+      if (initialBottom?.isConnected) resizeObserver.observe(initialBottom);
     }
     syncOverlayGeometry();
     resetHideTimer();
@@ -1320,7 +1424,10 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         devStyleEl?.remove();
         if (rootRef) delete rootRef.dataset.devSettled;
       }
+      unlistenWake?.();
+      unlistenWake = null;
       resizeObserver?.disconnect();
+      resizeObserver = undefined;
       for (const off of partyUnlisteners.splice(0)) off();
     });
   });
@@ -1332,9 +1439,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     });
     document.documentElement.classList.remove("player-active");
     document.body.classList.remove("player-active");
+    rootRef?.removeEventListener("pointerdown", handleRootPointerDown, true);
+    window.removeEventListener("pointerup", clearPointerInteracting);
+    window.removeEventListener("pointercancel", clearPointerInteracting);
     window.removeEventListener("keydown", handleKeyDown);
     window.removeEventListener("keyup", handleKeyUp);
-    window.removeEventListener("blur", stopHoldSpeed);
+    window.removeEventListener("blur", handleWindowBlur);
     if (hideTimer !== undefined) window.clearTimeout(hideTimer);
     if (toastTimer !== undefined) window.clearTimeout(toastTimer);
     if (holdKeyTimer !== undefined) window.clearTimeout(holdKeyTimer);
@@ -1743,6 +1853,8 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       class={styles.overlay}
       dir="ltr"
       data-force-ltr="true"
+      tabIndex={-1}
+      style={{ outline: "none" }}
       onPointerMove={() => resetHideTimer()}
       onPointerDown={(e) => {
         if (
@@ -1797,19 +1909,22 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       }}
     >
       {/* Exact upstream non-blocking top & bottom scrim gradients */}
-      <div
-        class={`${styles.topGradient} ${chromeVisible() && !pipLocked() ? "" : styles.hiddenChrome}`}
-        aria-hidden="true"
-      />
-      <div
-        class={`${styles.bottomGradient} ${chromeVisible() && !pipLocked() ? "" : styles.hiddenChrome}`}
-        aria-hidden="true"
-      />
+      <Show when={!overlayIdle() && !pipLocked()}>
+        <div
+          class={`${styles.topGradient} ${chromeVisible() ? "" : styles.hiddenChrome}`}
+          aria-hidden="true"
+        />
+        <div
+          class={`${styles.bottomGradient} ${chromeVisible() ? "" : styles.hiddenChrome}`}
+          aria-hidden="true"
+        />
+      </Show>
 
       {/* Top Bar — right-only action strip matching controls.html:194-205 (hidden behind active modal) */}
-      <header
-        class={`${styles.topBar} ${chromeVisible() && !pipLocked() && !activeModal() && !partyDrawerOpen() ? "" : styles.hiddenChrome}`}
-      >
+      <Show when={!overlayIdle() && !pipLocked() && !activeModal() && !partyDrawerOpen()}>
+        <header
+          class={`${styles.topBar} ${chromeVisible() ? "" : styles.hiddenChrome}`}
+        >
         <nav class={styles.headerActions} aria-label="Player actions">
           <Show when={props.imdbId}>
             <button
@@ -1915,6 +2030,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           </button>
         </nav>
       </header>
+      </Show>
 
       {/* Top-center floating Watch Party pill matching controls.html:207-211 + party.css:5-28 */}
       <Show when={chromeVisible() && !pipLocked() && !activeModal() && !partyDrawerOpen() && partyState()?.active ? partyState() : null}>
@@ -1969,6 +2085,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         </Show>
         <Show
           when={
+            !overlayIdle() &&
             !activeError() &&
             !telemetry().buffering &&
             !activeModal() &&
@@ -2685,10 +2802,11 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       </Show>
 
       {/* Bottom Bar & Scrub Timeline — metadata sits bottom-left above timeline matching controls.html:257-268 */}
-      <footer
-        ref={bottomBarRef}
-        class={`${styles.bottomBar} ${chromeVisible() && !pipLocked() ? "" : styles.hiddenChrome}`}
-      >
+      <Show when={bottomBarVisible()}>
+        <footer
+          ref={setBottomBarEl}
+          class={`${styles.bottomBar} ${chromeVisible() ? "" : styles.hiddenChrome}`}
+        >
         <section class={styles.metadata} aria-label="Playback metadata">
           <div class={styles.mediaTitle}>{displayTitle()}</div>
           <Show when={episodeLabel()}>
@@ -2999,6 +3117,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           </div>
         </div>
       </footer>
+      </Show>
 
       {/* PiP Lock Shield */}
       <Show when={pipLocked()}>

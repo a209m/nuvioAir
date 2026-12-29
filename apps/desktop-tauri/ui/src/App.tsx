@@ -21,6 +21,7 @@ import { OverlayScrollbar } from "./components/OverlayScrollbar";
 import { WindowTitlebar } from "./components/WindowTitlebar";
 import { listen } from "@tauri-apps/api/event";
 import {
+  hasActiveToasts,
   LoadingArc,
   NuvioDialog,
   primitiveStyles,
@@ -2152,6 +2153,7 @@ export function App() {
                   p2pStats={p2pStats()}
                   isFullscreen={isFullscreen()}
                   overlayTitlebarActive={showWindowTitlebar()}
+                  globalOverlayOpen={updatePromptOpen() || hasActiveToasts() || splashVisible()}
                   onChromeVisibleChange={setPlayerChromeVisible}
                   onToggleFullscreen={() => void toggleFullscreen()}
                   onExit={() => void exitPlayer()}

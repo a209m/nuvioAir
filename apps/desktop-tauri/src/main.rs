@@ -5,7 +5,7 @@ mod tauri_ui_host;
 mod tray;
 mod windows_uri;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,22 @@ pub(crate) struct AppState {
     tray_available: AtomicBool,
     webview_suspend_gen: AtomicU64,
     webview_hidden_to_tray: AtomicBool,
+    webview_hidden_for_idle_playback: AtomicBool,
+    overlay_idle_requested: AtomicBool,
+    overlay_idle_skip_windows: Mutex<Option<Vec<(f64, f64)>>>,
+    webview_idle_hide_gen: AtomicU64,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    idle_hide_started_at: Mutex<Option<Instant>>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    idle_hide_cursor_packed: AtomicI64,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    idle_subclass_installed: AtomicBool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    idle_top_subclass_installed: AtomicBool,
+    idle_wake_count: AtomicU64,
+    bench_telemetry_last_write: Mutex<Option<Instant>>,
+    bench_telemetry_last_snap: Mutex<Option<TelemetrySnapshot>>,
+    bench_telemetry_path: Option<std::path::PathBuf>,
     fullscreen_restore_maximized: Mutex<bool>,
     fullscreen: AtomicBool,
     maximized: AtomicBool,
@@ -1708,6 +1724,7 @@ fn window_close_or_hide(
         hide_main_window_to_tray(&window, &state)
     } else {
         state.quitting.store(true, Ordering::SeqCst);
+        sync_windows_idle_playback_visibility(&app, &window, &state, false);
         teardown_player(&app, &state);
         window.close().map_err(|e| e.to_string())
     }
@@ -1965,9 +1982,15 @@ fn player_open_blocking(
     }
 
     let my_gen = state.player_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.overlay_idle_requested.store(false, Ordering::Release);
+    if let Ok(mut w) = state.overlay_idle_skip_windows.lock() {
+        *w = None;
+    }
+    sync_windows_idle_playback_visibility(&app, &window, &state, false);
     teardown_player_preserve_gen(&app, &state, false);
     let restore_memory_level_on_err = || {
         if state.player_gen.load(Ordering::SeqCst) == my_gen {
+            set_windows_webview2_transparent(&window, &state, false, Some(my_gen));
             sync_windows_webview2_memory_level(&window, &state);
         }
     };
@@ -1988,9 +2011,15 @@ fn player_open_blocking(
         .ok()
         .map(|f| f.playback_settings())
         .unwrap_or_default();
-    let demuxer_budget = NetworkBufferMode::parse(&playback_cfg.network_buffer_mode)
-        .unwrap_or_default()
-        .demuxer_budget();
+    let demuxer_override = state
+        .facade()
+        .ok()
+        .and_then(|f| f.explicit_network_buffer_mode())
+        .map(NetworkBufferMode::demuxer_budget);
+    let renderer_backend = state
+        .facade()
+        .ok()
+        .map(|f| f.system_settings().renderer_backend);
     let gpu_shader_cache_dir = state.facade().ok().map(|f| {
         let dir = f.storage().paths().cache_dir.join("mpv-shaders");
         let _ = std::fs::create_dir_all(&dir);
@@ -1999,12 +2028,13 @@ fn player_open_blocking(
     let cfg = MpvPlayerConfig {
         wid,
         options: MpvOptionsConfig {
-            demuxer_override: Some(demuxer_budget),
+            demuxer_override,
             is_local_media: is_local_media_target(&trimmed),
             gpu_shader_cache_dir,
             ..Default::default()
         },
         hw_decode: Some(playback_cfg.hw_decode),
+        renderer_backend,
         rtx_vsr: rtx_vsr.unwrap_or(playback_cfg.rtx_vsr_enabled),
         rtx_hdr: rtx_hdr.unwrap_or(playback_cfg.rtx_hdr_enabled),
         headers: format_player_http_headers(&trimmed, headers),
@@ -2025,10 +2055,12 @@ fn player_open_blocking(
         }
     };
 
+    set_windows_webview2_transparent(&window, &state, true, Some(my_gen));
     let party_facade = state.facade().ok();
     let party_last_ms = Arc::clone(&state.party_last_telemetry_ms);
     let party_inflight = Arc::clone(&state.party_telemetry_inflight);
     let party_started_at = state.started_at;
+    let bench_state = Arc::clone(&state);
     let handle = match MpvHandle::create(
         cfg,
         Arc::new(move |snap| {
@@ -2064,6 +2096,7 @@ fn player_open_blocking(
                     }
                 }
             }
+            write_bench_telemetry(&bench_state, Some(&snap), false);
             let _ = on_telemetry.send(snap);
         }),
     ) {
@@ -2111,6 +2144,25 @@ fn player_open_blocking(
         return (my_gen, Err("Player open cancelled during startup.".to_owned()));
     }
     sync_windows_webview2_memory_level(&window, &state);
+    let replay_idle = {
+        let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+        if state.overlay_idle_requested.load(Ordering::Acquire) {
+            let saved_windows = state
+                .overlay_idle_skip_windows
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(player) = guard.as_ref() {
+                player.set_overlay_idle(true, saved_windows);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if replay_idle && state.overlay_idle_requested.load(Ordering::Acquire) {
+        sync_windows_idle_playback_visibility(&app, &window, &state, true);
+    }
     if let Ok(facade) = state.facade() {
         facade.trim_caches_for_playback();
         let lower = trimmed.to_ascii_lowercase();
@@ -2135,10 +2187,16 @@ fn player_open_blocking(
 
 #[tauri::command]
 fn player_set_overlay_idle(
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     idle: bool,
     skip_windows: Option<Vec<(f64, f64)>>,
 ) {
+    state.overlay_idle_requested.store(idle, Ordering::Release);
+    if let Ok(mut saved) = state.overlay_idle_skip_windows.lock() {
+        *saved = if idle { skip_windows.clone() } else { None };
+    }
     if let Some(player) = state
         .player
         .lock()
@@ -2147,6 +2205,7 @@ fn player_set_overlay_idle(
     {
         player.set_overlay_idle(idle, skip_windows);
     }
+    sync_windows_idle_playback_visibility(&app, &window, &state, idle);
 }
 
 #[tauri::command]
@@ -4131,7 +4190,11 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
 }
 
 fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
-    state.player_gen.fetch_add(1, Ordering::SeqCst);
+    let teardown_gen = state.player_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.overlay_idle_requested.store(false, Ordering::Release);
+    if let Ok(mut w) = state.overlay_idle_skip_windows.lock() {
+        *w = None;
+    }
     if let Some(task) = state
         .p2p_stats_task
         .lock()
@@ -4174,8 +4237,16 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
         } else if was_pip {
             let _ = window.emit("window:pip-changed", false);
         }
+        set_windows_webview2_transparent(&window, state, false, Some(teardown_gen));
+        sync_windows_idle_playback_visibility(app, &window, state, false);
         sync_windows_webview2_memory_level(&window, state);
+    } else {
+        state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
+        state
+            .webview_hidden_for_idle_playback
+            .store(false, Ordering::Release);
     }
+    write_bench_telemetry(state, None, true);
     if !state.quitting.load(Ordering::SeqCst) {
         trim_host_memory_after_idle_or_teardown(state);
     }
@@ -4328,30 +4399,581 @@ fn resolve_player_wid(
     }
 }
 
-#[cfg(target_os = "windows")]
-fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_COLOR, ICoreWebView2Controller2,
+#[cfg(any(target_os = "windows", test))]
+fn pack_point(x: i32, y: i32) -> i64 {
+    ((x as i64) << 32) | (y as u32 as i64)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn unpack_point(p: i64) -> (i32, i32) {
+    ((p >> 32) as i32, p as i32)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_wake_on_mouse_move(
+    seed_x: i32,
+    seed_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    elapsed_ms: u128,
+) -> bool {
+    let dx = (i64::from(cur_x) - i64::from(seed_x)).abs();
+    let dy = (i64::from(cur_y) - i64::from(seed_y)).abs();
+    elapsed_ms >= 120 && (dx > 2 || dy > 2)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_ignore_keydown_repeat(vk: u32, lparam: isize) -> bool {
+    (lparam & 0x4000_0000) != 0 && matches!(vk, 0x20 | 0x1B | 0x46 | 0x4B | 0x4D)
+}
+
+fn write_bench_telemetry(state: &AppState, snap: Option<&TelemetrySnapshot>, force: bool) {
+    let Some(ref path) = state.bench_telemetry_path else {
+        return;
     };
+    if let Some(s) = snap {
+        if let Ok(mut last_snap) = state.bench_telemetry_last_snap.try_lock() {
+            *last_snap = Some(s.clone());
+        }
+    }
+    if !force {
+        let Ok(mut last_write) = state.bench_telemetry_last_write.try_lock() else {
+            return;
+        };
+        if last_write.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        *last_write = Some(Instant::now());
+    } else if let Ok(mut last_write) = state.bench_telemetry_last_write.try_lock() {
+        *last_write = Some(Instant::now());
+    }
+    let owned_snap;
+    let active_snap = if let Some(s) = snap {
+        Some(s)
+    } else {
+        owned_snap = state
+            .bench_telemetry_last_snap
+            .try_lock()
+            .ok()
+            .and_then(|g| g.clone());
+        owned_snap.as_ref()
+    };
+    let player_active = state
+        .player
+        .try_lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    let payload = serde_json::json!({
+        "vo": active_snap.map(|s| s.vo.as_str()).unwrap_or(""),
+        "gpu_api_env": std::env::var("NUVIO_MPV_GPU_API").unwrap_or_default(),
+        "hwdec": active_snap.map(|s| s.hwdec.as_str()).unwrap_or(""),
+        "dropped_frames": active_snap.map(|s| s.dropped_frames).unwrap_or(0),
+        "gamma": active_snap.map(|s| s.gamma.as_str()).unwrap_or(""),
+        "fps": active_snap.map(|s| s.fps).unwrap_or(0.0),
+        "paused": active_snap.map(|s| s.paused).unwrap_or(false),
+        "overlay_idle_hidden": state.webview_hidden_for_idle_playback.load(Ordering::Acquire),
+        "wake_count": state.idle_wake_count.load(Ordering::Relaxed),
+        "player_active": player_active,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+#[cfg(target_os = "windows")]
+const OPAQUE_BG_COLOR: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COLOR =
+    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COLOR {
+        A: 255,
+        R: 13,
+        G: 13,
+        B: 13,
+    };
+
+#[cfg(target_os = "windows")]
+const TRANSPARENT_BG_COLOR: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COLOR =
+    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_COLOR {
+        A: 0,
+        R: 0,
+        G: 0,
+        B: 0,
+    };
+
+#[cfg(target_os = "windows")]
+const IDLE_WAKE_SUBCLASS_ID: usize = 0x4E55_5649;
+#[cfg(target_os = "windows")]
+const IDLE_WAKE_TOP_SUBCLASS_ID: usize = 0x4E55_5650;
+
+#[cfg(target_os = "windows")]
+struct IdleWakeContext {
+    app: AppHandle,
+    state: Arc<AppState>,
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn set_mpv_child_hwnd_enabled(
+    parent_hwnd: windows_sys::Win32::Foundation::HWND,
+    enabled: bool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GWL_STYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_DISABLED,
+    };
+
+    // Toggle `WS_DISABLED` directly via `SetWindowLongPtrW` (no cross-thread synchronous `WM_ENABLE`
+    // deadlock into libmpv's VO thread). Also recurse direct children to cover `ChildHwnd` mode
+    // where `"mpv"` sits as a grandchild inside the `"STATIC"` host HWND.
+    const MPV_CLASS: [u16; 4] = [b'm' as u16, b'p' as u16, b'v' as u16, 0];
+    unsafe fn toggle_direct(
+        parent: windows_sys::Win32::Foundation::HWND,
+        enabled: bool,
+    ) {
+        let mut prev: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+        loop {
+            let child = unsafe { FindWindowExW(parent, prev, MPV_CLASS.as_ptr(), std::ptr::null()) };
+            if child.is_null() {
+                break;
+            }
+            let style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) };
+            let disabled_bit = WS_DISABLED as isize;
+            let next_style = if enabled {
+                style & !disabled_bit
+            } else {
+                style | disabled_bit
+            };
+            if next_style != style {
+                let _ = unsafe { SetWindowLongPtrW(child, GWL_STYLE, next_style) };
+            }
+            prev = child;
+        }
+    }
+
+    unsafe {
+        toggle_direct(parent_hwnd, enabled);
+        let mut prev: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+        loop {
+            let child = FindWindowExW(parent_hwnd, prev, std::ptr::null(), std::ptr::null());
+            if child.is_null() {
+                break;
+            }
+            toggle_direct(child, enabled);
+            prev = child;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn root_hwnd_or_self(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.is_null() { hwnd } else { root }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn restore_windows_webview2_visibility_and_focus(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
     use windows::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    unsafe {
+        let mut parent_hwnd = HWND::default();
+        let has_parent = controller.ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid();
+        if has_parent {
+            set_mpv_child_hwnd_enabled(parent_hwnd.0, true);
+        }
+        let _ = controller.SetIsVisible(true);
+        if has_parent && GetForegroundWindow() == root_hwnd_or_self(parent_hwnd.0) {
+            let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn trigger_idle_wake(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    reason: &'static str,
+    vk: Option<u32>,
+) {
+    state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
+    state.overlay_idle_requested.store(false, Ordering::Release);
+    if !state
+        .webview_hidden_for_idle_playback
+        .swap(false, Ordering::AcqRel)
+    {
+        return;
+    }
+    state.idle_wake_count.fetch_add(1, Ordering::Relaxed);
+    let app_clone = app.clone();
+    let st = Arc::clone(state);
+    let _ = app.run_on_main_thread(move || {
+        if !st.webview_hidden_to_tray.load(Ordering::SeqCst)
+            && !st.window_destroyed.load(Ordering::SeqCst)
+            && !st.quitting.load(Ordering::SeqCst)
+            && let Some(window) = app_clone.get_webview_window("main")
+        {
+            let st_wv = Arc::clone(&st);
+            let _ = window.with_webview(move |wv| {
+                if st_wv.webview_hidden_to_tray.load(Ordering::SeqCst)
+                    || st_wv
+                        .webview_hidden_for_idle_playback
+                        .load(Ordering::Acquire)
+                    || st_wv.window_destroyed.load(Ordering::SeqCst)
+                    || st_wv.quitting.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                unsafe {
+                    restore_windows_webview2_visibility_and_focus(&wv.controller());
+                }
+            });
+            let _ = window.emit(
+                "player://overlay-wake",
+                serde_json::json!({ "reason": reason, "vk": vk }),
+            );
+            write_bench_telemetry(&st, None, true);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn idle_playback_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uid: usize,
+    ref_data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN,
+    };
+
+    if msg == WM_NCDESTROY {
+        let res = unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(idle_playback_subclass_proc), uid);
+            if ref_data != 0 {
+                let ctx = &*(ref_data as *const IdleWakeContext);
+                if uid == IDLE_WAKE_SUBCLASS_ID {
+                    ctx.state
+                        .idle_subclass_installed
+                        .store(false, Ordering::Release);
+                } else if uid == IDLE_WAKE_TOP_SUBCLASS_ID {
+                    ctx.state
+                        .idle_top_subclass_installed
+                        .store(false, Ordering::Release);
+                }
+            }
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if ref_data != 0 {
+                drop(Box::from_raw(ref_data as *mut IdleWakeContext));
+            }
+            res
+        };
+        return res;
+    }
+
+    let mut refocus_on_activate = false;
+    if ref_data != 0 {
+        let ctx = unsafe { &*(ref_data as *const IdleWakeContext) };
+        if ctx
+            .state
+            .webview_hidden_for_idle_playback
+            .load(Ordering::Acquire)
+        {
+            match msg {
+                WM_ACTIVATE => {
+                    // Only refocus after DefSubclassProc when activating a non-minimized window.
+                    if (wparam & 0xFFFF) != 0 && ((wparam >> 16) & 0xFFFF) == 0 {
+                        refocus_on_activate = true;
+                    }
+                }
+                WM_MOUSEMOVE => {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if unsafe { GetCursorPos(&mut pt) } != 0 {
+                        let (seed_x, seed_y) = unpack_point(
+                            ctx.state.idle_hide_cursor_packed.load(Ordering::Acquire),
+                        );
+                        let elapsed_ms = ctx
+                            .state
+                            .idle_hide_started_at
+                            .try_lock()
+                            .ok()
+                            .and_then(|g| g.map(|t| t.elapsed().as_millis()))
+                            .unwrap_or(0);
+                        if should_wake_on_mouse_move(seed_x, seed_y, pt.x, pt.y, elapsed_ms) {
+                            trigger_idle_wake(&ctx.app, &ctx.state, "mousemove", None);
+                        }
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    trigger_idle_wake(&ctx.app, &ctx.state, "click", None);
+                }
+                WM_LBUTTONDBLCLK => {
+                    trigger_idle_wake(&ctx.app, &ctx.state, "dblclick", None);
+                }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    trigger_idle_wake(&ctx.app, &ctx.state, "wheel", None);
+                }
+                WM_KEYDOWN => {
+                    let vk = wparam as u32;
+                    if !should_ignore_keydown_repeat(vk, lparam) {
+                        trigger_idle_wake(&ctx.app, &ctx.state, "keydown", Some(vk));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if refocus_on_activate {
+        unsafe {
+            let _ = SetFocus(hwnd);
+        }
+    }
+    res
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_webview2_transparent(
+    window: &WebviewWindow,
+    state: &Arc<AppState>,
+    transparent: bool,
+    expected_gen: Option<u64>,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller2;
     use windows_core::Interface;
 
+    if state.window_destroyed.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let st = Arc::clone(state);
+    let _ = window.with_webview(move |wv| {
+        if st.window_destroyed.load(Ordering::SeqCst) || st.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(target_gen) = expected_gen
+            && st.player_gen.load(Ordering::SeqCst) != target_gen
+        {
+            return;
+        }
+        let color = if transparent {
+            TRANSPARENT_BG_COLOR
+        } else {
+            OPAQUE_BG_COLOR
+        };
+        unsafe {
+            if let Ok(c2) = wv.controller().cast::<ICoreWebView2Controller2>() {
+                let _ = c2.SetDefaultBackgroundColor(color);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_windows_webview2_transparent(
+    _window: &WebviewWindow,
+    _state: &Arc<AppState>,
+    _transparent: bool,
+    _expected_gen: Option<u64>,
+) {
+}
+
+fn can_hide_webview_for_idle_playback(state: &AppState) -> bool {
+    state.overlay_idle_requested.load(Ordering::Acquire)
+        && state
+            .player
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        && !state.webview_hidden_to_tray.load(Ordering::SeqCst)
+        && !state.pip_active.load(Ordering::SeqCst)
+        && !state.window_destroyed.load(Ordering::SeqCst)
+        && !state.quitting.load(Ordering::SeqCst)
+        && !state.facade().ok().is_some_and(|f| f.party_is_active())
+        && state.idle_subclass_installed.load(Ordering::Acquire)
+}
+
+fn sync_windows_idle_playback_visibility(
+    _app: &AppHandle,
+    window: &WebviewWindow,
+    state: &Arc<AppState>,
+    idle: bool,
+) {
+    if !idle {
+        state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
+        let was_hidden = state
+            .webview_hidden_for_idle_playback
+            .swap(false, Ordering::AcqRel);
+        if was_hidden
+            && !state.webview_hidden_to_tray.load(Ordering::SeqCst)
+            && !state.window_destroyed.load(Ordering::SeqCst)
+            && !state.quitting.load(Ordering::SeqCst)
+        {
+            #[cfg(target_os = "windows")]
+            {
+                let st = Arc::clone(state);
+                let _ = window.with_webview(move |wv| {
+                    if st.webview_hidden_to_tray.load(Ordering::SeqCst)
+                        || st
+                            .webview_hidden_for_idle_playback
+                            .load(Ordering::Acquire)
+                        || st.window_destroyed.load(Ordering::SeqCst)
+                        || st.quitting.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    unsafe {
+                        restore_windows_webview2_visibility_and_focus(&wv.controller());
+                    }
+                });
+            }
+            write_bench_telemetry(state, None, true);
+        }
+        return;
+    }
+
+    if !can_hide_webview_for_idle_playback(state) {
+        let _ = window;
+        return;
+    }
+    let my_gen = state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+
+        let st = Arc::clone(state);
+        let _ = window.with_webview(move |wv| {
+            if st.webview_idle_hide_gen.load(Ordering::Acquire) != my_gen
+                || !can_hide_webview_for_idle_playback(&st)
+            {
+                return;
+            }
+            unsafe {
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    st.idle_hide_cursor_packed
+                        .store(pack_point(pt.x, pt.y), Ordering::Release);
+                }
+                if let Ok(mut started) = st.idle_hide_started_at.lock() {
+                    *started = Some(Instant::now());
+                }
+                st.webview_hidden_for_idle_playback
+                    .store(true, Ordering::Release);
+                let controller = wv.controller();
+                let mut parent_hwnd = HWND::default();
+                let has_parent =
+                    controller.ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid();
+                if has_parent {
+                    set_mpv_child_hwnd_enabled(parent_hwnd.0, false);
+                }
+                let _ = controller.SetIsVisible(false);
+                if has_parent {
+                    let top_hwnd = root_hwnd_or_self(parent_hwnd.0);
+                    if GetForegroundWindow() == top_hwnd {
+                        let _ = SetFocus(top_hwnd);
+                    }
+                }
+            }
+            write_bench_telemetry(&st, None, true);
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, my_gen);
+}
+
+#[cfg(target_os = "windows")]
+fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller2;
+    use windows::Win32::Foundation::HWND;
+    use windows_core::Interface;
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+
+    let app_handle = window.app_handle().clone();
     let _ = window.with_webview(move |wv| {
         let controller = wv.controller();
         unsafe {
-            // Keep WebView2 default background fully transparent so DX11 libmpv video composites beneath.
+            // Keep WebView2 opaque during browsing; flip transparent only while libmpv is active.
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-                let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                    A: 0,
-                    R: 0,
-                    G: 0,
-                    B: 0,
-                });
+                let _ = c2.SetDefaultBackgroundColor(OPAQUE_BG_COLOR);
             }
             let mut parent_hwnd = HWND::default();
             if controller.ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid() {
                 *state.surface_target.lock().unwrap() =
                     Some(VideoSurfaceTarget::Win32Hwnd(parent_hwnd.0 as isize));
+                if state
+                    .idle_subclass_installed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let ctx_ptr = Box::into_raw(Box::new(IdleWakeContext {
+                        app: app_handle.clone(),
+                        state: Arc::clone(&state),
+                    }));
+                    let installed = SetWindowSubclass(
+                        parent_hwnd.0,
+                        Some(idle_playback_subclass_proc),
+                        IDLE_WAKE_SUBCLASS_ID,
+                        ctx_ptr as usize,
+                    );
+                    if installed == 0 {
+                        drop(Box::from_raw(ctx_ptr));
+                        state
+                            .idle_subclass_installed
+                            .store(false, Ordering::Release);
+                        tracing::warn!(
+                            "SetWindowSubclass failed; idle WebView2 surface hide disabled"
+                        );
+                    } else {
+                        let top_hwnd = root_hwnd_or_self(parent_hwnd.0);
+                        if !top_hwnd.is_null() && top_hwnd != parent_hwnd.0 {
+                            if state
+                                .idle_top_subclass_installed
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                let top_ctx_ptr = Box::into_raw(Box::new(IdleWakeContext {
+                                    app: app_handle.clone(),
+                                    state: Arc::clone(&state),
+                                }));
+                                let top_installed = SetWindowSubclass(
+                                    top_hwnd,
+                                    Some(idle_playback_subclass_proc),
+                                    IDLE_WAKE_TOP_SUBCLASS_ID,
+                                    top_ctx_ptr as usize,
+                                );
+                                if top_installed == 0 {
+                                    drop(Box::from_raw(top_ctx_ptr));
+                                    state
+                                        .idle_top_subclass_installed
+                                        .store(false, Ordering::Release);
+                                    let _ = windows_sys::Win32::UI::Shell::RemoveWindowSubclass(
+                                        parent_hwnd.0,
+                                        Some(idle_playback_subclass_proc),
+                                        IDLE_WAKE_SUBCLASS_ID,
+                                    );
+                                    drop(Box::from_raw(ctx_ptr));
+                                    state
+                                        .idle_subclass_installed
+                                        .store(false, Ordering::Release);
+                                    tracing::warn!(
+                                        "SetWindowSubclass on top-level HWND failed; idle WebView2 surface hide disabled"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let (lock, cvar) = &state.surface_ready;
@@ -4439,6 +5061,10 @@ pub(crate) fn hide_main_window_to_tray(
     state: &Arc<AppState>,
 ) -> Result<(), String> {
     window.hide().map_err(|e| e.to_string())?;
+    state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
+    state
+        .webview_hidden_for_idle_playback
+        .store(false, Ordering::Release);
     let was_hidden = state.webview_hidden_to_tray.swap(true, Ordering::SeqCst);
     if was_hidden {
         return Ok(());
@@ -4514,6 +5140,11 @@ pub(crate) fn resume_main_window_webview(app: &AppHandle) {
         return;
     }
     let my_gen = state.webview_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
+    state
+        .webview_hidden_for_idle_playback
+        .store(false, Ordering::Release);
+    state.overlay_idle_requested.store(false, Ordering::Release);
     state.webview_hidden_to_tray.store(false, Ordering::SeqCst);
     #[cfg(target_os = "windows")]
     {
@@ -4524,6 +5155,7 @@ pub(crate) fn resume_main_window_webview(app: &AppHandle) {
         use windows_core::Interface;
 
         let st = Arc::clone(&state);
+        let win_clone = window.clone();
         let _ = window.with_webview(move |wv| {
             if st.webview_suspend_gen.load(Ordering::SeqCst) != my_gen
                 || st.webview_hidden_to_tray.load(Ordering::SeqCst)
@@ -4544,7 +5176,11 @@ pub(crate) fn resume_main_window_webview(app: &AppHandle) {
             };
             let controller = wv.controller();
             unsafe {
-                let _ = controller.SetIsVisible(true);
+                if player_active {
+                    restore_windows_webview2_visibility_and_focus(&controller);
+                } else {
+                    let _ = controller.SetIsVisible(true);
+                }
                 if let Ok(core) = controller.CoreWebView2() {
                     if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
                         let _ = wv3.Resume();
@@ -4553,6 +5189,13 @@ pub(crate) fn resume_main_window_webview(app: &AppHandle) {
                         let _ = wv19.SetMemoryUsageTargetLevel(level);
                     }
                 }
+            }
+            if player_active {
+                let _ = win_clone.emit(
+                    "player://overlay-wake",
+                    serde_json::json!({ "reason": "tray_resume", "vk": null }),
+                );
+                write_bench_telemetry(&st, None, true);
             }
         });
     }
@@ -4574,7 +5217,7 @@ fn main() {
     nuvio_mpv::init_process_locale();
     nuvio_core::ensure_rustls_ring_provider();
     let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
         .max_blocking_threads(8)
         .thread_name("nuvio-tokio")
         .enable_all()
@@ -4621,6 +5264,20 @@ fn main() {
         tray_available: AtomicBool::new(false),
         webview_suspend_gen: AtomicU64::new(0),
         webview_hidden_to_tray: AtomicBool::new(false),
+        webview_hidden_for_idle_playback: AtomicBool::new(false),
+        overlay_idle_requested: AtomicBool::new(false),
+        overlay_idle_skip_windows: Mutex::new(None),
+        webview_idle_hide_gen: AtomicU64::new(0),
+        idle_hide_started_at: Mutex::new(None),
+        idle_hide_cursor_packed: AtomicI64::new(0),
+        idle_subclass_installed: AtomicBool::new(false),
+        idle_top_subclass_installed: AtomicBool::new(false),
+        idle_wake_count: AtomicU64::new(0),
+        bench_telemetry_last_write: Mutex::new(None),
+        bench_telemetry_last_snap: Mutex::new(None),
+        bench_telemetry_path: std::env::var_os("NUVIO_BENCH_TELEMETRY_FILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from),
         fullscreen_restore_maximized: Mutex::new(false),
         fullscreen: AtomicBool::new(false),
         maximized: AtomicBool::new(false),
@@ -4975,6 +5632,21 @@ fn main() {
                     }
                 } else {
                     event_state.quitting.store(true, Ordering::SeqCst);
+                    if let Some(wv_win) = window.app_handle().get_webview_window(window.label()) {
+                        sync_windows_idle_playback_visibility(
+                            window.app_handle(),
+                            &wv_win,
+                            &event_state,
+                            false,
+                        );
+                    } else {
+                        event_state
+                            .webview_idle_hide_gen
+                            .fetch_add(1, Ordering::AcqRel);
+                        event_state
+                            .webview_hidden_for_idle_playback
+                            .store(false, Ordering::Release);
+                    }
                     teardown_player(window.app_handle(), &event_state);
                     shutdown_facade_blocking(&event_state);
                 }
@@ -5269,7 +5941,40 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_suspend_webview_flags, format_player_http_headers, validate_player_open_target};
+    use super::{
+        can_suspend_webview_flags, format_player_http_headers, pack_point,
+        should_ignore_keydown_repeat, should_wake_on_mouse_move, unpack_point,
+        validate_player_open_target,
+    };
+
+    #[test]
+    fn pack_unpack_point_round_trips_signed_coordinates() {
+        for (x, y) in [(0, 0), (1920, 1080), (-1920, -240), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack_point(pack_point(x, y)), (x, y));
+        }
+    }
+
+    #[test]
+    fn should_wake_on_mouse_move_filters_jitter_and_debounce() {
+        assert!(!should_wake_on_mouse_move(100, 100, 100, 100, 500));
+        assert!(!should_wake_on_mouse_move(100, 100, 102, 98, 500));
+        assert!(!should_wake_on_mouse_move(100, 100, 150, 150, 119));
+        assert!(should_wake_on_mouse_move(100, 100, 103, 100, 120));
+        assert!(should_wake_on_mouse_move(100, 100, 100, 97, 250));
+        assert!(should_wake_on_mouse_move(i32::MIN, 0, i32::MAX, 0, 120));
+    }
+
+    #[test]
+    fn should_ignore_keydown_repeat_only_ignores_repeated_toggle_keys() {
+        let repeat = 0x4000_0000isize;
+        for vk in [0x20, 0x1B, 0x46, 0x4B, 0x4D] {
+            assert!(should_ignore_keydown_repeat(vk, repeat));
+            assert!(!should_ignore_keydown_repeat(vk, 0));
+        }
+        assert!(!should_ignore_keydown_repeat(0x25, repeat)); // VK_LEFT
+        assert!(!should_ignore_keydown_repeat(0x27, repeat)); // VK_RIGHT
+        assert!(!should_ignore_keydown_repeat(0x26, repeat)); // VK_UP
+    }
 
     #[test]
     fn format_player_http_headers_scopes_to_http_and_strips_controls() {

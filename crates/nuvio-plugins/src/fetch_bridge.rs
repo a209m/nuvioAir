@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use nuvio_core::policy::AppVersionPolicy;
 use nuvio_core::redact_sensitive;
-use nuvio_core::ssrf::{build_ssrf_http_client, validate_url_for_ssrf};
+use nuvio_core::ssrf::{shared_ssrf_http_client, validate_url_for_ssrf};
 use reqwest::Method;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName,
@@ -278,8 +278,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
         allow_private_network,
         timeout,
     } = req;
-    let client = build_ssrf_http_client(allow_private_network, true, timeout)
-        .map_err(|e| e.to_string())?;
+    let client = shared_ssrf_http_client(allow_private_network).map_err(|e| e.to_string())?;
     let mut current_url =
         validate_url_for_ssrf(raw_url, allow_private_network).map_err(|e| e.to_string())?;
     let mut method = Method::from_bytes(method_str.trim().to_ascii_uppercase().as_bytes())
@@ -299,6 +298,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
     for _hop in 0..=MAX_REDIRECTS {
         let mut req = client
             .request(method.clone(), current_url.as_str())
+            .timeout(timeout)
             .headers(headers.clone());
         if let Some(ref b) = body_bytes_opt {
             req = req.body(b.clone());

@@ -57,6 +57,7 @@ interface ToastItem {
 }
 
 const [toasts, setToasts] = createSignal<ToastItem[]>([]);
+export const hasActiveToasts = (): boolean => toasts().length > 0;
 let toastSeq = 1;
 
 export function showToast(message: string, durationMs = 2500): void {

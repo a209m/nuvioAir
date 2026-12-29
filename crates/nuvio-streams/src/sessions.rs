@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::{AddonStreamGroup, now_unix_ms};
 
 pub const MAX_SEARCH_SESSIONS: usize = 12;
+pub const MAX_STREAM_LINK_ENTRIES: usize = 128;
 pub const SEARCH_SESSION_TTL_MS: i64 = 15 * 60 * 1_000;
 const MIN_INDEXER_KEY_LEN: usize = 8;
 const INDEXER_KEY_PREFIX: &str = "{indexer-key:";
@@ -288,6 +289,15 @@ impl StreamLinkCache {
             entry.url.clear();
         }
         if let Ok(mut map) = self.entries.lock() {
+            if !map.contains_key(content_key)
+                && map.len() >= MAX_STREAM_LINK_ENTRIES
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
             map.insert(content_key.to_owned(), entry);
         }
     }
@@ -320,6 +330,49 @@ impl StreamLinkCache {
     pub fn remove(&self, content_key: &str) {
         if let Ok(mut map) = self.entries.lock() {
             map.remove(content_key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_link(idx: usize, cached_at_ms: i64) -> CachedStreamLink {
+        CachedStreamLink {
+            url: format!("https://cdn.example.com/{idx}.mkv"),
+            stream_name: format!("Stream {idx}"),
+            addon_name: "test".to_owned(),
+            addon_id: "test".to_owned(),
+            cached_at_ms,
+            request_headers: HashMap::new(),
+            filename: None,
+            video_hash: None,
+            video_size: None,
+            info_hash: None,
+            file_idx: None,
+            sources: Vec::new(),
+            binge_group: None,
+            nzb_url: None,
+            clear_keys: None,
+        }
+    }
+
+    #[test]
+    fn stream_link_cache_evicts_oldest_at_cap() {
+        let cache = StreamLinkCache::new();
+        for i in 0..150 {
+            let key = format!("movie|tt{i:04}");
+            cache.save(&key, make_link(i, 1_000 + i as i64), &[]);
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), MAX_STREAM_LINK_ENTRIES);
+        for i in 0..22 {
+            let key = format!("movie|tt{i:04}");
+            assert!(cache.get_valid(&key, 60_000, 2_000).is_none());
+        }
+        for i in 22..150 {
+            let key = format!("movie|tt{i:04}");
+            assert!(cache.get_valid(&key, 60_000, 2_000).is_some());
         }
     }
 }

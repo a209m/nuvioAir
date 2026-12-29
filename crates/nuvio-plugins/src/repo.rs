@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nuvio_core::db::AppStorage;
 use nuvio_core::http::read_bounded_text;
-use nuvio_core::ssrf::{build_ssrf_http_client, validate_url_for_ssrf};
+use nuvio_core::ssrf::{shared_ssrf_http_client, validate_url_for_ssrf};
 use nuvio_core::{AppError, redact_sensitive};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -896,11 +896,12 @@ async fn fetch_text_ssrf_guarded(
     allow_private_network: bool,
     max_bytes: usize,
 ) -> Result<String, AppError> {
-    let client = build_ssrf_http_client(allow_private_network, true, MANIFEST_TIMEOUT)?;
+    let client = shared_ssrf_http_client(allow_private_network)?;
     let mut current_url = validate_url_for_ssrf(raw_url, allow_private_network)?;
     for _ in 0..=MAX_REDIRECTS {
         let resp = client
             .get(current_url.clone())
+            .timeout(MANIFEST_TIMEOUT)
             .send()
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&format!("HTTP GET failed: {e}"))))?;

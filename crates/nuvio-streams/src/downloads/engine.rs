@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nuvio_core::{AppError, build_ssrf_http_client, validate_url_for_ssrf};
+use nuvio_core::{AppError, shared_ssrf_http_client, validate_url_for_ssrf};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, LOCATION, RANGE};
 use reqwest::{Client, Response};
 use tokio::io::AsyncWriteExt;
@@ -936,9 +936,8 @@ impl DownloadEngine {
         let origin_serialization = current.origin().ascii_serialization();
         let pinned_host = current.host_str().map(|h| h.to_ascii_lowercase());
         let mut current_client_allow_private = allow_private;
-        let mut client: Client =
-            build_ssrf_http_client(allow_private, true, self.config.request_timeout)
-                .map_err(|e| TransferError::Fatal(e.to_string()))?;
+        let mut client: Client = shared_ssrf_http_client(allow_private)
+            .map_err(|e| TransferError::Fatal(e.to_string()))?;
         let mut strip_sensitive = false;
 
         for _ in 0..=MAX_REDIRECT_HOPS {
@@ -961,7 +960,7 @@ impl DownloadEngine {
             }
             let resp = tokio::select! {
                 _ = cancel.cancelled() => return Err(TransferError::Cancelled),
-                r = client.get(current.clone()).headers(headers).send() => {
+                r = client.get(current.clone()).headers(headers).timeout(self.config.request_timeout).send() => {
                     r.map_err(|e| TransferError::Retryable(e.to_string()))?
                 }
             };
@@ -983,12 +982,8 @@ impl DownloadEngine {
                     strip_sensitive = true;
                 }
                 if hop_allow_private != current_client_allow_private {
-                    client = build_ssrf_http_client(
-                        hop_allow_private,
-                        true,
-                        self.config.request_timeout,
-                    )
-                    .map_err(|e| TransferError::Fatal(e.to_string()))?;
+                    client = shared_ssrf_http_client(hop_allow_private)
+                        .map_err(|e| TransferError::Fatal(e.to_string()))?;
                     current_client_allow_private = hop_allow_private;
                 }
                 current = validated;

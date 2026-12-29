@@ -29,6 +29,7 @@ pub const TORBOX_ID: &str = "torbox";
 pub const PREMIUMIZE_ID: &str = "premiumize";
 pub const REAL_DEBRID_ID: &str = "realdebrid";
 pub const DEBRID_RESOLVE_CACHE_TTL_MS: i64 = 15 * 60 * 1_000;
+pub const MAX_DEBRID_RESOLVE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DebridProviderCapability {
@@ -382,6 +383,18 @@ impl DebridResolveCache {
         if matches!(result, DebridResolveResult::Success { .. })
             && let Ok(mut map) = self.entries.lock()
         {
+            map.retain(|_, (_, cached_at)| {
+                (0..=DEBRID_RESOLVE_CACHE_TTL_MS).contains(&now_ms.saturating_sub(*cached_at))
+            });
+            if !map.contains_key(&key)
+                && map.len() >= MAX_DEBRID_RESOLVE_ENTRIES
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, cached_at))| *cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
             map.insert(key, (result, now_ms));
         }
     }
@@ -499,4 +512,43 @@ pub(crate) async fn read_response_capped(
     let text = String::from_utf8_lossy(&buf).into_owned();
     let truncated = text.ends_with("\n...[truncated]");
     Ok((text, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn success(i: usize) -> DebridResolveResult {
+        DebridResolveResult::Success {
+            url: format!("https://debrid.example.com/{i}.mkv"),
+            filename: None,
+            video_size: None,
+        }
+    }
+
+    #[test]
+    fn debrid_resolve_cache_prunes_expired_and_caps_entries() {
+        let cache = DebridResolveCache::new();
+        for i in 0..10 {
+            cache.put_at(format!("expired-{i}"), success(i), 1_000);
+        }
+        let fresh_base = 1_000 + DEBRID_RESOLVE_CACHE_TTL_MS + 1;
+        for i in 0..260 {
+            cache.put_at(format!("fresh-{i}"), success(i), fresh_base + i as i64);
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), MAX_DEBRID_RESOLVE_ENTRIES);
+        for i in 0..10 {
+            assert!(cache.get_at(&format!("expired-{i}"), fresh_base + 260).is_none());
+        }
+        for i in 0..4 {
+            assert!(cache.get_at(&format!("fresh-{i}"), fresh_base + 260).is_none());
+        }
+        for i in 4..260 {
+            assert!(cache.get_at(&format!("fresh-{i}"), fresh_base + 260).is_some());
+        }
+        // Replacing an existing key at capacity preserves all other entries.
+        cache.put_at("fresh-259".to_owned(), success(999), fresh_base + 300);
+        assert_eq!(cache.entries.lock().unwrap().len(), MAX_DEBRID_RESOLVE_ENTRIES);
+        assert!(cache.get_at("fresh-4", fresh_base + 300).is_some());
+    }
 }

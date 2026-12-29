@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use nuvio_core::{
-    AppError, build_ssrf_http_client, constant_time_eq, read_bounded_bytes, validate_url_for_ssrf,
+    AppError, constant_time_eq, read_bounded_bytes, shared_ssrf_http_client,
+    validate_url_for_ssrf,
 };
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -260,18 +261,22 @@ pub fn extract_github_release_download_base(url: &url::Url) -> Option<(String, S
     Some((base, segs[4].to_owned()))
 }
 
-/// Performs an HTTP GET following redirects manually with SSRF validation on every hop,
-/// returning the first GitHub `/releases/download/<tag>` base/tag seen before CDN redirect.
-pub async fn send_ssrf_get_manual_redirects_tracked(
+const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn send_ssrf_get_manual_redirects_tracked_inner(
     client: &Client,
     raw_url: &str,
     allow_private_network: bool,
+    request_timeout: Option<Duration>,
 ) -> Result<(reqwest::Response, Option<(String, String)>), AppError> {
     let mut current = validate_url_for_ssrf(raw_url, allow_private_network)?;
     let mut pinned = extract_github_release_download_base(&current);
     for _ in 0..=MAX_REDIRECT_HOPS {
-        let resp = client
-            .get(current.as_str())
+        let mut req = client.get(current.as_str());
+        if let Some(timeout) = request_timeout {
+            req = req.timeout(timeout);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| AppError::Network(format!("update fetch failed: {e}")))?;
@@ -303,6 +308,27 @@ pub async fn send_ssrf_get_manual_redirects_tracked(
     Err(AppError::Network(
         "update fetch exceeded maximum redirect hops".to_owned(),
     ))
+}
+
+/// Performs an HTTP GET following redirects manually with SSRF validation on every hop,
+/// returning the first GitHub `/releases/download/<tag>` base/tag seen before CDN redirect.
+pub async fn send_ssrf_get_manual_redirects_tracked(
+    client: &Client,
+    raw_url: &str,
+    allow_private_network: bool,
+) -> Result<(reqwest::Response, Option<(String, String)>), AppError> {
+    send_ssrf_get_manual_redirects_tracked_inner(client, raw_url, allow_private_network, None).await
+}
+
+/// Same as [`send_ssrf_get_manual_redirects_tracked`], applying an optional per-request timeout.
+pub async fn send_ssrf_get_manual_redirects_tracked_with_timeout(
+    client: &Client,
+    raw_url: &str,
+    allow_private_network: bool,
+    timeout: Option<Duration>,
+) -> Result<(reqwest::Response, Option<(String, String)>), AppError> {
+    send_ssrf_get_manual_redirects_tracked_inner(client, raw_url, allow_private_network, timeout)
+        .await
 }
 
 /// Performs an HTTP GET following redirects manually with SSRF validation on every hop.
@@ -671,9 +697,14 @@ pub async fn download_verified_artifact_atomic(
     .await
     .map_err(|e| AppError::Platform(format!("update path prep join error: {e}")))??;
 
-    let client = build_ssrf_http_client(allow_private_network, true, Duration::from_secs(120))?;
-    let mut artifact_resp =
-        send_ssrf_get_manual_redirects(&client, download_url, allow_private_network).await?;
+    let client = shared_ssrf_http_client(allow_private_network)?;
+    let (mut artifact_resp, _) = send_ssrf_get_manual_redirects_tracked_inner(
+        &client,
+        download_url,
+        allow_private_network,
+        Some(UPDATE_REQUEST_TIMEOUT),
+    )
+    .await?;
     if let Some(len) = artifact_resp.content_length()
         && len > cap as u64
     {
@@ -812,18 +843,22 @@ pub async fn verify_and_install_update_atomic(
         check_self_update_allowed()?;
     }
     let filename = validate_update_filename(&spec.filename)?;
-    let client = build_ssrf_http_client(
+    let client = shared_ssrf_http_client(spec.allow_private_network)?;
+    let (checksums_resp, _) = send_ssrf_get_manual_redirects_tracked_inner(
+        &client,
+        &spec.checksums_url,
         spec.allow_private_network,
-        true,
-        Duration::from_secs(120),
-    )?;
-    let checksums_resp =
-        send_ssrf_get_manual_redirects(&client, &spec.checksums_url, spec.allow_private_network)
-            .await?;
+        Some(UPDATE_REQUEST_TIMEOUT),
+    )
+    .await?;
     let checksums_bytes = read_bounded_bytes(checksums_resp, MAX_MANIFEST_BYTES).await?;
-    let sig_resp =
-        send_ssrf_get_manual_redirects(&client, &spec.signature_url, spec.allow_private_network)
-            .await?;
+    let (sig_resp, _) = send_ssrf_get_manual_redirects_tracked_inner(
+        &client,
+        &spec.signature_url,
+        spec.allow_private_network,
+        Some(UPDATE_REQUEST_TIMEOUT),
+    )
+    .await?;
     let sig_bytes = read_bounded_bytes(sig_resp, MAX_SIG_BYTES).await?;
     verify_checksums_signature(&checksums_bytes, &sig_bytes, &spec.verifying_key_hex)?;
 

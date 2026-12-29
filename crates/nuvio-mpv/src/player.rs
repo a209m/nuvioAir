@@ -90,6 +90,7 @@ pub struct MpvPlayerConfig {
     pub wid: Option<i64>,
     pub options: MpvOptionsConfig,
     pub hw_decode: Option<String>,
+    pub renderer_backend: Option<String>,
     pub rtx_vsr: bool,
     pub rtx_hdr: bool,
     pub headers: Vec<String>,
@@ -109,6 +110,35 @@ pub fn resolve_windows_hwdec(configured: Option<&str>, rtx_active: bool) -> Stri
         "no".to_owned()
     } else {
         trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Resolves libmpv `vo` list and whether `gpu-next` is primary.
+pub fn resolve_vo_backend(configured: Option<&str>) -> (&'static str, bool) {
+    if configured.unwrap_or("").trim().eq_ignore_ascii_case("gpu") {
+        ("gpu,gpu-next,", false)
+    } else {
+        ("gpu-next,gpu,", true)
+    }
+}
+
+/// Returns whether Windows should apply `profile=fast` before core options.
+pub fn windows_use_fast_profile(is_uma: bool, rtx_active: bool) -> bool {
+    is_uma && !rtx_active
+}
+
+/// Resolves Windows `gpu-api`; RTX features require `d3d11`.
+pub fn resolve_windows_gpu_api(rtx_active: bool, override_api: Option<&str>) -> &'static str {
+    if rtx_active {
+        "d3d11"
+    } else if override_api
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("vulkan")
+    {
+        "vulkan"
+    } else {
+        "d3d11"
     }
 }
 
@@ -596,7 +626,9 @@ fn configure_before_init(
     #[cfg(target_os = "windows")]
     let is_uma = crate::surface::windows::is_primary_gpu_uma();
     #[cfg(target_os = "windows")]
-    if is_uma {
+    let rtx_active = cfg.rtx_vsr || cfg.rtx_hdr;
+    #[cfg(target_os = "windows")]
+    if windows_use_fast_profile(is_uma, rtx_active) {
         // Apply fast profile BEFORE core options so explicit HDR/colorspace flags override it.
         let _ = api.set_opt(ctx, "profile", "fast");
     }
@@ -611,14 +643,17 @@ fn configure_before_init(
 
     #[cfg(target_os = "windows")]
     {
-        let rtx_active = cfg.rtx_vsr || cfg.rtx_hdr;
-        api.set_opt(ctx, "vo", "gpu-next,gpu,")?;
-        api.set_opt(ctx, "gpu-api", "d3d11")?;
+        let (vo, is_gpu_next) = resolve_vo_backend(cfg.renderer_backend.as_deref());
+        api.set_opt(ctx, "vo", vo)?;
+        let gpu_api_override = std::env::var("NUVIO_MPV_GPU_API").ok();
+        let gpu_api = resolve_windows_gpu_api(rtx_active, gpu_api_override.as_deref());
+        api.set_opt(ctx, "gpu-api", gpu_api)?;
+        if is_gpu_next {
+            let _ = api.set_opt(ctx, "fbo-format", "rgb10_a2");
+        }
         let hwdec = resolve_windows_hwdec(cfg.hw_decode.as_deref(), rtx_active);
         api.set_opt(ctx, "hwdec", &hwdec)?;
-        if is_uma {
-            let _ = api.set_opt(ctx, "swapchain-depth", "2");
-        }
+        let _ = api.set_opt(ctx, "swapchain-depth", "2");
         if rtx_active {
             let _ = api.set_opt(ctx, "hwdec-extra-frames", "6");
         } else if is_uma {
@@ -643,7 +678,8 @@ fn configure_before_init(
     {
         let probe = crate::surface::linux::collect_system_probe();
         let plan = crate::surface::linux::probe_linux_plan(&probe);
-        let _ = api.set_opt(ctx, "vo", "gpu-next,gpu,");
+        let (vo, _) = resolve_vo_backend(cfg.renderer_backend.as_deref());
+        let _ = api.set_opt(ctx, "vo", vo);
         let _ = api.set_opt(ctx, "gpu-context", &plan.gpu_context);
         let _ = api.set_opt(ctx, "hwdec", &plan.hwdec);
     }
@@ -1501,6 +1537,35 @@ mod tests {
         assert_eq!(resolve_windows_hwdec(Some("d3d11va"), false), "d3d11va");
         assert_eq!(resolve_windows_hwdec(Some("dxva2"), false), "dxva2");
         assert_eq!(resolve_windows_hwdec(Some("dxva2"), true), "d3d11va");
+    }
+
+    #[test]
+    fn resolve_vo_backend_defaults_to_gpu_next() {
+        assert_eq!(resolve_vo_backend(None), ("gpu-next,gpu,", true));
+        assert_eq!(resolve_vo_backend(Some("")), ("gpu-next,gpu,", true));
+        assert_eq!(resolve_vo_backend(Some("gpu-next")), ("gpu-next,gpu,", true));
+        assert_eq!(resolve_vo_backend(Some("other")), ("gpu-next,gpu,", true));
+        assert_eq!(resolve_vo_backend(Some("gpu")), ("gpu,gpu-next,", false));
+        assert_eq!(resolve_vo_backend(Some(" GPU ")), ("gpu,gpu-next,", false));
+    }
+
+    #[test]
+    fn windows_fast_profile_requires_uma_without_rtx() {
+        assert!(windows_use_fast_profile(true, false));
+        assert!(!windows_use_fast_profile(true, true));
+        assert!(!windows_use_fast_profile(false, false));
+        assert!(!windows_use_fast_profile(false, true));
+    }
+
+    #[test]
+    fn resolve_windows_gpu_api_locks_d3d11_for_rtx() {
+        assert_eq!(resolve_windows_gpu_api(true, Some("vulkan")), "d3d11");
+        assert_eq!(resolve_windows_gpu_api(true, None), "d3d11");
+        assert_eq!(resolve_windows_gpu_api(false, None), "d3d11");
+        assert_eq!(resolve_windows_gpu_api(false, Some("d3d11")), "d3d11");
+        assert_eq!(resolve_windows_gpu_api(false, Some("metal")), "d3d11");
+        assert_eq!(resolve_windows_gpu_api(false, Some("vulkan")), "vulkan");
+        assert_eq!(resolve_windows_gpu_api(false, Some(" VULKAN ")), "vulkan");
     }
 
     #[test]

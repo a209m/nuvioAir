@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nuvio_core::{AppError, build_ssrf_http_client, read_bounded_bytes, validate_url_for_ssrf};
+use nuvio_core::{AppError, read_bounded_bytes, shared_ssrf_http_client, validate_url_for_ssrf};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
@@ -281,7 +281,7 @@ async fn fetch_subtitle_bytes(
             is_media_server_download_url(raw)
         };
         let parsed = validate_url_for_ssrf(raw, allow_private)?;
-        let client = build_ssrf_http_client(allow_private, true, SUBTITLE_FETCH_TIMEOUT)?;
+        let client = shared_ssrf_http_client(allow_private)?;
         let mut headers = HeaderMap::new();
         if let Some(req_headers) = &track.headers {
             for (k, v) in req_headers {
@@ -295,7 +295,7 @@ async fn fetch_subtitle_bytes(
         }
         let resp = tokio::time::timeout(
             SUBTITLE_FETCH_TIMEOUT,
-            client.get(parsed).headers(headers).send(),
+            client.get(parsed).timeout(SUBTITLE_FETCH_TIMEOUT).headers(headers).send(),
         )
         .await
         .map_err(|_| AppError::Network("subtitle download timed out".to_owned()))?

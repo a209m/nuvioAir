@@ -192,7 +192,7 @@ const DEFAULT_SETTINGS: FullSettingsDto = {
   system: {
     minimize_to_tray: false,
     start_on_boot: false,
-    renderer_backend: "gpu",
+    renderer_backend: "gpu-next",
     discord_rpc_enabled: false,
     sentry_enabled: false,
     controller_enabled: true,

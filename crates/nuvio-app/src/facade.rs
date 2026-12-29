@@ -57,9 +57,9 @@ use nuvio_cloud::{
 };
 use nuvio_core::{
     AppDeepLink, AppError, AppFeaturePolicy, AppPaths, AppStorage, DEFAULT_PROFILE_INDEX,
-    I18nCatalog, LazyBinaryManager, LegacyImportReport, RuntimeConfig, build_ssrf_http_client,
+    I18nCatalog, LazyBinaryManager, LegacyImportReport, RuntimeConfig,
     ensure_rustls_ring_provider, import_legacy_if_needed, is_rtl, normalize_locale_tag,
-    parse_app_deep_link, read_bounded_bytes, validate_url_for_ssrf,
+    parse_app_deep_link, read_bounded_bytes, shared_ssrf_http_client, validate_url_for_ssrf,
 };
 use nuvio_os::{
     AppIconMetadata, AppIconOption, IconApplyResult, KeepAwakeGuard, KeepAwakeManager,
@@ -289,6 +289,7 @@ async fn fetch_remote_image_response(
     for hop in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
         let r = client
             .get(current.clone())
+            .timeout(Duration::from_secs(15))
             .send()
             .await
             .map_err(|e| RemoteImageError::Upstream(e.to_string()))?;
@@ -764,8 +765,7 @@ impl AppFacade {
             nuvio_core::build_http_client(true, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
         let shared_http_no_redirect =
             nuvio_core::build_http_client(false, nuvio_core::DEFAULT_REQUEST_TIMEOUT)?;
-        let remote_img_http =
-            build_ssrf_http_client(false, true, Duration::from_secs(15))?;
+        let remote_img_http = shared_ssrf_http_client(false)?;
 
         let rate_limiter = Arc::new(BackendRateLimitCoordinator::new());
         let supabase = SupabaseClient::with_http_client(
@@ -1308,9 +1308,15 @@ impl AppFacade {
     }
 
     /// Releases non-essential browsing caches when entering playback while preserving
-    /// `home_cache`, `catalog_launches`, `stream_sessions`, and `stream_link_cache`
-    /// for instant back-stack navigation and in-player source switching.
+    /// `catalog_launches`, `stream_sessions`, and `stream_link_cache` (plus `home_cache`
+    /// on non-Low RAM tiers) for instant back-stack navigation and in-player source switching.
     pub fn trim_caches_for_playback(&self) {
+        let tier = nuvio_core::RamTier::from_total_bytes(nuvio_core::detect_total_ram_bytes());
+        self.trim_caches_for_playback_with_tier(tier);
+    }
+
+    /// Tier-aware playback cache trim; also clears `home_cache` on `RamTier::Low`.
+    pub fn trim_caches_for_playback_with_tier(&self, tier: nuvio_core::RamTier) {
         if let Ok(mut scroll) = self.catalog_scroll_cache.lock() {
             *scroll = CatalogScrollCache::default();
         }
@@ -1318,6 +1324,9 @@ impl AppFacade {
             failures.clear();
         }
         self.tmdb_caches.clear_all();
+        if tier == nuvio_core::RamTier::Low {
+            self.invalidate_home_cache();
+        }
         self.storage.shrink_memory();
     }
 
@@ -2609,6 +2618,37 @@ mod tests {
     }
 
     #[test]
+    fn trim_caches_for_playback_with_tier_clears_home_only_on_low_ram() {
+        let (_dir, _host, facade) = setup("trim_playback_tier");
+        facade.home_cache.lock().unwrap().insert(
+            1,
+            crate::phase3::HomeCacheSlot {
+                fetched_at: std::time::Instant::now(),
+                rows: Vec::new(),
+                continuations: std::collections::HashMap::new(),
+                descriptors_by_key: std::collections::HashMap::new(),
+                hero_items: Vec::new(),
+                continue_watching: Vec::new(),
+                upcoming: Vec::new(),
+            },
+        );
+        let epoch_before = facade.home_cache_epoch.load(Ordering::Acquire);
+        facade.trim_caches_for_playback_with_tier(nuvio_core::RamTier::High);
+        assert!(facade.home_cache.lock().unwrap().contains_key(&1));
+        assert_eq!(
+            facade.home_cache_epoch.load(Ordering::Acquire),
+            epoch_before
+        );
+
+        facade.trim_caches_for_playback_with_tier(nuvio_core::RamTier::Low);
+        assert!(facade.home_cache.lock().unwrap().is_empty());
+        assert_eq!(
+            facade.home_cache_epoch.load(Ordering::Acquire),
+            epoch_before + 1
+        );
+    }
+
+    #[test]
     fn profile_switch_loads_target_theme_and_shell_prefs() {
         let (_dir, host, facade) = setup("profile");
         facade
@@ -2801,7 +2841,7 @@ mod tests {
 
         let (_dir, _host, facade) = setup("remote-img");
         let dir = facade.images_cache_dir();
-        let test_client = build_ssrf_http_client(true, true, Duration::from_secs(5)).unwrap();
+        let test_client = nuvio_core::build_ssrf_http_client(true, true, Duration::from_secs(5)).unwrap();
         let sem = Arc::new(tokio::sync::Semaphore::new(REMOTE_IMG_RESIZE_CONCURRENCY));
         let inflight = Arc::new(Mutex::new(HashMap::new()));
 
