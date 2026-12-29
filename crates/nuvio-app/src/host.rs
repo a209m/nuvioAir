@@ -7,7 +7,7 @@ use nuvio_mpv::TelemetrySnapshot;
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::{AuthStateDto, ProfileSummary, SyncStatusDto};
-use crate::phase7::{PartyChatMessageDto, WatchPartyStateDto};
+use crate::phase7::{PartyChatMessageDto, PartySyncCommandDto, WatchPartyStateDto};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -35,6 +35,8 @@ pub enum AppEvent {
     },
     PartyState { state: Box<WatchPartyStateDto> },
     PartyChat { message: PartyChatMessageDto },
+    PartySyncCommand { command: PartySyncCommandDto },
+    PartyNotice { message: String },
     Error { message: String },
 }
 

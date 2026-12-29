@@ -59,6 +59,7 @@ export type AppRoute =
       mediaType?: string;
       metaId?: string;
       imdbId?: string;
+      videoId?: string;
       season?: number;
       episode?: number;
       filename?: string;

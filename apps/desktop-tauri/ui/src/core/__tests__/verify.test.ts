@@ -136,6 +136,7 @@ const {
   filterSettingsSearch,
   formatDriftBadge,
   formatPartyCode,
+  isOwnPartyChatMessage,
   normalizePartyCode,
   resolveSettingsDestination,
   SETTINGS_ROOTS,
@@ -1498,6 +1499,14 @@ test("phase 7+8 drift badge thresholds", () => {
   assert.deepEqual(formatDriftBadge(-420), { label: "-420ms", state: "nudge" });
   assert.deepEqual(formatDriftBadge(1501), { label: "Resyncing", state: "resyncing" });
   assert.deepEqual(formatDriftBadge(-2000), { label: "Resyncing", state: "resyncing" });
+});
+
+test("phase 7+8 isOwnPartyChatMessage matches mine, legacy me, and self_member_id", () => {
+  assert.equal(isOwnPartyChatMessage({ user_id: "uuid-1", mine: true }, "uuid-2"), true);
+  assert.equal(isOwnPartyChatMessage({ user_id: "me", mine: false }, "uuid-2"), true);
+  assert.equal(isOwnPartyChatMessage({ user_id: "uuid-self", mine: false }, "uuid-self"), true);
+  assert.equal(isOwnPartyChatMessage({ user_id: "uuid-peer", mine: false }, "uuid-self"), false);
+  assert.equal(isOwnPartyChatMessage({ user_id: "uuid-peer" }, null), false);
 });
 
 test("phase 7+8 settings search spans all 5 canonical roots and hides Buffer/Notifications", () => {

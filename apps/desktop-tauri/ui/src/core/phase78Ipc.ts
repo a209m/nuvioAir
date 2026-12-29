@@ -348,8 +348,8 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
     rootLabel: "System",
     page: "advanced",
     title: "Advanced",
-    description: "Tray, startup, renderer backend, Discord RPC, Sentry, controller & CW cache",
-    keywords: ["tray", "boot", "gpu", "gpu-next", "renderer", "discord", "rpc", "sentry", "crash", "controller", "gamepad", "sfx", "cache"],
+    description: "Tray, startup, renderer backend, Discord RPC, Sentry, controller, nuvio:// handler & CW cache",
+    keywords: ["tray", "boot", "gpu", "gpu-next", "renderer", "discord", "rpc", "sentry", "crash", "controller", "gamepad", "sfx", "cache", "nuvio", "deep link", "protocol", "default handler"],
   },
   {
     root: "system",
@@ -513,6 +513,45 @@ export interface PartyChatMessageDto {
   text: string;
   created_at_ms: number;
   pending: boolean;
+  mine?: boolean;
+}
+
+export interface PartyMediaDto {
+  title: string;
+  episode_title?: string | null;
+  meta_id: string;
+  meta_type: string;
+  video_id?: string | null;
+  season?: number | null;
+  episode?: number | null;
+  poster?: string | null;
+  media_key: string;
+}
+
+export interface PartySharedStreamDto {
+  media_key: string;
+  url: string;
+  headers: Record<string, string>;
+  name?: string | null;
+  addon_name: string;
+  filename?: string | null;
+  video_size?: number | null;
+}
+
+export interface UriHandlerStatusDto {
+  supported: boolean;
+  is_default: boolean;
+  current_handler: string | null;
+}
+
+/** Checks whether a Watch Party chat message was authored by the current local member. */
+export function isOwnPartyChatMessage(
+  msg: Pick<PartyChatMessageDto, "user_id" | "mine">,
+  selfMemberId?: string | null,
+): boolean {
+  if (msg.mine) return true;
+  if (msg.user_id === "me") return true;
+  return Boolean(selfMemberId) && msg.user_id === selfMemberId;
 }
 
 export interface PartyPlaybackDto {
@@ -542,6 +581,10 @@ export interface WatchPartyStateDto {
   drift_ms: number;
   buffering_peers: string[];
   can_use_external_player: boolean;
+  connected?: boolean;
+  self_member_id?: string | null;
+  media?: PartyMediaDto | null;
+  shared_stream?: PartySharedStreamDto | null;
 }
 
 export interface PartyCreateMediaInput {
@@ -1096,6 +1139,31 @@ export const partySetSharing = (enabled: boolean): Promise<WatchPartyStateDto> =
   return invoke<WatchPartyStateDto>("party_set_sharing", { enabled });
 };
 
+export const partyUpdateMedia = (media: PartyCreateMediaInput): Promise<WatchPartyStateDto> => {
+  if (!hasTauri()) {
+    const metaId = media.meta_id || "home";
+    const metaType = media.meta_type || "movie";
+    const mediaKey = `${metaType}|${metaId}|${media.season ?? ""}|${media.episode ?? ""}`;
+    mockParty = {
+      ...mockParty,
+      media: {
+        title: media.title || "nuvioAir Watch Party",
+        episode_title: media.episode_title ?? null,
+        meta_id: metaId,
+        meta_type: metaType,
+        video_id: media.video_id ?? null,
+        season: media.season ?? null,
+        episode: media.episode ?? null,
+        poster: null,
+        media_key: mediaKey,
+      },
+    };
+    emitMockPartyState();
+    return Promise.resolve(structuredClone(mockParty));
+  }
+  return invoke<WatchPartyStateDto>("party_update_media", { media });
+};
+
 export const partyKickMember = (userId: string): Promise<WatchPartyStateDto> => {
   if (!hasTauri()) {
     mockParty = {
@@ -1189,6 +1257,21 @@ export const onPartyChat = (cb: (msg: PartyChatMessageDto) => void): Promise<Unl
   }
   return listen<PartyChatMessageDto>("party:chat", (event) => cb(event.payload));
 };
+
+export const onPartyNotice = (cb: (message: string) => void): Promise<UnlistenFn> => {
+  if (!hasTauri()) return Promise.resolve(() => {});
+  return listen<string>("party:notice", (event) => cb(event.payload));
+};
+
+export const systemGetUriHandlerStatus = (): Promise<UriHandlerStatusDto> =>
+  hasTauri()
+    ? invoke<UriHandlerStatusDto>("system_get_uri_handler_status")
+    : Promise.resolve({ supported: false, is_default: false, current_handler: null });
+
+export const systemRegisterUriHandler = (): Promise<UriHandlerStatusDto> =>
+  hasTauri()
+    ? invoke<UriHandlerStatusDto>("system_register_uri_handler")
+    : Promise.resolve({ supported: false, is_default: false, current_handler: null });
 
 /* ==========================================================================
  * 3. Trackers & Watch Progress IPC Wrappers
@@ -1473,13 +1556,18 @@ export const phase78Ipc = {
   buildPartyInviteMessage,
   partySetHostOnly,
   partySetSharing,
+  partyUpdateMedia,
   partyKickMember,
   partyTransferHost,
   partySendChat,
   partyFetchChat,
   partyValidateShareTarget,
+  isOwnPartyChatMessage,
   onPartyState,
   onPartyChat,
+  onPartyNotice,
+  systemGetUriHandlerStatus,
+  systemRegisterUriHandler,
   trackersGetStatus,
   trackersSetSettings,
   trackersTraktAuthStart,

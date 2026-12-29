@@ -81,6 +81,8 @@ import {
   settingsUpdateLayout,
   settingsUpdatePlayback,
   settingsUpdateSystem,
+  systemGetUriHandlerStatus,
+  systemRegisterUriHandler,
   trackersGetStatus,
   trackersSetSettings,
   type AudioSyncSamplingMode,
@@ -96,6 +98,7 @@ import {
   type SettingsSubPageId,
   type SkipMode,
   type SystemSettingsDto,
+  type UriHandlerStatusDto,
 } from "../core/phase78Ipc";
 import { router, type SettingsDestinationKind } from "../core/router";
 import {
@@ -650,6 +653,41 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [sentryConfirmTarget, setSentryConfirmTarget] = createSignal<boolean | null>(null);
   const [wipeOpen, setWipeOpen] = createSignal(false);
   const [cwClearing, setCwClearing] = createSignal(false);
+  const [uriHandler, setUriHandler] = createSignal<UriHandlerStatusDto>({
+    supported: false,
+    is_default: false,
+    current_handler: null,
+  });
+  const [uriHandlerBusy, setUriHandlerBusy] = createSignal(false);
+
+  createEffect(() => {
+    if (activePage() !== "advanced" || !isTauriRuntime()) return;
+    void systemGetUriHandlerStatus()
+      .then((st) => {
+        if (!disposed) setUriHandler(st);
+      })
+      .catch(() => {
+        // Ignore on unsupported hosts.
+      });
+  });
+
+  const handleSetDefaultUriHandler = async () => {
+    if (uriHandlerBusy()) return;
+    setUriHandlerBusy(true);
+    try {
+      const next = await systemRegisterUriHandler();
+      if (!disposed) {
+        setUriHandler(next);
+        if (next.is_default) {
+          showToast("nuvioAir set as default for nuvio:// links");
+        }
+      }
+    } catch (err) {
+      if (!disposed) showToast(normalizeError(err));
+    } finally {
+      if (!disposed) setUriHandlerBusy(false);
+    }
+  };
 
   let disposed = false;
 
@@ -3698,6 +3736,35 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         }
                       />
                     </div>
+                    <Show when={uriHandler().supported}>
+                      <div class={styles.groupDividerPlain} aria-hidden="true" />
+                      <div class={styles.displayCardRow}>
+                        <div class={panelStyles.row}>
+                          <div class={panelStyles.rowInfo}>
+                            <span class={panelStyles.rowLabel}>
+                              Default handler for nuvio:// links
+                            </span>
+                            <span class={panelStyles.rowDesc}>
+                              {uriHandler().is_default
+                                ? "nuvioAir handles nuvio.tv party & deep links (falls back to Nuvio if uninstalled)"
+                                : "Another app currently handles nuvio:// links"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            class={primitiveStyles.btnSecondary}
+                            disabled={uriHandler().is_default || uriHandlerBusy()}
+                            onClick={() => void handleSetDefaultUriHandler()}
+                          >
+                            {uriHandler().is_default
+                              ? "Default"
+                              : uriHandlerBusy()
+                                ? "Setting…"
+                                : "Set as Default"}
+                          </button>
+                        </div>
+                      </div>
+                    </Show>
                   </section>
                 </div>
 

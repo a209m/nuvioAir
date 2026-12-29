@@ -16,12 +16,16 @@ import {
   showToast,
 } from "../components/Primitives";
 import { IconCopy, IconPlus, IconShield } from "../core/icons";
-import { ipc, isTauriRuntime, normalizeError } from "../core/ipc";
+import { ipc, isTauriRuntime, normalizeError, protocolUrl } from "../core/ipc";
+import { resolveMediaAssetUrl } from "../core/phase2Helpers";
 import {
+  buildPartyInviteMessage,
   formatDriftBadge,
   formatPartyCode,
+  isOwnPartyChatMessage,
   normalizePartyCode,
   onPartyChat,
+  onPartyNotice,
   onPartyState,
   PARTY_CHAT_HISTORY_CAP,
   PARTY_CHAT_MAX_CODE_POINTS,
@@ -40,7 +44,9 @@ import {
   sanitizePartyCodeInput,
   validatePartyChatMessage,
   type PartyChatMessageDto,
+  type PartyMediaDto,
   type PartyMemberDto,
+  type PartySharedStreamDto,
   type WatchPartyStateDto,
 } from "../core/phase78Ipc";
 import styles from "./WatchPartyScreen.module.css";
@@ -68,6 +74,11 @@ const IconLockSmall = () => (
 
 export interface WatchPartyScreenProps {
   initialCode?: string;
+  isCustomServer?: boolean;
+  onOpenPartyMedia?: (
+    media: PartyMediaDto,
+    sharedStream?: PartySharedStreamDto | null,
+  ) => void;
   onBack?: () => void;
   onToggleFullscreen?: () => void;
 }
@@ -108,14 +119,17 @@ interface GroupedChatRow {
 }
 
 /* Exact PartyChatContent.kt:101-118 grouping logic */
-function groupChatRows(messages: readonly PartyChatMessageDto[]): GroupedChatRow[] {
+function groupChatRows(
+  messages: readonly PartyChatMessageDto[],
+  selfMemberId?: string | null,
+): GroupedChatRow[] {
   return messages.map((message, index) => {
     const prev = index > 0 ? messages[index - 1] : null;
     const next = index < messages.length - 1 ? messages[index + 1] : null;
-    const mine = message.user_id === "me";
+    const mine = isOwnPartyChatMessage(message, selfMemberId);
     const author = mine ? "" : message.user_id;
-    const prevAuthor = prev ? (prev.user_id === "me" ? "" : prev.user_id) : null;
-    const nextAuthor = next ? (next.user_id === "me" ? "" : next.user_id) : null;
+    const prevAuthor = prev ? (isOwnPartyChatMessage(prev, selfMemberId) ? "" : prev.user_id) : null;
+    const nextAuthor = next ? (isOwnPartyChatMessage(next, selfMemberId) ? "" : next.user_id) : null;
     const showTime = !prev || message.created_at_ms - prev.created_at_ms > TIME_GAP_MS;
     const nextShowsTime = Boolean(next && next.created_at_ms - message.created_at_ms > TIME_GAP_MS);
     return {
@@ -171,11 +185,28 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
   const [confirmAction, setConfirmAction] = createSignal<ConfirmAction>(null);
   const [createDialogOpen, setCreateDialogOpen] = createSignal(false);
   const [codeFocused, setCodeFocused] = createSignal(false);
+  const [failedAvatars, setFailedAvatars] = createSignal<ReadonlySet<string>>(new Set());
 
   let chatListEl: HTMLDivElement | undefined;
   let codeInputRef: HTMLInputElement | undefined;
   let disposed = false;
   let pendingClientSeq = 0;
+  let lastAutoJoinedCode: string | null = null;
+
+  const resolvePartyAvatar = (raw: string | null | undefined): string | null => {
+    const resolved = resolveMediaAssetUrl(raw, (p) => protocolUrl("nuvio-asset", p));
+    if (!resolved || failedAvatars().has(resolved)) return null;
+    return resolved;
+  };
+
+  const markAvatarFailed = (url: string) => {
+    setFailedAvatars((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
 
   const applyPartyState = (next: WatchPartyStateDto) => {
     setParty(next);
@@ -226,6 +257,11 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
           }
         }),
       ),
+      attach(
+        onPartyNotice((msg) => {
+          if (!disposed && msg) showToast(msg);
+        }),
+      ),
     ]).then(() => {
       if (disposed) return;
       void partyGetState()
@@ -259,8 +295,23 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
 
   const normalizedJoinCode = createMemo(() => normalizePartyCode(joinCodeRaw()));
   const chatValidation = createMemo(() => validatePartyChatMessage(chatDraft()));
-  const driftInfo = createMemo(() => formatDriftBadge(party()?.drift_ms ?? 0));
-  const groupedChat = createMemo(() => groupChatRows(messages()));
+  const driftInfo = createMemo(() => {
+    const st = party();
+    if (st?.active && st.connected === false) {
+      return { label: "Connecting…", state: "nudge" as const };
+    }
+    return formatDriftBadge(st?.drift_ms ?? 0);
+  });
+  const groupedChat = createMemo(() => groupChatRows(messages(), party()?.self_member_id));
+  const partyMedia = createMemo(() => {
+    const m = party()?.media;
+    return m && m.meta_id && m.meta_id !== "home" ? m : null;
+  });
+  const hasMatchingSharedStream = createMemo(() => {
+    const m = partyMedia();
+    const s = party()?.shared_stream;
+    return Boolean(m && s && s.media_key === m.media_key && /^https?:\/\//i.test(s.url));
+  });
   const unreadCount = createMemo(() =>
     activeTab() === "chat" ? 0 : Math.max(0, messages().length - seenCount()),
   );
@@ -333,18 +384,30 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
   const handleCopyCode = async () => {
     const raw = party()?.code;
     if (!raw) return;
-    const formatted = formatPartyCode(raw);
+    const message = buildPartyInviteMessage(raw, Boolean(props.isCustomServer));
     try {
       if (isTauriRuntime()) {
-        await ipc.copyClipboard(formatted);
+        await ipc.copyClipboard(message);
       } else if (typeof navigator !== "undefined" && navigator.clipboard) {
-        await navigator.clipboard.writeText(formatted);
+        await navigator.clipboard.writeText(message);
       }
-      showToast(`Copied ${formatted}`);
+      showToast("Invite copied");
     } catch (err) {
       setError(normalizeError(err));
     }
   };
+
+  // Auto-join once when opened via deep link (nuvio://party/<code> or nuvioair://party/<code>).
+  createEffect(() => {
+    const rawInit = props.initialCode;
+    if (!rawInit || loading() || busy()) return;
+    const norm = normalizePartyCode(rawInit);
+    if (!norm || lastAutoJoinedCode === norm) return;
+    lastAutoJoinedCode = norm;
+    if (party()?.active) return;
+    setJoinCodeRaw(norm);
+    void handleJoinRoom();
+  });
 
   const handleToggleHostOnly = async () => {
     const cur = party();
@@ -407,11 +470,12 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
     const optimistic: PartyChatMessageDto = {
       id: optimisticClientId,
       client_id: optimisticClientId,
-      user_id: "me",
+      user_id: party()?.self_member_id || "me",
       display_name: "You",
       text: check.text,
       created_at_ms: Date.now(),
       pending: true,
+      mine: true,
     };
     setChatSending(true);
     setError(null);
@@ -587,22 +651,35 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
 
             <Show when={activeTab() === "party"}>
               <div class={styles.partyOverview}>
-                <Show when={party()?.playback}>
-                  {(pb) => (
-                    <section class={styles.mediaHeader}>
-                      <h2 class={styles.mediaTitle}>{pb().title}</h2>
-                      <span class={styles.mediaMeta}>
-                        {[
-                          pb().season != null && pb().episode != null
-                            ? `S${pb().season}E${pb().episode}`
-                            : pb().content_type,
-                          formatPlaybackPos(pb().position_ms),
-                          pb().paused ? "Paused" : `${pb().rate}x`,
-                          `seq #${pb().state_seq}`,
-                        ].join(" · ")}
-                      </span>
-                    </section>
-                  )}
+                <Show when={partyMedia() || party()?.playback}>
+                  <section class={styles.mediaHeader}>
+                    <h2 class={styles.mediaTitle}>
+                      {partyMedia()?.title ?? party()?.playback?.title}
+                    </h2>
+                    <span class={styles.mediaMeta}>
+                      {[
+                        (() => {
+                          const m = partyMedia();
+                          const pb = party()?.playback;
+                          const s = m?.season ?? pb?.season;
+                          const e = m?.episode ?? pb?.episode;
+                          if (s != null && e != null) {
+                            return m?.episode_title ? `S${s}E${e} · ${m.episode_title}` : `S${s}E${e}`;
+                          }
+                          return m?.meta_type ?? pb?.content_type ?? "";
+                        })(),
+                        party()?.playback ? formatPlaybackPos(party()!.playback!.position_ms) : null,
+                        party()?.playback
+                          ? party()!.playback!.paused
+                            ? "Paused"
+                            : `${party()!.playback!.rate}x`
+                          : null,
+                        party()?.playback ? `seq #${party()!.playback!.state_seq}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </section>
                 </Show>
 
                 {/* Exact 6-col 48dp room code grid */}
@@ -688,15 +765,32 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
                   </div>
 
                   <For each={party()?.members ?? []}>
-                    {(member) => (
+                    {(member) => {
+                      const avatarSrc = () => resolvePartyAvatar(member.avatar_url);
+                      const isSelf = () =>
+                        Boolean(party()?.self_member_id) &&
+                        member.user_id === party()?.self_member_id;
+                      const statusLabel = () => {
+                        if (isSelf() && party()?.connected === false) return "Connecting…";
+                        if (member.online) return member.buffering ? "Buffering…" : "Online";
+                        return "Offline";
+                      };
+                      return (
                       <div class={styles.memberRow}>
                         <div class={styles.avatarWrap}>
                           <div class={styles.avatar}>
                             <Show
-                              when={member.avatar_url && /^https?:\/\//i.test(member.avatar_url)}
+                              when={avatarSrc()}
                               fallback={member.display_name.slice(0, 1).toUpperCase() || "?"}
                             >
-                              <img src={member.avatar_url!} alt="" />
+                              {(src) => (
+                                <img
+                                  src={src()}
+                                  alt=""
+                                  decoding="async"
+                                  onError={() => markAvatarFailed(src())}
+                                />
+                              )}
                             </Show>
                           </div>
                           <span
@@ -717,9 +811,7 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
                               <span class={styles.hostTag}>Host</span>
                             </Show>
                           </div>
-                          <span class={styles.memberStatus}>
-                            {member.online ? (member.buffering ? "Buffering…" : "Online") : "Offline"}
-                          </span>
+                          <span class={styles.memberStatus}>{statusLabel()}</span>
                         </div>
 
                         <Show when={party()?.is_host && !member.is_host}>
@@ -742,7 +834,8 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
                           </div>
                         </Show>
                       </div>
-                    )}
+                      );
+                    }}
                   </For>
                 </section>
 
@@ -797,6 +890,20 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
 
                 {/* Actions */}
                 <div class={styles.actionsSection}>
+                  <Show when={props.onOpenPartyMedia && partyMedia()}>
+                    {(media) => (
+                      <button
+                        type="button"
+                        class={`${styles.partyBtn} ${styles.partyBtnPrimary}`}
+                        disabled={busy()}
+                        onClick={() =>
+                          props.onOpenPartyMedia?.(media(), party()?.shared_stream ?? null)
+                        }
+                      >
+                        {hasMatchingSharedStream() ? "Play Shared Stream" : "Watch with Party"}
+                      </button>
+                    )}
+                  </Show>
                   <button
                     type="button"
                     class={`${styles.partyBtn} ${styles.partyBtnDanger}`}
@@ -861,15 +968,19 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
                                   <Show when={row.endsGroup}>
                                     <div class={styles.chatAvatar}>
                                       <Show
-                                        when={
-                                          sender()?.avatar_url &&
-                                          /^https?:\/\//i.test(sender()!.avatar_url!)
-                                        }
+                                        when={resolvePartyAvatar(sender()?.avatar_url)}
                                         fallback={
                                           row.message.display_name.slice(0, 1).toUpperCase() || "?"
                                         }
                                       >
-                                        <img src={sender()!.avatar_url!} alt="" />
+                                        {(src) => (
+                                          <img
+                                            src={src()}
+                                            alt=""
+                                            decoding="async"
+                                            onError={() => markAvatarFailed(src())}
+                                          />
+                                        )}
                                       </Show>
                                     </div>
                                   </Show>

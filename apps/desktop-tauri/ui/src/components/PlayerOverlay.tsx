@@ -8,7 +8,8 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { ipc, isTauriRuntime, normalizeError } from "../core/ipc";
+import { ipc, isTauriRuntime, normalizeError, protocolUrl } from "../core/ipc";
+import { resolveMediaAssetUrl } from "../core/phase2Helpers";
 import {
   buildSkipIntervalKey,
   computeSkipPromptVisible,
@@ -40,7 +41,9 @@ import {
   buildPartyInviteMessage,
   formatDriftBadge,
   formatPartyCode,
+  isOwnPartyChatMessage,
   onPartyChat,
+  onPartyNotice,
   onPartyState,
   PARTY_CHAT_HISTORY_CAP,
   partyCheckEnabled,
@@ -52,10 +55,13 @@ import {
   partySendChat,
   partySetHostOnly,
   partySetSharing,
+  partyUpdateMedia,
   validatePartyChatMessage,
   watchingCheckResume,
   type PartyChatMessageDto,
   type PartyCreateMediaInput,
+  type PartyMediaDto,
+  type PartySharedStreamDto,
   type ResumePromptDto,
   type WatchPartyStateDto,
 } from "../core/phase78Ipc";
@@ -131,6 +137,7 @@ export interface PlayerOverlayProps {
   title?: string;
   metaId?: string;
   imdbId?: string;
+  videoId?: string;
   tmdbId?: number;
   malId?: number;
   mediaType?: "movie" | "series" | string;
@@ -160,6 +167,10 @@ export interface PlayerOverlayProps {
     avatarUrl?: string | null;
     avatarColor?: string | null;
   };
+  onOpenPartyMedia?: (
+    media: PartyMediaDto,
+    sharedStream?: PartySharedStreamDto | null,
+  ) => void;
   onSelectSource?: (source: PlayerSourceItem) => void;
   onSelectEpisode?: (episode: PlayerEpisodeItem) => void;
   onNextEpisode?: () => void;
@@ -271,6 +282,20 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   const [remotePartyEnabled, setRemotePartyEnabled] = createSignal(true);
   const [partyCopied, setPartyCopied] = createSignal(false);
   const [partyAvatarErr, setPartyAvatarErr] = createSignal(false);
+  const [failedPartyAvatars, setFailedPartyAvatars] = createSignal<ReadonlySet<string>>(new Set());
+  const resolvePartyAvatar = (raw: string | null | undefined): string | null => {
+    const resolved = resolveMediaAssetUrl(raw, (p) => protocolUrl("nuvio-asset", p));
+    if (!resolved || failedPartyAvatars().has(resolved)) return null;
+    return resolved;
+  };
+  const markPartyAvatarFailed = (url: string) => {
+    setFailedPartyAvatars((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
   const [partyConfirm, setPartyConfirm] = createSignal<
     null | { kind: "end" } | { kind: "remove"; userId: string; displayName: string }
   >(null);
@@ -1231,9 +1256,17 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                 : [...prev, msg];
               return next.slice(-PARTY_CHAT_HISTORY_CAP);
             });
-            if (msg.user_id !== "me" && !(partyDrawerOpen() && partyTab() === "chat")) {
+            if (
+              !isOwnPartyChatMessage(msg, partyState()?.self_member_id) &&
+              !(partyDrawerOpen() && partyTab() === "chat")
+            ) {
               setPartyUnreadCount((c) => c + 1);
             }
+          }),
+        ),
+        attachParty(
+          onPartyNotice((msg) => {
+            if (!disposed && msg) showToastMsg(msg);
           }),
         ),
       ]).then(() => {
@@ -1246,7 +1279,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
               const sliced = st.messages.slice(-PARTY_CHAT_HISTORY_CAP);
               setPartyMessages(sliced);
               if (!(partyDrawerOpen() && partyTab() === "chat")) {
-                setPartyUnreadCount(sliced.filter((m) => m.user_id !== "me").length);
+                setPartyUnreadCount(
+                  sliced.filter((m) => !isOwnPartyChatMessage(m, st.self_member_id)).length,
+                );
               }
             }
           })
@@ -1468,12 +1503,65 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
 
   const externalPlayerBlocked = () =>
     Boolean(partyState()?.active && !partyState()!.can_use_external_player);
-  const partyDrift = createMemo(() => formatDriftBadge(partyState()?.drift_ms ?? 0));
+  const partyDrift = createMemo(() => {
+    const st = partyState();
+    if (st?.active && st.connected === false) {
+      return { state: "resyncing" as const, label: "Connecting…" };
+    }
+    return formatDriftBadge(st?.drift_ms ?? 0);
+  });
   const partyMemberIndexById = createMemo(() => {
     const map = new Map<string, number>();
     (partyState()?.members ?? []).forEach((m, idx) => map.set(m.user_id, idx));
     return map;
   });
+  const partyMemberAvatarById = createMemo(() => {
+    const map = new Map<string, string | null>();
+    (partyState()?.members ?? []).forEach((m) => map.set(m.user_id, m.avatar_url));
+    return map;
+  });
+  const partyProfileAvatarSrc = createMemo(() =>
+    resolvePartyAvatar(props.partyProfile?.avatarUrl),
+  );
+  const partyMediaMismatch = createMemo(() => {
+    const st = partyState();
+    const m = st?.media;
+    if (!st?.active || !m || !m.meta_id || m.meta_id === "home") return null;
+    const localId = props.metaId || props.imdbId || "";
+    if (!localId) return m;
+    if (localId !== m.meta_id) return m;
+    if ((m.season ?? null) !== (props.season ?? null)) return m;
+    if ((m.episode ?? null) !== (props.episode ?? null)) return m;
+    return null;
+  });
+  const handleSwitchPartyToCurrentTitle = async () => {
+    const localId = props.metaId || props.imdbId;
+    if (!localId || partyBusy()) return;
+    setPartyBusy(true);
+    const inferredType =
+      props.mediaType ??
+      (props.season !== undefined || props.episode !== undefined ? "series" : "movie");
+    try {
+      const next = await partyUpdateMedia({
+        media_type: inferredType,
+        meta_id: localId,
+        meta_type: inferredType,
+        video_id: props.videoId ?? null,
+        season: props.season ?? null,
+        episode: props.episode ?? null,
+        title: displayTitle() || null,
+        filename: props.filename ?? null,
+      });
+      if (!disposed) {
+        setPartyState(next);
+        showToastMsg("Party switched to this title");
+      }
+    } catch (err) {
+      if (!disposed) showToastMsg(normalizeError(err));
+    } finally {
+      if (!disposed) setPartyBusy(false);
+    }
+  };
   const volumeDisplayPct = () => (muted() ? 0 : Math.round(telemetry().volume));
   const volumeTrackPos = () => `${Math.min(100, Math.max(0, (volumeDisplayPct() / 200) * 100))}%`;
 
@@ -2028,13 +2116,10 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                         >
                           {memberInitial(props.partyProfile?.name || "You")}
                           <Show
-                            when={
-                              Boolean(props.partyProfile?.avatarUrl?.trim()) &&
-                              !partyAvatarErr()
-                            }
+                            when={partyProfileAvatarSrc() && !partyAvatarErr()}
                           >
                             <img
-                              src={props.partyProfile!.avatarUrl!.trim()}
+                              src={partyProfileAvatarSrc()!}
                               alt=""
                               decoding="async"
                               onError={() => setPartyAvatarErr(true)}
@@ -2107,6 +2192,55 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
               <Show when={partyTab() === "party"}>
                 <div class={styles.partyBody}>
                   <div class={styles.partyOverview}>
+                    <Show when={partyMediaMismatch()}>
+                      {(mismatch) => {
+                        const epLabel = () =>
+                          mismatch().season != null && mismatch().episode != null
+                            ? `S${mismatch().season} E${mismatch().episode}`
+                            : null;
+                        return (
+                          <div class={styles.partyMediaBanner}>
+                            <div class={styles.partyMediaBannerText}>
+                              <span class={styles.partyMediaBannerTitle}>
+                                {`Party is watching ${mismatch().title}`}
+                              </span>
+                              <Show when={epLabel()}>
+                                {(ep) => (
+                                  <span class={styles.partyMediaBannerSub}>{ep()}</span>
+                                )}
+                              </Show>
+                            </div>
+                            <div class={styles.partyMediaBannerActions}>
+                              <Show when={props.onOpenPartyMedia}>
+                                <button
+                                  type="button"
+                                  class={`${styles.partyActionBtn} ${styles.partyActionBtnPrimary}`}
+                                  disabled={partyBusy()}
+                                  onClick={() =>
+                                    props.onOpenPartyMedia?.(
+                                      mismatch(),
+                                      activeParty().shared_stream ?? null,
+                                    )
+                                  }
+                                >
+                                  Watch with party
+                                </button>
+                              </Show>
+                              <Show when={activeParty().is_host && (props.metaId || props.imdbId)}>
+                                <button
+                                  type="button"
+                                  class={styles.partyActionBtn}
+                                  disabled={partyBusy()}
+                                  onClick={() => void handleSwitchPartyToCurrentTitle()}
+                                >
+                                  Switch party to this title
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    </Show>
                     <div class={styles.partyCodeBlock}>
                       <div class={styles.partyRowLabel}>
                         <span>Party code</span>
@@ -2153,13 +2287,33 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                       </div>
 
                       <For each={activeParty().members}>
-                        {(m, idx) => (
+                        {(m, idx) => {
+                          const avatarSrc = () => resolvePartyAvatar(m.avatar_url);
+                          const isSelf = () =>
+                            Boolean(activeParty().self_member_id) &&
+                            m.user_id === activeParty().self_member_id;
+                          const statusText = () => {
+                            if (isSelf() && activeParty().connected === false) return "Connecting…";
+                            if (m.buffering) return "Buffering…";
+                            return m.online ? "Synced" : "Offline";
+                          };
+                          return (
                           <div class={styles.partyMemberRow}>
                             <div
                               class={styles.partyAvatar}
                               style={{ background: memberAvatarColor(idx()) }}
                             >
-                              {memberInitial(m.display_name)}
+                              <Show when={avatarSrc()} fallback={memberInitial(m.display_name)}>
+                                {(src) => (
+                                  <img
+                                    src={src()}
+                                    alt=""
+                                    class={styles.partyAvatarImg}
+                                    decoding="async"
+                                    onError={() => markPartyAvatarFailed(src())}
+                                  />
+                                )}
+                              </Show>
                               <span
                                 class={`${styles.partyPresence} ${!m.online ? styles.partyPresenceOffline : ""} ${m.buffering ? styles.partyPresenceBusy : ""}`}
                               />
@@ -2171,9 +2325,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                                   <span class={styles.partyHostTag}>Host</span>
                                 </Show>
                               </div>
-                              <span class={styles.partyMemberStatus}>
-                                {m.buffering ? "Buffering…" : m.online ? "Synced" : "Offline"}
-                              </span>
+                              <span class={styles.partyMemberStatus}>{statusText()}</span>
                             </div>
                             <Show when={activeParty().is_host && !m.is_host}>
                               <button
@@ -2193,7 +2345,8 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                               </button>
                             </Show>
                           </div>
-                        )}
+                          );
+                        }}
                       </For>
 
                       <Show when={activeParty().members.length < (activeParty().max_members || 6)}>
@@ -2296,13 +2449,16 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                           const prev = () => (idx() > 0 ? partyMessages()[idx() - 1] : null);
                           const next = () =>
                             idx() < partyMessages().length - 1 ? partyMessages()[idx() + 1] : null;
-                          const mine = () => msg.user_id === "me";
+                          const mine = () =>
+                            isOwnPartyChatMessage(msg, activeParty().self_member_id);
                           const starts = () => !prev() || prev()!.user_id !== msg.user_id;
                           const ends = () => !next() || next()!.user_id !== msg.user_id;
                           const showTime = () =>
                             !prev() || msg.created_at_ms - prev()!.created_at_ms >= 2 * 60_000;
                           const senderColor = () =>
                             memberAvatarColor(partyMemberIndexById().get(msg.user_id) ?? 1);
+                          const senderAvatarSrc = () =>
+                            resolvePartyAvatar(partyMemberAvatarById().get(msg.user_id));
                           return (
                             <div
                               class={`${styles.partyChatRowItem} ${mine() ? styles.partyChatRowMine : ""} ${starts() ? styles.partyChatRowStarts : ""} ${ends() ? styles.partyChatRowEnds : ""}`}
@@ -2323,7 +2479,20 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
                                       class={styles.partyChatAvatar}
                                       style={{ background: senderColor() }}
                                     >
-                                      {memberInitial(msg.display_name)}
+                                      <Show
+                                        when={senderAvatarSrc()}
+                                        fallback={memberInitial(msg.display_name)}
+                                      >
+                                        {(src) => (
+                                          <img
+                                            src={src()}
+                                            alt=""
+                                            class={styles.partyChatAvatarImg}
+                                            decoding="async"
+                                            onError={() => markPartyAvatarFailed(src())}
+                                          />
+                                        )}
+                                      </Show>
                                     </span>
                                   </Show>
                                 </Show>

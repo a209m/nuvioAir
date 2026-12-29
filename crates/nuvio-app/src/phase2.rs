@@ -974,6 +974,7 @@ impl AppFacade {
         }
 
         let _switch_guard = self.profile_switch_mutex.lock().await;
+        let _ = self.party_leave().await;
         self.sync_manager.gate().cancel();
         self.sync_manager.stop_periodic_nuvio_sync_pull();
 

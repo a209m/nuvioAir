@@ -2,10 +2,10 @@
 //! topic `watch-party:<party_id>`, NTP clock sync, drift control, buffering coordinator, chat,
 //! and `P0-11` stream-sharing enforcement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nuvio_core::AppError;
 use serde_json::{Value, json};
@@ -26,12 +26,10 @@ use crate::party::security::{PartyStream, ShareableTarget};
 use crate::party::sync::{
     ActionOrigin, DriftController, DriftEvalInput, PartyAutoTriggerPolicy, SyncCommand,
 };
-use crate::realtime::{
-    COMPANION_EVENTS, PARTY_EVENTS, PhoenixRealtimeClient, RealtimeMessage, watch_party_topic,
-};
+use crate::realtime::{PhoenixRealtimeClient, RealtimeMessage, watch_party_topic};
 use crate::rpc::{
     PartyChatHistory, PartyChatPayload, PartyChatSendResult, PartyIdentity, PartyMedia,
-    PartyPlayback, PartyPreview, PartySnapshot,
+    PartyMember, PartyPlayback, PartyPreview, PartySnapshot,
 };
 
 struct PartyInner {
@@ -46,6 +44,9 @@ struct PartyInner {
     persist_cancel: Option<CancellationToken>,
     heartbeat_cancel: Option<CancellationToken>,
     joined_topic: Option<String>,
+    join_ref: Option<String>,
+    presence_refs: BTreeMap<String, BTreeSet<String>>,
+    pending_nudge_reset: Option<SyncCommand>,
 }
 
 impl PartyInner {
@@ -62,11 +63,17 @@ impl PartyInner {
             persist_cancel: None,
             heartbeat_cancel: None,
             joined_topic: None,
+            join_ref: None,
+            presence_refs: BTreeMap::new(),
+            pending_nudge_reset: None,
         }
     }
 
     fn clear_session(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
+        if let Some(cmd) = self.drift.clear_nudge() {
+            self.pending_nudge_reset = Some(cmd);
+        }
         if let Some(tok) = self.persist_cancel.take() {
             tok.cancel();
         }
@@ -81,6 +88,8 @@ impl PartyInner {
         self.chat.reset();
         self.device_id = None;
         self.joined_topic = None;
+        self.join_ref = None;
+        self.presence_refs.clear();
     }
 }
 
@@ -294,7 +303,7 @@ impl WatchPartyService {
             inner.clear_session();
             ids
         };
-        self.realtime.disconnect().await;
+        self.realtime.reset().await;
         if !device_id.is_empty() {
             let _ = self.rpc_leave(&party_id, &device_id).await;
         }
@@ -317,7 +326,7 @@ impl WatchPartyService {
             return Err(err);
         }
         self.inner.lock().await.clear_session();
-        self.realtime.disconnect().await;
+        self.realtime.reset().await;
         Ok(())
     }
 
@@ -410,40 +419,289 @@ impl WatchPartyService {
 
     // ---- Realtime channel ----
 
-    /// Joins private Phoenix Realtime topic `watch-party:<party_id>` with
-    /// `receiveOwnBroadcasts=false`, `acknowledgeBroadcasts=false`, and presence key `member_id`.
+    /// Joins private Phoenix Realtime topic `realtime:watch-party:<party_id>` with
+    /// `receiveOwnBroadcasts=false`, `acknowledgeBroadcasts=false`, presence key `member_id`,
+    /// and Supabase JWT `access_token`.
     pub async fn join_channel(
         &self,
         party_id: &str,
         member_id: &str,
         companion_only: bool,
     ) -> Result<(), AppError> {
+        let _ = companion_only;
         let topic = watch_party_topic(party_id);
-        let events = if companion_only {
-            COMPANION_EVENTS
-        } else {
-            PARTY_EVENTS
-        };
+        let ref_id = self.next_ref();
+        let access_token = self.client.access_token().await;
+        let mut payload = json!({
+            "config": {
+                "broadcast": { "self": false, "ack": false },
+                "presence": { "enabled": true, "key": member_id },
+                "postgres_changes": [],
+                "private": true
+            }
+        });
+        if let Some(tok) = access_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            payload["access_token"] = json!(tok);
+        }
         let join_msg = RealtimeMessage {
             topic: topic.clone(),
             event: "phx_join".to_owned(),
-            payload: json!({
-                "config": {
-                    "broadcast": { "self": false, "ack": false },
-                    "presence": { "key": member_id },
-                    "private": true
-                },
-                "events": events,
-            }),
+            payload,
+            ref_id: Some(ref_id.clone()),
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            inner.joined_topic = Some(topic);
+            inner.join_ref = Some(ref_id);
+            if let Some(active) = inner.active.as_mut() {
+                active.connected = false;
+            }
+        }
+        self.realtime.send(&join_msg).await?;
+        Ok(())
+    }
+
+    pub async fn sync_realtime_endpoint(&self) {
+        let cfg = self.client.server_config().await;
+        self.realtime
+            .set_endpoint(&cfg.backend_url, &cfg.publishable_key)
+            .await;
+    }
+
+    pub async fn send_phoenix_heartbeat(&self) -> Result<String, AppError> {
+        let ref_id = self.next_ref();
+        self.realtime.send_heartbeat(ref_id.clone()).await?;
+        Ok(ref_id)
+    }
+
+    pub async fn push_access_token(&self, token: &str) -> Result<(), AppError> {
+        let topic = {
+            let inner = self.inner.lock().await;
+            let Some(t) = inner.joined_topic.clone() else {
+                return Ok(());
+            };
+            t
+        };
+        let msg = RealtimeMessage {
+            topic,
+            event: "access_token".to_owned(),
+            payload: json!({ "access_token": token }),
             ref_id: Some(self.next_ref()),
         };
-        self.realtime.send(&join_msg).await?;
+        self.realtime.send(&msg).await
+    }
+
+    pub async fn request_state(&self) -> Result<(), AppError> {
+        let (topic, member_id) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.active.as_ref() else {
+                return Ok(());
+            };
+            (watch_party_topic(&active.id), active.member_id.clone())
+        };
+        self.broadcast_event(&topic, "state_request", json!({ "member_id": member_id }))
+            .await
+    }
+
+    pub async fn broadcast_status(&self, presence: &PartyPresence) -> Result<(), AppError> {
+        let topic = {
+            let mut inner = self.inner.lock().await;
+            let Some(active) = inner.active.as_mut() else {
+                return Ok(());
+            };
+            active
+                .presence
+                .insert(active.member_id.clone(), presence.clone());
+            watch_party_topic(&active.id)
+        };
+        self.track_presence(presence).await?;
+        self.broadcast_event(&topic, "status", serde_json::to_value(presence)?)
+            .await
+    }
+
+    pub async fn set_connected(&self, connected: bool) {
         let mut inner = self.inner.lock().await;
-        inner.joined_topic = Some(topic);
         if let Some(active) = inner.active.as_mut() {
-            active.connected = true;
+            active.connected = connected;
+            if !connected {
+                active.presence.clear();
+                inner.presence_refs.clear();
+            }
         }
-        Ok(())
+    }
+
+    pub async fn clock_offset_ms(&self) -> i64 {
+        let inner = self.inner.lock().await;
+        if !inner.clock.is_synced() {
+            return 0;
+        }
+        let wall_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        inner.clock.now_ms().saturating_sub(wall_ms)
+    }
+
+    pub async fn clock_is_synced(&self) -> bool {
+        self.inner.lock().await.clock.is_synced()
+    }
+
+    pub async fn has_unknown_presence_members(&self) -> bool {
+        let inner = self.inner.lock().await;
+        let Some(active) = inner.active.as_ref() else {
+            return false;
+        };
+        active
+            .presence
+            .keys()
+            .any(|id| !active.members.iter().any(|m| &m.id == id))
+    }
+
+    pub async fn remove_member(&self, member_id: &str) -> Result<Option<ActiveParty>, PartyError> {
+        let (party_id, device_id) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.active.as_ref() else {
+                return Err(PartyError::NotFound);
+            };
+            if !active.is_host() {
+                return Err(PartyError::Removed);
+            }
+            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+        };
+        let snapshot = self
+            .rpc_remove_member(&party_id, &device_id, member_id)
+            .await
+            .map_err(map_supabase_error)?;
+        if let Some(err) = PartyError::from_code(snapshot.error.as_deref()) {
+            return Err(err);
+        }
+        let mut inner = self.inner.lock().await;
+        self.apply_snapshot_locked(&mut inner, snapshot);
+        Ok(inner.active.clone())
+    }
+
+    pub async fn refresh_snapshot(&self) -> Result<Option<ActiveParty>, PartyError> {
+        let (party_id, device_id) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.active.as_ref() else {
+                return Ok(None);
+            };
+            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+        };
+        let snapshot = self
+            .rpc_heartbeat(&party_id, &device_id)
+            .await
+            .map_err(map_supabase_error)?;
+        let mut inner = self.inner.lock().await;
+        self.apply_snapshot_locked(&mut inner, snapshot);
+        Ok(inner.active.clone())
+    }
+
+    pub async fn update_media(
+        &self,
+        media: &PartyMedia,
+        playback: Option<&PartyPlayback>,
+    ) -> Result<ActiveParty, PartyError> {
+        let (party_id, device_id) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.active.as_ref() else {
+                return Err(PartyError::NotFound);
+            };
+            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+        };
+        let snapshot = self
+            .rpc_update_playback(&party_id, &device_id, Some(media), playback)
+            .await
+            .map_err(map_supabase_error)?;
+        if let Some(err) = PartyError::from_code(snapshot.error.as_deref()) {
+            return Err(err);
+        }
+        let (topic, updated, effective_playback) = {
+            let mut inner_guard = self.inner.lock().await;
+            let inner = &mut *inner_guard;
+            apply_snapshot_inner(inner, snapshot);
+            let Some(active) = inner.active.as_mut() else {
+                return Err(PartyError::Ended);
+            };
+            let old_key = active.media_key();
+            active.media = media.clone();
+            let new_key = active.media_key();
+            if new_key != old_key {
+                inner.buffering.on_media_changed();
+                if let Some(cmd) = inner.drift.clear_nudge() {
+                    inner.pending_nudge_reset = Some(cmd);
+                }
+                inner.drift.reset_for_media_change(playback.cloned());
+                if inner
+                    .shared_stream
+                    .as_ref()
+                    .is_some_and(|s| s.media_key() != new_key)
+                {
+                    inner.shared_stream = None;
+                }
+            }
+            (
+                watch_party_topic(&active.id),
+                active.clone(),
+                playback.cloned().or_else(|| inner.drift.current_playback().cloned()),
+            )
+        };
+        let _ = self
+            .broadcast_event(
+                &topic,
+                "media",
+                json!({
+                    "media": media,
+                    "playback": effective_playback,
+                }),
+            )
+            .await;
+        Ok(updated)
+    }
+
+    pub async fn reset_nudge_if_active(&self) -> Option<SyncCommand> {
+        let mut inner = self.inner.lock().await;
+        inner
+            .pending_nudge_reset
+            .take()
+            .or_else(|| inner.drift.clear_nudge())
+    }
+
+    pub async fn local_status_for_loading(
+        &self,
+        initial_load_completed: bool,
+        is_loading: bool,
+        is_ended: bool,
+        now: Instant,
+    ) -> PartyMemberStatus {
+        self.inner
+            .lock()
+            .await
+            .buffering
+            .local_status_for_loading(initial_load_completed, is_loading, is_ended, now)
+    }
+
+    pub async fn clear_shared_stream(&self) {
+        self.inner.lock().await.shared_stream = None;
+    }
+
+    pub async fn clear_and_broadcast_shared_stream(&self) -> Result<bool, AppError> {
+        let broadcast_info = {
+            let mut inner = self.inner.lock().await;
+            if inner.shared_stream.take().is_none() {
+                return Ok(false);
+            }
+            inner
+                .active
+                .as_ref()
+                .filter(|a| a.is_host())
+                .map(|a| (watch_party_topic(&a.id), a.member_id.clone()))
+        };
+        if let Some((topic, member_id)) = broadcast_info {
+            self.broadcast_event(&topic, "stream", json!({ "member_id": member_id, "stream": Value::Null }))
+                .await?;
+        }
+        Ok(true)
     }
 
     pub async fn broadcast_event(
@@ -475,7 +733,7 @@ impl WatchPartyService {
         };
         let msg = RealtimeMessage {
             topic,
-            event: "track".to_owned(),
+            event: "presence".to_owned(),
             payload: json!({
                 "type": "presence",
                 "event": "track",
@@ -641,13 +899,44 @@ impl WatchPartyService {
         &self,
         msg: &RealtimeMessage,
     ) -> Result<Vec<PartyEvent>, AppError> {
+        if msg.event == "phx_reply" {
+            let mut inner = self.inner.lock().await;
+            if msg.ref_id.is_some() && msg.ref_id == inner.join_ref {
+                let ok = msg
+                    .payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == "ok");
+                if let Some(active) = inner.active.as_mut() {
+                    active.connected = ok;
+                    if !ok {
+                        active.presence.clear();
+                        inner.presence_refs.clear();
+                    }
+                }
+                return Ok(vec![PartyEvent::ConnectionChanged { connected: ok }]);
+            }
+            return Ok(Vec::new());
+        }
+        if msg.event == "phx_close" || msg.event == "phx_error" {
+            let mut inner = self.inner.lock().await;
+            if inner.joined_topic.as_deref() == Some(msg.topic.as_str()) {
+                if let Some(active) = inner.active.as_mut() {
+                    active.connected = false;
+                    active.presence.clear();
+                }
+                inner.presence_refs.clear();
+                return Ok(vec![PartyEvent::ConnectionChanged { connected: false }]);
+            }
+            return Ok(Vec::new());
+        }
         if msg.event == "presence_state" {
             self.handle_presence_state(&msg.payload).await;
-            return Ok(Vec::new());
+            return Ok(vec![PartyEvent::PresenceChanged]);
         }
         if msg.event == "presence_diff" {
             self.handle_presence_diff(&msg.payload).await;
-            return Ok(Vec::new());
+            return Ok(vec![PartyEvent::PresenceChanged]);
         }
 
         let (event_name, payload) = if msg.event == "broadcast" {
@@ -740,7 +1029,12 @@ impl WatchPartyService {
                             }),
                         ));
                     }
-                    if let Some(current) = inner.drift.current_playback() {
+                    let is_state_authority = active.is_host()
+                        || BufferingCoordinator::coordinator_id(active).as_deref()
+                            == Some(active.member_id.as_str());
+                    if is_state_authority
+                        && let Some(current) = inner.drift.current_playback()
+                    {
                         reply_messages.push((topic, "state", serde_json::to_value(current)?));
                     }
                 }
@@ -757,6 +1051,7 @@ impl WatchPartyService {
                             &media_key,
                         );
                         active.presence.insert(presence.member_id.clone(), presence);
+                        events.push(PartyEvent::PresenceChanged);
                     }
                 }
                 "control" => {
@@ -772,9 +1067,26 @@ impl WatchPartyService {
                 }
                 "member_joined" => {
                     if let Some(member_id) = payload.get("member_id").and_then(Value::as_str)
-                        && let Some(active) = inner.active.as_ref()
+                        && let Some(active) = inner.active.as_mut()
                         && member_id != active.member_id
                     {
+                        if !active.members.iter().any(|m| m.id == member_id)
+                            && let Some(display_name) =
+                                payload.get("display_name").and_then(Value::as_str)
+                        {
+                            active.members.push(PartyMember {
+                                id: member_id.to_owned(),
+                                display_name: display_name.to_owned(),
+                                avatar_url: payload
+                                    .get("avatar_url")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                avatar_color: payload
+                                    .get("avatar_color")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            });
+                        }
                         let name = active
                             .member(member_id)
                             .map(|m| m.display_name.clone())
@@ -833,6 +1145,9 @@ impl WatchPartyService {
                             let new_key = active.media_key();
                             if new_key != old_key {
                                 inner.buffering.on_media_changed();
+                                if let Some(cmd) = inner.drift.clear_nudge() {
+                                    inner.pending_nudge_reset = Some(cmd);
+                                }
                                 inner.drift.reset_for_media_change(playback);
                                 if inner
                                     .shared_stream
@@ -920,6 +1235,7 @@ impl WatchPartyService {
 
     async fn handle_presence_state(&self, payload: &Value) {
         let joins = parse_presence_map(payload);
+        let refs = parse_presence_refs(payload);
         let mut inner = self.inner.lock().await;
         let Some((self_id, media_key)) = inner
             .active
@@ -928,12 +1244,33 @@ impl WatchPartyService {
         else {
             return;
         };
+        inner.presence_refs = refs
+            .into_iter()
+            .filter(|(k, _)| k != &self_id)
+            .collect();
         let filtered: BTreeMap<String, PartyPresence> = joins
             .into_iter()
             .filter(|(k, _)| k != &self_id)
             .collect();
-        inner.buffering.apply_presence_diff(&filtered, &[], &media_key);
+        let departed: Vec<String> = inner
+            .active
+            .as_ref()
+            .map(|a| {
+                a.presence
+                    .keys()
+                    .filter(|k| *k != &self_id && !filtered.contains_key(*k))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        inner
+            .buffering
+            .apply_presence_diff(&filtered, &departed, &media_key);
         if let Some(active) = inner.active.as_mut() {
+            active.connected = true;
+            for id in &departed {
+                active.presence.remove(id);
+            }
             for (k, v) in filtered {
                 active.presence.insert(k, v);
             }
@@ -941,15 +1278,11 @@ impl WatchPartyService {
     }
 
     async fn handle_presence_diff(&self, payload: &Value) {
-        let joins = payload
-            .get("joins")
-            .map(parse_presence_map)
-            .unwrap_or_default();
-        let leaves: Vec<String> = payload
-            .get("leaves")
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
+        let joins_val = payload.get("joins");
+        let leaves_val = payload.get("leaves");
+        let joins = joins_val.map(parse_presence_map).unwrap_or_default();
+        let join_refs = joins_val.map(parse_presence_refs).unwrap_or_default();
+        let leave_refs = leaves_val.map(parse_presence_refs).unwrap_or_default();
         let mut inner = self.inner.lock().await;
         let Some((self_id, media_key)) = inner
             .active
@@ -958,20 +1291,49 @@ impl WatchPartyService {
         else {
             return;
         };
+        let mut departed: Vec<String> = Vec::new();
+        for (id, removed) in leave_refs {
+            if id == self_id {
+                continue;
+            }
+            if removed.is_empty() {
+                inner.presence_refs.remove(&id);
+                if !join_refs.contains_key(&id) {
+                    departed.push(id);
+                }
+                continue;
+            }
+            if let Some(existing) = inner.presence_refs.get_mut(&id) {
+                for r in removed {
+                    existing.remove(&r);
+                }
+                if existing.is_empty() && !join_refs.contains_key(&id) {
+                    inner.presence_refs.remove(&id);
+                    departed.push(id);
+                }
+            } else if !join_refs.contains_key(&id) {
+                departed.push(id);
+            }
+        }
+        for (id, added) in join_refs {
+            if id == self_id {
+                continue;
+            }
+            let entry = inner.presence_refs.entry(id).or_default();
+            for r in added {
+                entry.insert(r);
+            }
+        }
         let filtered_joins: BTreeMap<String, PartyPresence> = joins
             .into_iter()
             .filter(|(k, _)| k != &self_id)
             .collect();
-        let filtered_leaves: Vec<String> = leaves
-            .into_iter()
-            .filter(|id| id != &self_id)
-            .collect();
-        // Immediately clears departed peer buffering votes!
+        // Immediately clears departed peer buffering votes only when last phx_ref leaves!
         inner
             .buffering
-            .apply_presence_diff(&filtered_joins, &filtered_leaves, &media_key);
+            .apply_presence_diff(&filtered_joins, &departed, &media_key);
         if let Some(active) = inner.active.as_mut() {
-            for id in &filtered_leaves {
+            for id in &departed {
                 if !filtered_joins.contains_key(id) {
                     active.presence.remove(id);
                 }
@@ -1041,9 +1403,36 @@ fn apply_snapshot_inner(inner: &mut PartyInner, snapshot: PartySnapshot) {
     active.host_member_id = info.host_member_id;
     active.max_members = info.max_members;
     active.host_only = info.host_only;
+    let old_key = active.media_key();
+    let new_key = crate::party::models::party_media_key(
+        &info.media.meta_type,
+        &info.media.meta_id,
+        info.media.season,
+        info.media.episode,
+    );
+    let media_changed = new_key != old_key;
+    if media_changed {
+        active.media = info.media;
+    }
     let member_ids: Vec<String> = active.members.iter().map(|m| m.id.clone()).collect();
     active.presence.retain(|k, _| member_ids.contains(k));
-    if let Some(pb) = info.playback {
+    if media_changed {
+        inner.buffering.on_media_changed();
+        if let Some(cmd) = inner.drift.clear_nudge() {
+            inner.pending_nudge_reset = Some(cmd);
+        }
+        let filtered_pb = info
+            .playback
+            .filter(|pb| pb.media_key.as_deref().is_none_or(|k| k == new_key));
+        inner.drift.reset_for_media_change(filtered_pb);
+        if inner
+            .shared_stream
+            .as_ref()
+            .is_some_and(|s| s.media_key() != new_key)
+        {
+            inner.shared_stream = None;
+        }
+    } else if let Some(pb) = info.playback {
         let media_key = active.media_key();
         let host_only = active.host_only;
         let host_member_id = active.host_member_id.clone();
@@ -1057,6 +1446,28 @@ fn apply_snapshot_inner(inner: &mut PartyInner, snapshot: PartySnapshot) {
             Instant::now(),
         );
     }
+}
+
+/// Extracts `phx_ref` sets per member key from a Supabase Phoenix presence map.
+pub fn parse_presence_refs(value: &Value) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    let Some(map) = value.as_object() else {
+        return out;
+    };
+    for (key, entry) in map {
+        let mut refs = BTreeSet::new();
+        if let Some(arr) = entry.get("metas").and_then(Value::as_array) {
+            for meta in arr {
+                if let Some(phx_ref) = meta.get("phx_ref").and_then(Value::as_str) {
+                    refs.insert(phx_ref.to_owned());
+                }
+            }
+        } else if let Some(phx_ref) = entry.get("phx_ref").and_then(Value::as_str) {
+            refs.insert(phx_ref.to_owned());
+        }
+        out.insert(key.clone(), refs);
+    }
+    out
 }
 
 /// Parses Supabase Phoenix presence map (`{ "<id>": { "metas": [ {...} ] } }`) or flat entries.

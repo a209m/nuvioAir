@@ -376,6 +376,14 @@ export const ipc = {
       title?: string;
       p2pStreamId?: string | null;
       headers?: Record<string, string>;
+      metaId?: string | null;
+      metaType?: string | null;
+      videoId?: string | null;
+      season?: number | null;
+      episode?: number | null;
+      filename?: string | null;
+      videoSizeBytes?: number | null;
+      isServerTarget?: boolean;
     },
   ) => {
     const channel = new Channel<TelemetrySnapshot>();
@@ -387,6 +395,14 @@ export const ipc = {
       rtxVsr: options?.rtxVsr ?? false,
       rtxHdr: options?.rtxHdr ?? false,
       headers: options?.headers ?? null,
+      metaId: options?.metaId ?? null,
+      metaType: options?.metaType ?? null,
+      videoId: options?.videoId ?? null,
+      season: options?.season ?? null,
+      episode: options?.episode ?? null,
+      filename: options?.filename ?? null,
+      videoSizeBytes: options?.videoSizeBytes ?? null,
+      isServerTarget: options?.isServerTarget ?? false,
       onTelemetry: channel,
     });
   },

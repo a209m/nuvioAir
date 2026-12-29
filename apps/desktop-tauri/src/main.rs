@@ -40,7 +40,8 @@ use nuvio_app::{
     // Phase 7+8
     AutoSyncRunRequest, AutoSyncRunResultDto, AutoSyncSettingsDto, AutoSyncSettingsPatch,
     FullSettingsDto, LayoutSettingsDto, LayoutSettingsPatch, LicenseNoticeDto, LogEntryDto,
-    MembershipOverviewDto, PartyChatMessageDto, PartyCreateMediaInput, PlaybackSettingsDto,
+    MembershipOverviewDto, PartyChatMessageDto, PartyCreateMediaInput, PartyPlayerMediaInfo,
+    PlaybackSettingsDto,
     PlaybackSettingsPatch,
     ResumePromptDto, ShareTargetValidationDto, SupporterEntryDto, SystemSettingsDto,
     SystemSettingsPatch, TrackerAuthPollDto, TrackerDeviceAuthDto, TrackerSyncSettingsDto,
@@ -120,6 +121,10 @@ pub(crate) struct AppState {
     child_video_hwnd: Mutex<Option<isize>>,
     player: Mutex<Option<MpvHandle>>,
     player_gen: AtomicU64,
+    party_last_telemetry_ms: Arc<AtomicU64>,
+    party_telemetry_inflight: Arc<AtomicBool>,
+    party_seek_debounce_seq: Arc<AtomicU64>,
+    party_pending_seek: Arc<Mutex<Option<(u64, i64)>>>,
     window_destroyed: AtomicBool,
     quitting: Arc<AtomicBool>,
     tray_available: AtomicBool,
@@ -1793,6 +1798,61 @@ fn format_player_http_headers(
         .collect()
 }
 
+fn notify_party_local_playback(
+    state: &Arc<AppState>,
+    paused: bool,
+    pos_ms: i64,
+    rate: Option<f32>,
+    is_seek: bool,
+) {
+    let Ok(facade) = state.facade() else {
+        return;
+    };
+    if !facade.party_is_active() {
+        return;
+    }
+    let seq = state.party_seek_debounce_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    if is_seek {
+        *state
+            .party_pending_seek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((seq, pos_ms));
+        let pending_seek = Arc::clone(&state.party_pending_seek);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let target = {
+                let mut slot = pending_seek.lock().unwrap_or_else(|e| e.into_inner());
+                match *slot {
+                    Some((s, target_pos)) if s == seq => {
+                        *slot = None;
+                        target_pos
+                    }
+                    _ => return,
+                }
+            };
+            if !facade.party_is_active() {
+                return;
+            }
+            facade
+                .party_on_local_playback_action(paused, target, rate)
+                .await;
+        });
+    } else {
+        let pending_pos = state
+            .party_pending_seek
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(_, p)| p);
+        let effective_pos_ms = pending_pos.unwrap_or(pos_ms);
+        tauri::async_runtime::spawn(async move {
+            facade
+                .party_on_local_playback_action(paused, effective_pos_ms, rate)
+                .await;
+        });
+    }
+}
+
 #[tauri::command]
 async fn player_open(
     app: AppHandle,
@@ -1805,9 +1865,30 @@ async fn player_open(
     rtx_hdr: Option<bool>,
     has_clear_key: Option<bool>,
     headers: Option<std::collections::BTreeMap<String, String>>,
+    meta_id: Option<String>,
+    meta_type: Option<String>,
+    video_id: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    filename: Option<String>,
+    video_size_bytes: Option<i64>,
+    is_server_target: Option<bool>,
     on_telemetry: Channel<TelemetrySnapshot>,
 ) -> Result<TelemetrySnapshot, String> {
     let trimmed = path.trim().to_owned();
+    let party_media_info = PartyPlayerMediaInfo {
+        url: trimmed.clone(),
+        headers: headers.clone().unwrap_or_default(),
+        is_server_target: is_server_target.unwrap_or(false),
+        title: title.clone(),
+        meta_id,
+        meta_type,
+        video_id,
+        season,
+        episode,
+        filename,
+        video_size: video_size_bytes,
+    };
     let requested_p2p = p2p_stream_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -1835,7 +1916,7 @@ async fn player_open(
     }
     let state_arc = Arc::clone(state.inner());
     // Run blocking libmpv init / Condvar wait off the main UI thread so `with_webview` and Win32 messages never deadlock.
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let (my_gen, result) = tauri::async_runtime::spawn_blocking(move || {
         player_open_blocking(
             app,
             window,
@@ -1849,13 +1930,21 @@ async fn player_open(
         )
     })
     .await
-    .map_err(|e| format!("player_open task failed: {e}"))
-    .and_then(|r| r);
+    .map_err(|e| format!("player_open task failed: {e}"))?;
 
     if result.is_err() {
-        if let (Ok(facade), Some(sid)) = (state.facade(), requested_p2p.as_deref()) {
-            let _ = facade.p2p_close_stream(Some(sid)).await;
+        if let Ok(facade) = state.facade() {
+            if let Some(sid) = requested_p2p.as_deref() {
+                let _ = facade.p2p_close_stream(Some(sid)).await;
+            }
+            if my_gen > 0 {
+                facade.party_on_player_closed(my_gen).await;
+            }
         }
+    } else if let Ok(facade) = state.facade() {
+        facade
+            .party_on_player_media_opened(my_gen, party_media_info)
+            .await;
     }
     result
 }
@@ -1870,13 +1959,13 @@ fn player_open_blocking(
     rtx_hdr: Option<bool>,
     headers: Option<std::collections::BTreeMap<String, String>>,
     on_telemetry: Channel<TelemetrySnapshot>,
-) -> Result<TelemetrySnapshot, String> {
+) -> (u64, Result<TelemetrySnapshot, String>) {
     if state.window_destroyed.load(Ordering::SeqCst) {
-        return Err("Window is closing.".to_owned());
+        return (0, Err("Window is closing.".to_owned()));
     }
 
     let my_gen = state.player_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    teardown_player_preserve_gen(&app, &state);
+    teardown_player_preserve_gen(&app, &state, false);
     let restore_memory_level_on_err = || {
         if state.player_gen.load(Ordering::SeqCst) == my_gen {
             sync_windows_webview2_memory_level(&window, &state);
@@ -1884,14 +1973,14 @@ fn player_open_blocking(
     };
     if let Err(e) = ensure_surface_captured(&window, &state) {
         restore_memory_level_on_err();
-        return Err(e);
+        return (my_gen, Err(e));
     }
 
     let (wid, created_child_hwnd) = match resolve_player_wid(&app, &window, &state) {
         Ok(pair) => pair,
         Err(e) => {
             restore_memory_level_on_err();
-            return Err(e);
+            return (my_gen, Err(e));
         }
     };
     let playback_cfg = state
@@ -1936,9 +2025,45 @@ fn player_open_blocking(
         }
     };
 
+    let party_facade = state.facade().ok();
+    let party_last_ms = Arc::clone(&state.party_last_telemetry_ms);
+    let party_inflight = Arc::clone(&state.party_telemetry_inflight);
+    let party_started_at = state.started_at;
     let handle = match MpvHandle::create(
         cfg,
         Arc::new(move |snap| {
+            struct ResetOnDrop(Arc<AtomicBool>);
+            impl Drop for ResetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            if let Some(ref facade) = party_facade {
+                if facade.party_is_active() {
+                    let now_ms = party_started_at.elapsed().as_millis() as u64;
+                    let prev_ms = party_last_ms.load(Ordering::Acquire);
+                    if now_ms.saturating_sub(prev_ms) >= 250
+                        && party_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        if party_last_ms
+                            .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let guard = ResetOnDrop(Arc::clone(&party_inflight));
+                            let f = Arc::clone(facade);
+                            let s = snap.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _guard = guard;
+                                f.party_on_player_telemetry(my_gen, s).await;
+                            });
+                        } else {
+                            party_inflight.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            }
             let _ = on_telemetry.send(snap);
         }),
     ) {
@@ -1946,7 +2071,7 @@ fn player_open_blocking(
         Err(e) => {
             cleanup_owned_child(created_child_hwnd);
             restore_memory_level_on_err();
-            return Err(e.to_string());
+            return (my_gen, Err(e.to_string()));
         }
     };
 
@@ -1956,14 +2081,14 @@ fn player_open_blocking(
         drop(handle);
         cleanup_owned_child(created_child_hwnd);
         restore_memory_level_on_err();
-        return Err("Player open superseded or cancelled.".to_owned());
+        return (my_gen, Err("Player open superseded or cancelled.".to_owned()));
     }
 
     if let Err(e) = handle.load_file(&trimmed) {
         drop(handle);
         cleanup_owned_child(created_child_hwnd);
         restore_memory_level_on_err();
-        return Err(e.to_string());
+        return (my_gen, Err(e.to_string()));
     }
 
     let initial = handle.snapshot();
@@ -1983,7 +2108,7 @@ fn player_open_blocking(
     if !installed {
         cleanup_owned_child(created_child_hwnd);
         restore_memory_level_on_err();
-        return Err("Player open cancelled during startup.".to_owned());
+        return (my_gen, Err("Player open cancelled during startup.".to_owned()));
     }
     sync_windows_webview2_memory_level(&window, &state);
     if let Ok(facade) = state.facade() {
@@ -2005,7 +2130,7 @@ fn player_open_blocking(
             .unwrap_or(fallback_title);
         facade.os_on_playback_state(true, Some(display_title), 0, None);
     }
-    Ok(initial)
+    (my_gen, Ok(initial))
 }
 
 #[tauri::command]
@@ -2038,10 +2163,17 @@ fn player_command(
     let Some(player) = guard.as_ref() else {
         return Err("No active player session.".to_owned());
     };
+    let mut toggled_paused: Option<bool> = None;
     let res = match command {
         PlayerCommand::Play => player.set_paused(false),
         PlayerCommand::Pause => player.set_paused(true),
-        PlayerCommand::TogglePause => player.toggle_pause().map(|_| ()),
+        PlayerCommand::TogglePause => match player.toggle_pause() {
+            Ok(next) => {
+                toggled_paused = Some(next);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
         PlayerCommand::SeekAbs { position } => player.seek_to(position),
         PlayerCommand::SeekRel { delta } => player.seek_by(delta),
         PlayerCommand::SetVolume { volume } => player.set_volume(volume),
@@ -2053,10 +2185,30 @@ fn player_command(
     if res.is_ok() {
         let snap = player.snapshot();
         drop(guard);
+        let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
+        let effective_paused = toggled_paused.unwrap_or(snap.paused);
         if let Ok(facade) = state.facade() {
-            let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
             let dur_ms = (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
-            facade.os_on_playback_state(!snap.paused, None, pos_ms, dur_ms);
+            facade.os_on_playback_state(!effective_paused, None, pos_ms.max(0) as u64, dur_ms);
+        }
+        let target = match command {
+            PlayerCommand::Play => Some((false, pos_ms, None, false)),
+            PlayerCommand::Pause => Some((true, pos_ms, None, false)),
+            PlayerCommand::TogglePause => Some((effective_paused, pos_ms, None, false)),
+            PlayerCommand::SeekAbs { position } => {
+                Some((snap.paused, (position.max(0.0) * 1000.0).round() as i64, None, true))
+            }
+            PlayerCommand::SeekRel { delta } => {
+                Some((snap.paused, ((snap.time_pos + delta).max(0.0) * 1000.0).round() as i64, None, true))
+            }
+            PlayerCommand::SetSpeed { speed } => Some((snap.paused, pos_ms, Some(speed as f32), false)),
+            PlayerCommand::SetVolume { .. }
+            | PlayerCommand::SetRtxVsr { .. }
+            | PlayerCommand::SetRtxHdr { .. }
+            | PlayerCommand::Stop => None,
+        };
+        if let Some((paused, target_pos_ms, rate, is_seek)) = target {
+            notify_party_local_playback(&state, paused, target_pos_ms, rate, is_seek);
         }
     }
     res.map_err(|e| e.to_string())
@@ -2409,7 +2561,64 @@ fn player_action(
             let Some(player) = guard.as_ref() else {
                 return Ok(DispatchOutcomeDto::Rejected("no active player".to_owned()));
             };
-            Ok(DispatchOutcomeDto::from(player.dispatch_action(action)))
+            let snap_before = player.snapshot();
+            let party_target = match &action {
+                PlayerAction::SetPlaybackState { playing }
+                | PlayerAction::SetPlaybackStateQuiet { playing } => Some((
+                    !*playing,
+                    (snap_before.time_pos.max(0.0) * 1000.0).round() as i64,
+                    None,
+                    false,
+                )),
+                PlayerAction::KeyboardToggle => Some((
+                    !snap_before.paused,
+                    (snap_before.time_pos.max(0.0) * 1000.0).round() as i64,
+                    None,
+                    false,
+                )),
+                PlayerAction::SeekBack | PlayerAction::KeyboardSeekBack => Some((
+                    snap_before.paused,
+                    ((snap_before.time_pos - 10.0).max(0.0) * 1000.0).round() as i64,
+                    None,
+                    true,
+                )),
+                PlayerAction::SeekForward | PlayerAction::KeyboardSeekForward => Some((
+                    snap_before.paused,
+                    ((snap_before.time_pos + 10.0).max(0.0) * 1000.0).round() as i64,
+                    None,
+                    true,
+                )),
+                PlayerAction::SeekRelative { delta_secs } => Some((
+                    snap_before.paused,
+                    ((snap_before.time_pos + *delta_secs).max(0.0) * 1000.0).round() as i64,
+                    None,
+                    true,
+                )),
+                PlayerAction::ScrubFinish { position_ms } => Some((
+                    snap_before.paused,
+                    position_ms.max(0.0).round() as i64,
+                    None,
+                    true,
+                )),
+                PlayerAction::SetPlaybackSpeed { speed } => Some((
+                    snap_before.paused,
+                    (snap_before.time_pos.max(0.0) * 1000.0).round() as i64,
+                    Some(*speed as f32),
+                    false,
+                )),
+                _ => None,
+            };
+            let outcome = DispatchOutcomeDto::from(player.dispatch_action(action));
+            drop(guard);
+            if matches!(
+                outcome,
+                DispatchOutcomeDto::QueuedMpv | DispatchOutcomeDto::CoalescedMpv
+            ) {
+                if let Some((paused, pos_ms, rate, is_seek)) = party_target {
+                    notify_party_local_playback(&state, paused, pos_ms, rate, is_seek);
+                }
+            }
+            Ok(outcome)
         }
         ActionLane::SurfacePip => {
             match &action {
@@ -3512,6 +3721,18 @@ async fn party_set_sharing(
 }
 
 #[tauri::command]
+async fn party_update_media(
+    state: State<'_, Arc<AppState>>,
+    media: PartyCreateMediaInput,
+) -> Result<WatchPartyStateDto, String> {
+    state
+        .facade()?
+        .party_update_media(media)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn party_kick_member(
     state: State<'_, Arc<AppState>>,
     user_id: String,
@@ -3571,6 +3792,16 @@ fn party_validate_share_target(
 }
 
 // ---- Phase 8: Trackers, Settings, Membership, Diagnostics, Updater & About (22) ----
+
+#[tauri::command]
+fn system_get_uri_handler_status() -> windows_uri::UriHandlerStatusDto {
+    windows_uri::get_nuvio_uri_handler_status()
+}
+
+#[tauri::command]
+fn system_register_uri_handler() -> Result<windows_uri::UriHandlerStatusDto, String> {
+    windows_uri::set_nuvio_as_default_handler()
+}
 
 #[tauri::command]
 async fn trackers_get_status(state: State<'_, Arc<AppState>>) -> Result<TrackersStatusDto, String> {
@@ -3811,12 +4042,13 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
                 let _ = player.set_paused(false);
                 let snap = player.snapshot();
                 drop(guard);
+                let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
                 if let Ok(facade) = state.facade() {
-                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
                     let dur_ms =
                         (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
-                    facade.os_on_playback_state(true, None, pos_ms, dur_ms);
+                    facade.os_on_playback_state(true, None, pos_ms.max(0) as u64, dur_ms);
                 }
+                notify_party_local_playback(state, false, pos_ms, None, false);
             }
         }
         MediaControlCommand::Pause => {
@@ -3825,39 +4057,49 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
                 let _ = player.set_paused(true);
                 let snap = player.snapshot();
                 drop(guard);
+                let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
                 if let Ok(facade) = state.facade() {
-                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
                     let dur_ms =
                         (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
-                    facade.os_on_playback_state(false, None, pos_ms, dur_ms);
+                    facade.os_on_playback_state(false, None, pos_ms.max(0) as u64, dur_ms);
                 }
+                notify_party_local_playback(state, true, pos_ms, None, false);
             }
         }
         MediaControlCommand::TogglePlayPause => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
-                let _ = player.toggle_pause();
+                let next_paused = player.toggle_pause().ok();
                 let snap = player.snapshot();
                 drop(guard);
+                let effective_paused = next_paused.unwrap_or(snap.paused);
+                let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
                 if let Ok(facade) = state.facade() {
-                    let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as u64;
                     let dur_ms =
                         (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
-                    facade.os_on_playback_state(!snap.paused, None, pos_ms, dur_ms);
+                    facade.os_on_playback_state(!effective_paused, None, pos_ms.max(0) as u64, dur_ms);
                 }
+                notify_party_local_playback(state, effective_paused, pos_ms, None, false);
             }
         }
         MediaControlCommand::Stop => teardown_player(app, state),
         MediaControlCommand::SeekRelativeMs(delta_ms) => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
+                let snap = player.snapshot();
                 let _ = player.seek_by(delta_ms as f64 / 1000.0);
+                drop(guard);
+                let target_ms = ((snap.time_pos * 1000.0) + delta_ms as f64).max(0.0).round() as i64;
+                notify_party_local_playback(state, snap.paused, target_ms, None, true);
             }
         }
         MediaControlCommand::SetPositionMs(pos_ms) => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
+                let snap = player.snapshot();
                 let _ = player.seek_to(pos_ms as f64 / 1000.0);
+                drop(guard);
+                notify_party_local_playback(state, snap.paused, pos_ms as i64, None, true);
             }
         }
         MediaControlCommand::SetVolume(vol) => {
@@ -3872,7 +4114,10 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
         MediaControlCommand::Previous => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
+                let snap = player.snapshot();
                 let _ = player.seek_to(0.0);
+                drop(guard);
+                notify_party_local_playback(state, snap.paused, 0, None, true);
             }
         }
         MediaControlCommand::Raise => focus_main_window(app),
@@ -3906,7 +4151,7 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
         .trailer_frame_channel
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    teardown_player_preserve_gen(app, state);
+    teardown_player_preserve_gen(app, state, true);
     let _pip_tx = state
         .pip_transition_lock
         .lock()
@@ -3980,10 +4225,21 @@ fn shutdown_facade_blocking(state: &Arc<AppState>) {
     }
 }
 
-fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>) {
+fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>, notify_party_closed: bool) {
+    *state
+        .party_pending_seek
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
     if let Ok(facade) = state.facade() {
         facade.set_current_stream_clear_key(false);
         facade.os_on_playback_stopped();
+        if notify_party_closed {
+            let close_gen = state.player_gen.load(Ordering::SeqCst);
+            let f = Arc::clone(&facade);
+            tauri::async_runtime::spawn(async move {
+                f.party_on_player_closed(close_gen).await;
+            });
+        }
     }
     let old = state.player.lock().unwrap().take();
     // Drop MpvHandle outside the mutex so event-loop shutdown cannot deadlock.
@@ -4356,6 +4612,10 @@ fn main() {
         child_video_hwnd: Mutex::new(None),
         player: Mutex::new(None),
         player_gen: AtomicU64::new(0),
+        party_last_telemetry_ms: Arc::new(AtomicU64::new(0)),
+        party_telemetry_inflight: Arc::new(AtomicBool::new(false)),
+        party_seek_debounce_seq: Arc::new(AtomicU64::new(0)),
+        party_pending_seek: Arc::new(Mutex::new(None)),
         window_destroyed: AtomicBool::new(false),
         quitting: Arc::new(AtomicBool::new(false)),
         tray_available: AtomicBool::new(false),
@@ -4949,11 +5209,14 @@ fn main() {
             party_check_enabled,
             party_set_host_only,
             party_set_sharing,
+            party_update_media,
             party_kick_member,
             party_transfer_host,
             party_send_chat,
             party_fetch_chat,
             party_validate_share_target,
+            system_get_uri_handler_status,
+            system_register_uri_handler,
             // Phase 8: Trackers, Settings, Membership, Diagnostics, Updater & About (22)
             trackers_get_status,
             trackers_set_settings,

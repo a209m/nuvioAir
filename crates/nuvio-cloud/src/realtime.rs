@@ -73,7 +73,7 @@ pub fn realtime_url(backend_url: &str, api_key: &str) -> String {
     } else {
         base
     };
-    let mut url = format!("{ws_base}/realtime/v1?nuvio_realtime=1");
+    let mut url = format!("{ws_base}/realtime/v1/websocket?nuvio_realtime=1");
     if !api_key.trim().is_empty() {
         url.push_str("&apikey=");
         for b in api_key.trim().bytes() {
@@ -92,7 +92,23 @@ pub fn realtime_url(backend_url: &str, api_key: &str) -> String {
 }
 
 pub fn watch_party_topic(party_id: &str) -> String {
-    format!("watch-party:{party_id}")
+    format!("realtime:watch-party:{party_id}")
+}
+
+fn scrub_url_secrets(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for key in ["apikey=", "access_token=", "token="] {
+        let mut start = 0usize;
+        while let Some(rel) = out[start..].find(key) {
+            let val_start = start + rel + key.len();
+            let val_end = out[val_start..]
+                .find(['&', ' ', '\'', '"', ')'])
+                .map_or(out.len(), |off| val_start + off);
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            start = val_start + "[REDACTED]".len();
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +174,7 @@ type WsStreamHalf = SplitStream<WsStream>;
 
 /// Thin Phoenix Realtime WebSocket client with automatic unanswered heartbeat replay on reconnect.
 pub struct PhoenixRealtimeClient {
-    url: String,
+    url: tokio::sync::RwLock<String>,
     reconnect_delay: Duration,
     reconnect_attempt: AtomicU32,
     tracker: Arc<Mutex<PhoenixHeartbeatTracker>>,
@@ -174,7 +190,7 @@ impl PhoenixRealtimeClient {
 
     pub fn with_url(url: impl Into<String>, reconnect_delay: Duration) -> Self {
         Self {
-            url: url.into(),
+            url: tokio::sync::RwLock::new(url.into()),
             reconnect_delay,
             reconnect_attempt: AtomicU32::new(0),
             tracker: Arc::new(Mutex::new(PhoenixHeartbeatTracker::default())),
@@ -184,8 +200,13 @@ impl PhoenixRealtimeClient {
         }
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
+    // tovmek-ignore: public-api-changed — url moved behind tokio::sync::RwLock for runtime server switching; zero external callers.
+    pub async fn current_url(&self) -> String {
+        self.url.read().await.clone()
+    }
+
+    pub async fn set_endpoint(&self, backend_url: &str, api_key: &str) {
+        *self.url.write().await = realtime_url(backend_url, api_key);
     }
 
     pub fn reconnect_delay(&self) -> Duration {
@@ -199,9 +220,10 @@ impl PhoenixRealtimeClient {
     /// Connects (or reconnects) and replays any unanswered Phoenix heartbeat verbatim.
     pub async fn connect(&self) -> Result<(), AppError> {
         ensure_rustls_ring_provider();
-        let (mut ws, _resp) = connect_async(&self.url)
+        let url = self.url.read().await.clone();
+        let (mut ws, _resp) = connect_async(&url)
             .await
-            .map_err(|e| AppError::Network(format!("realtime WS connect failed: {e}")))?;
+            .map_err(|e| AppError::Network(format!("realtime WS connect failed: {}", scrub_url_secrets(&e.to_string()))))?;
 
         let replay = { self.tracker.lock().await.pending_replay() };
         if let Some(msg) = replay {
@@ -328,12 +350,13 @@ mod tests {
     fn converts_http_schemes_and_tracks_heartbeat() {
         assert_eq!(
             realtime_url("https://example.supabase.co/", "abc+/="),
-            "wss://example.supabase.co/realtime/v1?nuvio_realtime=1&apikey=abc%2B%2F%3D&vsn=1.0.0"
+            "wss://example.supabase.co/realtime/v1/websocket?nuvio_realtime=1&apikey=abc%2B%2F%3D&vsn=1.0.0"
         );
         assert_eq!(
             realtime_url("http://127.0.0.1:54321", "key"),
-            "ws://127.0.0.1:54321/realtime/v1?nuvio_realtime=1&apikey=key&vsn=1.0.0"
+            "ws://127.0.0.1:54321/realtime/v1/websocket?nuvio_realtime=1&apikey=key&vsn=1.0.0"
         );
+        assert_eq!(watch_party_topic("abc"), "realtime:watch-party:abc");
         let mut tracker = PhoenixHeartbeatTracker::default();
         tracker.on_send(&RealtimeMessage::heartbeat("42"));
         assert_eq!(tracker.unanswered_ref(), Some("42"));

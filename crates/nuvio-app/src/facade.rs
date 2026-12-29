@@ -88,7 +88,7 @@ use crate::phase6::{
     load_usenet_config_from_storage, spawn_download_progress_relay, usenet_pack_version,
     usenet_sidecar_filename,
 };
-use crate::phase7::WatchPartyStateDto;
+use crate::phase7::{PartyLocalPlayerState, WatchPartyStateDto};
 use crate::state::RuntimeInfo;
 
 const KV_ACTIVE_PROFILE_INDEX: &str = "active_profile_index";
@@ -621,9 +621,13 @@ pub struct AppFacade {
     pub(crate) autosync_delay_state: Mutex<SubtitleDelayState>,
     pub(crate) autosync_active_cancel: Mutex<Option<Arc<CancellationToken>>>,
     pub(crate) party_service: Arc<WatchPartyService>,
-    pub(crate) party_active: AtomicBool,
+    pub(crate) party_active: Arc<AtomicBool>,
     pub(crate) party_device_id: Mutex<String>,
-    pub(crate) party_cache_state: Mutex<WatchPartyStateDto>,
+    pub(crate) party_cache_state: Arc<Mutex<WatchPartyStateDto>>,
+    pub(crate) party_runtime_cancel: Mutex<Option<CancellationToken>>,
+    pub(crate) party_supervisor_gen: Arc<AtomicU64>,
+    pub(crate) party_drift_ms: Arc<AtomicI64>,
+    pub(crate) party_player_state: Arc<Mutex<PartyLocalPlayerState>>,
     // Phase 8: Trackers, WatchProgressEngine & OS Integrations
     pub(crate) trakt_client: Arc<TraktClient>,
     pub(crate) simkl_client: Arc<SimklClient>,
@@ -1171,9 +1175,13 @@ impl AppFacade {
             autosync_delay_state: Mutex::new(SubtitleDelayState::new()),
             autosync_active_cancel: Mutex::new(None),
             party_service,
-            party_active: AtomicBool::new(false),
+            party_active: Arc::new(AtomicBool::new(false)),
             party_device_id: Mutex::new(party_device_id),
-            party_cache_state: Mutex::new(WatchPartyStateDto::inactive()),
+            party_cache_state: Arc::new(Mutex::new(WatchPartyStateDto::inactive())),
+            party_runtime_cancel: Mutex::new(None),
+            party_supervisor_gen: Arc::new(AtomicU64::new(0)),
+            party_drift_ms: Arc::new(AtomicI64::new(0)),
+            party_player_state: Arc::new(Mutex::new(PartyLocalPlayerState::default())),
             trakt_client,
             simkl_client,
             mdblist_tracker_client,

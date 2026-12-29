@@ -259,4 +259,5 @@ pub enum PartyEvent {
         notice: Option<PartyNotice>,
     },
     ConnectionChanged { connected: bool },
+    PresenceChanged,
 }

@@ -65,8 +65,9 @@ pub use phase6::{
 };
 pub use phase7::{
     AutoSyncRunRequest, AutoSyncRunResultDto, AutoSyncSettingsDto, AutoSyncSettingsPatch,
-    PartyChatMessageDto, PartyCreateMediaInput, PartyMemberDto, PartyPlaybackDto,
-    ShareTargetValidationDto, WatchPartyStateDto,
+    PartyChatMessageDto, PartyCreateMediaInput, PartyMediaDto, PartyMemberDto, PartyPlaybackDto,
+    PartyPlayerMediaInfo, PartySharedStreamDto, PartySyncCommandDto, ShareTargetValidationDto,
+    WatchPartyStateDto,
 };
 pub use phase8::{
     FullSettingsDto, LayoutSettingsDto, LayoutSettingsPatch, LicenseNoticeDto, LogEntryDto,

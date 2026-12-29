@@ -69,6 +69,8 @@ import {
   settingsGetAll,
   updaterCheck,
   updaterInstall,
+  type PartyMediaDto,
+  type PartySharedStreamDto,
   type UpdateCheckDto,
 } from "./core/phase78Ipc";
 import type { P2pStatsSnapshot as PlayerP2pStats } from "./core/playerIpc";
@@ -687,11 +689,13 @@ export function App() {
       mediaType?: string;
       metaId?: string;
       imdbId?: string;
+      videoId?: string;
       season?: number;
       episode?: number;
       filename?: string;
       videoSizeBytes?: number;
       headers?: Record<string, string>;
+      isServerTarget?: boolean;
     },
   ) => {
     const trimmed = targetPath.trim();
@@ -727,6 +731,7 @@ export function App() {
         mediaType: opts?.mediaType,
         metaId: opts?.metaId,
         imdbId: opts?.imdbId,
+        videoId: opts?.videoId,
         season: opts?.season,
         episode: opts?.episode,
         filename: opts?.filename,
@@ -746,7 +751,19 @@ export function App() {
             );
           }
         },
-        { title: displayTitle, p2pStreamId: p2pId, headers: opts?.headers },
+        {
+          title: displayTitle,
+          p2pStreamId: p2pId,
+          headers: opts?.headers,
+          metaId: opts?.metaId ?? opts?.imdbId ?? null,
+          metaType: opts?.mediaType ?? null,
+          videoId: opts?.videoId ?? null,
+          season: opts?.season ?? null,
+          episode: opts?.episode ?? null,
+          filename: opts?.filename ?? null,
+          videoSizeBytes: opts?.videoSizeBytes ?? null,
+          isServerTarget: opts?.isServerTarget ?? false,
+        },
       );
       if (seq === openSeq && !receivedLive) {
         setTelemetry((prev) =>
@@ -784,6 +801,54 @@ export function App() {
         setPlayerError(normalizeError(err));
       }
     }
+  };
+
+  const openPartyMedia = async (
+    media: PartyMediaDto,
+    sharedStream?: PartySharedStreamDto | null,
+  ) => {
+    if (!media.meta_id || media.meta_id === "home") return;
+    const imdbId = /^tt\d+/i.test(media.meta_id) ? media.meta_id : undefined;
+    const epTag =
+      media.season != null && media.episode != null ? `S${media.season} E${media.episode}` : null;
+    const title = epTag ? `${media.title} · ${epTag}` : media.title;
+    if (
+      sharedStream &&
+      sharedStream.media_key === media.media_key &&
+      /^https?:\/\//i.test(sharedStream.url)
+    ) {
+      await launchPlayer(sharedStream.url, {
+        title,
+        mediaType: media.meta_type,
+        metaId: media.meta_id,
+        imdbId,
+        videoId: media.video_id ?? undefined,
+        season: media.season ?? undefined,
+        episode: media.episode ?? undefined,
+        filename: sharedStream.filename ?? undefined,
+        videoSizeBytes: sharedStream.video_size ?? undefined,
+        headers: sharedStream.headers,
+      });
+      return;
+    }
+    if (router.getSnapshot().current.route.name === "Player") {
+      await exitPlayer();
+    }
+    router.push({
+      name: "Detail",
+      type: media.meta_type || (media.season != null ? "series" : "movie"),
+      id: media.meta_id,
+      title: media.title,
+      episodeFocus:
+        media.video_id || (media.season != null && media.episode != null)
+          ? {
+              videoId:
+                media.video_id || `${media.meta_id}:${media.season ?? 0}:${media.episode ?? 0}`,
+              seasonNumber: media.season ?? undefined,
+              episodeNumber: media.episode ?? undefined,
+            }
+          : undefined,
+    });
   };
 
   const exitPlayer = async () => {
@@ -2056,6 +2121,7 @@ export function App() {
                   mediaType={pr()?.mediaType}
                   metaId={pr()?.metaId}
                   imdbId={pr()?.imdbId}
+                  videoId={pr()?.videoId}
                   season={pr()?.season}
                   episode={pr()?.episode}
                   filename={pr()?.filename}
@@ -2068,17 +2134,19 @@ export function App() {
                   partyIsCustomServer={server().is_custom}
                   partyProfile={(() => {
                     const p =
-                      profileSummaries().find(
-                        (item) => item.profile_index === activeProfileIndex(),
-                      ) ?? profileSummaries()[0];
+                      profiles().find((item) => item.index === activeProfileIndex()) ??
+                      profiles()[0];
                     return p
                       ? {
                           name: p.name,
-                          avatarUrl: p.avatar_url,
-                          avatarColor: p.avatar_color_hex,
+                          avatarUrl: p.avatarUrl,
+                          avatarColor: p.colorVar,
                         }
                       : undefined;
                   })()}
+                  onOpenPartyMedia={(media, sharedStream) =>
+                    void openPartyMedia(media, sharedStream)
+                  }
                   initialError={playerError()}
                   telemetry={telemetry()}
                   p2pStats={p2pStats()}
@@ -2446,6 +2514,10 @@ export function App() {
             return (
               <WatchPartyScreen
                 initialCode={r().code}
+                isCustomServer={server().is_custom}
+                onOpenPartyMedia={(media, sharedStream) =>
+                  void openPartyMedia(media, sharedStream)
+                }
                 onBack={() => router.pop()}
                 onToggleFullscreen={() => void toggleFullscreen()}
               />

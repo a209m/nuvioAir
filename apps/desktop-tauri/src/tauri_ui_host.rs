@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nuvio_app::{
-    AppEvent, BoxFuture, FileDialogSpec, PlayerTelemetry, ThemeSettings, TrailerFrame, UiHost,
-    WindowAction, encode_trailer_frame, validate_external_url,
+    AppEvent, BoxFuture, FileDialogSpec, PartySyncCommandDto, PlayerTelemetry, ThemeSettings,
+    TrailerFrame, UiHost, WindowAction, encode_trailer_frame, validate_external_url,
 };
 use nuvio_core::AppError;
 use tauri::ipc::Channel;
@@ -109,6 +109,27 @@ impl UiHost for TauriUiHost {
             }
             AppEvent::PartyChat { message } => {
                 let _ = self.app.emit("party:chat", message);
+            }
+            AppEvent::PartySyncCommand { command } => {
+                if let Some(st) = self.app.try_state::<Arc<crate::AppState>>() {
+                    let guard = st.player.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(player) = guard.as_ref() {
+                        match command {
+                            PartySyncCommandDto::Seek { position_ms } => {
+                                let _ = player.seek_to(position_ms as f64 / 1000.0);
+                            }
+                            PartySyncCommandDto::SetPaused { paused } => {
+                                let _ = player.set_paused(paused);
+                            }
+                            PartySyncCommandDto::SetRate { rate } => {
+                                let _ = player.set_speed(rate as f64);
+                            }
+                        }
+                    }
+                }
+            }
+            AppEvent::PartyNotice { message } => {
+                let _ = self.app.emit("party:notice", message);
             }
             AppEvent::Error { message } => {
                 tracing::warn!(%message, "app facade emitted error");

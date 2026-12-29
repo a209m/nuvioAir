@@ -25,8 +25,8 @@
   position: absolute;
   top: 0;
   right: 0;
-  width: calc(200 * var(--dp));
-  height: calc(68 * var(--dp));
+  width: calc(164 * var(--dp));
+  height: calc(42 * var(--dp));
   background: radial-gradient(
     ellipse at top right,
     rgb(0 0 0 / 0.42) 0%,

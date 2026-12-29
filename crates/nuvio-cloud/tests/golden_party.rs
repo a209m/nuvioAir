@@ -914,7 +914,7 @@ async fn two_client_mock_realtime_syncs_within_250ms_with_zero_echo_loops() {
     });
 
     let base_url = format!("http://{http_addr}");
-    let ws_url = format!("ws://{ws_addr}/realtime/v1?nuvio_realtime=1&vsn=1.0.0");
+    let ws_url = format!("ws://{ws_addr}/realtime/v1/websocket?nuvio_realtime=1&vsn=1.0.0");
 
     let dir_a = TestDir::new("host");
     let dir_b = TestDir::new("peer");
@@ -992,10 +992,12 @@ async fn two_client_mock_realtime_syncs_within_250ms_with_zero_echo_loops() {
 
     // Consume peer's join broadcast forwarded by relay.
     let join_msg: RealtimeMessage = peer.realtime().recv().await.unwrap().unwrap();
-    assert_eq!(join_msg.topic, "watch-party:party-1");
+    assert_eq!(join_msg.topic, "realtime:watch-party:party-1");
     assert_eq!(join_msg.event, "phx_join");
     assert_eq!(join_msg.payload["config"]["private"], json!(true));
     assert_eq!(join_msg.payload["config"]["broadcast"]["self"], json!(false));
+    assert_eq!(join_msg.payload["config"]["presence"]["enabled"], json!(true));
+    assert!(join_msg.payload.get("events").is_none());
 
     // Host A seeks & publishes playback state (ActionOrigin::Local).
     let published = host
@@ -1067,7 +1069,7 @@ async fn two_client_mock_realtime_syncs_within_250ms_with_zero_echo_loops() {
     let buf_now = Instant::now();
     let media_key = "movie|tt1234567||";
     let buf_join = RealtimeMessage {
-        topic: "watch-party:party-1".to_owned(),
+        topic: "realtime:watch-party:party-1".to_owned(),
         event: "presence_diff".to_owned(),
         payload: json!({
             "joins": { "peer-b": { "metas": [{ "member_id": "peer-b", "status": "buffering", "media_key": media_key }] } },
@@ -1083,7 +1085,7 @@ async fn two_client_mock_realtime_syncs_within_250ms_with_zero_echo_loops() {
         }
     );
     let buf_leave = RealtimeMessage {
-        topic: "watch-party:party-1".to_owned(),
+        topic: "realtime:watch-party:party-1".to_owned(),
         event: "presence_diff".to_owned(),
         payload: json!({
             "joins": {},
@@ -1103,7 +1105,7 @@ async fn two_client_mock_realtime_syncs_within_250ms_with_zero_echo_loops() {
 
     // Service-level guest P0-11 check: tampered loopback stream broadcast is dropped.
     let tampered = RealtimeMessage {
-        topic: "watch-party:party-1".to_owned(),
+        topic: "realtime:watch-party:party-1".to_owned(),
         event: "broadcast".to_owned(),
         payload: json!({
             "type": "broadcast",
@@ -1244,4 +1246,299 @@ async fn sync_clock_does_not_clobber_cleared_session_on_concurrent_leave() {
         "stale sync_clock clobbered cleared clock: {now_after_leave}"
     );
     srv.abort();
+}
+
+#[tokio::test]
+async fn realtime_join_access_token_presence_refs_and_phx_reply() {
+    let media = sample_media();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let media_json = serde_json::to_value(&media).unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let body = json!({
+                    "party": {
+                        "id": "party-proto",
+                        "code": "ABCDEF",
+                        "host_member_id": "host-a",
+                        "host_only": false,
+                        "media": media_json,
+                        "max_members": 3
+                    },
+                    "members": [
+                        { "id": "host-a", "display_name": "Host A" },
+                        { "id": "peer-b", "display_name": "Peer B" }
+                    ],
+                    "member_id": "host-a",
+                    "server_time_ms": 1_000_000
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel::<RealtimeMessage>();
+    let ws_task = tokio::spawn(async move {
+        let (stream, _) = ws_listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            if let Ok(msg) = serde_json::from_str::<RealtimeMessage>(text.as_str()) {
+                let _ = captured_tx.send(msg);
+            }
+        }
+    });
+
+    let dir = TestDir::new("realtime_proto");
+    let cfg = ServerConfiguration {
+        backend_url: format!("http://{http_addr}"),
+        publishable_key: "anon-key".to_owned(),
+        capabilities: ServerCapabilities {
+            email_password_auth: true,
+            tv_login: false,
+            watch_party: true,
+        },
+        is_custom: true,
+        discovery_url: None,
+        fallback_backend_url: None,
+    };
+    let client = SupabaseClient::new(
+        cfg,
+        dir.open_storage(),
+        Arc::new(BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    client.set_access_token(Some("jwt-test-token".to_owned())).await;
+    let rt = Arc::new(PhoenixRealtimeClient::with_url(
+        format!("ws://{ws_addr}/realtime/v1/websocket?nuvio_realtime=1&vsn=1.0.0"),
+        Duration::from_millis(50),
+    ));
+    rt.connect().await.unwrap();
+    let svc = WatchPartyService::new(client, rt);
+    let party = svc
+        .create(&sample_identity("dev-a", "Host A"), &sample_media(), None)
+        .await
+        .unwrap();
+
+    svc.join_channel(&party.id, &party.member_id, false)
+        .await
+        .unwrap();
+    let join = captured_rx.recv().await.unwrap();
+    assert_eq!(join.topic, "realtime:watch-party:party-proto");
+    assert_eq!(join.event, "phx_join");
+    assert_eq!(join.payload["access_token"], json!("jwt-test-token"));
+    assert_eq!(join.payload["config"]["presence"]["enabled"], json!(true));
+    assert_eq!(join.payload["config"]["presence"]["key"], json!("host-a"));
+    assert_eq!(join.payload["config"]["private"], json!(true));
+    assert!(join.payload.get("events").is_none());
+    assert!(!svc.active_party().await.unwrap().connected);
+
+    // phx_reply ok flips connected -> true; error flips connected -> false.
+    let ok_reply = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "phx_reply".to_owned(),
+        payload: json!({ "status": "ok", "response": {} }),
+        ref_id: join.ref_id.clone(),
+    };
+    assert_eq!(
+        svc.handle_realtime_message(&ok_reply).await.unwrap(),
+        vec![PartyEvent::ConnectionChanged { connected: true }]
+    );
+    assert!(svc.active_party().await.unwrap().connected);
+
+    // track_presence emits Phoenix event="presence".
+    svc.track_presence(&PartyPresence {
+        member_id: "host-a".to_owned(),
+        status: PartyMemberStatus::Ready,
+        media_key: Some(party.media_key()),
+        behind_ms: None,
+    })
+    .await
+    .unwrap();
+    let track = captured_rx.recv().await.unwrap();
+    assert_eq!(track.event, "presence");
+    assert_eq!(track.payload["type"], json!("presence"));
+    assert_eq!(track.payload["event"], json!("track"));
+
+    // Multi-meta presence_diff keeps peer online until last phx_ref leaves.
+    let state = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "presence_state".to_owned(),
+        payload: json!({
+            "peer-b": { "metas": [
+                { "member_id": "peer-b", "status": "ready", "phx_ref": "r1" },
+                { "member_id": "peer-b", "status": "ready", "phx_ref": "r2" }
+            ]}
+        }),
+        ref_id: None,
+    };
+    assert_eq!(
+        svc.handle_realtime_message(&state).await.unwrap(),
+        vec![PartyEvent::PresenceChanged]
+    );
+    assert!(svc.active_party().await.unwrap().presence.contains_key("peer-b"));
+
+    let leave_one = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "presence_diff".to_owned(),
+        payload: json!({
+            "joins": {},
+            "leaves": { "peer-b": { "metas": [{ "phx_ref": "r1" }] } }
+        }),
+        ref_id: None,
+    };
+    svc.handle_realtime_message(&leave_one).await.unwrap();
+    assert!(
+        svc.active_party().await.unwrap().presence.contains_key("peer-b"),
+        "peer must stay online while second phx_ref remains"
+    );
+
+    let leave_last = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "presence_diff".to_owned(),
+        payload: json!({
+            "joins": {},
+            "leaves": { "peer-b": { "metas": [{ "phx_ref": "r2" }] } }
+        }),
+        ref_id: None,
+    };
+    svc.handle_realtime_message(&leave_last).await.unwrap();
+    assert!(!svc.active_party().await.unwrap().presence.contains_key("peer-b"));
+
+    let err_reply = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "phx_reply".to_owned(),
+        payload: json!({ "status": "error", "response": { "reason": "unauthorized" } }),
+        ref_id: join.ref_id.clone(),
+    };
+    assert_eq!(
+        svc.handle_realtime_message(&err_reply).await.unwrap(),
+        vec![PartyEvent::ConnectionChanged { connected: false }]
+    );
+    assert!(!svc.active_party().await.unwrap().connected);
+
+    // presence_state prunes peers absent from the new snapshot (no ghost-online peers).
+    let state_with_two = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "presence_state".to_owned(),
+        payload: json!({
+            "peer-b": { "metas": [{ "member_id": "peer-b", "status": "ready", "phx_ref": "rb" }] },
+            "peer-c": { "metas": [{ "member_id": "peer-c", "status": "ready", "phx_ref": "rc" }] }
+        }),
+        ref_id: None,
+    };
+    svc.handle_realtime_message(&state_with_two).await.unwrap();
+    let presence_before = svc.active_party().await.unwrap().presence;
+    assert!(presence_before.contains_key("peer-b") && presence_before.contains_key("peer-c"));
+
+    let state_only_c = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "presence_state".to_owned(),
+        payload: json!({
+            "peer-c": { "metas": [{ "member_id": "peer-c", "status": "ready", "phx_ref": "rc" }] }
+        }),
+        ref_id: None,
+    };
+    svc.handle_realtime_message(&state_only_c).await.unwrap();
+    let presence_after = svc.active_party().await.unwrap().presence;
+    assert!(!presence_after.contains_key("peer-b"), "absent peer must be pruned on presence_state");
+    assert!(presence_after.contains_key("peer-c"));
+
+    // Active speed nudge is captured and returned by reset_nudge_if_active after ended event.
+    svc.drift_evaluate(DriftEvalInput {
+        now: Instant::now(),
+        server_now_ms: 1_000,
+        local_position_ms: 0,
+        duration_ms: 60_000,
+        local_paused: false,
+        desired_playing: true,
+        local_rate: 1.0,
+        is_loading: false,
+        is_scrubbing: false,
+        is_ended: false,
+        can_control: true,
+    })
+    .await;
+    let _ = svc
+        .publish_playback(false, 10_000, 1.0, false, ActionOrigin::Local)
+        .await;
+    let t_nudge = Instant::now();
+    let _ = svc
+        .drift_evaluate(DriftEvalInput {
+            now: t_nudge,
+            server_now_ms: svc.clock_now_ms().await,
+            local_position_ms: 9_400,
+            duration_ms: 60_000,
+            local_paused: false,
+            desired_playing: true,
+            local_rate: 1.0,
+            is_loading: false,
+            is_scrubbing: false,
+            is_ended: false,
+            can_control: true,
+        })
+        .await;
+    let ended = RealtimeMessage {
+        topic: join.topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({ "event": "ended", "payload": {} }),
+        ref_id: None,
+    };
+    assert_eq!(svc.handle_realtime_message(&ended).await.unwrap(), vec![PartyEvent::Ended]);
+    assert!(
+        matches!(svc.reset_nudge_if_active().await, Some(SyncCommand::SetRate { rate, nudging: false, .. }) if (rate - 1.0).abs() < 0.01),
+        "nudge reset must survive clear_session on ended"
+    );
+
+    // Re-activate party, trigger speed nudge, then call update_media (mock HTTP returns old media,
+    // exercising the fallback new_key != old_key branch) and confirm nudge reset survives.
+    let _ = svc
+        .create(&sample_identity("dev-a", "Host A"), &sample_media(), None)
+        .await
+        .unwrap();
+    let _ = svc
+        .publish_playback(false, 10_000, 1.0, false, ActionOrigin::Local)
+        .await;
+    let _ = svc
+        .drift_evaluate(DriftEvalInput {
+            now: Instant::now(),
+            server_now_ms: svc.clock_now_ms().await,
+            local_position_ms: 9_400,
+            duration_ms: 60_000,
+            local_paused: false,
+            desired_playing: true,
+            local_rate: 1.0,
+            is_loading: false,
+            is_scrubbing: false,
+            is_ended: false,
+            can_control: true,
+        })
+        .await;
+    let mut new_media = sample_media();
+    new_media.meta_id = "tt7654321".to_owned();
+    new_media.title = "Switched Movie".to_owned();
+    let _ = svc.update_media(&new_media, None).await.unwrap();
+    assert!(
+        matches!(svc.reset_nudge_if_active().await, Some(SyncCommand::SetRate { rate, nudging: false, .. }) if (rate - 1.0).abs() < 0.01),
+        "nudge reset must survive update_media fallback media change"
+    );
+
+    http_task.abort();
+    ws_task.abort();
 }

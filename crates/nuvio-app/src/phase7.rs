@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nuvio_autosync::{
     ASR_ORT_VERSION, AffineTimeMapping, AudioSyncConfig, AudioSyncSamplingMode,
@@ -19,23 +19,33 @@ use nuvio_autosync::{
 };
 use nuvio_autosync::asr::AsrBackend;
 use nuvio_cloud::party::{
-    ActiveParty, CHAT_MAX_HISTORY, DEFAULT_MAX_PARTY_MEMBERS, PartyError, ShareableTarget,
-    StreamShareCandidate, generate_client_id, is_valid_party_code, normalize_party_code,
+    ActionOrigin, ActiveParty, BufferingAction, CHAT_MAX_HISTORY, COORDINATOR_TICK_MS,
+    DEFAULT_MAX_PARTY_MEMBERS, DriftEvalInput, PartyAction, PartyChatMessage, PartyError,
+    PartyEvent, PartyMemberStatus, PartyNotice, PartyPresence, SYNC_LOOP_INTERVAL_MS,
+    ShareableTarget, StreamShareCandidate, SyncCommand, WatchPartyService, expected_position_ms,
+    generate_client_id, is_valid_party_code, normalize_party_code, party_media_key,
     sanitize_chat_body,
 };
 use nuvio_cloud::{
-    PartyChatPayload, PartyIdentity, PartyMedia, PartyPlayback, PartySource, SupabaseError,
-    generate_uuid_v4,
+    AuthRepository, PartyChatPayload, PartyIdentity, PartyMedia, PartyPlayback, PartySource,
+    SupabaseClient, SupabaseError, generate_uuid_v4,
 };
 use nuvio_core::{AppError, AppStorage, LazyBinaryManager, PackProgress, validate_url_for_ssrf};
-use nuvio_mpv::{ExternalPlayerKind, discover_players};
+use nuvio_mpv::{ExternalPlayerKind, TelemetrySnapshot, discover_players};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::facade::{AppFacade, list_profiles_sync};
-use crate::host::AppEvent;
+use crate::host::{AppEvent, UiHost};
 use crate::phase6::build_pack_spec_from_env;
+
+const PARTY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const PARTY_JWT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const PARTY_JWT_REFRESH_AGE: Duration = Duration::from_secs(45 * 60);
+const PARTY_REMOTE_SEEK_SETTLE: Duration = Duration::from_millis(2_500);
+const PARTY_SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(3);
+const PARTY_DRIFT_EMIT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub const NS_AUTOSYNC_SETTINGS: &str = "autosync_settings";
 pub const KV_PARTY_DEVICE_ID: &str = "party_device_id";
@@ -126,6 +136,93 @@ pub struct PartyChatMessageDto {
     pub text: String,
     pub created_at_ms: i64,
     pub pending: bool,
+    #[serde(default)]
+    pub mine: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyMediaDto {
+    pub title: String,
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    pub meta_id: String,
+    pub meta_type: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub season: Option<i32>,
+    #[serde(default)]
+    pub episode: Option<i32>,
+    #[serde(default)]
+    pub poster: Option<String>,
+    pub media_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartySharedStreamDto {
+    pub media_key: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub addon_name: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub video_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PartySyncCommandDto {
+    Seek { position_ms: i64 },
+    SetPaused { paused: bool },
+    SetRate { rate: f32 },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartyPlayerMediaInfo {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub is_server_target: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub meta_id: Option<String>,
+    #[serde(default)]
+    pub meta_type: Option<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub season: Option<i32>,
+    #[serde(default)]
+    pub episode: Option<i32>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub video_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PartyLocalPlayerState {
+    pub player_gen: u64,
+    pub closed_gen: u64,
+    pub media_key: Option<String>,
+    pub media_info: Option<PartyPlayerMediaInfo>,
+    pub initial_load_completed: bool,
+    pub last_local_status: PartyMemberStatus,
+    pub last_telemetry_eval_at: Option<Instant>,
+    pub last_coord_tick_at: Option<Instant>,
+    pub last_remote_seek_at: Option<Instant>,
+    pub last_state_emit_at: Option<Instant>,
+    pub last_drift_bucket: i8,
+    pub last_snapshot_refresh_at: Option<Instant>,
+    pub snapshot_refresh_inflight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +254,14 @@ pub struct WatchPartyStateDto {
     pub drift_ms: i64,
     pub buffering_peers: Vec<String>,
     pub can_use_external_player: bool,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub self_member_id: Option<String>,
+    #[serde(default)]
+    pub media: Option<PartyMediaDto>,
+    #[serde(default)]
+    pub shared_stream: Option<PartySharedStreamDto>,
 }
 
 impl WatchPartyStateDto {
@@ -176,6 +281,10 @@ impl WatchPartyStateDto {
             drift_ms: 0,
             buffering_peers: Vec::new(),
             can_use_external_player: true,
+            connected: false,
+            self_member_id: None,
+            media: None,
+            shared_stream: None,
         }
     }
 }
@@ -446,6 +555,7 @@ fn map_supabase_err(err: SupabaseError) -> AppError {
 fn active_party_to_dto(
     active: &ActiveParty,
     playback: Option<&PartyPlayback>,
+    shared_stream: Option<&ShareableTarget>,
     messages: Vec<PartyChatMessageDto>,
     clock_offset_ms: i64,
     drift_ms: i64,
@@ -453,7 +563,7 @@ fn active_party_to_dto(
     let buffering_peers: Vec<String> = active
         .presence
         .iter()
-        .filter(|(_, p)| matches!(p.status, nuvio_cloud::party::PartyMemberStatus::Buffering))
+        .filter(|(_, p)| matches!(p.status, PartyMemberStatus::Buffering))
         .map(|(id, _)| id.clone())
         .collect();
     let members = active
@@ -462,9 +572,13 @@ fn active_party_to_dto(
         .map(|m| {
             let is_host = active.host_member_id.as_deref() == Some(m.id.as_str());
             let presence = active.presence.get(&m.id);
-            let online = m.id == active.member_id || presence.is_some() || active.connected;
+            let online = if m.id == active.member_id {
+                active.connected
+            } else {
+                presence.is_some()
+            };
             let buffering = presence.is_some_and(|p| {
-                matches!(p.status, nuvio_cloud::party::PartyMemberStatus::Buffering)
+                matches!(p.status, PartyMemberStatus::Buffering)
             });
             PartyMemberDto {
                 user_id: m.id.clone(),
@@ -487,6 +601,29 @@ fn active_party_to_dto(
         rate: p.rate,
         state_seq: p.seq,
     });
+    let media_dto = PartyMediaDto {
+        title: active.media.title.clone(),
+        episode_title: active.media.episode_title.clone(),
+        meta_id: active.media.meta_id.clone(),
+        meta_type: active.media.meta_type.clone(),
+        video_id: active.media.video_id.clone(),
+        season: active.media.season,
+        episode: active.media.episode,
+        poster: active.media.poster.clone(),
+        media_key: active.media_key(),
+    };
+    let shared_stream_dto = shared_stream.map(|s| {
+        let ps = s.as_party_stream();
+        PartySharedStreamDto {
+            media_key: ps.media_key.clone(),
+            url: ps.url.clone(),
+            headers: ps.headers.clone(),
+            name: ps.name.clone(),
+            addon_name: ps.addon_name.clone(),
+            filename: ps.filename.clone(),
+            video_size: ps.video_size,
+        }
+    });
     WatchPartyStateDto {
         active: true,
         party_id: Some(active.id.clone()),
@@ -502,10 +639,15 @@ fn active_party_to_dto(
         drift_ms,
         buffering_peers,
         can_use_external_player: false,
+        connected: active.connected,
+        self_member_id: Some(active.member_id.clone()),
+        media: Some(media_dto),
+        shared_stream: shared_stream_dto,
     }
 }
 
-fn chat_payload_to_dto(p: PartyChatPayload) -> PartyChatMessageDto {
+fn chat_payload_to_dto(p: PartyChatPayload, self_member_id: Option<&str>) -> PartyChatMessageDto {
+    let mine = p.mine || self_member_id.is_some_and(|id| id == p.member_id);
     PartyChatMessageDto {
         id: p.id.to_string(),
         client_id: p.client_id.unwrap_or_else(|| p.id.to_string()),
@@ -514,7 +656,61 @@ fn chat_payload_to_dto(p: PartyChatPayload) -> PartyChatMessageDto {
         text: p.body,
         created_at_ms: p.sent_at,
         pending: false,
+        mine,
     }
+}
+
+fn party_chat_msg_to_dto(m: PartyChatMessage, self_member_id: Option<&str>) -> PartyChatMessageDto {
+    let id = m.id.map(|v| v.to_string()).unwrap_or_else(|| m.key.clone());
+    let mine = m.mine || self_member_id.is_some_and(|s| s == m.member_id);
+    PartyChatMessageDto {
+        id,
+        client_id: m.client_id.unwrap_or(m.key),
+        user_id: m.member_id,
+        display_name: m.name,
+        text: m.body,
+        created_at_ms: m.sent_at,
+        pending: matches!(m.status, nuvio_cloud::party::PartyChatStatus::Sending),
+        mine,
+    }
+}
+
+fn format_party_notice(notice: &PartyNotice) -> String {
+    match notice.action {
+        PartyAction::Paused => format!("{} paused playback", notice.name),
+        PartyAction::Resumed => format!("{} resumed playback", notice.name),
+        PartyAction::Seeked => {
+            let secs = (notice.position_ms.max(0) / 1000) as i64;
+            format!("{} seeked to {}:{:02}", notice.name, secs / 60, secs % 60)
+        }
+        PartyAction::Speed => format!("{} changed speed to {:.2}x", notice.name, notice.rate),
+    }
+}
+
+fn drift_bucket(drift_ms: i64) -> i8 {
+    let abs = drift_ms.unsigned_abs();
+    if abs <= 80 {
+        0
+    } else if abs <= 1_500 {
+        1
+    } else {
+        2
+    }
+}
+
+#[derive(Clone)]
+struct PartySupervisorCtx {
+    host: Arc<dyn UiHost>,
+    supabase: Arc<SupabaseClient>,
+    auth_repo: Arc<AuthRepository>,
+    party_service: Arc<WatchPartyService>,
+    party_active: Arc<AtomicBool>,
+    party_device_id: String,
+    party_cache_state: Arc<Mutex<WatchPartyStateDto>>,
+    party_supervisor_gen: Arc<AtomicU64>,
+    party_drift_ms: Arc<AtomicI64>,
+    party_player_state: Arc<Mutex<PartyLocalPlayerState>>,
+    my_gen: u64,
 }
 
 fn url_sha256_hex(url: &str) -> String {
@@ -1292,6 +1488,82 @@ impl AppFacade {
         dto
     }
 
+    fn cancel_party_supervisor(&self) {
+        self.party_supervisor_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut slot) = self.party_runtime_cancel.lock() {
+            if let Some(tok) = slot.take() {
+                tok.cancel();
+            }
+        }
+        self.party_drift_ms.store(0, Ordering::Release);
+        if let Ok(mut ps) = self.party_player_state.lock() {
+            ps.last_local_status = PartyMemberStatus::Browsing;
+            ps.last_remote_seek_at = None;
+            ps.last_telemetry_eval_at = None;
+            ps.last_coord_tick_at = None;
+            ps.last_state_emit_at = None;
+            ps.last_drift_bucket = 0;
+            ps.snapshot_refresh_inflight = false;
+        }
+    }
+
+    async fn reset_party_nudge_if_active(&self) {
+        if let Some(SyncCommand::SetRate { rate, .. }) =
+            self.party_service.reset_nudge_if_active().await
+        {
+            self.host.emit_event(AppEvent::PartySyncCommand {
+                command: PartySyncCommandDto::SetRate { rate },
+            });
+        }
+    }
+
+    fn build_current_local_presence(&self, active: &ActiveParty) -> PartyPresence {
+        let (status, media_key) = self
+            .party_player_state
+            .lock()
+            .map(|ps| (ps.last_local_status, ps.media_key.clone()))
+            .unwrap_or((PartyMemberStatus::Browsing, None));
+        PartyPresence {
+            member_id: active.member_id.clone(),
+            status,
+            media_key: media_key.or_else(|| Some(active.media_key())),
+            behind_ms: None,
+        }
+    }
+
+    fn spawn_party_supervisor(&self) {
+        let my_gen = self.party_supervisor_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = CancellationToken::new();
+        if let Ok(mut slot) = self.party_runtime_cancel.lock() {
+            if let Some(prev) = slot.replace(cancel.clone()) {
+                prev.cancel();
+            }
+        }
+        let device_id = self
+            .party_device_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "nuvio-desktop".to_owned());
+        let ctx = PartySupervisorCtx {
+            host: Arc::clone(&self.host),
+            supabase: Arc::clone(&self.supabase),
+            auth_repo: Arc::clone(&self.auth_repo),
+            party_service: Arc::clone(&self.party_service),
+            party_active: Arc::clone(&self.party_active),
+            party_device_id: device_id,
+            party_cache_state: Arc::clone(&self.party_cache_state),
+            party_supervisor_gen: Arc::clone(&self.party_supervisor_gen),
+            party_drift_ms: Arc::clone(&self.party_drift_ms),
+            party_player_state: Arc::clone(&self.party_player_state),
+            my_gen,
+        };
+
+        let cancel_run = cancel.clone();
+        tokio::spawn(async move {
+            run_party_supervisor_loop(ctx, cancel_run).await;
+        });
+    }
+
     async fn sync_party_dto_from_service(
         &self,
         override_max_members: Option<i32>,
@@ -1300,12 +1572,24 @@ impl AppFacade {
             return self.publish_party_state(WatchPartyStateDto::inactive());
         };
         let playback = self.party_service.current_playback().await;
+        let shared = self.party_service.shared_stream().await;
+        let offset_ms = self.party_service.clock_offset_ms().await;
+        let drift_ms = self.party_drift_ms.load(Ordering::Acquire);
         let existing_messages = self
             .party_cache_state
             .lock()
+            .ok()
+            .filter(|g| g.active && g.party_id.as_deref() == Some(active.id.as_str()))
             .map(|g| g.messages.clone())
             .unwrap_or_default();
-        let mut dto = active_party_to_dto(&active, playback.as_ref(), existing_messages, 0, 0);
+        let mut dto = active_party_to_dto(
+            &active,
+            playback.as_ref(),
+            shared.as_ref(),
+            existing_messages,
+            offset_ms,
+            drift_ms,
+        );
         if let Some(cap) = override_max_members {
             dto.max_members = cap.clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS);
         }
@@ -1323,6 +1607,7 @@ impl AppFacade {
         if !self.auth_repo.state().is_registered_authenticated() {
             return Err(map_party_error(PartyError::SignInRequired));
         }
+        self.cancel_party_supervisor();
         let identity = self.current_party_identity();
         let cap = max_members
             .unwrap_or(DEFAULT_MAX_PARTY_MEMBERS)
@@ -1332,7 +1617,10 @@ impl AppFacade {
             .create(&identity, &party_media, None)
             .await
             .map_err(map_party_error)?;
-        Ok(self.sync_party_dto_from_service(Some(cap)).await)
+        self.reset_party_nudge_if_active().await;
+        let dto = self.sync_party_dto_from_service(Some(cap)).await;
+        self.spawn_party_supervisor();
+        Ok(dto)
     }
 
     pub async fn party_check_enabled(&self) -> bool {
@@ -1346,16 +1634,22 @@ impl AppFacade {
         if !is_valid_party_code(code) {
             return Err(map_party_error(PartyError::InvalidCode));
         }
+        self.cancel_party_supervisor();
         let normalized = normalize_party_code(code);
         let identity = self.current_party_identity();
         self.party_service
             .join(&normalized, &identity)
             .await
             .map_err(map_party_error)?;
-        Ok(self.sync_party_dto_from_service(None).await)
+        self.reset_party_nudge_if_active().await;
+        let dto = self.sync_party_dto_from_service(None).await;
+        self.spawn_party_supervisor();
+        Ok(dto)
     }
 
     pub async fn party_leave(&self) -> Result<WatchPartyStateDto, AppError> {
+        self.cancel_party_supervisor();
+        self.reset_party_nudge_if_active().await;
         self.party_service.leave().await.map_err(map_party_error)?;
         Ok(self.publish_party_state(WatchPartyStateDto::inactive()))
     }
@@ -1369,6 +1663,8 @@ impl AppFacade {
                 "Only the Watch Party host can end the watch party.".to_owned(),
             ));
         }
+        self.cancel_party_supervisor();
+        self.reset_party_nudge_if_active().await;
         match self.party_service.end().await {
             Ok(()) => Ok(self.publish_party_state(WatchPartyStateDto::inactive())),
             Err(PartyError::Ended | PartyError::NotFound | PartyError::Removed) => {
@@ -1389,9 +1685,433 @@ impl AppFacade {
 
     pub async fn party_set_sharing(&self, enabled: bool) -> Result<WatchPartyStateDto, AppError> {
         self.party_service.set_sharing(enabled).await?;
+        if enabled {
+            self.try_auto_share_current_stream().await;
+        }
         Ok(self.sync_party_dto_from_service(None).await)
     }
 
+    pub async fn party_update_media(
+        &self,
+        media: PartyCreateMediaInput,
+    ) -> Result<WatchPartyStateDto, AppError> {
+        let active = self
+            .party_service
+            .active_party()
+            .await
+            .ok_or_else(|| map_party_error(PartyError::NotFound))?;
+        if !active.is_host() {
+            return Err(AppError::Auth(
+                "Only the Watch Party host can switch the party title.".to_owned(),
+            ));
+        }
+        let party_media = build_party_media_from_input(Some(media));
+        self.reset_party_nudge_if_active().await;
+        self.party_service
+            .update_media(&party_media, None)
+            .await
+            .map_err(map_party_error)?;
+        if active.sharing {
+            self.try_auto_share_current_stream().await;
+        }
+        Ok(self.sync_party_dto_from_service(None).await)
+    }
+
+    async fn try_auto_share_current_stream(&self) {
+        let Some(active) = self.party_service.active_party().await else {
+            return;
+        };
+        if !active.is_host() || !active.sharing {
+            return;
+        }
+        let candidate = {
+            let Ok(ps) = self.party_player_state.lock() else {
+                return;
+            };
+            let Some(ref mk) = ps.media_key else {
+                return;
+            };
+            if mk != &active.media_key() {
+                return;
+            }
+            let Some(ref info) = ps.media_info else {
+                return;
+            };
+            StreamShareCandidate {
+                media_key: mk.clone(),
+                url: info.url.trim().to_owned(),
+                headers: info.headers.clone(),
+                response_headers: BTreeMap::new(),
+                name: None,
+                description: None,
+                addon_name: String::new(),
+                addon_id: String::new(),
+                addon_logo: None,
+                filename: info.filename.clone(),
+                video_size: info.video_size,
+                binge_group: None,
+                stream_type: None,
+                badges: Vec::new(),
+                clear_keys: None,
+                is_server_target: info.is_server_target,
+            }
+        };
+        match ShareableTarget::try_from(candidate) {
+            Ok(target) => {
+                if let Err(err) = self.party_service.share_stream(target).await {
+                    tracing::debug!(%err, "failed to broadcast shared stream");
+                }
+            }
+            Err(err) => {
+                let _ = self.party_service.clear_and_broadcast_shared_stream().await;
+                self.host.emit_event(AppEvent::PartyNotice {
+                    message: format!("Stream not shared: {err}"),
+                });
+            }
+        }
+    }
+
+    pub async fn party_on_player_media_opened(&self, player_gen: u64, info: PartyPlayerMediaInfo) {
+        let meta_id_opt = info
+            .meta_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let media_key = meta_id_opt.map(|id| {
+            let mtype = info
+                .meta_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if info.season.is_some() || info.episode.is_some() {
+                    "series"
+                } else {
+                    "movie"
+                });
+            party_media_key(mtype, id, info.season, info.episode)
+        });
+        if let Ok(mut ps) = self.party_player_state.lock() {
+            if player_gen < ps.player_gen || player_gen <= ps.closed_gen {
+                return;
+            }
+            ps.player_gen = player_gen;
+            ps.media_key = media_key.clone();
+            ps.media_info = Some(info.clone());
+            ps.initial_load_completed = false;
+            ps.last_local_status = PartyMemberStatus::Loading;
+            ps.last_remote_seek_at = None;
+            ps.last_telemetry_eval_at = None;
+            ps.last_coord_tick_at = None;
+        }
+        if !self.party_is_active() {
+            return;
+        }
+        let Some(active) = self.party_service.active_party().await else {
+            return;
+        };
+        if active.is_host() && active.media.meta_id == "home" {
+            if let Some(meta_id) = meta_id_opt {
+                let pm = build_party_media_from_input(Some(PartyCreateMediaInput {
+                    media_type: info.meta_type.clone(),
+                    meta_id: Some(meta_id.to_owned()),
+                    meta_type: info.meta_type.clone(),
+                    video_id: info.video_id.clone(),
+                    season: info.season,
+                    episode: info.episode,
+                    title: info.title.clone(),
+                    episode_title: None,
+                    filename: info.filename.clone(),
+                }));
+                let _ = self.party_service.update_media(&pm, None).await;
+                let _ = self.sync_party_dto_from_service(None).await;
+            }
+        }
+        if active.is_host() && active.sharing {
+            self.try_auto_share_current_stream().await;
+            let _ = self.sync_party_dto_from_service(None).await;
+        }
+        let presence = self.build_current_local_presence(&active);
+        let _ = self.party_service.broadcast_status(&presence).await;
+    }
+
+    pub async fn party_on_player_closed(&self, player_gen: u64) {
+        if let Ok(mut ps) = self.party_player_state.lock() {
+            if player_gen < ps.player_gen || player_gen <= ps.closed_gen {
+                return;
+            }
+            ps.player_gen = ps.player_gen.max(player_gen);
+            ps.closed_gen = player_gen;
+            ps.media_key = None;
+            ps.media_info = None;
+            ps.initial_load_completed = false;
+            ps.last_local_status = PartyMemberStatus::Browsing;
+            ps.last_remote_seek_at = None;
+            ps.last_telemetry_eval_at = None;
+            ps.last_coord_tick_at = None;
+        }
+        if !self.party_is_active() {
+            return;
+        }
+        self.reset_party_nudge_if_active().await;
+        if let Some(active) = self.party_service.active_party().await {
+            let presence = self.build_current_local_presence(&active);
+            let _ = self.party_service.broadcast_status(&presence).await;
+            let _ = self.sync_party_dto_from_service(None).await;
+        }
+    }
+
+    pub async fn party_on_local_playback_action(
+        &self,
+        paused: bool,
+        position_ms: i64,
+        rate: Option<f32>,
+    ) {
+        if !self.party_is_active() {
+            return;
+        }
+        let Some(active) = self.party_service.active_party().await else {
+            return;
+        };
+        let local_key = self
+            .party_player_state
+            .lock()
+            .ok()
+            .and_then(|ps| ps.media_key.clone());
+        if local_key.as_deref() != Some(active.media_key().as_str()) {
+            return;
+        }
+        let effective_rate = match rate {
+            Some(r) => r,
+            None => self
+                .party_service
+                .current_playback()
+                .await
+                .map(|pb| pb.rate)
+                .unwrap_or(1.0),
+        };
+        if let Ok(Some(_)) = self
+            .party_service
+            .publish_playback(
+                paused,
+                position_ms.max(0),
+                effective_rate,
+                false,
+                ActionOrigin::Local,
+            )
+            .await
+        {
+            let _ = self.sync_party_dto_from_service(None).await;
+        }
+    }
+
+    pub async fn party_on_player_telemetry(&self, player_gen: u64, snap: TelemetrySnapshot) {
+        if !self.party_is_active() {
+            return;
+        }
+        let now = Instant::now();
+        let (local_key, initial_loaded, prev_status, in_remote_seek_settle, should_coord_tick) = {
+            let Ok(mut ps) = self.party_player_state.lock() else {
+                return;
+            };
+            if player_gen != ps.player_gen || player_gen <= ps.closed_gen {
+                return;
+            }
+            if ps.last_telemetry_eval_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < Duration::from_millis(SYNC_LOOP_INTERVAL_MS)
+            }) {
+                return;
+            }
+            ps.last_telemetry_eval_at = Some(now);
+            if snap.duration > 0.0 && !snap.buffering {
+                ps.initial_load_completed = true;
+            }
+            let in_settle = ps
+                .last_remote_seek_at
+                .is_some_and(|t| now.saturating_duration_since(t) < PARTY_REMOTE_SEEK_SETTLE);
+            let do_coord = ps.last_coord_tick_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= Duration::from_millis(COORDINATOR_TICK_MS)
+            });
+            if do_coord {
+                ps.last_coord_tick_at = Some(now);
+            }
+            (
+                ps.media_key.clone(),
+                ps.initial_load_completed,
+                ps.last_local_status,
+                in_settle,
+                do_coord,
+            )
+        };
+
+        let Some(active) = self.party_service.active_party().await else {
+            return;
+        };
+        if local_key.as_deref() != Some(active.media_key().as_str()) {
+            return;
+        }
+        if !self.party_service.clock_is_synced().await {
+            return;
+        }
+
+        // Report local loading/buffering status, ignoring remote-seek cache refills to avoid ping-pong.
+        let is_loading_for_buf = snap.buffering && !in_remote_seek_settle;
+        let next_status = self
+            .party_service
+            .local_status_for_loading(initial_loaded, is_loading_for_buf, snap.eof_reached, now)
+            .await;
+        if next_status != prev_status {
+            if let Ok(mut ps) = self.party_player_state.lock() {
+                ps.last_local_status = next_status;
+            }
+            let presence = PartyPresence {
+                member_id: active.member_id.clone(),
+                status: next_status,
+                media_key: Some(active.media_key()),
+                behind_ms: None,
+            };
+            let _ = self.party_service.broadcast_status(&presence).await;
+        }
+
+        // Wait until mpv reports duration > 0 so initial seek isn't dropped before file-loaded.
+        if snap.duration <= 0.0 || snap.eof_reached {
+            return;
+        }
+
+        let local_pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
+        let duration_ms = (snap.duration.max(0.0) * 1000.0).round() as i64;
+        let server_now_ms = self.party_service.clock_now_ms().await;
+        let current_pb = self.party_service.current_playback().await;
+        let drift_ms = current_pb
+            .as_ref()
+            .map(|pb| local_pos_ms.saturating_sub(expected_position_ms(pb, server_now_ms, duration_ms)))
+            .unwrap_or(0);
+        self.party_drift_ms.store(drift_ms, Ordering::Release);
+
+        let desired_playing = current_pb.as_ref().is_some_and(|pb| !pb.paused);
+        let cmds = self
+            .party_service
+            .drift_evaluate(DriftEvalInput {
+                now,
+                server_now_ms,
+                local_position_ms: local_pos_ms,
+                duration_ms,
+                local_paused: snap.paused,
+                desired_playing,
+                local_rate: snap.speed as f32,
+                is_loading: snap.buffering || in_remote_seek_settle,
+                is_scrubbing: false,
+                is_ended: snap.eof_reached,
+                can_control: active.can_control(),
+            })
+            .await;
+
+        for cmd in cmds {
+            match cmd {
+                SyncCommand::Seek { target_ms, .. } => {
+                    if let Ok(mut ps) = self.party_player_state.lock() {
+                        ps.last_remote_seek_at = Some(now);
+                    }
+                    self.host.emit_event(AppEvent::PartySyncCommand {
+                        command: PartySyncCommandDto::Seek {
+                            position_ms: target_ms,
+                        },
+                    });
+                }
+                SyncCommand::SetPaused { paused, .. } => {
+                    self.host.emit_event(AppEvent::PartySyncCommand {
+                        command: PartySyncCommandDto::SetPaused { paused },
+                    });
+                }
+                SyncCommand::SetRate { rate, .. } => {
+                    self.host.emit_event(AppEvent::PartySyncCommand {
+                        command: PartySyncCommandDto::SetRate { rate },
+                    });
+                }
+                SyncCommand::PublishState {
+                    paused,
+                    position_ms,
+                    rate,
+                } => {
+                    let _ = self
+                        .party_service
+                        .publish_playback(paused, position_ms, rate, false, ActionOrigin::Local)
+                        .await;
+                }
+                SyncCommand::EnterBehind => {
+                    if let Ok(mut ps) = self.party_player_state.lock() {
+                        ps.last_local_status = PartyMemberStatus::Behind;
+                    }
+                    let presence = PartyPresence {
+                        member_id: active.member_id.clone(),
+                        status: PartyMemberStatus::Behind,
+                        media_key: Some(active.media_key()),
+                        behind_ms: Some(drift_ms.unsigned_abs() as i64),
+                    };
+                    let _ = self.party_service.broadcast_status(&presence).await;
+                }
+            }
+        }
+
+        if should_coord_tick {
+            let waiting = current_pb.as_ref().is_some_and(|pb| pb.waiting);
+            match self
+                .party_service
+                .buffering_tick(snap.paused, waiting, now)
+                .await
+            {
+                BufferingAction::PauseForBuffering { .. } => {
+                    let _ = self
+                        .party_service
+                        .publish_playback(
+                            true,
+                            local_pos_ms,
+                            snap.speed as f32,
+                            true,
+                            ActionOrigin::Local,
+                        )
+                        .await;
+                }
+                BufferingAction::Resume { .. } => {
+                    let _ = self
+                        .party_service
+                        .publish_playback(
+                            false,
+                            local_pos_ms,
+                            snap.speed as f32,
+                            false,
+                            ActionOrigin::Local,
+                        )
+                        .await;
+                }
+                BufferingAction::None => {}
+            }
+        }
+
+        let bucket = drift_bucket(drift_ms);
+        let should_emit = self
+            .party_player_state
+            .lock()
+            .ok()
+            .is_some_and(|mut ps| {
+                let changed = ps.last_drift_bucket != bucket;
+                let periodic = bucket > 0
+                    && ps.last_state_emit_at.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= PARTY_DRIFT_EMIT_INTERVAL
+                    });
+                if changed || periodic {
+                    ps.last_drift_bucket = bucket;
+                    ps.last_state_emit_at = Some(now);
+                    true
+                } else {
+                    false
+                }
+            });
+        if should_emit {
+            let _ = self.sync_party_dto_from_service(None).await;
+        }
+    }
+
+    // tovmek-ignore: error-handling-weakened — kick RPC/guards delegated to `party_service.remove_member`.
     pub async fn party_kick_member(&self, user_id: &str) -> Result<WatchPartyStateDto, AppError> {
         let target = user_id.trim();
         if target.is_empty() {
@@ -1405,27 +2125,16 @@ impl AppFacade {
         if !active.is_host() {
             return Err(AppError::Auth("Only the Watch Party host can kick members.".to_owned()));
         }
-        let device_id = self
-            .party_device_id
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let snapshot = self
+        let updated = self
             .party_service
-            .rpc_remove_member(&active.id, &device_id, target)
+            .remove_member(target)
             .await
-            .map_err(map_supabase_err)?;
-        let Some(updated) = ActiveParty::from_snapshot(&snapshot) else {
+            .map_err(map_party_error)?;
+        if updated.is_none() {
+            self.cancel_party_supervisor();
             return Ok(self.publish_party_state(WatchPartyStateDto::inactive()));
-        };
-        let playback = self.party_service.current_playback().await;
-        let existing_messages = self
-            .party_cache_state
-            .lock()
-            .map(|g| g.messages.clone())
-            .unwrap_or_default();
-        let dto = active_party_to_dto(&updated, playback.as_ref(), existing_messages, 0, 0);
-        Ok(self.publish_party_state(dto))
+        }
+        Ok(self.sync_party_dto_from_service(None).await)
     }
 
     pub async fn party_transfer_host(&self, user_id: &str) -> Result<WatchPartyStateDto, AppError> {
@@ -1481,7 +2190,7 @@ impl AppFacade {
         let payload = res
             .message
             .ok_or_else(|| AppError::Platform("Server returned empty chat message.".to_owned()))?;
-        let msg_dto = chat_payload_to_dto(payload);
+        let msg_dto = chat_payload_to_dto(payload, Some(&active.member_id));
 
         if let Ok(mut guard) = self.party_cache_state.lock() {
             upsert_party_chat_message(&mut guard.messages, msg_dto.clone());
@@ -1512,7 +2221,7 @@ impl AppFacade {
         let mut msgs: Vec<PartyChatMessageDto> = history
             .messages
             .into_iter()
-            .map(chat_payload_to_dto)
+            .map(|p| chat_payload_to_dto(p, Some(&active.member_id)))
             .collect();
         if msgs.len() > CHAT_MAX_HISTORY {
             let drop_n = msgs.len() - CHAT_MAX_HISTORY;
@@ -1573,6 +2282,7 @@ impl AppFacade {
 
     pub(crate) fn clear_phase78_caches_on_wipe(&self) {
         self.clear_phase78_caches_on_profile_switch();
+        self.cancel_party_supervisor();
         self.party_active.store(false, Ordering::Release);
         if let Ok(mut guard) = self.party_cache_state.lock() {
             *guard = WatchPartyStateDto::inactive();
@@ -1585,6 +2295,8 @@ impl AppFacade {
 
     pub(crate) async fn shutdown_phase78(&self) {
         self.autosync_cancel();
+        self.cancel_party_supervisor();
+        self.reset_party_nudge_if_active().await;
         let _ = self.party_service.leave().await;
         self.party_active.store(false, Ordering::Release);
         if let Ok(mut guard) = self.party_cache_state.lock() {
@@ -1604,6 +2316,434 @@ impl AppFacade {
         } else {
             self.discord_worker.shutdown();
         }
+    }
+}
+
+fn party_reconnect_delay(attempt: u32) -> Duration {
+    let base_ms = (2_000u64 << attempt.min(4)).min(30_000);
+    let jitter_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_millis() as u64)
+        .unwrap_or(0)
+        % 1_000;
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+async fn emit_supervisor_state(ctx: &PartySupervisorCtx) {
+    if ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+        return;
+    }
+    let Some(active) = ctx.party_service.active_party().await else {
+        if let Some(SyncCommand::SetRate { rate, .. }) =
+            ctx.party_service.reset_nudge_if_active().await
+        {
+            ctx.host.emit_event(AppEvent::PartySyncCommand {
+                command: PartySyncCommandDto::SetRate { rate },
+            });
+        }
+        if ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+            return;
+        }
+        ctx.party_active.store(false, Ordering::Release);
+        ctx.party_drift_ms.store(0, Ordering::Release);
+        if let Ok(mut ps) = ctx.party_player_state.lock() {
+            ps.last_local_status = PartyMemberStatus::Browsing;
+            ps.last_remote_seek_at = None;
+            ps.last_telemetry_eval_at = None;
+            ps.last_coord_tick_at = None;
+            ps.last_state_emit_at = None;
+            ps.last_drift_bucket = 0;
+            ps.snapshot_refresh_inflight = false;
+        }
+        let inactive = WatchPartyStateDto::inactive();
+        if let Ok(mut g) = ctx.party_cache_state.lock() {
+            *g = inactive.clone();
+        }
+        ctx.host.emit_event(AppEvent::PartyState {
+            state: Box::new(inactive),
+        });
+        return;
+    };
+    let playback = ctx.party_service.current_playback().await;
+    let shared = ctx.party_service.shared_stream().await;
+    let offset_ms = ctx.party_service.clock_offset_ms().await;
+    let drift_ms = ctx.party_drift_ms.load(Ordering::Acquire);
+    if ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+        return;
+    }
+    let messages = ctx
+        .party_cache_state
+        .lock()
+        .ok()
+        .filter(|g| g.active && g.party_id.as_deref() == Some(active.id.as_str()))
+        .map(|g| g.messages.clone())
+        .unwrap_or_default();
+    let dto = active_party_to_dto(
+        &active,
+        playback.as_ref(),
+        shared.as_ref(),
+        messages,
+        offset_ms,
+        drift_ms,
+    );
+    if ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+        return;
+    }
+    if let Ok(mut g) = ctx.party_cache_state.lock() {
+        *g = dto.clone();
+    }
+    ctx.host
+        .emit_event(AppEvent::PartyState { state: Box::new(dto) });
+}
+
+fn spawn_debounced_snapshot_refresh(ctx: PartySupervisorCtx, cancel: CancellationToken) {
+    let should_run = ctx.party_player_state.lock().ok().is_some_and(|mut ps| {
+        let now = Instant::now();
+        if ps.snapshot_refresh_inflight {
+            return false;
+        }
+        if ps
+            .last_snapshot_refresh_at
+            .is_some_and(|t| now.saturating_duration_since(t) < PARTY_SNAPSHOT_DEBOUNCE)
+        {
+            return false;
+        }
+        ps.snapshot_refresh_inflight = true;
+        ps.last_snapshot_refresh_at = Some(now);
+        true
+    });
+    if !should_run {
+        return;
+    }
+    tokio::spawn(async move {
+        if !cancel.is_cancelled() && ctx.party_supervisor_gen.load(Ordering::Acquire) == ctx.my_gen
+        {
+            let _ = ctx.party_service.refresh_snapshot().await;
+            emit_supervisor_state(&ctx).await;
+        }
+        if ctx.party_supervisor_gen.load(Ordering::Acquire) == ctx.my_gen {
+            if let Ok(mut ps) = ctx.party_player_state.lock() {
+                ps.snapshot_refresh_inflight = false;
+            }
+        }
+    });
+}
+
+async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: CancellationToken) {
+    // 1. Hydrate chat history once (non-fatal on transient failure).
+    if let Some(active) = ctx.party_service.active_party().await {
+        if let Ok(history) = ctx
+            .party_service
+            .rpc_list_messages(&active.id, &ctx.party_device_id, None)
+            .await
+        {
+            if !cancel.is_cancelled()
+                && ctx.party_supervisor_gen.load(Ordering::Acquire) == ctx.my_gen
+            {
+                let mut msgs: Vec<PartyChatMessageDto> = history
+                    .messages
+                    .into_iter()
+                    .map(|p| chat_payload_to_dto(p, Some(&active.member_id)))
+                    .collect();
+                if msgs.len() > CHAT_MAX_HISTORY {
+                    msgs.drain(0..(msgs.len() - CHAT_MAX_HISTORY));
+                }
+                if let Ok(mut g) = ctx.party_cache_state.lock() {
+                    if g.active && g.party_id.as_deref() == Some(active.id.as_str()) {
+                        for m in msgs {
+                            upsert_party_chat_message(&mut g.messages, m);
+                        }
+                    }
+                }
+                emit_supervisor_state(&ctx).await;
+            }
+        }
+    }
+
+    // 2. Run 4-sample min-RTT clock sync in parallel so WS join is not delayed.
+    {
+        let clock_ctx = ctx.clone();
+        let clock_cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = clock_cancel.cancelled() => return,
+                _ = clock_ctx.party_service.sync_clock_default() => {}
+            }
+            emit_supervisor_state(&clock_ctx).await;
+        });
+    }
+
+    // 3. Start 2-minute room heartbeat RPC loop.
+    ctx.party_service.start_heartbeat_loop().await;
+
+    // 4. Realtime WS connect + heartbeat + JWT refresh + reconnect loop.
+    let mut terminal = false;
+    let mut jwt_refreshed_on_join_error = false;
+    let mut reconnect_attempt: u32 = 0;
+    'outer: loop {
+        if cancel.is_cancelled() || ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+            break;
+        }
+        let Some(active) = ctx.party_service.active_party().await else {
+            break;
+        };
+
+        ctx.party_service.sync_realtime_endpoint().await;
+        if let Err(err) = ctx.party_service.realtime().connect().await {
+            tracing::warn!(%err, "watch party realtime connect failed");
+            ctx.party_service.set_connected(false).await;
+            emit_supervisor_state(&ctx).await;
+            let delay = party_reconnect_delay(reconnect_attempt);
+            reconnect_attempt = reconnect_attempt.saturating_add(1);
+            tokio::select! {
+                _ = cancel.cancelled() => break 'outer,
+                _ = tokio::time::sleep(delay) => continue 'outer,
+            }
+        }
+        if let Err(err) = ctx
+            .party_service
+            .join_channel(&active.id, &active.member_id, false)
+            .await
+        {
+            tracing::warn!(%err, "watch party phx_join send failed");
+            ctx.party_service.realtime().disconnect().await;
+            ctx.party_service.set_connected(false).await;
+            emit_supervisor_state(&ctx).await;
+            let delay = party_reconnect_delay(reconnect_attempt);
+            reconnect_attempt = reconnect_attempt.saturating_add(1);
+            tokio::select! {
+                _ = cancel.cancelled() => break 'outer,
+                _ = tokio::time::sleep(delay) => continue 'outer,
+            }
+        }
+
+        let mut last_sent_jwt = ctx.supabase.access_token().await;
+        let mut last_jwt_refresh = Instant::now();
+        let mut hb_interval = tokio::time::interval(PARTY_HEARTBEAT_INTERVAL);
+        hb_interval.tick().await;
+        let mut jwt_interval = tokio::time::interval(PARTY_JWT_CHECK_INTERVAL);
+        jwt_interval.tick().await;
+        let mut pending_hb_ref: Option<String> = None;
+
+        'ws: loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break 'outer,
+                _ = hb_interval.tick() => {
+                    if pending_hb_ref.is_some()
+                        && ctx.party_service.realtime().unanswered_heartbeat_ref().await == pending_hb_ref
+                    {
+                        tracing::warn!("watch party heartbeat unanswered; reconnecting");
+                        ctx.party_service.realtime().disconnect().await;
+                        ctx.party_service.set_connected(false).await;
+                        emit_supervisor_state(&ctx).await;
+                        break 'ws;
+                    }
+                    match ctx.party_service.send_phoenix_heartbeat().await {
+                        Ok(ref_id) => pending_hb_ref = Some(ref_id),
+                        Err(_) => {
+                            ctx.party_service.realtime().disconnect().await;
+                            ctx.party_service.set_connected(false).await;
+                            emit_supervisor_state(&ctx).await;
+                            break 'ws;
+                        }
+                    }
+                }
+                _ = jwt_interval.tick() => {
+                    let cur_jwt = ctx.supabase.access_token().await;
+                    if let Some(tok) = cur_jwt.clone() {
+                        if last_jwt_refresh.elapsed() >= PARTY_JWT_REFRESH_AGE {
+                            if let Ok(session) = ctx.auth_repo.refresh_session(&tok).await {
+                                last_jwt_refresh = Instant::now();
+                                last_sent_jwt = Some(session.access_token.clone());
+                                let _ = ctx.party_service.push_access_token(&session.access_token).await;
+                            }
+                        } else if cur_jwt != last_sent_jwt {
+                            last_sent_jwt = Some(tok.clone());
+                            let _ = ctx.party_service.push_access_token(&tok).await;
+                        }
+                    }
+                }
+                recv = ctx.party_service.realtime().recv() => {
+                    let Ok(Some(msg)) = recv else {
+                        ctx.party_service.set_connected(false).await;
+                        emit_supervisor_state(&ctx).await;
+                        break 'ws;
+                    };
+                    if msg.topic == "phoenix" && msg.event == "phx_reply" {
+                        if pending_hb_ref.as_deref() == msg.ref_id.as_deref() {
+                            pending_hb_ref = None;
+                        }
+                        continue;
+                    }
+                    let is_join_reply_error = msg.event == "phx_reply"
+                        && msg.payload.get("status").and_then(|v| v.as_str()) != Some("ok");
+                    let events = match ctx.party_service.handle_realtime_message(&msg).await {
+                        Ok(evs) => evs,
+                        Err(err) => {
+                            tracing::debug!(%err, "watch party realtime message handling error");
+                            continue;
+                        }
+                    };
+                    for ev in events {
+                        match ev {
+                            PartyEvent::ConnectionChanged { connected: true } => {
+                                jwt_refreshed_on_join_error = false;
+                                reconnect_attempt = 0;
+                                if let Some(cur) = ctx.party_service.active_party().await {
+                                    let (status, mk) = ctx
+                                        .party_player_state
+                                        .lock()
+                                        .map(|ps| (ps.last_local_status, ps.media_key.clone()))
+                                        .unwrap_or((PartyMemberStatus::Browsing, None));
+                                    let presence = PartyPresence {
+                                        member_id: cur.member_id.clone(),
+                                        status,
+                                        media_key: mk,
+                                        behind_ms: None,
+                                    };
+                                    let _ = ctx.party_service.track_presence(&presence).await;
+                                    let _ = ctx.party_service.request_state().await;
+                                }
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::ConnectionChanged { connected: false } => {
+                                ctx.party_service.realtime().disconnect().await;
+                                emit_supervisor_state(&ctx).await;
+                                if is_join_reply_error && !jwt_refreshed_on_join_error {
+                                    if let Some(tok) = ctx.supabase.access_token().await {
+                                        jwt_refreshed_on_join_error = true;
+                                        let _ = ctx.auth_repo.refresh_session(&tok).await;
+                                    }
+                                }
+                                break 'ws;
+                            }
+                            PartyEvent::PresenceChanged => {
+                                if ctx.party_service.has_unknown_presence_members().await {
+                                    spawn_debounced_snapshot_refresh(ctx.clone(), cancel.clone());
+                                }
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::MemberJoined { name } => {
+                                spawn_debounced_snapshot_refresh(ctx.clone(), cancel.clone());
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: format!("{name} joined the party"),
+                                });
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::MemberLeft { name } => {
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: format!("{name} left the party"),
+                                });
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::Removed => {
+                                if let Some(SyncCommand::SetRate { rate, .. }) =
+                                    ctx.party_service.reset_nudge_if_active().await
+                                {
+                                    ctx.host.emit_event(AppEvent::PartySyncCommand {
+                                        command: PartySyncCommandDto::SetRate { rate },
+                                    });
+                                }
+                                ctx.party_active.store(false, Ordering::Release);
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: "You were removed from the watch party".to_owned(),
+                                });
+                                emit_supervisor_state(&ctx).await;
+                                terminal = true;
+                                break 'outer;
+                            }
+                            PartyEvent::Ended => {
+                                if let Some(SyncCommand::SetRate { rate, .. }) =
+                                    ctx.party_service.reset_nudge_if_active().await
+                                {
+                                    ctx.host.emit_event(AppEvent::PartySyncCommand {
+                                        command: PartySyncCommandDto::SetRate { rate },
+                                    });
+                                }
+                                ctx.party_active.store(false, Ordering::Release);
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: "The watch party has ended".to_owned(),
+                                });
+                                emit_supervisor_state(&ctx).await;
+                                terminal = true;
+                                break 'outer;
+                            }
+                            PartyEvent::ControlChanged { host_only } => {
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: if host_only {
+                                        "Only the host can control playback".to_owned()
+                                    } else {
+                                        "Everyone can control playback".to_owned()
+                                    },
+                                });
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::MediaChanged { media } => {
+                                if let Some(SyncCommand::SetRate { rate, .. }) =
+                                    ctx.party_service.reset_nudge_if_active().await
+                                {
+                                    ctx.host.emit_event(AppEvent::PartySyncCommand {
+                                        command: PartySyncCommandDto::SetRate { rate },
+                                    });
+                                }
+                                ctx.host.emit_event(AppEvent::PartyNotice {
+                                    message: format!("Party switched to {}", media.title),
+                                });
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::StreamChanged { .. } => {
+                                emit_supervisor_state(&ctx).await;
+                            }
+                            PartyEvent::ChatReceived { message } => {
+                                let Some((active_id, self_id)) = ctx
+                                    .party_service
+                                    .active_party()
+                                    .await
+                                    .map(|a| (a.id, a.member_id))
+                                else {
+                                    continue;
+                                };
+                                if ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
+                                    break 'outer;
+                                }
+                                let dto = party_chat_msg_to_dto(message, Some(&self_id));
+                                if let Ok(mut g) = ctx.party_cache_state.lock() {
+                                    if g.active && g.party_id.as_deref() == Some(active_id.as_str())
+                                    {
+                                        upsert_party_chat_message(&mut g.messages, dto.clone());
+                                    }
+                                }
+                                ctx.host.emit_event(AppEvent::PartyChat { message: dto });
+                            }
+                            PartyEvent::PlaybackChanged { notice, .. } => {
+                                if let Some(n) = notice {
+                                    ctx.host.emit_event(AppEvent::PartyNotice {
+                                        message: format_party_notice(&n),
+                                    });
+                                }
+                                emit_supervisor_state(&ctx).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if terminal || cancel.is_cancelled() {
+            break 'outer;
+        }
+        let delay = party_reconnect_delay(reconnect_attempt);
+        reconnect_attempt = reconnect_attempt.saturating_add(1);
+        tokio::select! {
+            _ = cancel.cancelled() => break 'outer,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+
+    if (cancel.is_cancelled() || terminal)
+        && ctx.party_supervisor_gen.load(Ordering::Acquire) == ctx.my_gen
+    {
+        ctx.party_service.realtime().reset().await;
     }
 }
 
@@ -1820,6 +2960,7 @@ mod tests {
             text: "hi".to_owned(),
             created_at_ms: 1,
             pending: true,
+            mine: false,
         }];
 
         // Matching client_id updates pending message in place rather than appending.
@@ -1833,6 +2974,7 @@ mod tests {
                 text: "hi".to_owned(),
                 created_at_ms: 2,
                 pending: false,
+                mine: false,
             },
         );
         assert_eq!(msgs.len(), 1);
@@ -1850,6 +2992,7 @@ mod tests {
                 text: "hi edited".to_owned(),
                 created_at_ms: 3,
                 pending: false,
+                mine: false,
             },
         );
         assert_eq!(msgs.len(), 1);
@@ -1866,6 +3009,7 @@ mod tests {
                 text: "first".to_owned(),
                 created_at_ms: 4,
                 pending: false,
+                mine: false,
             },
         );
         upsert_party_chat_message(
@@ -1878,6 +3022,7 @@ mod tests {
                 text: "second".to_owned(),
                 created_at_ms: 5,
                 pending: false,
+                mine: false,
             },
         );
         assert_eq!(msgs.len(), 3);
@@ -1922,5 +3067,190 @@ mod tests {
 
         let ended = facade.party_end().await.unwrap();
         assert!(!ended.active);
+    }
+
+    #[test]
+    fn active_party_to_dto_reports_honest_online_connected_media_and_mine() {
+        let mut active = ActiveParty {
+            id: "p1".to_owned(),
+            code: "4GUP4J".to_owned(),
+            member_id: "self-id".to_owned(),
+            host_member_id: Some("peer-id".to_owned()),
+            members: vec![
+                nuvio_cloud::PartyMember {
+                    id: "self-id".to_owned(),
+                    display_name: "Me".to_owned(),
+                    avatar_url: None,
+                    avatar_color: None,
+                },
+                nuvio_cloud::PartyMember {
+                    id: "peer-id".to_owned(),
+                    display_name: "Host".to_owned(),
+                    avatar_url: Some("https://cdn.example.com/a.png".to_owned()),
+                    avatar_color: None,
+                },
+            ],
+            presence: BTreeMap::new(),
+            media: PartyMedia {
+                media_type: "series".to_owned(),
+                meta_id: "tt5626028".to_owned(),
+                meta_type: "series".to_owned(),
+                video_id: Some("tt5626028:1:1".to_owned()),
+                season: Some(1),
+                episode: Some(1),
+                title: "Boku no Hero Academia".to_owned(),
+                episode_title: Some("Izuku Midoriya: Origin".to_owned()),
+                description: None,
+                poster: None,
+                background: None,
+                logo: None,
+                source: None,
+            },
+            max_members: 6,
+            connected: true,
+            host_only: false,
+            sharing: false,
+        };
+        let dto = active_party_to_dto(&active, None, None, Vec::new(), 120, -45);
+        assert!(dto.connected);
+        assert_eq!(dto.self_member_id.as_deref(), Some("self-id"));
+        assert!(dto.members[0].online);
+        assert!(!dto.members[1].online, "peer without presence must be offline");
+        assert_eq!(dto.media.as_ref().unwrap().title, "Boku no Hero Academia");
+
+        active.presence.insert(
+            "peer-id".to_owned(),
+            PartyPresence {
+                member_id: "peer-id".to_owned(),
+                status: PartyMemberStatus::Ready,
+                media_key: Some(active.media_key()),
+                behind_ms: None,
+            },
+        );
+        let dto2 = active_party_to_dto(&active, None, None, Vec::new(), 120, -45);
+        assert!(dto2.members[1].online);
+
+        let own_msg = chat_payload_to_dto(
+            PartyChatPayload {
+                id: 1,
+                member_id: "self-id".to_owned(),
+                name: "Me".to_owned(),
+                avatar_url: None,
+                avatar_color: None,
+                body: "yo".to_owned(),
+                client_id: Some("c1".to_owned()),
+                sent_at: 100,
+                mine: false,
+            },
+            Some("self-id"),
+        );
+        assert!(own_msg.mine);
+    }
+
+    #[test]
+    fn party_reconnect_delay_bounds_exponential_backoff_with_jitter() {
+        let d0 = party_reconnect_delay(0);
+        assert!(d0 >= Duration::from_secs(2) && d0 < Duration::from_secs(3), "{d0:?}");
+        let d1 = party_reconnect_delay(1);
+        assert!(d1 >= Duration::from_secs(4) && d1 < Duration::from_secs(5), "{d1:?}");
+        let d4 = party_reconnect_delay(4);
+        assert!(d4 >= Duration::from_secs(30) && d4 < Duration::from_secs(31), "{d4:?}");
+        let d20 = party_reconnect_delay(20);
+        assert!(d20 >= Duration::from_secs(30) && d20 < Duration::from_secs(31), "{d20:?}");
+    }
+
+    #[tokio::test]
+    async fn party_player_gen_fencing_blocks_stale_close_and_emit_clears_inactive_cache() {
+        let (_dir, host, facade) = setup("party-gen-fence");
+        let info = PartyPlayerMediaInfo {
+            url: "https://cdn.example.com/movie.mp4".to_owned(),
+            headers: BTreeMap::new(),
+            is_server_target: false,
+            title: Some("Movie".to_owned()),
+            meta_id: Some("tt1234567".to_owned()),
+            meta_type: Some("movie".to_owned()),
+            video_id: None,
+            season: None,
+            episode: None,
+            filename: None,
+            video_size: None,
+        };
+        facade.party_on_player_media_opened(2, info.clone()).await;
+        facade.party_on_player_closed(1).await;
+        assert_eq!(
+            facade.party_player_state.lock().unwrap().media_key.as_deref(),
+            Some("movie|tt1234567||")
+        );
+        facade.party_on_player_closed(2).await;
+        assert!(facade.party_player_state.lock().unwrap().media_key.is_none());
+
+        // Same-gen close-before-open race: delayed open(3) must not resurrect closed gen 3.
+        facade.party_on_player_closed(3).await;
+        facade.party_on_player_media_opened(3, info.clone()).await;
+        assert!(
+            facade.party_player_state.lock().unwrap().media_key.is_none(),
+            "delayed same-gen open after close must be ignored"
+        );
+        facade.party_on_player_media_opened(4, info).await;
+        assert_eq!(
+            facade.party_player_state.lock().unwrap().media_key.as_deref(),
+            Some("movie|tt1234567||")
+        );
+
+        // Seed stale active party + chat in cache; stale supervisor gen must NOT clobber it.
+        let mut stale = WatchPartyStateDto::inactive();
+        stale.active = true;
+        stale.party_id = Some("old-party".to_owned());
+        stale.messages.push(PartyChatMessageDto {
+            id: "1".to_owned(),
+            client_id: "c1".to_owned(),
+            user_id: "u1".to_owned(),
+            display_name: "Old".to_owned(),
+            text: "stale".to_owned(),
+            created_at_ms: 1,
+            pending: false,
+            mine: false,
+        });
+        facade.publish_party_state(stale);
+        facade.party_drift_ms.store(900, Ordering::Release);
+
+        let host_dyn: Arc<dyn UiHost> = host;
+        let current_gen = facade.party_supervisor_gen.load(Ordering::Acquire);
+        let stale_ctx = PartySupervisorCtx {
+            host: Arc::clone(&host_dyn),
+            supabase: Arc::clone(&facade.supabase),
+            auth_repo: Arc::clone(&facade.auth_repo),
+            party_service: Arc::clone(&facade.party_service),
+            party_active: Arc::clone(&facade.party_active),
+            party_device_id: "dev".to_owned(),
+            party_cache_state: Arc::clone(&facade.party_cache_state),
+            party_supervisor_gen: Arc::clone(&facade.party_supervisor_gen),
+            party_drift_ms: Arc::clone(&facade.party_drift_ms),
+            party_player_state: Arc::clone(&facade.party_player_state),
+            my_gen: current_gen.wrapping_add(1),
+        };
+        emit_supervisor_state(&stale_ctx).await;
+        assert!(facade.party_get_state().active, "stale supervisor gen must not clobber cache");
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 900);
+
+        let ctx = PartySupervisorCtx {
+            host: host_dyn,
+            supabase: Arc::clone(&facade.supabase),
+            auth_repo: Arc::clone(&facade.auth_repo),
+            party_service: Arc::clone(&facade.party_service),
+            party_active: Arc::clone(&facade.party_active),
+            party_device_id: "dev".to_owned(),
+            party_cache_state: Arc::clone(&facade.party_cache_state),
+            party_supervisor_gen: Arc::clone(&facade.party_supervisor_gen),
+            party_drift_ms: Arc::clone(&facade.party_drift_ms),
+            party_player_state: Arc::clone(&facade.party_player_state),
+            my_gen: current_gen,
+        };
+        emit_supervisor_state(&ctx).await;
+
+        let cleared = facade.party_get_state();
+        assert!(!cleared.active);
+        assert!(cleared.messages.is_empty());
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 0);
     }
 }

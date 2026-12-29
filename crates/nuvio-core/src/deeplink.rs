@@ -10,14 +10,16 @@ pub enum AppDeepLink {
     Downloads,
 }
 
-/// Returns `true` for schemes accepted on desktop (`nuvio://`, `stremio://`, case-insensitive).
+/// Returns `true` for schemes accepted on desktop (`nuvio://`, `nuvioair://`, `stremio://`, case-insensitive).
 pub fn is_desktop_app_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("nuvio://") || lower.starts_with("stremio://")
+    lower.starts_with("nuvio://")
+        || lower.starts_with("nuvioair://")
+        || lower.starts_with("stremio://")
 }
 
-/// Parses `nuvio://`, `stremio://`, and `https://nuvio.tv/party/<code>` deep links (`a1` §2.7).
+/// Parses `nuvio://`, `nuvioair://`, `stremio://`, and `https://nuvio.tv/party/<code>` deep links (`a1` §2.7).
 pub fn parse_app_deep_link(raw: &str) -> Option<AppDeepLink> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -29,9 +31,25 @@ pub fn parse_app_deep_link(raw: &str) -> Option<AppDeepLink> {
     match scheme.as_str() {
         "stremio" => addon_install_from_custom_scheme(&parsed),
         "https" => parse_https_party(&parsed),
-        "nuvio" => parse_nuvio_scheme(&parsed),
+        "nuvio" | "nuvioair" => parse_nuvio_scheme(&parsed),
         _ => None,
     }
+}
+
+fn sanitize_party_code_param(raw: &str) -> Option<String> {
+    let base = raw.split(['?', '#']).next().unwrap_or(raw);
+    let compact: String = base
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    if compact.is_empty()
+        || compact.len() > 32
+        || compact.chars().any(char::is_control)
+        || !compact.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(compact.to_ascii_uppercase())
 }
 
 fn parse_https_party(url: &Url) -> Option<AppDeepLink> {
@@ -41,10 +59,8 @@ fn parse_https_party(url: &Url) -> Option<AppDeepLink> {
     }
     let segs = path_segments(url);
     if segs.len() >= 2 && segs[0].eq_ignore_ascii_case("party") {
-        let code = decode_segment(segs[1]);
-        if !code.is_empty() {
-            return Some(AppDeepLink::Party { code });
-        }
+        let code = sanitize_party_code_param(&decode_segment(segs[1]))?;
+        return Some(AppDeepLink::Party { code });
     }
     None
 }
@@ -65,11 +81,12 @@ fn parse_nuvio_scheme(url: &Url) -> Option<AppDeepLink> {
         "auth" => None,
         "downloads" => Some(AppDeepLink::Downloads),
         "party" => {
-            let code = rest
+            let raw_code = rest
                 .first()
                 .map(|s| decode_segment(s))
                 .filter(|s| !s.is_empty())
                 .or_else(|| query_param(url, &["code"]))?;
+            let code = sanitize_party_code_param(&raw_code)?;
             Some(AppDeepLink::Party { code })
         }
         "meta" => parse_meta_route(url, rest),
@@ -255,8 +272,27 @@ mod tests {
     #[test]
     fn parses_all_deep_link_variants() {
         assert!(is_desktop_app_url("NUVIO://downloads"));
+        assert!(is_desktop_app_url("nuvioair://party/4GUP4J"));
         assert!(is_desktop_app_url("stremio://v3-cinemeta.strem.io/manifest.json"));
         assert!(!is_desktop_app_url("https://nuvio.tv/party/ABCD"));
+        assert_eq!(
+            parse_app_deep_link("nuvioair://party/4gu-p4j"),
+            Some(AppDeepLink::Party {
+                code: "4GUP4J".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_app_deep_link("nuvioair://meta/movie/tt0133093"),
+            Some(AppDeepLink::Meta {
+                media_type: "movie".to_owned(),
+                id: "tt0133093".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_app_deep_link("nuvioair://downloads"),
+            Some(AppDeepLink::Downloads)
+        );
+        assert_eq!(parse_app_deep_link("nuvio://party/bad!code"), None);
 
         assert_eq!(
             parse_app_deep_link("stremio://v3-cinemeta.strem.io/manifest.json?foo=1"),
