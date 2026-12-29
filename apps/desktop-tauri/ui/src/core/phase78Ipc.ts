@@ -707,6 +707,7 @@ export interface PlaybackSettingsDto {
 
 export interface SystemSettingsDto {
   minimize_to_tray: boolean;
+  ultra_low_tray_ram?: boolean;
   start_on_boot: boolean;
   renderer_backend: "gpu" | "gpu-next";
   discord_rpc_enabled: boolean;
@@ -882,6 +883,7 @@ let mockFullSettings: FullSettingsDto = {
   },
   system: {
     minimize_to_tray: false,
+    ultra_low_tray_ram: false,
     start_on_boot: false,
     renderer_backend: "gpu",
     discord_rpc_enabled: false,

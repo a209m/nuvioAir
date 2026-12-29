@@ -113,6 +113,52 @@ const REMOTE_IMG_RESIZE_CONCURRENCY: usize = 2;
 const REMOTE_IMG_BLUR_SIGMA: f32 = 6.0;
 static REMOTE_IMG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const CW_ENRICH_FAILURE_TTL: Duration = Duration::from_secs(600);
+pub(crate) const CW_ENRICH_FAILURE_CAP: usize = 512;
+pub(crate) const DEVICE_LINK_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const DEVICE_LINK_SESSION_CAP: usize = 16;
+pub(crate) const MDBLIST_OAUTH_SESSION_CAP: usize = 16;
+pub(crate) const PLEX_PENDING_PIN_CAP: usize = 16;
+pub(crate) const PLEX_PENDING_AUTH_TTL: Duration = Duration::from_secs(15 * 60);
+pub(crate) const PLEX_PENDING_AUTH_CAP: usize = 32;
+
+/// Inserts `(key, value)` into `map`, pruning expired entries before evicting
+/// the oldest/soonest-to-expire entry so stale entries never evict active flows.
+pub(crate) fn insert_with_ttl_cap<K, V, O>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    max_entries: usize,
+    mut is_expired: impl FnMut(&V) -> bool,
+    mut eviction_order: impl FnMut(&V) -> O,
+) where
+    K: Eq + std::hash::Hash + Clone,
+    O: Ord,
+{
+    if max_entries == 0 {
+        map.clear();
+        return;
+    }
+    map.retain(|_, v| !is_expired(v));
+    let target_len = if map.contains_key(&key) {
+        max_entries
+    } else {
+        max_entries - 1
+    };
+    while map.len() > target_len {
+        let Some(evict) = map
+            .iter()
+            .filter(|(k, _)| **k != key)
+            .min_by_key(|(_, v)| eviction_order(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&evict);
+    }
+    map.insert(key, value);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteImageFetchRequest {
     pub url: String,
@@ -503,6 +549,7 @@ pub(crate) struct DeviceLinkPending {
     pub nonce: String,
     pub consecutive_failures: u32,
     pub attempts: u32,
+    pub created_at: Instant,
 }
 
 pub(crate) struct MdbListOAuthPending {
@@ -1307,6 +1354,103 @@ impl AppFacade {
         }
     }
 
+    pub(crate) fn record_cw_enrich_failure(
+        &self,
+        profile_index: i64,
+        key: String,
+        now: Instant,
+        expected_epoch: Option<u64>,
+    ) {
+        if let Ok(mut map) = self.cw_enrich_failures.lock() {
+            if let Some(expected) = expected_epoch
+                && self.cw_cache_epoch.load(Ordering::Acquire) != expected
+            {
+                return;
+            }
+            insert_with_ttl_cap(
+                &mut map,
+                (profile_index, key),
+                now,
+                CW_ENRICH_FAILURE_CAP,
+                |ts| now.saturating_duration_since(*ts) >= CW_ENRICH_FAILURE_TTL,
+                |ts| *ts,
+            );
+        }
+    }
+
+    pub(crate) fn insert_device_link_session(
+        &self,
+        device_code: String,
+        pending: DeviceLinkPending,
+        now: Instant,
+    ) -> Result<(), AppError> {
+        let mut map = self
+            .device_link_sessions
+            .lock()
+            .map_err(|_| AppError::Platform("device-link mutex poisoned".to_owned()))?;
+        insert_with_ttl_cap(
+            &mut map,
+            device_code,
+            pending,
+            DEVICE_LINK_SESSION_CAP,
+            |p| now.saturating_duration_since(p.created_at) >= DEVICE_LINK_SESSION_TTL,
+            |p| p.created_at,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn insert_mdblist_oauth_session(
+        &self,
+        code: String,
+        pending: MdbListOAuthPending,
+        now_ms: i64,
+    ) -> Result<(), AppError> {
+        let mut map = self
+            .mdblist_oauth_sessions
+            .lock()
+            .map_err(|_| AppError::Platform("mdblist oauth mutex poisoned".to_owned()))?;
+        insert_with_ttl_cap(
+            &mut map,
+            code,
+            pending,
+            MDBLIST_OAUTH_SESSION_CAP,
+            |p| now_ms >= p.session.expires_at_epoch_ms,
+            |p| p.session.expires_at_epoch_ms,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn insert_plex_pending_pin(&self, pin_id: i64, pin: PlexPin, now_ms: i64) {
+        if let Ok(mut map) = self.plex_pending_pins.lock() {
+            insert_with_ttl_cap(
+                &mut map,
+                pin_id,
+                pin,
+                PLEX_PENDING_PIN_CAP,
+                |p| now_ms >= p.expires_at_ms,
+                |p| p.expires_at_ms,
+            );
+        }
+    }
+
+    pub(crate) fn insert_plex_pending_auth(
+        &self,
+        machine_id: String,
+        pending: PendingPlexAuth,
+        now: Instant,
+    ) {
+        if let Ok(mut map) = self.plex_pending_auth.lock() {
+            insert_with_ttl_cap(
+                &mut map,
+                machine_id,
+                pending,
+                PLEX_PENDING_AUTH_CAP,
+                |p| now.saturating_duration_since(p.created_at) >= PLEX_PENDING_AUTH_TTL,
+                |p| p.created_at,
+            );
+        }
+    }
+
     /// Releases non-essential browsing caches when entering playback while preserving
     /// `catalog_launches`, `stream_sessions`, and `stream_link_cache` (plus `home_cache`
     /// on non-Low RAM tiers) for instant back-stack navigation and in-player source switching.
@@ -1324,6 +1468,9 @@ impl AppFacade {
             failures.clear();
         }
         self.tmdb_caches.clear_all();
+        self.mdblist_ratings.clear_cache();
+        self.badge_presentation.clear_cache();
+        self.palette_cache.clear();
         if tier == nuvio_core::RamTier::Low {
             self.invalidate_home_cache();
         }
@@ -2617,9 +2764,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trim_caches_for_playback_with_tier_clears_home_only_on_low_ram() {
-        let (_dir, _host, facade) = setup("trim_playback_tier");
+    #[tokio::test]
+    async fn trim_caches_for_playback_with_tier_clears_home_only_on_low_ram() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"ratings":[{"source":"imdb","value":8.7}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = TestDir::new("trim_playback_tier");
+        let paths = AppPaths::from_roots(dir.0.join("data"), dir.0.join("cache"), None);
+        let storage =
+            AppStorage::open_with_key_provider(paths, Arc::new(MemoryKeyProvider::new())).unwrap();
+        let host = Arc::new(MockUiHost::default());
+        let facade = AppFacade::from_storage_with_config(
+            storage,
+            host,
+            RuntimeConfig::from_env(),
+            NetworkProbeConfig::default(),
+            DEFAULT_TMDB_BASE_URL,
+            &format!("http://{addr}"),
+        )
+        .unwrap();
+
         facade.home_cache.lock().unwrap().insert(
             1,
             crate::phase3::HomeCacheSlot {
@@ -2632,9 +2811,116 @@ mod tests {
                 upcoming: Vec::new(),
             },
         );
+        facade.catalog_launches.lock().unwrap().insert(
+            1,
+            crate::phase3::CatalogLaunchSlot {
+                descriptor: nuvio_catalog::discovery::CatalogDescriptor {
+                    addon_id: "test".to_owned(),
+                    addon_name: "Test".to_owned(),
+                    manifest_url: "https://example.com/manifest.json".to_owned(),
+                    manifest_version: "1.0.0".to_owned(),
+                    manifest_description: None,
+                    manifest_logo_url: None,
+                    manifest_types: vec!["movie".to_owned()],
+                    manifest_id_prefixes: Vec::new(),
+                    content_type: "movie".to_owned(),
+                    catalog_id: "popular".to_owned(),
+                    name: "Popular".to_owned(),
+                    show_in_home: Some(true),
+                    extra: Vec::new(),
+                    extra_required: Vec::new(),
+                    server_connection_id: None,
+                    configurable: false,
+                    configuration_required: false,
+                    adult: false,
+                    p2p: false,
+                },
+                genre: None,
+                search: None,
+                title: "Popular".to_owned(),
+                subtitle: None,
+                items: Vec::new(),
+                raw_item_count: 0,
+                next_skip: None,
+                has_more: false,
+                duplicate_pages: 0,
+                scroll_offset: 0.0,
+                target_cache_key: "cat:movie:popular".to_owned(),
+                genre_options: Vec::new(),
+                sort_options: Vec::new(),
+                selected_sort: None,
+            },
+        );
+        let sess_key = nuvio_streams::StreamSearchKey {
+            profile_index: 1,
+            source_key: "movie:tt0111070".to_owned(),
+        };
+        let group: nuvio_streams::AddonStreamGroup = serde_json::from_value(serde_json::json!({
+            "addon_name": "test",
+            "addon_id": "test",
+            "streams": [{
+                "addon_name": "test",
+                "addon_id": "test",
+                "name": "Movie.2160p.REMUX.mkv",
+                "url": "https://cdn.example.com/movie.mkv"
+            }]
+        }))
+        .unwrap();
+        facade
+            .stream_sessions
+            .put(sess_key.clone(), vec![group.clone()]);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let link: nuvio_streams::CachedStreamLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example.com/movie.mkv",
+            "stream_name": "4K",
+            "addon_name": "test",
+            "addon_id": "test",
+            "cached_at_ms": now_ms
+        }))
+        .unwrap();
+        facade
+            .stream_link_cache
+            .lock()
+            .unwrap()
+            .save("movie|tt0111070", link, &[]);
+
+        facade.palette_cache.insert("art:1", "#112233");
+        let rules = nuvio_streams::StreamBadgeRules::default()
+            .upsert(nuvio_streams::builtin_badge_packs().remove(0), true);
+        let _ = facade.badge_presentation.apply(&[group], &rules);
+        let _ = facade
+            .mdblist_ratings
+            .get_ratings(
+                "movie",
+                "tt0111070",
+                nuvio_catalog::MdbListRatingsCredential::ApiKey("test-key".to_owned()),
+                &["imdb".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(facade.palette_cache.len(), 1);
+        assert_eq!(facade.badge_presentation.cache_len(), 1);
+        assert_eq!(facade.mdblist_ratings.cache_len(), 1);
+
         let epoch_before = facade.home_cache_epoch.load(Ordering::Acquire);
         facade.trim_caches_for_playback_with_tier(nuvio_core::RamTier::High);
+        assert_eq!(facade.palette_cache.len(), 0);
+        assert_eq!(facade.badge_presentation.cache_len(), 0);
+        assert_eq!(facade.mdblist_ratings.cache_len(), 0);
         assert!(facade.home_cache.lock().unwrap().contains_key(&1));
+        assert!(facade.catalog_launches.lock().unwrap().contains_key(&1));
+        assert!(facade.stream_sessions.get(&sess_key).is_some());
+        assert!(
+            facade
+                .stream_link_cache
+                .lock()
+                .unwrap()
+                .get_valid("movie|tt0111070", 60_000, now_ms + 1_000)
+                .is_some()
+        );
         assert_eq!(
             facade.home_cache_epoch.load(Ordering::Acquire),
             epoch_before
@@ -2642,10 +2928,222 @@ mod tests {
 
         facade.trim_caches_for_playback_with_tier(nuvio_core::RamTier::Low);
         assert!(facade.home_cache.lock().unwrap().is_empty());
+        assert!(facade.catalog_launches.lock().unwrap().contains_key(&1));
+        assert!(facade.stream_sessions.get(&sess_key).is_some());
+        assert!(
+            facade
+                .stream_link_cache
+                .lock()
+                .unwrap()
+                .get_valid("movie|tt0111070", 60_000, now_ms + 1_000)
+                .is_some()
+        );
         assert_eq!(
             facade.home_cache_epoch.load(Ordering::Acquire),
             epoch_before + 1
         );
+
+        server.abort();
+    }
+
+    #[test]
+    fn bounded_ttl_helpers_prune_expired_before_capacity_eviction() {
+        let (_dir, _host, facade) = setup("bounded_ttl_helpers");
+        let now = Instant::now();
+        let now_ms = 1_000_000i64;
+
+        // 1. cw_enrich_failures: stale entry pruned before evicting active entries; cap enforced.
+        {
+            let mut map = facade.cw_enrich_failures.lock().unwrap();
+            map.insert((1, "stale".to_owned()), now - CW_ENRICH_FAILURE_TTL);
+            for i in 0..(CW_ENRICH_FAILURE_CAP - 1) {
+                map.insert(
+                    (1, format!("active-{i}")),
+                    now - Duration::from_secs((CW_ENRICH_FAILURE_CAP - i) as u64),
+                );
+            }
+        }
+        facade.record_cw_enrich_failure(1, "new".to_owned(), now, None);
+        {
+            let map = facade.cw_enrich_failures.lock().unwrap();
+            assert_eq!(map.len(), CW_ENRICH_FAILURE_CAP);
+            assert!(!map.contains_key(&(1, "stale".to_owned())));
+            assert!(map.contains_key(&(1, "active-0".to_owned())));
+            assert!(map.contains_key(&(1, "new".to_owned())));
+        }
+        facade.record_cw_enrich_failure(1, "overflow".to_owned(), now, None);
+        {
+            let map = facade.cw_enrich_failures.lock().unwrap();
+            assert_eq!(map.len(), CW_ENRICH_FAILURE_CAP);
+            assert!(!map.contains_key(&(1, "active-0".to_owned())));
+            assert!(map.contains_key(&(1, "overflow".to_owned())));
+        }
+        let stale_epoch = facade.cw_cache_epoch.load(Ordering::Acquire).wrapping_add(1);
+        facade.record_cw_enrich_failure(1, "wrong-epoch".to_owned(), now, Some(stale_epoch));
+        assert!(
+            !facade
+                .cw_enrich_failures
+                .lock()
+                .unwrap()
+                .contains_key(&(1, "wrong-epoch".to_owned()))
+        );
+
+        // 2. mdblist_oauth_sessions: expired entry pruned before evicting active; cap enforced.
+        let mk_oauth = |expires_at_epoch_ms: i64| MdbListOAuthPending {
+            profile_index: 1,
+            session: MdbListDeviceSession {
+                user_code: "CODE".to_owned(),
+                verification_uri: "https://mdblist.com/device".to_owned(),
+                verification_uri_complete: "https://mdblist.com/device?code=CODE".to_owned(),
+                expires_at_epoch_ms,
+                interval_seconds: 5,
+                next_poll_at_epoch_ms: 0,
+            },
+        };
+        {
+            let mut map = facade.mdblist_oauth_sessions.lock().unwrap();
+            map.insert("stale".to_owned(), mk_oauth(now_ms));
+            for i in 0..(MDBLIST_OAUTH_SESSION_CAP - 1) {
+                map.insert(format!("a-{i}"), mk_oauth(now_ms + 10_000 + i as i64));
+            }
+        }
+        facade
+            .insert_mdblist_oauth_session("new".to_owned(), mk_oauth(now_ms + 99_000), now_ms)
+            .unwrap();
+        {
+            let map = facade.mdblist_oauth_sessions.lock().unwrap();
+            assert_eq!(map.len(), MDBLIST_OAUTH_SESSION_CAP);
+            assert!(!map.contains_key("stale"));
+            assert!(map.contains_key("a-0"));
+            assert!(map.contains_key("new"));
+        }
+        facade
+            .insert_mdblist_oauth_session("overflow".to_owned(), mk_oauth(now_ms + 100_000), now_ms)
+            .unwrap();
+        {
+            let map = facade.mdblist_oauth_sessions.lock().unwrap();
+            assert_eq!(map.len(), MDBLIST_OAUTH_SESSION_CAP);
+            assert!(!map.contains_key("a-0"));
+            assert!(map.contains_key("overflow"));
+        }
+
+        // 3. plex_pending_pins: expired entry pruned before evicting active; cap enforced.
+        let mk_pin = |id: i64, expires_at_ms: i64| PlexPin {
+            id,
+            code: format!("P{id}"),
+            expires_at_ms,
+            strong: true,
+        };
+        {
+            let mut map = facade.plex_pending_pins.lock().unwrap();
+            map.insert(0, mk_pin(0, now_ms));
+            for i in 1..PLEX_PENDING_PIN_CAP as i64 {
+                map.insert(i, mk_pin(i, now_ms + 10_000 + i));
+            }
+        }
+        facade.insert_plex_pending_pin(100, mk_pin(100, now_ms + 99_000), now_ms);
+        {
+            let map = facade.plex_pending_pins.lock().unwrap();
+            assert_eq!(map.len(), PLEX_PENDING_PIN_CAP);
+            assert!(!map.contains_key(&0));
+            assert!(map.contains_key(&1));
+            assert!(map.contains_key(&100));
+        }
+        facade.insert_plex_pending_pin(101, mk_pin(101, now_ms + 100_000), now_ms);
+        {
+            let map = facade.plex_pending_pins.lock().unwrap();
+            assert_eq!(map.len(), PLEX_PENDING_PIN_CAP);
+            assert!(!map.contains_key(&1));
+            assert!(map.contains_key(&101));
+        }
+
+        // 4. device_link_sessions: expired entry pruned before evicting active; cap enforced.
+        let mk_link = |created_at: Instant| DeviceLinkPending {
+            nonce: "n".to_owned(),
+            consecutive_failures: 0,
+            attempts: 0,
+            created_at,
+        };
+        {
+            let mut map = facade.device_link_sessions.lock().unwrap();
+            map.insert("stale".to_owned(), mk_link(now - DEVICE_LINK_SESSION_TTL));
+            for i in 0..(DEVICE_LINK_SESSION_CAP - 1) {
+                map.insert(
+                    format!("a-{i}"),
+                    mk_link(now - Duration::from_secs((DEVICE_LINK_SESSION_CAP - i) as u64)),
+                );
+            }
+        }
+        facade
+            .insert_device_link_session("new".to_owned(), mk_link(now), now)
+            .unwrap();
+        {
+            let map = facade.device_link_sessions.lock().unwrap();
+            assert_eq!(map.len(), DEVICE_LINK_SESSION_CAP);
+            assert!(!map.contains_key("stale"));
+            assert!(map.contains_key("a-0"));
+            assert!(map.contains_key("new"));
+        }
+        facade
+            .insert_device_link_session("overflow".to_owned(), mk_link(now), now)
+            .unwrap();
+        {
+            let map = facade.device_link_sessions.lock().unwrap();
+            assert_eq!(map.len(), DEVICE_LINK_SESSION_CAP);
+            assert!(!map.contains_key("a-0"));
+            assert!(map.contains_key("overflow"));
+        }
+
+        // 5. plex_pending_auth: expired entry pruned before evicting active; cap enforced.
+        let mk_plex_auth = |id: &str, created_at: Instant| PendingPlexAuth {
+            server: nuvio_streams::servers::PlexServer {
+                machine_id: id.to_owned(),
+                name: id.to_owned(),
+                owned: true,
+                access_token: String::new(),
+                addresses: Vec::new(),
+                address: None,
+            },
+            account: nuvio_streams::servers::PlexAccount {
+                token: String::new(),
+                id: "1".to_owned(),
+                uuid: "u".to_owned(),
+                name: "n".to_owned(),
+            },
+            created_at,
+        };
+        {
+            let mut map = facade.plex_pending_auth.lock().unwrap();
+            map.insert(
+                "stale".to_owned(),
+                mk_plex_auth("stale", now - PLEX_PENDING_AUTH_TTL),
+            );
+            for i in 0..(PLEX_PENDING_AUTH_CAP - 1) {
+                let id = format!("a-{i}");
+                map.insert(
+                    id.clone(),
+                    mk_plex_auth(
+                        &id,
+                        now - Duration::from_secs((PLEX_PENDING_AUTH_CAP - i) as u64),
+                    ),
+                );
+            }
+        }
+        facade.insert_plex_pending_auth("new".to_owned(), mk_plex_auth("new", now), now);
+        {
+            let map = facade.plex_pending_auth.lock().unwrap();
+            assert_eq!(map.len(), PLEX_PENDING_AUTH_CAP);
+            assert!(!map.contains_key("stale"));
+            assert!(map.contains_key("a-0"));
+            assert!(map.contains_key("new"));
+        }
+        facade.insert_plex_pending_auth("overflow".to_owned(), mk_plex_auth("overflow", now), now);
+        {
+            let map = facade.plex_pending_auth.lock().unwrap();
+            assert_eq!(map.len(), PLEX_PENDING_AUTH_CAP);
+            assert!(!map.contains_key("a-0"));
+            assert!(map.contains_key("overflow"));
+        }
     }
 
     #[test]

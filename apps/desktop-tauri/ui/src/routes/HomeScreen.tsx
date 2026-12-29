@@ -1,3 +1,4 @@
+import { createWindowVirtualizer } from "@tanstack/solid-virtual";
 import {
   batch,
   createEffect,
@@ -69,7 +70,6 @@ export interface HomeScreenProps {
   syncRevision?: number;
 }
 
-const INITIAL_EAGER_SHELVES = 2;
 const SHELF_INITIAL_SLICE = 9;
 const SHELF_SLICE_STEP = 14;
 const HERO_AUTO_ROTATE_MS = 8000;
@@ -336,9 +336,6 @@ function InfoCircleIcon(props: { size?: number }) {
 
 function ShelfRow(props: {
   row: HomeRowDto;
-  rowIndex: number;
-  eager: boolean;
-  onRequestNearbyRows: (rowIndex: number) => void;
   landscape: boolean;
   hideLabels: boolean;
   hoverEnabled: boolean;
@@ -351,13 +348,10 @@ function ShelfRow(props: {
   onWatchedChange: (item: MetaPreviewDto, watched: boolean) => void;
   onLibraryChange: (item: MetaPreviewDto, inLibrary: boolean) => void;
 }) {
-  let sectionRef: HTMLElement | undefined;
   let trackRef: HTMLDivElement | undefined;
-  const [intersected, setIntersected] = createSignal(typeof IntersectionObserver === "undefined");
   const [visibleCount, setVisibleCount] = createSignal(SHELF_INITIAL_SLICE);
-  const isMounted = () => props.eager || intersected();
   const visibleItems = createMemo(() => props.row.items.slice(0, visibleCount()));
-  const bounds = useShelfScrollBounds(() => trackRef, () => isMounted());
+  const bounds = useShelfScrollBounds(() => trackRef, () => props.row.items.length);
 
   const expandHorizontal = () => {
     setVisibleCount((c) =>
@@ -366,22 +360,7 @@ function ShelfRow(props: {
   };
 
   createEffect(() => {
-    if (isMounted() || !sectionRef || typeof IntersectionObserver === "undefined") return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setIntersected(true);
-          io.disconnect();
-        }
-      },
-      { rootMargin: "200px 0px" },
-    );
-    io.observe(sectionRef);
-    onCleanup(() => io.disconnect());
-  });
-
-  createEffect(() => {
-    if (!isMounted() || !trackRef) return;
+    if (!trackRef) return;
     const el = trackRef;
     const onScrollExpand = () => {
       const offset = Math.abs(el.scrollLeft);
@@ -394,7 +373,6 @@ function ShelfRow(props: {
   });
 
   createEffect(() => {
-    const _mounted = isMounted();
     const _len = props.row.items.length;
     const _vis = visibleItems().length;
     queueMicrotask(bounds.refresh);
@@ -407,10 +385,8 @@ function ShelfRow(props: {
 
   return (
     <section
-      ref={sectionRef}
       class={`${styles.section} ${props.landscape ? styles.sectionLandscape : ""}`}
       aria-label={props.row.title}
-      onFocusIn={() => props.onRequestNearbyRows(props.rowIndex)}
     >
       <div class={styles.sectionHead}>
         <button
@@ -435,20 +411,7 @@ function ShelfRow(props: {
       </div>
 
       <div class={styles.shelfWrap} data-focus-group={`home-row-${props.row.key}`}>
-        <Show
-          when={isMounted()}
-          fallback={
-            <div
-              class={
-                props.landscape
-                  ? styles.shelfPlaceholderLandscape
-                  : styles.shelfPlaceholderPoster
-              }
-              aria-hidden="true"
-            />
-          }
-        >
-          <Show when={bounds.canPrev()}>
+        <Show when={bounds.canPrev()}>
             <button
               type="button"
               class={`${styles.shelfArrow} ${styles.shelfArrowPrev}`}
@@ -512,7 +475,6 @@ function ShelfRow(props: {
               <IconChevronRight class={`${styles.shelfArrowIcon} ${styles.dirMirror}`} size={20} />
             </button>
           </Show>
-        </Show>
       </div>
     </section>
   );
@@ -828,6 +790,7 @@ export function HomeScreen(props: HomeScreenProps) {
   let detachWindowDragListeners: (() => void) | null = null;
   let catalogLaunchSeq = 1000;
   let pageRef: HTMLDivElement | undefined;
+  let rowsListRef: HTMLDivElement | undefined;
   let heroSectionRef: HTMLElement | undefined;
   let parallaxRef: HTMLDivElement | undefined;
   let stretchResetTimer = 0;
@@ -842,7 +805,7 @@ export function HomeScreen(props: HomeScreenProps) {
   const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(new Set());
   const [dismissingCw, setDismissingCw] = createSignal<Set<string>>(new Set());
   const [cwContextMenu, setCwContextMenu] = createSignal<CwContextMenuState | null>(null);
-  const [maxEagerRow, setMaxEagerRow] = createSignal(INITIAL_EAGER_SHELVES);
+  const [rowsScrollMargin, setRowsScrollMargin] = createSignal(0);
   const [docHidden, setDocHidden] = createSignal(
     typeof document !== "undefined" ? document.hidden : false,
   );
@@ -1047,6 +1010,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
     const updateLayout = () => {
       setHeroLayout(computeHeroLayout(pageRef?.clientWidth));
+      measureRowsListMargin();
     };
     updateLayout();
 
@@ -1473,6 +1437,54 @@ export function HomeScreen(props: HomeScreenProps) {
     (data()?.upcoming ?? []).filter((i) => !dismissedCw().has(i.video_id)),
   );
 
+  const isLandscapeCards = createMemo(() => Boolean(settings()?.landscape_cards));
+  const rowVirtualizer = createWindowVirtualizer({
+    get count() {
+      return rows().length;
+    },
+    get enabled() {
+      return props.active !== false && !loading() && rows().length > 0;
+    },
+    get scrollMargin() {
+      return rowsScrollMargin();
+    },
+    estimateSize: () => Math.round((isLandscapeCards() ? 258 : 400) * heroLayout().uiScale),
+    overscan: 2,
+  });
+
+  const measureRowsListMargin = () => {
+    if (props.active === false) return;
+    const el = rowsListRef;
+    if (!el || !el.isConnected || !el.ownerDocument.defaultView) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+    const next = Math.max(0, Math.round(rect.top + window.scrollY));
+    setRowsScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+  };
+
+  createEffect(() => {
+    void props.active;
+    void loading();
+    void rows().length;
+    void cwItems().length;
+    void upcomingItems().length;
+    void heroItems().length;
+    void settings()?.hero_enabled;
+    void cwStyle();
+    void heroLayout();
+    queueMicrotask(measureRowsListMargin);
+  });
+
+  const measureShelfRow = (el: HTMLDivElement) => {
+    if (el.isConnected) {
+      rowVirtualizer.measureElement(el);
+    } else {
+      queueMicrotask(() => {
+        if (alive && el.isConnected) rowVirtualizer.measureElement(el);
+      });
+    }
+  };
+
   const recordDragSample = (x: number, t: number) => {
     const cutoff = t - HERO_VELOCITY_WINDOW_MS;
     dragSamples.push({ x, t });
@@ -1671,6 +1683,8 @@ export function HomeScreen(props: HomeScreenProps) {
                   <img
                     src="/ratings/rating_imdb.png"
                     alt="IMDb"
+                    loading="lazy"
+                    decoding="async"
                     class={styles.heroImdbIcon}
                   />
                   <span class={styles.metaImdb}>{score()}</span>
@@ -1701,6 +1715,8 @@ export function HomeScreen(props: HomeScreenProps) {
                     <img
                       src="/ratings/rating_imdb.png"
                       alt="IMDb"
+                      loading="lazy"
+                      decoding="async"
                       class={styles.heroImdbIcon}
                     />
                     <span class={styles.metaImdb}>{score()}</span>
@@ -1762,6 +1778,7 @@ export function HomeScreen(props: HomeScreenProps) {
                       src={url()}
                       data-preblurred={isPreblurredImageUrl(url()) ? "true" : undefined}
                       alt=""
+                      loading="lazy"
                       decoding="async"
                       class={styles.cinematicPageBackdropImg}
                     />
@@ -1773,6 +1790,7 @@ export function HomeScreen(props: HomeScreenProps) {
                       src={url()}
                       data-preblurred={isPreblurredImageUrl(url()) ? "true" : undefined}
                       alt=""
+                      loading="lazy"
                       decoding="async"
                       class={styles.cinematicPageBackdropImg}
                       style={{ opacity: String(backdropTransition().progress) }}
@@ -1897,6 +1915,7 @@ export function HomeScreen(props: HomeScreenProps) {
                                 src={backdropUrl()!}
                                 alt={item().preview.name}
                                 draggable={false}
+                                loading="lazy"
                                 decoding="async"
                                 class={styles.heroBackdropImg}
                                 onError={() => markBackdropFailed(slideKey())}
@@ -2021,6 +2040,8 @@ export function HomeScreen(props: HomeScreenProps) {
                                   src={logoUrl()!}
                                   alt={item().preview.name}
                                   draggable={false}
+                                  loading="lazy"
+                                  decoding="async"
                                   class={styles.heroLogo}
                                   onError={() => markLogoFailed(slideKey())}
                                 />
@@ -2181,43 +2202,65 @@ export function HomeScreen(props: HomeScreenProps) {
               </section>
             }
           >
-            <For each={rows()}>
-              {(row, idx) => (
-                <ShelfRow
-                  row={row}
-                  rowIndex={idx()}
-                  eager={idx() < maxEagerRow()}
-                  onRequestNearbyRows={(i) => setMaxEagerRow((prev) => Math.max(prev, i + 3))}
-                  landscape={Boolean(settings()?.landscape_cards)}
-                  hideLabels={Boolean(settings()?.hide_labels)}
-                  hoverEnabled={settings()?.hover_preview_enabled ?? true}
-                  hoverDelayMs={settings()?.hover_preview_delay_ms ?? 2000}
-                  hoverTrailerEnabled={Boolean(settings()?.hover_preview_trailer_enabled)}
-                  watchedSet={watchedSet()}
-                  librarySet={librarySet()}
-                  onSeeAll={openSeeAll}
-                  onOpenDetails={openDetails}
-                  onWatchedChange={(item, watched) => {
-                    const key = stableMetaKey(item.type, item.id);
-                    setWatchedSet((prev) => {
-                      const next = new Set(prev);
-                      if (watched) next.add(key);
-                      else next.delete(key);
-                      return next;
-                    });
-                  }}
-                  onLibraryChange={(item, inLib) => {
-                    const key = stableMetaKey(item.type, item.id);
-                    setLibrarySet((prev) => {
-                      const next = new Set(prev);
-                      if (inLib) next.add(key);
-                      else next.delete(key);
-                      return next;
-                    });
-                  }}
-                />
-              )}
-            </For>
+            <div
+              ref={(el) => {
+                rowsListRef = el;
+                queueMicrotask(measureRowsListMargin);
+              }}
+              class={styles.virtualRowsList}
+              style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+            >
+              <For each={rowVirtualizer.getVirtualItems()}>
+                {(vRow) => {
+                  const row = () => rows()[vRow.index];
+                  return (
+                    <Show when={row()}>
+                      {(r) => (
+                        <div
+                          data-index={vRow.index}
+                          ref={measureShelfRow}
+                          class={styles.virtualShelfRow}
+                          style={{
+                            transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                          }}
+                        >
+                          <ShelfRow
+                            row={r()}
+                            landscape={isLandscapeCards()}
+                            hideLabels={Boolean(settings()?.hide_labels)}
+                            hoverEnabled={settings()?.hover_preview_enabled ?? true}
+                            hoverDelayMs={settings()?.hover_preview_delay_ms ?? 2000}
+                            hoverTrailerEnabled={Boolean(settings()?.hover_preview_trailer_enabled)}
+                            watchedSet={watchedSet()}
+                            librarySet={librarySet()}
+                            onSeeAll={openSeeAll}
+                            onOpenDetails={openDetails}
+                            onWatchedChange={(item, watched) => {
+                              const key = stableMetaKey(item.type, item.id);
+                              setWatchedSet((prev) => {
+                                const next = new Set(prev);
+                                if (watched) next.add(key);
+                                else next.delete(key);
+                                return next;
+                              });
+                            }}
+                            onLibraryChange={(item, inLib) => {
+                              const key = stableMetaKey(item.type, item.id);
+                              setLibrarySet((prev) => {
+                                const next = new Set(prev);
+                                if (inLib) next.add(key);
+                                else next.delete(key);
+                                return next;
+                              });
+                            }}
+                          />
+                        </div>
+                      )}
+                    </Show>
+                  );
+                }}
+              </For>
+            </div>
           </Show>
         </div>
       </Show>

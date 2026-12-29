@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use nuvio_core::db::AppStorage;
 use nuvio_core::paths::AppPaths;
-use nuvio_core::{AppError, MasterKeyProvider};
+use nuvio_core::{AppError, MasterKeyProvider, RamTier};
 use nuvio_plugins::{
     DEFAULT_MEMORY_LIMIT_BYTES, PluginCallArgs, PluginExecutionOptions, PluginRepository,
     PluginRuntime, parse_manifest, resolve_and_validate_redirect, scraper_secret_vault_key,
@@ -1110,4 +1110,210 @@ async fn pbkdf2_overflow_iterations_and_ecdsa_sha384_rejected() {
     assert_eq!(v["pbkdf2Rejected"], json!(true), "4294967297 must be rejected before u32 cast");
     assert_eq!(v["signRejected"], json!(true), "ECDSA-SHA384 sign must reject");
     assert_eq!(v["verifyRejected"], json!(true), "ECDSA-SHA384 verify must reject");
+}
+
+#[tokio::test]
+async fn single_copy_fetch_decodes_on_demand_without_detaching_buffer() {
+    let (port, server) = spawn_http_server(|path| async move {
+        match path.as_str() {
+            "/json" => (
+                200,
+                "OK",
+                vec![("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned())],
+                br#"{"ok":true,"n":42}"#.to_vec(),
+            ),
+            "/latin1" => (
+                200,
+                "OK",
+                vec![("Content-Type".to_owned(), "text/plain; charset=iso-8859-1".to_owned())],
+                vec![0x63, 0x61, 0x66, 0xE9],
+            ),
+            "/raw" => (
+                200,
+                "OK",
+                vec![],
+                vec![0x61, 0xFF, 0x62],
+            ),
+            _ => (404, "Not Found", vec![], Vec::new()),
+        }
+    })
+    .await;
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        module.exports.getStreams = async function() {{
+            var rawParsed = await __native_fetch(
+                __fetch_register_abort(),
+                "http://127.0.0.1:{port}/json",
+                "GET",
+                "{{}}",
+                "none",
+                "",
+                true
+            );
+            var hasBodyProp = Object.prototype.hasOwnProperty.call(rawParsed, 'body');
+            var hasArrayBuf = rawParsed.bodyBytes instanceof ArrayBuffer;
+            var ct = rawParsed.contentType;
+
+            var rJson = await fetch("http://127.0.0.1:{port}/json");
+            var t1 = await rJson.text();
+            var j1 = await rJson.json();
+            var ab1 = await rJson.arrayBuffer();
+            var t2 = await rJson.text();
+            var j2 = await rJson.json();
+            var ab2 = await rJson.arrayBuffer();
+
+            var rLatin1 = await fetch("http://127.0.0.1:{port}/latin1");
+            var latinText = await rLatin1.text();
+            var latinTextAgain = await rLatin1.text();
+
+            var rRaw = await fetch("http://127.0.0.1:{port}/raw");
+            var rawText = await rRaw.text();
+            var rawBuf = await rRaw.arrayBuffer();
+            var decodedOmitted = __decode_fetch_text(rawBuf);
+            var decodedNull = __decode_fetch_text(rawBuf, null);
+            var decodedUndef = __decode_fetch_text(rawBuf, undefined);
+            var decodedLatin1 = __decode_fetch_text(rawBuf, "text/plain; charset=latin1");
+
+            return [{{
+                title: JSON.stringify({{
+                    hasBodyProp: hasBodyProp,
+                    hasArrayBuf: hasArrayBuf,
+                    ct: ct,
+                    t1: t1,
+                    t2: t2,
+                    j1: j1,
+                    j2: j2,
+                    ab1Len: ab1.byteLength,
+                    ab2Len: ab2.byteLength,
+                    latinText: latinText,
+                    latinTextAgain: latinTextAgain,
+                    rawHasReplacement: rawText.indexOf('\uFFFD') >= 0,
+                    decodedOmittedMatches: decodedOmitted === rawText,
+                    decodedNullMatches: decodedNull === rawText,
+                    decodedUndefMatches: decodedUndef === rawText,
+                    decodedLatin1Len: decodedLatin1.length,
+                    decodedLatin1Mid: decodedLatin1.charCodeAt(1)
+                }}),
+                url: "https://example.test/fetch-single-copy"
+            }}];
+        }};
+        "#
+    );
+
+    let res = rt
+        .execute_plugin(
+            "single-copy-fetch",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_private_network: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["hasBodyProp"], json!(false));
+    assert_eq!(v["hasArrayBuf"], json!(true));
+    assert_eq!(v["ct"], json!("application/json; charset=utf-8"));
+    assert_eq!(v["t1"], json!(r#"{"ok":true,"n":42}"#));
+    assert_eq!(v["t2"], json!(r#"{"ok":true,"n":42}"#));
+    assert_eq!(v["j1"], json!({ "ok": true, "n": 42 }));
+    assert_eq!(v["j2"], json!({ "ok": true, "n": 42 }));
+    assert_eq!(v["ab1Len"], json!(18));
+    assert_eq!(v["ab2Len"], json!(18));
+    assert_eq!(v["latinText"], json!("café"));
+    assert_eq!(v["latinTextAgain"], json!("café"));
+    assert_eq!(v["rawHasReplacement"], json!(true));
+    assert_eq!(v["decodedOmittedMatches"], json!(true));
+    assert_eq!(v["decodedNullMatches"], json!(true));
+    assert_eq!(v["decodedUndefMatches"], json!(true));
+    assert_eq!(v["decodedLatin1Len"], json!(3));
+    assert_eq!(v["decodedLatin1Mid"], json!(0xFF));
+    server.abort();
+}
+
+#[tokio::test]
+async fn cheerio_dispose_and_tier_doc_caps_work_in_quickjs() {
+    let code = r#"
+        var cheerio = require('cheerio');
+        module.exports.getStreams = function() {
+            var d0 = cheerio.load('<p>0</p>');
+            var d1 = cheerio.load('<p>1</p>');
+            var d2 = cheerio.load('<p>2</p>');
+            var afterThree = {
+                d0: d0('p').text(),
+                d1: d1('p').text(),
+                d2: d2('p').text()
+            };
+            var d3 = cheerio.load('<p>3</p>');
+            var afterFour = {
+                d0: d0('p').text(),
+                d1: d1('p').text(),
+                d2: d2('p').text(),
+                d3: d3('p').text()
+            };
+            var disposedFirst = d2.dispose();
+            var disposedSecond = d2.dispose();
+            var d2AfterDispose = d2('p').text();
+            var d4 = cheerio.load('<p>4</p>');
+            return [{
+                title: JSON.stringify({
+                    afterThree: afterThree,
+                    afterFour: afterFour,
+                    disposedFirst: disposedFirst,
+                    disposedSecond: disposedSecond,
+                    d2AfterDispose: d2AfterDispose,
+                    d1AfterDisposeAndLoad: d1('p').text(),
+                    d3AfterDisposeAndLoad: d3('p').text(),
+                    d4AfterDisposeAndLoad: d4('p').text()
+                }),
+                url: "https://example.test/dom-cap"
+            }];
+        };
+    "#;
+
+    let low_rt = PluginRuntime::new_with_tier(RamTier::Low);
+    let low_res = low_rt
+        .execute_plugin(
+            "dom-cap-low",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::for_tier(RamTier::Low),
+        )
+        .await
+        .unwrap();
+    let low_v: Value = serde_json::from_str(&low_res[0].title).unwrap();
+    assert_eq!(low_v["afterThree"], json!({ "d0": "", "d1": "1", "d2": "2" }));
+    assert_eq!(low_v["afterFour"], json!({ "d0": "", "d1": "", "d2": "2", "d3": "3" }));
+    assert_eq!(low_v["disposedFirst"], json!(true));
+    assert_eq!(low_v["disposedSecond"], json!(false));
+    assert_eq!(low_v["d2AfterDispose"], json!(""));
+    assert_eq!(low_v["d3AfterDisposeAndLoad"], json!("3"));
+    assert_eq!(low_v["d4AfterDisposeAndLoad"], json!("4"));
+
+    let std_rt = PluginRuntime::new_with_tier(RamTier::Standard);
+    let std_res = std_rt
+        .execute_plugin(
+            "dom-cap-std",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::for_tier(RamTier::Standard),
+        )
+        .await
+        .unwrap();
+    let std_v: Value = serde_json::from_str(&std_res[0].title).unwrap();
+    assert_eq!(std_v["afterThree"], json!({ "d0": "0", "d1": "1", "d2": "2" }));
+    assert_eq!(std_v["afterFour"], json!({ "d0": "", "d1": "1", "d2": "2", "d3": "3" }));
+    assert_eq!(std_v["disposedFirst"], json!(true));
+    assert_eq!(std_v["disposedSecond"], json!(false));
+    assert_eq!(std_v["d2AfterDispose"], json!(""));
+    assert_eq!(std_v["d1AfterDisposeAndLoad"], json!("1"));
+    assert_eq!(std_v["d3AfterDisposeAndLoad"], json!("3"));
+    assert_eq!(std_v["d4AfterDisposeAndLoad"], json!("4"));
 }

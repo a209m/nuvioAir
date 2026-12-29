@@ -52,7 +52,7 @@ import {
   IconPlay,
   IconShuffle,
 } from "../core/icons";
-import { ipc } from "../core/ipc";
+import { ipc, isLowRamTier } from "../core/ipc";
 import { safeExternalUrl } from "../core/librarySourcesIpc";
 import { router } from "../core/router";
 import styles from "./MetaDetailsScreen.module.css";
@@ -779,6 +779,8 @@ export function MetaDetailsScreen(props: {
                             <img
                               src={poster()!}
                               alt={label}
+                              loading="lazy"
+                              decoding="async"
                               class={styles.seasonPosterImg}
                               onError={() => markImgBroken(poster()!)}
                             />
@@ -850,6 +852,8 @@ export function MetaDetailsScreen(props: {
                           <img
                             src={thumb()!}
                             alt=""
+                            loading="lazy"
+                            decoding="async"
                             class={`${styles.epArt} ${blur() ? styles.epSpoiler : ""}`}
                             onError={() => markImgBroken(thumb()!)}
                           />
@@ -887,6 +891,8 @@ export function MetaDetailsScreen(props: {
                                 <img
                                   src={RATING_ASSET_PATHS.imdb}
                                   alt="IMDb"
+                                  loading="lazy"
+                                  decoding="async"
                                   class={styles.epImdbLogoList}
                                 />
                                 <span class={styles.epImdbScore}>
@@ -917,6 +923,8 @@ export function MetaDetailsScreen(props: {
                         <img
                           src={thumb()!}
                           alt=""
+                          loading="lazy"
+                          decoding="async"
                           class={`${styles.epArt} ${blur() ? styles.epSpoiler : ""}`}
                           onError={() => markImgBroken(thumb()!)}
                         />
@@ -955,6 +963,8 @@ export function MetaDetailsScreen(props: {
                                 <img
                                   src={RATING_ASSET_PATHS.imdb}
                                   alt="IMDb"
+                                  loading="lazy"
+                                  decoding="async"
                                   class={styles.epImdbLogoHoriz}
                                 />
                                 <span class={styles.epImdbScore}>
@@ -1019,6 +1029,8 @@ export function MetaDetailsScreen(props: {
                       <img
                         src={logo()!}
                         alt={company.name}
+                        loading="lazy"
+                        decoding="async"
                         class={styles.productionLogoImg}
                         onError={() => markImgBroken(logo()!)}
                       />
@@ -1062,6 +1074,8 @@ export function MetaDetailsScreen(props: {
                         <img
                           src={photo()!}
                           alt={person.name}
+                          loading="lazy"
+                          decoding="async"
                           class={styles.castAvatarImg}
                           onError={() => markImgBroken(photo()!)}
                         />
@@ -1185,6 +1199,8 @@ export function MetaDetailsScreen(props: {
                         <img
                           src={thumb()!}
                           alt={tr.display_name ?? tr.name}
+                          loading="lazy"
+                          decoding="async"
                           class={styles.trailerThumbImg}
                           onError={() => markImgBroken(thumb()!)}
                         />
@@ -1377,6 +1393,8 @@ export function MetaDetailsScreen(props: {
               <img
                 src={heroBgUrl()!}
                 alt=""
+                loading="lazy"
+                decoding="async"
                 class={styles.backdropImg}
                 onError={() => setBgFailed(true)}
               />
@@ -1405,6 +1423,7 @@ export function MetaDetailsScreen(props: {
             src={heroBlurredBgUrl()!}
             data-preblurred={isPreblurredImageUrl(heroBlurredBgUrl()) ? "true" : undefined}
             alt=""
+            loading="lazy"
             decoding="async"
             class={styles.cinematicPageBackdropImg}
           />
@@ -1484,8 +1503,15 @@ export function MetaDetailsScreen(props: {
                       }
                     >
                       <img
-                        src={heroBgUrl()!}
+                        src={(isLowRamTier() ? heroBlurredBgUrl() : heroBgUrl())!}
+                        data-preblurred={
+                          isLowRamTier() && isPreblurredImageUrl(heroBlurredBgUrl())
+                            ? "true"
+                            : undefined
+                        }
                         alt=""
+                        loading="lazy"
+                        decoding="async"
                         class={`${styles.backdropImg} ${styles.backdropCinematic}`}
                         onError={() => setBgFailed(true)}
                       />
@@ -1519,6 +1545,8 @@ export function MetaDetailsScreen(props: {
                   <img
                     src={heroLogoUrl()!}
                     alt={m().name}
+                    loading="lazy"
+                    decoding="async"
                     class={styles.logoImg}
                     onError={() => setLogoFailed(true)}
                   />
@@ -1555,6 +1583,8 @@ export function MetaDetailsScreen(props: {
                       <img
                         src={RATING_ASSET_PATHS.imdb}
                         alt="IMDb"
+                        loading="lazy"
+                        decoding="async"
                         class={styles.imdbInlineLogo}
                       />
                       <span>{m().imdb_rating}</span>

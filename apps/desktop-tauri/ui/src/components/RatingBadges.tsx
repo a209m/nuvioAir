@@ -208,6 +208,8 @@ export function RatingBadges(props: {
                     <img
                       src={src()}
                       alt={label}
+                      loading="lazy"
+                      decoding="async"
                       class={`${styles.badgeIcon} ${
                         entry.normSource === "imdb" ? styles.badgeIconImdb : ""
                       } ${certified ? styles.badgeIconLarge : ""}`}

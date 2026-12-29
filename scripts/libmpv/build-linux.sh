@@ -6,6 +6,10 @@
 #   --mode=bundle         Build trimmed GPLv3 libmpv.so.2 (AppImage/Flatpak) with
 #                         hidden-visibility OpenSSL 3.5.7, VA-API, NVDEC, Vulkan,
 #                         Wayland, X11, and libplacebo.
+#
+# Env knobs:
+#   SHADER_COMPILER=glslang|shaderc  (default: glslang)
+#   STRICT_SHA256=0|1                (default: 0 locally; set 1 in release CI with pinned *_SHA256 digests)
 
 set -euo pipefail
 

@@ -11,6 +11,7 @@
 # Env knobs:
 #   ARCH=arm64|x86_64                (default: uname -m)
 #   SHADER_COMPILER=glslang|shaderc  (default: glslang)
+#   STRICT_SHA256=0|1                (default: 0 locally; set 1 in release CI with pinned *_SHA256 digests)
 #   MACOSX_DEPLOYMENT_TARGET=12.0    (pinned floor)
 #   BUILD_ROOT=<dir>
 #   OUT_DIR=<dir>

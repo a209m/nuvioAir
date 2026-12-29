@@ -460,6 +460,8 @@ pub struct PlaybackSettingsPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemSettingsDto {
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub ultra_low_tray_ram: bool,
     pub start_on_boot: bool,
     pub renderer_backend: String,
     pub discord_rpc_enabled: bool,
@@ -474,6 +476,7 @@ impl Default for SystemSettingsDto {
     fn default() -> Self {
         Self {
             minimize_to_tray: false,
+            ultra_low_tray_ram: false,
             start_on_boot: false,
             renderer_backend: "gpu-next".to_owned(),
             discord_rpc_enabled: false,
@@ -489,6 +492,7 @@ impl Default for SystemSettingsDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemSettingsPatch {
     pub minimize_to_tray: Option<bool>,
+    pub ultra_low_tray_ram: Option<bool>,
     pub start_on_boot: Option<bool>,
     pub renderer_backend: Option<String>,
     pub discord_rpc_enabled: Option<bool>,
@@ -656,6 +660,8 @@ fn is_network_buffer_mode_explicit(local: &LocalPlaybackSettings) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LocalSystemSettings {
+    #[serde(default)]
+    ultra_low_tray_ram: bool,
     start_on_boot: bool,
     renderer_backend: String,
     #[serde(default)]
@@ -669,6 +675,7 @@ impl Default for LocalSystemSettings {
     fn default() -> Self {
         let d = SystemSettingsDto::default();
         Self {
+            ultra_low_tray_ram: d.ultra_low_tray_ram,
             start_on_boot: d.start_on_boot,
             renderer_backend: d.renderer_backend,
             renderer_backend_explicit: None,
@@ -757,6 +764,7 @@ pub(crate) fn load_system_settings_sync(
     };
     SystemSettingsDto {
         minimize_to_tray: shell.close_to_tray,
+        ultra_low_tray_ram: local.ultra_low_tray_ram,
         start_on_boot: local.start_on_boot,
         renderer_backend,
         discord_rpc_enabled: local.discord_rpc_enabled,
@@ -1475,6 +1483,10 @@ impl AppFacade {
         }
 
         let mut local_dirty = false;
+        if let Some(v) = patch.ultra_low_tray_ram {
+            current.ultra_low_tray_ram = v;
+            local_dirty = true;
+        }
         if let Some(v) = patch.start_on_boot { current.start_on_boot = v; local_dirty = true; }
         if let Some(v) = patch.renderer_backend {
             current.renderer_backend = validate_renderer_backend(&v)?;
@@ -1504,6 +1516,7 @@ impl AppFacade {
 
         if local_dirty {
             let local = LocalSystemSettings {
+                ultra_low_tray_ram: current.ultra_low_tray_ram,
                 start_on_boot: current.start_on_boot,
                 renderer_backend: current.renderer_backend.clone(),
                 renderer_backend_explicit: Some(renderer_backend_explicit),
@@ -2705,20 +2718,55 @@ mod tests {
         let updated = facade
             .settings_update_system(SystemSettingsPatch {
                 minimize_to_tray: Some(true),
+                ultra_low_tray_ram: Some(true),
                 controller_enabled: Some(false),
                 controller_sfx_enabled: Some(false),
                 ..Default::default()
             })
             .unwrap();
         assert!(updated.minimize_to_tray);
+        assert!(updated.ultra_low_tray_ram);
         assert!(!updated.controller_enabled);
         assert!(!updated.controller_sfx_enabled);
 
         let loaded = load_system_settings_sync(facade.storage(), 2);
         assert!(loaded.minimize_to_tray);
+        assert!(loaded.ultra_low_tray_ram);
         assert!(!loaded.controller_enabled);
         assert!(!loaded.controller_sfx_enabled);
         assert_eq!(facade.settings_get_all().unwrap().system, loaded);
+    }
+
+    #[test]
+    fn ultra_low_tray_ram_defaults_false_for_legacy_json() {
+        assert!(!SystemSettingsDto::default().ultra_low_tray_ram);
+        let legacy_dto = serde_json::json!({
+            "minimize_to_tray": true,
+            "start_on_boot": false,
+            "renderer_backend": "gpu-next",
+            "discord_rpc_enabled": false,
+            "sentry_enabled": false,
+            "controller_enabled": true,
+            "controller_sfx_enabled": true,
+            "auto_check_updates": true,
+            "is_flatpak": false
+        });
+        let parsed: SystemSettingsDto = serde_json::from_value(legacy_dto).unwrap();
+        assert!(!parsed.ultra_low_tray_ram);
+
+        let (_dir, facade) = setup("ultra-low-legacy");
+        let legacy_local = serde_json::json!({
+            "start_on_boot": false,
+            "renderer_backend": "gpu-next",
+            "discord_rpc_enabled": false,
+            "sentry_enabled": false,
+            "auto_check_updates": true
+        });
+        facade
+            .storage()
+            .set_kv(KV_SYSTEM_SETTINGS, &legacy_local.to_string())
+            .unwrap();
+        assert!(!facade.system_settings().ultra_low_tray_ram);
     }
 
     #[test]

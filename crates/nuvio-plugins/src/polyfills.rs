@@ -580,13 +580,16 @@ var fetch = async function(url, options) {
                 copy.set(new Uint8Array(rawBuf));
                 return Promise.resolve(copy.buffer);
             },
-            text: function() { return Promise.resolve(parsed.body); },
+            text: function() {
+                return Promise.resolve(__decode_fetch_text(rawBuf, parsed.contentType));
+            },
             json: function() {
                 try {
-                    if (parsed.body === null || parsed.body === undefined || parsed.body === '') {
+                    var txt = __decode_fetch_text(rawBuf, parsed.contentType);
+                    if (txt === null || txt === undefined || txt === '') {
                         return Promise.resolve(null);
                     }
-                    return Promise.resolve(JSON.parse(parsed.body));
+                    return Promise.resolve(JSON.parse(txt));
                 } catch (e) {
                     return Promise.resolve(null);
                 }
@@ -1092,7 +1095,7 @@ globalThis.crypto = {
     }
 };
 
-// --- Cheerio wrapper over 10-function DomBridge (P1-18 fixed) ---
+// --- Cheerio wrapper over 11-function DomBridge (P1-18 fixed) ---
 var cheerio = {
     load: function(html) {
         var docId = __cheerio_load(String(html == null ? '' : html));
@@ -1113,6 +1116,9 @@ var cheerio = {
                 return __cheerio_html(docId, el._elementIds[0]);
             }
             return __cheerio_html(docId, '');
+        };
+        $.dispose = function() {
+            return __cheerio_dispose(docId);
         };
         return $;
     }

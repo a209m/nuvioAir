@@ -13,6 +13,7 @@ members = [
     "crates/nuvio-os",
     "crates/nuvio-app",
     "apps/desktop-tauri",
+    "apps/nuvio-daemon",
 ]
 
 [workspace.package]

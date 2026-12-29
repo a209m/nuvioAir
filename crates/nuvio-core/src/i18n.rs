@@ -141,6 +141,11 @@ impl I18nCatalog {
 
     fn bundle_for(&self, norm_lang: &str) -> Arc<RawLocaleBundle> {
         if norm_lang == "en" {
+            if self.cache.read().is_ok_and(|r| !r.is_empty())
+                && let Ok(mut write) = self.cache.write()
+            {
+                write.clear();
+            }
             return Arc::clone(&self.en);
         }
         if let Ok(read) = self.cache.read() {
@@ -153,6 +158,7 @@ impl I18nCatalog {
         };
         let arc = Arc::new(loaded);
         if let Ok(mut write) = self.cache.write() {
+            write.retain(|tag, _| tag == norm_lang || tag == "en");
             write.insert(norm_lang.to_owned(), Arc::clone(&arc));
         }
         arc
@@ -481,5 +487,26 @@ mod tests {
         let ar_strings = parsed["strings"].as_object().unwrap();
         assert!(ar_strings.len() >= 3478);
         assert!(catalog.en.s.keys().all(|k| ar_strings.contains_key(k)));
+    }
+
+    #[test]
+    fn switching_locales_evicts_inactive_bundles_and_clears_on_en() {
+        let catalog = I18nCatalog::new();
+        assert_eq!(catalog.cache.read().unwrap().len(), 0);
+
+        let _ = catalog.bundle_for("ar");
+        assert!(catalog.cache.read().unwrap().len() <= 1);
+        assert!(catalog.cache.read().unwrap().contains_key("ar"));
+
+        let _ = catalog.bundle_for("de");
+        assert_eq!(catalog.cache.read().unwrap().len(), 1);
+        assert!(catalog.cache.read().unwrap().contains_key("de"));
+
+        let _ = catalog.bundle_for("pt-BR");
+        assert_eq!(catalog.cache.read().unwrap().len(), 1);
+        assert!(catalog.cache.read().unwrap().contains_key("pt-BR"));
+
+        let _ = catalog.bundle_for("en");
+        assert_eq!(catalog.cache.read().unwrap().len(), 0);
     }
 }

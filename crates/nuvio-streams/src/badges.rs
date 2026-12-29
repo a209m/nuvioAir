@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use lru::LruCache;
 use nuvio_core::AppError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::models::{AddonStreamGroup, StreamBadge, StreamItem};
@@ -487,6 +488,30 @@ impl StreamBadgeMatcher {
             .collect::<Vec<_>>()
             .join(MATCH_KEY_SEPARATOR)
     }
+
+    pub fn match_key_hash(stream: &StreamItem) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update([1u8]);
+        for opt in candidate_sources(stream) {
+            match opt {
+                None => hasher.update([0u8]),
+                Some(s) => {
+                    hasher.update([1u8]);
+                    hasher.update((s.len() as u64).to_le_bytes());
+                    hasher.update(s.as_bytes());
+                }
+            }
+        }
+        hasher.finalize().into()
+    }
+}
+
+fn hash_str_key(key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([0u8]);
+    hasher.update((key.len() as u64).to_le_bytes());
+    hasher.update(key.as_bytes());
+    hasher.finalize().into()
 }
 
 fn candidate_sources(stream: &StreamItem) -> Vec<Option<String>> {
@@ -530,7 +555,7 @@ fn collapse_whitespace(input: &str) -> String {
 struct PresentationCache {
     rules: Option<StreamBadgeRules>,
     filters: Arc<Vec<CompiledStreamBadgeFilter>>,
-    matched: LruCache<String, Vec<StreamBadge>>,
+    matched: LruCache<[u8; 32], Vec<StreamBadge>>,
 }
 
 /// Thread-safe badge matcher backed by compiled regex cache + `1024`-entry LRU cache.
@@ -563,6 +588,12 @@ impl StreamBadgePresentation {
         self.state.lock().map(|s| s.matched.len()).unwrap_or(0)
     }
 
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.matched.clear();
+        }
+    }
+
     pub fn apply(&self, groups: &[AddonStreamGroup], rules: &StreamBadgeRules) -> Vec<AddonStreamGroup> {
         let filters = self.compiled_filters(rules);
         if filters.is_empty() {
@@ -575,10 +606,10 @@ impl StreamBadgePresentation {
                     .streams
                     .iter()
                     .map(|stream| {
-                        let key = StreamBadgeMatcher::match_key(stream);
+                        let key = StreamBadgeMatcher::match_key_hash(stream);
                         let badges = self
-                            .cached_badges(&key, rules)
-                            .unwrap_or_else(|| self.match_and_cache(stream, &key, rules));
+                            .cached_badges_by_hash(key, rules)
+                            .unwrap_or_else(|| self.match_and_cache_by_hash(stream, key, rules));
                         with_badges(stream, &badges)
                     })
                     .collect();
@@ -591,17 +622,34 @@ impl StreamBadgePresentation {
     }
 
     pub fn cached_badges(&self, key: &str, rules: &StreamBadgeRules) -> Option<Vec<StreamBadge>> {
+        self.cached_badges_by_hash(hash_str_key(key), rules)
+    }
+
+    pub fn cached_badges_by_hash(
+        &self,
+        key: [u8; 32],
+        rules: &StreamBadgeRules,
+    ) -> Option<Vec<StreamBadge>> {
         let mut guard = self.state.lock().ok()?;
         if guard.rules.as_ref() != Some(rules) {
             return None;
         }
-        guard.matched.get(key).cloned()
+        guard.matched.get(&key).cloned()
     }
 
     pub fn match_and_cache(
         &self,
         stream: &StreamItem,
         key: &str,
+        rules: &StreamBadgeRules,
+    ) -> Vec<StreamBadge> {
+        self.match_and_cache_by_hash(stream, hash_str_key(key), rules)
+    }
+
+    pub fn match_and_cache_by_hash(
+        &self,
+        stream: &StreamItem,
+        key: [u8; 32],
         rules: &StreamBadgeRules,
     ) -> Vec<StreamBadge> {
         let filters = self.compiled_filters(rules);
@@ -613,7 +661,7 @@ impl StreamBadgePresentation {
         if let Ok(mut guard) = self.state.lock()
             && Arc::ptr_eq(&guard.filters, &filters)
         {
-            guard.matched.put(key.to_owned(), badges.clone());
+            guard.matched.put(key, badges.clone());
         }
         badges
     }
@@ -709,13 +757,20 @@ impl DeferredStreamBadges {
             .iter()
             .map(|stream| {
                 let key = StreamBadgeMatcher::match_key(stream);
-                let badges = self.presentation.cached_badges(&key, &self.rules).or_else(|| {
-                    if match_now(stream) {
-                        Some(self.presentation.match_and_cache(stream, &key, &self.rules))
-                    } else {
-                        None
-                    }
-                });
+                let hash = StreamBadgeMatcher::match_key_hash(stream);
+                let badges = self
+                    .presentation
+                    .cached_badges_by_hash(hash, &self.rules)
+                    .or_else(|| {
+                        if match_now(stream) {
+                            Some(
+                                self.presentation
+                                    .match_and_cache_by_hash(stream, hash, &self.rules),
+                            )
+                        } else {
+                            None
+                        }
+                    });
                 match badges {
                     Some(b) => with_badges(stream, &b),
                     None => {
@@ -782,9 +837,10 @@ impl DeferredStreamBadges {
             let pres = Arc::clone(&self.presentation);
             let rules = self.rules.clone();
             handles.push(tokio::spawn(async move {
+                let hash = StreamBadgeMatcher::match_key_hash(&stream);
                 let badges = pres
-                    .cached_badges(&key, &rules)
-                    .unwrap_or_else(|| pres.match_and_cache(&stream, &key, &rules));
+                    .cached_badges_by_hash(hash, &rules)
+                    .unwrap_or_else(|| pres.match_and_cache_by_hash(&stream, hash, &rules));
                 (key, badges)
             }));
         }
@@ -831,9 +887,10 @@ impl DeferredStreamBadges {
                 };
                 let mut found = HashMap::new();
                 for (k, s) in batch {
+                    let hash = StreamBadgeMatcher::match_key_hash(&s);
                     let badges = pres
-                        .cached_badges(&k, &rules)
-                        .unwrap_or_else(|| pres.match_and_cache(&s, &k, &rules));
+                        .cached_badges_by_hash(hash, &rules)
+                        .unwrap_or_else(|| pres.match_and_cache_by_hash(&s, hash, &rules));
                     if !badges.is_empty() {
                         found.insert(k, badges);
                     }
@@ -843,5 +900,85 @@ impl DeferredStreamBadges {
                 }
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_key_hash_is_collision_resistant_and_tags_options() {
+        let mut s1 = StreamItem::minimal("Addon", "addon:a");
+        s1.name = Some("ab".to_owned());
+        s1.title = Some("c".to_owned());
+
+        let mut s2 = StreamItem::minimal("Addon", "addon:a");
+        s2.name = Some("a".to_owned());
+        s2.title = Some("bc".to_owned());
+
+        assert_ne!(
+            StreamBadgeMatcher::match_key_hash(&s1),
+            StreamBadgeMatcher::match_key_hash(&s2)
+        );
+
+        let mut sep1 = StreamItem::minimal("Addon", "addon:a");
+        sep1.name = Some(format!("a{MATCH_KEY_SEPARATOR}b"));
+        sep1.title = Some("c".to_owned());
+        let mut sep2 = StreamItem::minimal("Addon", "addon:a");
+        sep2.name = Some("a".to_owned());
+        sep2.title = Some(format!("b{MATCH_KEY_SEPARATOR}c"));
+        assert_eq!(
+            StreamBadgeMatcher::match_key(&sep1),
+            StreamBadgeMatcher::match_key(&sep2)
+        );
+        assert_ne!(
+            StreamBadgeMatcher::match_key_hash(&sep1),
+            StreamBadgeMatcher::match_key_hash(&sep2)
+        );
+
+        let mut none_name = StreamItem::minimal("Addon", "addon:a");
+        none_name.name = None;
+        let mut empty_name = StreamItem::minimal("Addon", "addon:a");
+        empty_name.name = Some(String::new());
+        assert_ne!(
+            StreamBadgeMatcher::match_key_hash(&none_name),
+            StreamBadgeMatcher::match_key_hash(&empty_name)
+        );
+    }
+
+    #[test]
+    fn presentation_cache_hits_and_clear_cache_empties_entries() {
+        let rules = StreamBadgeRules::default().upsert(builtin_badge_packs().remove(0), true);
+        let pres = StreamBadgePresentation::new();
+
+        let mut s = StreamItem::minimal("Addon", "addon:a");
+        s.name = Some("Film.2160p.REMUX.mkv".to_owned());
+        let hash = StreamBadgeMatcher::match_key_hash(&s);
+        let group = AddonStreamGroup {
+            addon_name: "Addon".to_owned(),
+            addon_id: "addon:a".to_owned(),
+            streams: vec![s.clone()],
+            is_loading: false,
+            error: None,
+        };
+
+        let applied = pres.apply(&[group], &rules);
+        assert_eq!(applied[0].streams[0].badges[0].name, "REMUX");
+        assert_eq!(pres.cache_len(), 1);
+        assert_eq!(
+            pres.cached_badges_by_hash(hash, &rules).unwrap()[0].name,
+            "REMUX"
+        );
+
+        let key = StreamBadgeMatcher::match_key(&s);
+        assert_eq!(pres.match_and_cache(&s, &key, &rules)[0].name, "REMUX");
+        assert_eq!(pres.cached_badges(&key, &rules).unwrap()[0].name, "REMUX");
+        assert_eq!(pres.cache_len(), 2);
+
+        pres.clear_cache();
+        assert_eq!(pres.cache_len(), 0);
+        assert!(pres.cached_badges_by_hash(hash, &rules).is_none());
+        assert!(pres.cached_badges(&key, &rules).is_none());
     }
 }

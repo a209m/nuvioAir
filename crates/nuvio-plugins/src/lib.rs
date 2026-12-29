@@ -9,6 +9,7 @@ pub mod polyfills;
 pub mod repo;
 pub mod runtime;
 
+pub use dom_bridge::{MAX_CACHED_DOCUMENTS, max_cached_documents_for_tier};
 pub use fetch_bridge::{MAX_FETCH_BODY_BYTES, resolve_and_validate_redirect};
 pub use models::{
     PLUGIN_REPOSITORY_REFRESH_INTERVAL_MS, PluginManifest, PluginManifestScraper,
@@ -24,7 +25,7 @@ pub use repo::{
     resolve_scraper_url, scraper_secret_vault_key, scraper_secret_vault_prefix,
 };
 pub use runtime::{
-    DEFAULT_MAX_STACK_SIZE_BYTES, DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_PLUGIN_TIMEOUT,
-    MAX_CONCURRENT_PLUGINS, PluginCallArgs, PluginExecutionOptions, PluginRuntime,
-    parse_stream_results,
+    DEFAULT_GC_THRESHOLD_BYTES, DEFAULT_MAX_STACK_SIZE_BYTES, DEFAULT_MEMORY_LIMIT_BYTES,
+    DEFAULT_PLUGIN_TIMEOUT, MAX_CONCURRENT_PLUGINS, PluginCallArgs, PluginExecutionOptions,
+    PluginRuntime, max_concurrent_plugins_for_tier, memory_limit_for_tier, parse_stream_results,
 };

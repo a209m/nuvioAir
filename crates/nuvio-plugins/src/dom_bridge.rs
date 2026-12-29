@@ -2,11 +2,19 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use nuvio_core::RamTier;
 use rquickjs::function::Func;
 use rquickjs::{Ctx, Result as JsResult};
 use scraper::{ElementRef, Html, Selector};
 
-const MAX_CACHED_DOCUMENTS: usize = 8;
+pub const MAX_CACHED_DOCUMENTS: usize = 3;
+
+pub fn max_cached_documents_for_tier(tier: RamTier) -> usize {
+    match tier {
+        RamTier::Low => 2,
+        RamTier::Standard | RamTier::High => MAX_CACHED_DOCUMENTS,
+    }
+}
 
 /// Type-erased O(1) `ego_tree::NodeId` slab per parsed `scraper::Html` document.
 /// Zero extra dependencies (`ego-tree` is inferred inside `new_doc_slab`) and zero `unsafe`.
@@ -30,25 +38,45 @@ enum DocOut {
     OptStr(Option<String>),
 }
 
-#[derive(Default)]
 struct DomSlabState {
     docs: HashMap<u64, DocSlab>,
     order: VecDeque<u64>,
     next_doc_id: u64,
+    max_docs: usize,
 }
 
 impl DomSlabState {
+    fn new(max_docs: usize) -> Self {
+        Self {
+            docs: HashMap::new(),
+            order: VecDeque::new(),
+            next_doc_id: 0,
+            max_docs,
+        }
+    }
+
     fn load(&mut self, html: &str) -> String {
         let doc_id = self.next_doc_id;
         self.next_doc_id = self.next_doc_id.wrapping_add(1);
         self.docs.insert(doc_id, new_doc_slab(html));
         self.order.push_back(doc_id);
-        while self.order.len() > MAX_CACHED_DOCUMENTS {
+        while self.order.len() > self.max_docs {
             if let Some(evicted) = self.order.pop_front() {
                 self.docs.remove(&evicted);
             }
         }
         format!("doc_{doc_id}")
+    }
+
+    fn dispose(&mut self, doc_key: &str) -> bool {
+        let Some(id) = doc_key.strip_prefix("doc_").and_then(|s| s.parse::<u64>().ok()) else {
+            return false;
+        };
+        let removed = self.docs.remove(&id).is_some();
+        if removed {
+            self.order.retain(|&entry| entry != id);
+        }
+        removed
     }
 
     fn call(&mut self, doc_key: &str, op: DocOp<'_>) -> Option<DocOut> {
@@ -85,9 +113,17 @@ fn parse_element_idx_list(doc_key: &str, csv: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Registers the 10-function `DomBridge` (`__cheerio_*`) over `scraper` + O(1) `ego_tree::NodeId` slab.
+/// Registers the 11-function `DomBridge` (`__cheerio_*`) with the default document cap.
 pub fn register_dom_bridge(ctx: &Ctx<'_>) -> JsResult<DomBridgeGuard> {
-    let state = Rc::new(RefCell::new(DomSlabState::default()));
+    register_dom_bridge_with_limit(ctx, MAX_CACHED_DOCUMENTS)
+}
+
+/// Registers the 11-function `DomBridge` (`__cheerio_*`) over `scraper` + O(1) `ego_tree::NodeId` slab.
+pub fn register_dom_bridge_with_limit(
+    ctx: &Ctx<'_>,
+    max_cached_documents: usize,
+) -> JsResult<DomBridgeGuard> {
+    let state = Rc::new(RefCell::new(DomSlabState::new(max_cached_documents)));
     let globals = ctx.globals();
 
     // 1. __cheerio_load(html) -> docId
@@ -292,6 +328,15 @@ pub fn register_dom_bridge(ctx: &Ctx<'_>) -> JsResult<DomBridgeGuard> {
                     }
                 },
             ),
+        )?;
+    }
+
+    // 11. __cheerio_dispose(docId) -> bool
+    {
+        let st = Rc::clone(&state);
+        globals.set(
+            "__cheerio_dispose",
+            Func::from(move |doc_id: String| -> bool { st.borrow_mut().dispose(&doc_id) }),
         )?;
     }
 
@@ -804,4 +849,51 @@ fn filter_elements<'a>(elements: &[ElementRef<'a>], selector: &str) -> Vec<Eleme
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_cached_documents_matches_ram_tier() {
+        assert_eq!(MAX_CACHED_DOCUMENTS, 3);
+        assert_eq!(max_cached_documents_for_tier(RamTier::Low), 2);
+        assert_eq!(max_cached_documents_for_tier(RamTier::Standard), 3);
+        assert_eq!(max_cached_documents_for_tier(RamTier::High), 3);
+    }
+
+    #[test]
+    fn slab_evicts_oldest_at_tier_cap_and_dispose_clears_both_structures() {
+        let mut low = DomSlabState::new(max_cached_documents_for_tier(RamTier::Low));
+        let d0 = low.load("<p>0</p>");
+        let d1 = low.load("<p>1</p>");
+        let d2 = low.load("<p>2</p>");
+        assert_eq!(low.docs.len(), 2);
+        assert_eq!(low.order.len(), 2);
+        assert!(low.call(&d0, DocOp::Select("p")).is_none());
+        assert!(low.call(&d1, DocOp::Select("p")).is_some());
+        assert!(low.call(&d2, DocOp::Select("p")).is_some());
+
+        assert!(low.dispose(&d1));
+        assert!(!low.dispose(&d1));
+        assert!(!low.dispose("bogus"));
+        assert_eq!(low.docs.len(), 1);
+        assert_eq!(low.order.len(), 1);
+        let d3 = low.load("<p>3</p>");
+        assert!(low.call(&d2, DocOp::Select("p")).is_some());
+        assert!(low.call(&d3, DocOp::Select("p")).is_some());
+
+        let mut std_state = DomSlabState::new(max_cached_documents_for_tier(RamTier::Standard));
+        let s0 = std_state.load("<p>0</p>");
+        let s1 = std_state.load("<p>1</p>");
+        let s2 = std_state.load("<p>2</p>");
+        assert_eq!(std_state.docs.len(), 3);
+        let s3 = std_state.load("<p>3</p>");
+        assert_eq!(std_state.docs.len(), 3);
+        assert!(std_state.call(&s0, DocOp::Select("p")).is_none());
+        assert!(std_state.call(&s1, DocOp::Select("p")).is_some());
+        assert!(std_state.call(&s2, DocOp::Select("p")).is_some());
+        assert!(std_state.call(&s3, DocOp::Select("p")).is_some());
+    }
 }

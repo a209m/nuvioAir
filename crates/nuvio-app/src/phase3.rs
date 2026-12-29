@@ -3250,12 +3250,13 @@ impl AppFacade {
                     }
                     Ok(Some(Ok((cache_key, None, had_any_addon, had_error)))) => {
                         // Only negative-cache confirmed empty responses when an addon existed and none errored.
-                        if had_any_addon
-                            && !had_error
-                            && let Ok(mut failed) = self.cw_enrich_failures.lock()
-                            && self.cw_cache_epoch.load(Ordering::Acquire) == start_cw_epoch
-                        {
-                            failed.insert((effective_profile, cache_key), Instant::now());
+                        if had_any_addon && !had_error {
+                            self.record_cw_enrich_failure(
+                                effective_profile,
+                                cache_key,
+                                Instant::now(),
+                                Some(start_cw_epoch),
+                            );
                         }
                     }
                     Ok(Some(Err(_))) => {}

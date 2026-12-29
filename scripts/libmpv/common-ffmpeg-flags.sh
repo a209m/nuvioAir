@@ -52,6 +52,11 @@ NV_CODEC_HEADERS_URL="https://github.com/FFmpeg/nv-codec-headers/archive/refs/ta
 GLAD_URL="https://github.com/Dav1dde/glad/archive/refs/tags/v${GLAD_VERSION}.tar.gz"
 FAST_FLOAT_URL="https://github.com/fastfloat/fast_float/archive/refs/tags/v${FAST_FLOAT_VERSION}.tar.gz"
 
+# Default shader compiler for libplacebo across all platforms (glslang trims bundle size
+# vs shaderc; CI may override with SHADER_COMPILER=shaderc to benchmark both).
+: "${SHADER_COMPILER:=glslang}"
+export SHADER_COMPILER
+
 # Optional SHA-256 overrides (empty = compute and record in ccs-manifest.json;
 # set STRICT_SHA256=1 in release CI once verified lockfile digests are populated).
 # Never guess unverified digests here.

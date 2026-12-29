@@ -12,6 +12,7 @@ cbc.workspace = true
 ecb.workspace = true
 hex.workspace = true
 hmac.workspace = true
+lru.workspace = true
 md-5.workspace = true
 nuvio-core = { path = "../nuvio-core" }
 p256.workspace = true

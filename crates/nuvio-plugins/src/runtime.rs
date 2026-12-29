@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::mem::MaybeUninit;
+use std::num::NonZeroUsize;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nuvio_core::{AppError, redact_sensitive};
+use lru::LruCache;
+use nuvio_core::{AppError, RamTier, detect_total_ram_bytes, redact_sensitive};
 use rquickjs::function::{Async, Func, Rest};
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Object, Value, async_with, qjs};
 use serde_json::{Value as JsonValue, json};
@@ -14,7 +16,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto_bridge::register_crypto_bridge;
-use crate::dom_bridge::register_dom_bridge;
+use crate::dom_bridge::{max_cached_documents_for_tier, register_dom_bridge_with_limit};
 use crate::fetch_bridge::{FetchBridgeConfig, register_fetch_bridge};
 use crate::models::{
     PluginRuntimeResult, PluginScraper, PluginSettingsField, PluginSubtitleResult,
@@ -26,9 +28,25 @@ use crate::repo::compute_code_sha256;
 pub const MAX_CONCURRENT_PLUGINS: usize = 10;
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_GC_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_PLUGIN_TIMER_DELAY_MS: i64 = 60_000;
 const MAX_BYTECODE_CACHE_ENTRIES: usize = 64;
+
+pub fn memory_limit_for_tier(tier: RamTier) -> usize {
+    match tier {
+        RamTier::Low => 48 * 1024 * 1024,
+        RamTier::Standard | RamTier::High => DEFAULT_MEMORY_LIMIT_BYTES,
+    }
+}
+
+pub fn max_concurrent_plugins_for_tier(tier: RamTier) -> usize {
+    match tier {
+        RamTier::Low => 4,
+        RamTier::Standard => 8,
+        RamTier::High => MAX_CONCURRENT_PLUGINS,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PluginExecutionOptions {
@@ -46,9 +64,15 @@ pub struct PluginExecutionOptions {
 
 impl Default for PluginExecutionOptions {
     fn default() -> Self {
+        Self::for_tier(RamTier::from_total_bytes(detect_total_ram_bytes()))
+    }
+}
+
+impl PluginExecutionOptions {
+    pub fn for_tier(tier: RamTier) -> Self {
         Self {
             timeout: DEFAULT_PLUGIN_TIMEOUT,
-            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            memory_limit_bytes: memory_limit_for_tier(tier),
             max_stack_size_bytes: DEFAULT_MAX_STACK_SIZE_BYTES,
             allow_private_network: false,
             allow_tmdb_key: false,
@@ -59,12 +83,24 @@ impl Default for PluginExecutionOptions {
     }
 }
 
-#[derive(Default)]
 struct BytecodeCache {
-    entries: Mutex<HashMap<String, Vec<u8>>>,
+    entries: Mutex<LruCache<String, Vec<u8>>>,
+}
+
+impl Default for BytecodeCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_BYTECODE_CACHE_ENTRIES)
+    }
 }
 
 impl BytecodeCache {
+    fn with_capacity(capacity: usize) -> Self {
+        let cap = NonZeroUsize::new(capacity).expect("bytecode cache capacity must be non-zero");
+        Self {
+            entries: Mutex::new(LruCache::new(cap)),
+        }
+    }
+
     fn key(label: &str, source_sha256: &str) -> String {
         format!(
             "{label}:{}:{POLYFILL_VERSION}:{source_sha256}",
@@ -78,12 +114,7 @@ impl BytecodeCache {
 
     fn insert(&self, key: String, bytes: Vec<u8>) {
         if let Ok(mut guard) = self.entries.lock() {
-            if guard.len() >= MAX_BYTECODE_CACHE_ENTRIES && !guard.contains_key(&key) {
-                if let Some(evict) = guard.keys().next().cloned() {
-                    guard.remove(&evict);
-                }
-            }
-            guard.insert(key, bytes);
+            guard.put(key, bytes);
         }
     }
 }
@@ -94,6 +125,7 @@ pub struct PluginRuntime {
     semaphore: Arc<Semaphore>,
     pause_tx: watch::Sender<bool>,
     bytecode_cache: Arc<BytecodeCache>,
+    ram_tier: RamTier,
 }
 
 impl Default for PluginRuntime {
@@ -131,11 +163,16 @@ struct HostFnConfig {
 
 impl PluginRuntime {
     pub fn new() -> Self {
+        Self::new_with_tier(RamTier::from_total_bytes(detect_total_ram_bytes()))
+    }
+
+    pub fn new_with_tier(tier: RamTier) -> Self {
         let (pause_tx, _) = watch::channel(false);
         Self {
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGINS)),
+            semaphore: Arc::new(Semaphore::new(max_concurrent_plugins_for_tier(tier))),
             pause_tx,
             bytecode_cache: Arc::new(BytecodeCache::default()),
+            ram_tier: tier,
         }
     }
 
@@ -341,6 +378,7 @@ impl PluginRuntime {
         };
         let flag_for_js = Arc::clone(&interrupt_flag);
         let js_cancel = cancel_token.clone();
+        let max_cached_docs = max_cached_documents_for_tier(self.ram_tier);
 
         let join_res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -353,7 +391,14 @@ impl PluginRuntime {
             let local = tokio::task::LocalSet::new();
             local.block_on(
                 &worker_rt,
-                execute_in_quickjs(cache, owned_job, flag_for_js, deadline, js_cancel),
+                execute_in_quickjs(
+                    cache,
+                    owned_job,
+                    flag_for_js,
+                    deadline,
+                    js_cancel,
+                    max_cached_docs,
+                ),
             )
         })
         .await;
@@ -379,6 +424,7 @@ async fn execute_in_quickjs(
     interrupt_flag: Arc<AtomicBool>,
     deadline: Instant,
     cancel_token: CancellationToken,
+    max_cached_docs: usize,
 ) -> Result<String, AppError> {
     let SandboxJob {
         scraper_id,
@@ -392,6 +438,7 @@ async fn execute_in_quickjs(
         .map_err(|e| AppError::Platform(format!("failed to create QuickJS runtime: {e}")))?;
     // Mandatory resource caps (`P0-05`).
     rt.set_memory_limit(opts.memory_limit_bytes).await;
+    rt.set_gc_threshold(DEFAULT_GC_THRESHOLD_BYTES).await;
     rt.set_max_stack_size(opts.max_stack_size_bytes).await;
 
     let int_flag = Arc::clone(&interrupt_flag);
@@ -441,7 +488,7 @@ async fn execute_in_quickjs(
         )
         .map_err(|e| format_js_err(&c, e))?;
         let dom_guard = matches!(entrypoint, SandboxEntrypoint::GetStreams)
-            .then(|| register_dom_bridge(&c))
+            .then(|| register_dom_bridge_with_limit(&c, max_cached_docs))
             .transpose()
             .map_err(|e| format_js_err(&c, e))?;
 
@@ -876,5 +923,55 @@ fn clean_str(value: Option<&JsonValue>) -> Option<String> {
         None
     } else {
         Some(s.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ram_tier_caps_match_spec() {
+        assert_eq!(DEFAULT_MEMORY_LIMIT_BYTES, 64 * 1024 * 1024);
+        assert_eq!(DEFAULT_GC_THRESHOLD_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_CONCURRENT_PLUGINS, 10);
+
+        assert_eq!(memory_limit_for_tier(RamTier::Low), 48 * 1024 * 1024);
+        assert_eq!(memory_limit_for_tier(RamTier::Standard), 64 * 1024 * 1024);
+        assert_eq!(memory_limit_for_tier(RamTier::High), 64 * 1024 * 1024);
+
+        assert_eq!(max_concurrent_plugins_for_tier(RamTier::Low), 4);
+        assert_eq!(max_concurrent_plugins_for_tier(RamTier::Standard), 8);
+        assert_eq!(max_concurrent_plugins_for_tier(RamTier::High), 10);
+
+        assert_eq!(
+            PluginRuntime::new_with_tier(RamTier::Low).semaphore.available_permits(),
+            4
+        );
+        assert_eq!(
+            PluginRuntime::new_with_tier(RamTier::Standard).semaphore.available_permits(),
+            8
+        );
+        assert_eq!(
+            PluginRuntime::new_with_tier(RamTier::High).semaphore.available_permits(),
+            10
+        );
+        assert_eq!(
+            PluginExecutionOptions::for_tier(RamTier::Low).memory_limit_bytes,
+            48 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn bytecode_cache_evicts_least_recently_used_entry() {
+        let cache = BytecodeCache::with_capacity(2);
+        cache.insert("k1".to_owned(), vec![1]);
+        cache.insert("k2".to_owned(), vec![2]);
+        // Touch k1 so k2 becomes least recently used.
+        assert_eq!(cache.get("k1"), Some(vec![1]));
+        cache.insert("k3".to_owned(), vec![3]);
+        assert_eq!(cache.get("k1"), Some(vec![1]));
+        assert_eq!(cache.get("k2"), None);
+        assert_eq!(cache.get("k3"), Some(vec![3]));
     }
 }

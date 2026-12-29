@@ -688,20 +688,17 @@ impl AppFacade {
         let qr_svg = render_qr_svg(&started.verification_uri_complete)?;
         let poll_interval_seconds = (started.poll_interval_seconds.max(1) as u64).clamp(2, 10);
 
-        {
-            let mut sessions = self
-                .device_link_sessions
-                .lock()
-                .map_err(|_| AppError::Platform("device-link mutex poisoned".to_owned()))?;
-            sessions.insert(
-                started.device_code.clone(),
-                DeviceLinkPending {
-                    nonce,
-                    consecutive_failures: 0,
-                    attempts: 0,
-                },
-            );
-        }
+        let now = Instant::now();
+        self.insert_device_link_session(
+            started.device_code.clone(),
+            DeviceLinkPending {
+                nonce,
+                consecutive_failures: 0,
+                attempts: 0,
+                created_at: now,
+            },
+            now,
+        )?;
 
         Ok(DeviceLinkSessionDto {
             device_code: started.device_code,
@@ -2084,19 +2081,14 @@ impl AppFacade {
         })
         .await?;
 
-        {
-            let mut map = self
-                .mdblist_oauth_sessions
-                .lock()
-                .map_err(|_| AppError::Platform("mdblist oauth mutex poisoned".to_owned()))?;
-            map.insert(
-                device_code.clone(),
-                MdbListOAuthPending {
-                    profile_index: idx,
-                    session,
-                },
-            );
-        }
+        self.insert_mdblist_oauth_session(
+            device_code.clone(),
+            MdbListOAuthPending {
+                profile_index: idx,
+                session,
+            },
+            now_epoch_ms(),
+        )?;
 
         Ok(MdbListDeviceAuthDto {
             device_code,

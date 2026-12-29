@@ -98,6 +98,26 @@
   justify-content: start;
 }
 
+.virtualList {
+  position: relative;
+  width: 100%;
+}
+
+.virtualGridRow {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  display: grid;
+  column-gap: calc(12 * var(--dp));
+  padding-block-end: calc(18 * var(--dp));
+  justify-content: start;
+}
+
+.virtualGridRow:hover,
+.virtualGridRow:focus-within {
+  z-index: 2;
+}
+
 .gridLandscape {
   grid-template-columns: repeat(auto-fill, min(calc(288 * var(--dp)), 100%));
 }

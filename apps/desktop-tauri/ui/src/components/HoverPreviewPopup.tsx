@@ -202,6 +202,8 @@ export function HoverPreviewPopup(props: {
           <img
             src={artworkUrl()!}
             alt=""
+            loading="lazy"
+            decoding="async"
             class={styles.artworkImg}
             onError={() => setImgFailed(true)}
           />
@@ -234,6 +236,8 @@ export function HoverPreviewPopup(props: {
           <img
             src={logoUrl()!}
             alt={props.item.name}
+            loading="lazy"
+            decoding="async"
             class={styles.logoOverlay}
             onError={() => setLogoFailed(true)}
           />

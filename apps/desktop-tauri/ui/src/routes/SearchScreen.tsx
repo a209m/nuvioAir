@@ -1,3 +1,4 @@
+import { createWindowVirtualizer } from "@tanstack/solid-virtual";
 import {
   createEffect,
   createMemo,
@@ -119,6 +120,14 @@ function SearchSkeletonRow() {
   );
 }
 
+function readUiScale(): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return 1;
+  const parsed = Number.parseFloat(
+    window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"),
+  );
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
 const savedSearchState: { epoch: number; query: string } = { epoch: -1, query: "" };
 
 export function SearchScreen(props: {
@@ -132,7 +141,9 @@ export function SearchScreen(props: {
     savedSearchState.query = "";
   }
   let inputRef: HTMLInputElement | undefined;
-  let sentinelEl: HTMLDivElement | undefined;
+  const [discoverGridEl, setDiscoverGridEl] = createSignal<HTMLDivElement | null>(null);
+  const [searchListEl, setSearchListEl] = createSignal<HTMLDivElement | null>(null);
+  const [sentinelEl, setSentinelEl] = createSignal<HTMLDivElement | null>(null);
   let debounceTimer = 0;
   let activeReqId: number | null = null;
   let searchSeq = 0;
@@ -171,6 +182,37 @@ export function SearchScreen(props: {
   const [retryTick, setRetryTick] = createSignal(0);
   const [librarySet, setLibrarySet] = createSignal<Set<string>>(new Set());
   const [watchedSet, setWatchedSet] = createSignal<Set<string>>(new Set());
+  const [uiScale, setUiScale] = createSignal(readUiScale());
+  const [discoverCols, setDiscoverCols] = createSignal(5);
+  const [discoverScrollMargin, setDiscoverScrollMargin] = createSignal(0);
+  const [searchScrollMargin, setSearchScrollMargin] = createSignal(0);
+
+  const measureLayout = () => {
+    if (props.active === false) return;
+    const scale = readUiScale();
+    setUiScale(scale);
+    const dg = discoverGridEl();
+    if (dg && dg.isConnected && dg.ownerDocument.defaultView) {
+      const rect = dg.getBoundingClientRect();
+      if (rect.width > 0) {
+        const minCardPx = 168 * scale;
+        const gapPx = 12 * scale;
+        setDiscoverCols(Math.max(1, Math.floor((rect.width + gapPx) / (minCardPx + gapPx))));
+      }
+      if (rect.width > 0 || rect.height > 0) {
+        const next = Math.max(0, Math.round(rect.top + window.scrollY));
+        setDiscoverScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+      }
+    }
+    const sl = searchListEl();
+    if (sl && sl.isConnected && sl.ownerDocument.defaultView) {
+      const rect = sl.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        const next = Math.max(0, Math.round(rect.top + window.scrollY));
+        setSearchScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+      }
+    }
+  };
 
   const refreshMembership = async () => {
     const seq = ++membershipSeq;
@@ -349,19 +391,6 @@ export function SearchScreen(props: {
       }
     };
 
-    const observer =
-      typeof IntersectionObserver !== "undefined" && sentinelEl
-        ? new IntersectionObserver(
-            (entries) => {
-              if (entries.some((e) => e.isIntersecting)) {
-                void loadMoreDiscover();
-              }
-            },
-            { rootMargin: "600px" },
-          )
-        : null;
-    if (observer && sentinelEl) observer.observe(sentinelEl);
-
     const onRecentPrefChanged = () => {
       setRecentEnabled(combineRecentEnabled(backendRecentEnabled));
     };
@@ -373,6 +402,7 @@ export function SearchScreen(props: {
     };
 
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", measureLayout, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener(RECENT_SEARCHES_EVENT, onRecentPrefChanged);
     window.addEventListener("storage", onStorage);
@@ -380,12 +410,37 @@ export function SearchScreen(props: {
       alive = false;
       if (debounceTimer) window.clearTimeout(debounceTimer);
       cancelActiveSearch();
-      observer?.disconnect();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", measureLayout);
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener(RECENT_SEARCHES_EVENT, onRecentPrefChanged);
       window.removeEventListener("storage", onStorage);
     });
+  });
+
+  createEffect(() => {
+    const dg = discoverGridEl();
+    const sl = searchListEl();
+    if ((!dg && !sl) || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measureLayout);
+    if (dg) ro.observe(dg);
+    if (sl) ro.observe(sl);
+    onCleanup(() => ro.disconnect());
+  });
+
+  createEffect(() => {
+    const el = sentinelEl();
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void loadMoreDiscover();
+        }
+      },
+      { rootMargin: "600px" },
+    );
+    observer.observe(el);
+    onCleanup(() => observer.disconnect());
   });
 
   const catalogsForType = createMemo<DiscoverCatalogOptionDto[]>(() => {
@@ -487,6 +542,69 @@ export function SearchScreen(props: {
     return entries.map(([, row]) => row);
   });
 
+  const isBlankQuery = () => query().trim().length === 0;
+
+  const discoverRows = createMemo(() => {
+    const items = discoverItems();
+    const cols = discoverCols();
+    const rows: Array<{ startIdx: number; items: MetaPreviewDto[] }> = [];
+    for (let i = 0; i < items.length; i += cols) {
+      rows.push({ startIdx: i, items: items.slice(i, i + cols) });
+    }
+    return rows;
+  });
+
+  const discoverVirtualizer = createWindowVirtualizer({
+    get count() {
+      return discoverRows().length;
+    },
+    get enabled() {
+      return props.active !== false && isBlankQuery() && !discoverLoading() && discoverRows().length > 0;
+    },
+    get scrollMargin() {
+      return discoverScrollMargin();
+    },
+    estimateSize: () => Math.round(332 * uiScale()),
+    overscan: 3,
+  });
+
+  const searchVirtualizer = createWindowVirtualizer({
+    get count() {
+      return orderedSections().length;
+    },
+    get enabled() {
+      return props.active !== false && !isBlankQuery() && orderedSections().length > 0;
+    },
+    get scrollMargin() {
+      return searchScrollMargin();
+    },
+    estimateSize: () => Math.round(376 * uiScale()),
+    overscan: 2,
+  });
+
+  const measureDiscoverRow = (el: HTMLDivElement) => {
+    if (el.isConnected) discoverVirtualizer.measureElement(el);
+    else queueMicrotask(() => { if (alive && el.isConnected) discoverVirtualizer.measureElement(el); });
+  };
+
+  const measureSearchRow = (el: HTMLDivElement) => {
+    if (el.isConnected) searchVirtualizer.measureElement(el);
+    else queueMicrotask(() => { if (alive && el.isConnected) searchVirtualizer.measureElement(el); });
+  };
+
+  createEffect(() => {
+    void props.active;
+    void isBlankQuery();
+    void isSearchFocused();
+    void recentEnabled();
+    void recent().length;
+    void discoverLoading();
+    void discoverItems().length;
+    void discoverError();
+    void orderedSections().length;
+    queueMicrotask(measureLayout);
+  });
+
   const openDetails = (item: MetaPreviewDto) => {
     router.push({
       name: "Detail",
@@ -547,8 +665,6 @@ export function SearchScreen(props: {
     }
     void loadDiscoverQuery(selectedType(), selectedCatalogKey(), selectedGenre());
   };
-
-  const isBlankQuery = () => query().trim().length === 0;
 
   return (
     <section class={styles.screen}>
@@ -711,29 +827,58 @@ export function SearchScreen(props: {
               </div>
             }
           >
-            <div class={styles.grid} data-focus-group="discover-grid">
-              <For each={discoverItems()}>
-                {(item, idx) => {
-                  const key = () => stableMetaKey(item.type, item.id);
+            <div
+              ref={(el) => {
+                setDiscoverGridEl(el);
+                queueMicrotask(measureLayout);
+              }}
+              class={styles.virtualList}
+              data-focus-group="discover-grid"
+              style={{ height: `${discoverVirtualizer.getTotalSize()}px` }}
+            >
+              <For each={discoverVirtualizer.getVirtualItems()}>
+                {(vRow) => {
+                  const row = () => discoverRows()[vRow.index];
                   return (
-                    <PosterCard
-                      item={item}
-                      variant="grid"
-                      hoverPreviewEnabled
-                      inLibrary={librarySet().has(key())}
-                      watched={watchedSet().has(key())}
-                      focusId={`discover-item-${idx()}`}
-                      onOpenDetails={openDetails}
-                      onLibraryChange={handleCardLibraryChange}
-                      onWatchedChange={handleCardWatchedChange}
-                    />
+                    <Show when={row()}>
+                      {(r) => (
+                        <div
+                          data-index={vRow.index}
+                          ref={measureDiscoverRow}
+                          class={styles.virtualGridRow}
+                          style={{
+                            transform: `translateY(${vRow.start - discoverVirtualizer.options.scrollMargin}px)`,
+                            "grid-template-columns": `repeat(${discoverCols()}, minmax(0, 1fr))`,
+                          }}
+                        >
+                          <For each={r().items}>
+                            {(item, idx) => {
+                              const key = () => stableMetaKey(item.type, item.id);
+                              return (
+                                <PosterCard
+                                  item={item}
+                                  variant="grid"
+                                  hoverPreviewEnabled
+                                  inLibrary={librarySet().has(key())}
+                                  watched={watchedSet().has(key())}
+                                  focusId={`discover-item-${r().startIdx + idx()}`}
+                                  onOpenDetails={openDetails}
+                                  onLibraryChange={handleCardLibraryChange}
+                                  onWatchedChange={handleCardWatchedChange}
+                                />
+                              );
+                            }}
+                          </For>
+                        </div>
+                      )}
+                    </Show>
                   );
                 }}
               </For>
             </div>
           </Show>
 
-          <div ref={sentinelEl} class={styles.discoverFooter}>
+          <div ref={(el) => setSentinelEl(el)} class={styles.discoverFooter}>
             <Show when={discoverLoadingMore()}>
               <LoadingArc size={22} />
             </Show>
@@ -757,34 +902,61 @@ export function SearchScreen(props: {
           </div>
         </Show>
 
-        <For each={orderedSections()}>
-          {(section) => (
-            <section class={styles.searchSection} aria-label={section.title}>
-              <h2 class={styles.sectionTitle}>{section.title}</h2>
-              <div class={styles.shelfTrack} data-focus-group={`search-${section.key}`}>
-                <For each={section.items}>
-                  {(item, idx) => {
-                    const key = () => stableMetaKey(item.type, item.id);
-                    return (
-                      <PosterCard
-                        item={item}
-                        variant="shelf"
-                        widthPx={176}
-                        hoverPreviewEnabled
-                        inLibrary={librarySet().has(key())}
-                        watched={watchedSet().has(key())}
-                        focusId={`search-${section.key}-${idx()}`}
-                        onOpenDetails={openDetails}
-                        onLibraryChange={handleCardLibraryChange}
-                        onWatchedChange={handleCardWatchedChange}
-                      />
-                    );
-                  }}
-                </For>
-              </div>
-            </section>
-          )}
-        </For>
+        <Show when={orderedSections().length > 0}>
+          <div
+            ref={(el) => {
+              setSearchListEl(el);
+              queueMicrotask(measureLayout);
+            }}
+            class={styles.virtualList}
+            style={{ height: `${searchVirtualizer.getTotalSize()}px` }}
+          >
+            <For each={searchVirtualizer.getVirtualItems()}>
+              {(vRow) => {
+                const section = () => orderedSections()[vRow.index];
+                return (
+                  <Show when={section()}>
+                    {(sec) => (
+                      <div
+                        data-index={vRow.index}
+                        ref={measureSearchRow}
+                        class={styles.virtualSearchRow}
+                        style={{
+                          transform: `translateY(${vRow.start - searchVirtualizer.options.scrollMargin}px)`,
+                        }}
+                      >
+                        <section class={styles.searchSection} aria-label={sec().title}>
+                          <h2 class={styles.sectionTitle}>{sec().title}</h2>
+                          <div class={styles.shelfTrack} data-focus-group={`search-${sec().key}`}>
+                            <For each={sec().items}>
+                              {(item, idx) => {
+                                const key = () => stableMetaKey(item.type, item.id);
+                                return (
+                                  <PosterCard
+                                    item={item}
+                                    variant="shelf"
+                                    widthPx={176}
+                                    hoverPreviewEnabled
+                                    inLibrary={librarySet().has(key())}
+                                    watched={watchedSet().has(key())}
+                                    focusId={`search-${sec().key}-${idx()}`}
+                                    onOpenDetails={openDetails}
+                                    onLibraryChange={handleCardLibraryChange}
+                                    onWatchedChange={handleCardWatchedChange}
+                                  />
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </section>
+                      </div>
+                    )}
+                  </Show>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
 
         <Show when={searchLoading() && orderedSections().length > 0}>
           <SearchSkeletonRow />

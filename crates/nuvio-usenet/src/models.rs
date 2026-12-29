@@ -392,18 +392,31 @@ impl fmt::Display for UsenetPreparationError {
 
 impl std::error::Error for UsenetPreparationError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UsenetMemoryProfile {
     #[serde(rename = "low-memory")]
     LowMemory,
-    #[default]
     #[serde(rename = "balanced")]
     Balanced,
     #[serde(rename = "throughput")]
     Throughput,
 }
 
+impl Default for UsenetMemoryProfile {
+    fn default() -> Self {
+        Self::default_for_ram_tier(nuvio_core::RamTier::from_total_bytes(
+            nuvio_core::detect_total_ram_bytes(),
+        ))
+    }
+}
+
 impl UsenetMemoryProfile {
+    pub fn default_for_ram_tier(tier: nuvio_core::RamTier) -> Self {
+        match tier {
+            nuvio_core::RamTier::Low => Self::LowMemory,
+            nuvio_core::RamTier::Standard | nuvio_core::RamTier::High => Self::Balanced,
+        }
+    }
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LowMemory => "low-memory",
@@ -794,7 +807,7 @@ pub struct UsenetConfiguration {
 impl Default for UsenetConfiguration {
     fn default() -> Self {
         Self {
-            profile: UsenetMemoryProfile::Balanced,
+            profile: UsenetMemoryProfile::default(),
             read_ahead: 0,
             max_connections: 0,
             prewarm_on_launch: false,
@@ -1164,5 +1177,29 @@ impl UsenetEngineUrls {
             "{endpoint}/subtitle/{id}/{sub_id}/{}",
             encode_path_segment(filename)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuvio_core::RamTier;
+
+    #[test]
+    fn memory_profile_defaults_to_low_memory_only_on_low_ram_tier() {
+        assert_eq!(
+            UsenetMemoryProfile::default_for_ram_tier(RamTier::Low),
+            UsenetMemoryProfile::LowMemory
+        );
+        assert_eq!(UsenetMemoryProfile::LowMemory.memory_mib(), 96);
+        assert_eq!(
+            UsenetMemoryProfile::default_for_ram_tier(RamTier::Standard),
+            UsenetMemoryProfile::Balanced
+        );
+        assert_eq!(
+            UsenetMemoryProfile::default_for_ram_tier(RamTier::High),
+            UsenetMemoryProfile::Balanced
+        );
+        assert_eq!(UsenetMemoryProfile::Balanced.memory_mib(), 144);
     }
 }

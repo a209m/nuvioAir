@@ -1,4 +1,5 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createWindowVirtualizer } from "@tanstack/solid-virtual";
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   LoadingArc,
   NuvioChip,
@@ -49,10 +50,21 @@ function formatTileShape(shape: string): string {
   return shape.charAt(0).toUpperCase() + shape.slice(1);
 }
 
+function readUiScale(): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return 1;
+  const parsed = Number.parseFloat(
+    window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"),
+  );
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
 export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
   const [collections, setCollections] = createSignal<CollectionModelDto[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
+  const [uiScale, setUiScale] = createSignal(readUiScale());
+  const [scrollMargin, setScrollMargin] = createSignal(0);
+  const [listEl, setListEl] = createSignal<HTMLDivElement | null>(null);
 
   // Create / Edit modal
   const [editorOpen, setEditorOpen] = createSignal(false);
@@ -86,8 +98,68 @@ export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
 
   let reqSeq = 0;
   let mounted = true;
-  onCleanup(() => {
-    mounted = false;
+
+  const measureListMargin = () => {
+    const scale = readUiScale();
+    setUiScale(scale);
+    const el = listEl();
+    if (!el || !el.isConnected || !el.ownerDocument.defaultView) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) {
+      const next = Math.max(0, Math.round(rect.top + window.scrollY));
+      setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+    }
+  };
+
+  const rowVirtualizer = createWindowVirtualizer({
+    get count() {
+      return collections().length;
+    },
+    get enabled() {
+      return !loading() && collections().length > 0;
+    },
+    get scrollMargin() {
+      return scrollMargin();
+    },
+    estimateSize: (idx) => {
+      const col = collections()[idx];
+      const scale = uiScale();
+      const folderCount = col?.folders.length ?? 0;
+      const w = listEl()?.clientWidth || (typeof window !== "undefined" ? Math.max(320, window.innerWidth - 120) : 1024);
+      const cols = Math.max(1, Math.floor((w + 12 * scale) / (208 * scale)));
+      const rows = folderCount > 0 ? Math.ceil(folderCount / cols) : 0;
+      return Math.round((88 + rows * 132) * scale);
+    },
+    overscan: 3,
+  });
+
+  const measureRow = (el: HTMLDivElement) => {
+    if (el.isConnected) rowVirtualizer.measureElement(el);
+    else queueMicrotask(() => { if (mounted && el.isConnected) rowVirtualizer.measureElement(el); });
+  };
+
+  createEffect(() => {
+    const el = listEl();
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measureListMargin);
+    ro.observe(el);
+    onCleanup(() => ro.disconnect());
+  });
+
+  onMount(() => {
+    measureListMargin();
+    window.addEventListener("resize", measureListMargin, { passive: true });
+    onCleanup(() => {
+      mounted = false;
+      window.removeEventListener("resize", measureListMargin);
+    });
+  });
+
+  createEffect(() => {
+    void loading();
+    void collections().length;
+    void error();
+    queueMicrotask(measureListMargin);
   });
 
   const loadCollections = async () => {
@@ -407,116 +479,151 @@ export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
             </div>
           }
         >
-          <div class={styles.list} data-focus-group="collections_list">
-            <For each={collections()}>
-              {(col, idx) => (
-                <article
-                  class={`${styles.card} ${
-                    col.pinToTop ? styles.cardPinned : ""
-                  }`}
-                >
-                  <div class={styles.cardHeader}>
-                    <div class={styles.badges}>
-                      <h2 class="type-title-large">{col.title}</h2>
-                      <Show when={col.pinToTop}>
-                        <span class={styles.pinBadge}>Pinned</span>
-                      </Show>
-                      <span class={styles.metaBadge}>{col.viewMode}</span>
-                      <Show when={col.showAllTab}>
-                        <span class={styles.metaBadge}>All tab</span>
-                      </Show>
-                    </div>
-
-                    <div class={styles.actions}>
-                      <NuvioChip
-                        focusId={`col-pin-${col.id}`}
-                        active={col.pinToTop}
-                        onClick={() => void handleTogglePin(col)}
+          <div
+            ref={(el) => {
+              setListEl(el);
+              queueMicrotask(measureListMargin);
+            }}
+            class={styles.virtualList}
+            data-focus-group="collections_list"
+            style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+          >
+            <For each={rowVirtualizer.getVirtualItems()}>
+              {(vRow) => {
+                const col = () => collections()[vRow.index];
+                return (
+                  <Show when={col()}>
+                    {(c) => (
+                      <div
+                        data-index={vRow.index}
+                        ref={measureRow}
+                        class={styles.virtualRow}
+                        style={{
+                          transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                        }}
                       >
-                        {col.pinToTop ? "Unpin" : "Pin to Top"}
-                      </NuvioChip>
-                      <button
-                        type="button"
-                        class={styles.iconBtn}
-                        disabled={idx() === 0 || collections()[idx() - 1]?.pinToTop !== col.pinToTop}
-                        aria-label={`Move ${col.title} up`}
-                        title="Move up"
-                        onClick={() => void handleMove(idx(), -1)}
-                      >
-                        <IconChevronUp />
-                      </button>
-                      <button
-                        type="button"
-                        class={styles.iconBtn}
-                        disabled={
-                          idx() === collections().length - 1 ||
-                          collections()[idx() + 1]?.pinToTop !== col.pinToTop
-                        }
-                        aria-label={`Move ${col.title} down`}
-                        title="Move down"
-                        onClick={() => void handleMove(idx(), 1)}
-                      >
-                        <IconChevronDown />
-                      </button>
-                      <button
-                        type="button"
-                        class={styles.iconBtn}
-                        aria-label={`Edit ${col.title}`}
-                        title="Edit"
-                        onClick={() => openEditModal(col)}
-                      >
-                        <IconEdit size={16} />
-                      </button>
-                      <button
-                        type="button"
-                        class={`${styles.iconBtn} ${styles.iconBtnDanger}`}
-                        aria-label={`Delete ${col.title}`}
-                        title="Delete"
-                        onClick={() => void handleDelete(col.id)}
-                      >
-                        <IconTrash size={16} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div class={styles.folderGrid}>
-                    <For each={col.folders}>
-                      {(folder) => {
-                        const cover = resolveArtworkUrl(folder.coverImageUrl);
-                        return (
-                          <button
-                            type="button"
-                            class={`${styles.folderTile} nuvio-card-depth`}
-                            data-focus-id={`col-folder-${col.id}-${folder.id}`}
-                            onClick={() =>
-                              router.push({
-                                name: "FolderDetail",
-                                collectionId: col.id,
-                                folderId: folder.id,
-                                title: folder.title,
-                              })
-                            }
-                          >
-                            <Show when={cover}>
-                              {(src) => <img class={styles.folderBg} src={src()} alt="" loading="lazy" />}
-                            </Show>
-                            <div class={styles.folderScrim} aria-hidden="true" />
-                            <div class={styles.folderContent}>
-                              <span class={styles.folderMeta}>
-                                {formatTileShape(folder.tileShape)} · {formatSourceCount(folder.sources.length)}
-                              </span>
-                              <span class="type-title-medium">
-                                {folder.coverEmoji ? `${folder.coverEmoji} ` : ""}
-                                {folder.title}
-                              </span>
+                        <article
+                          class={`${styles.card} ${
+                            c().pinToTop ? styles.cardPinned : ""
+                          }`}
+                        >
+                          <div class={styles.cardHeader}>
+                            <div class={styles.badges}>
+                              <h2 class="type-title-large">{c().title}</h2>
+                              <Show when={c().pinToTop}>
+                                <span class={styles.pinBadge}>Pinned</span>
+                              </Show>
+                              <span class={styles.metaBadge}>{c().viewMode}</span>
+                              <Show when={c().showAllTab}>
+                                <span class={styles.metaBadge}>All tab</span>
+                              </Show>
                             </div>
-                          </button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </article>
-              )}
+
+                            <div class={styles.actions}>
+                              <NuvioChip
+                                focusId={`col-pin-${c().id}`}
+                                active={c().pinToTop}
+                                onClick={() => void handleTogglePin(c())}
+                              >
+                                {c().pinToTop ? "Unpin" : "Pin to Top"}
+                              </NuvioChip>
+                              <button
+                                type="button"
+                                class={styles.iconBtn}
+                                disabled={
+                                  vRow.index === 0 ||
+                                  collections()[vRow.index - 1]?.pinToTop !== c().pinToTop
+                                }
+                                aria-label={`Move ${c().title} up`}
+                                title="Move up"
+                                onClick={() => void handleMove(vRow.index, -1)}
+                              >
+                                <IconChevronUp />
+                              </button>
+                              <button
+                                type="button"
+                                class={styles.iconBtn}
+                                disabled={
+                                  vRow.index === collections().length - 1 ||
+                                  collections()[vRow.index + 1]?.pinToTop !== c().pinToTop
+                                }
+                                aria-label={`Move ${c().title} down`}
+                                title="Move down"
+                                onClick={() => void handleMove(vRow.index, 1)}
+                              >
+                                <IconChevronDown />
+                              </button>
+                              <button
+                                type="button"
+                                class={styles.iconBtn}
+                                aria-label={`Edit ${c().title}`}
+                                title="Edit"
+                                onClick={() => openEditModal(c())}
+                              >
+                                <IconEdit size={16} />
+                              </button>
+                              <button
+                                type="button"
+                                class={`${styles.iconBtn} ${styles.iconBtnDanger}`}
+                                aria-label={`Delete ${c().title}`}
+                                title="Delete"
+                                onClick={() => void handleDelete(c().id)}
+                              >
+                                <IconTrash size={16} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div class={styles.folderGrid}>
+                            <For each={c().folders}>
+                              {(folder) => {
+                                const cover = resolveArtworkUrl(folder.coverImageUrl);
+                                return (
+                                  <button
+                                    type="button"
+                                    class={`${styles.folderTile} nuvio-card-depth`}
+                                    data-focus-id={`col-folder-${c().id}-${folder.id}`}
+                                    onClick={() =>
+                                      router.push({
+                                        name: "FolderDetail",
+                                        collectionId: c().id,
+                                        folderId: folder.id,
+                                        title: folder.title,
+                                      })
+                                    }
+                                  >
+                                    <Show when={cover}>
+                                      {(src) => (
+                                        <img
+                                          class={styles.folderBg}
+                                          src={src()}
+                                          alt=""
+                                          loading="lazy"
+                                          decoding="async"
+                                        />
+                                      )}
+                                    </Show>
+                                    <div class={styles.folderScrim} aria-hidden="true" />
+                                    <div class={styles.folderContent}>
+                                      <span class={styles.folderMeta}>
+                                        {formatTileShape(folder.tileShape)} · {formatSourceCount(folder.sources.length)}
+                                      </span>
+                                      <span class="type-title-medium">
+                                        {folder.coverEmoji ? `${folder.coverEmoji} ` : ""}
+                                        {folder.title}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </article>
+                      </div>
+                    )}
+                  </Show>
+                );
+              }}
             </For>
           </div>
         </Show>

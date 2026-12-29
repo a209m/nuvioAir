@@ -514,3 +514,10 @@ export type PlayerCommand =
   | { cmd: "set_rtx_vsr"; enabled: boolean }
   | { cmd: "set_rtx_hdr"; enabled: boolean }
   | { cmd: "stop" };
+
+export interface UiResumeStateDto {
+  route: string;
+  profile_index: number;
+  scroll_anchor: number;
+  updated_at_ms: number;
+}

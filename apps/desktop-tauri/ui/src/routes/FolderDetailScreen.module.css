@@ -103,6 +103,30 @@
   grid-template-columns: repeat(auto-fill, calc(248 * var(--dp)));
 }
 
+.virtualList {
+  position: relative;
+  width: 100%;
+}
+
+.virtualGridRow {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  display: grid;
+  column-gap: calc(10 * var(--dp));
+  padding-block-end: calc(14 * var(--dp));
+}
+
+:global(html[data-bp-768="1"]) .virtualGridRow {
+  column-gap: calc(12 * var(--dp));
+  padding-block-end: calc(18 * var(--dp));
+}
+
+.virtualGridRow:hover,
+.virtualGridRow:focus-within {
+  z-index: 2;
+}
+
 .tile {
   display: flex;
   flex-direction: column;

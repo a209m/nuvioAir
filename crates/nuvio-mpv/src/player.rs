@@ -142,6 +142,15 @@ pub fn resolve_windows_gpu_api(rtx_active: bool, override_api: Option<&str>) -> 
     }
 }
 
+/// Resolves Windows `vd-lavc-threads`; caps only `RamTier::Low` so Standard/High 4K SW fallback stays unthrottled.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn resolve_vd_lavc_threads(tier: nuvio_core::RamTier) -> Option<&'static str> {
+    match tier {
+        nuvio_core::RamTier::Low => Some("4"),
+        nuvio_core::RamTier::Standard | nuvio_core::RamTier::High => None,
+    }
+}
+
 #[derive(Debug)]
 enum MpvCommand {
     LoadFile(String),
@@ -648,6 +657,7 @@ fn configure_before_init(
         let gpu_api_override = std::env::var("NUVIO_MPV_GPU_API").ok();
         let gpu_api = resolve_windows_gpu_api(rtx_active, gpu_api_override.as_deref());
         api.set_opt(ctx, "gpu-api", gpu_api)?;
+        // Windows-only memory/swapchain tuning; NEVER port to macOS or Linux.
         if is_gpu_next {
             let _ = api.set_opt(ctx, "fbo-format", "rgb10_a2");
         }
@@ -659,11 +669,17 @@ fn configure_before_init(
         } else if is_uma {
             let _ = api.set_opt(ctx, "hwdec-extra-frames", "3");
         }
-        let _ = api.set_opt(ctx, "vd-lavc-threads", "4");
+        let ram_tier = nuvio_core::RamTier::from_total_bytes(nuvio_core::detect_total_ram_bytes());
+        if let Some(threads) = resolve_vd_lavc_threads(ram_tier) {
+            let _ = api.set_opt(ctx, "vd-lavc-threads", threads);
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
+        // Keep macOS (macvk/CocoaGlFallback) on default swapchain-depth=3, higher-precision FBOs
+        // (avoids Dolby Vision Profile 5/8 shadow banding and translucent ASS alpha artifacts),
+        // and default hwdec surfaces; do not apply Windows rgb10_a2/depth=2/extra-frames tuning.
         let backend = if cfg.mac_fallback_gl {
             crate::surface::macos::MacVideoBackend::CocoaGlFallback
         } else {
@@ -676,6 +692,9 @@ fn configure_before_init(
 
     #[cfg(target_os = "linux")]
     {
+        // Keep Linux (Wayland/X11) on default swapchain-depth=3, higher-precision FBOs
+        // (avoids Dolby Vision Profile 5/8 shadow banding and translucent ASS alpha artifacts),
+        // and default hwdec surfaces; do not apply Windows rgb10_a2/depth=2/extra-frames tuning.
         let probe = crate::surface::linux::collect_system_probe();
         let plan = crate::surface::linux::probe_linux_plan(&probe);
         let (vo, _) = resolve_vo_backend(cfg.renderer_backend.as_deref());
@@ -1566,6 +1585,63 @@ mod tests {
         assert_eq!(resolve_windows_gpu_api(false, Some("metal")), "d3d11");
         assert_eq!(resolve_windows_gpu_api(false, Some("vulkan")), "vulkan");
         assert_eq!(resolve_windows_gpu_api(false, Some(" VULKAN ")), "vulkan");
+    }
+
+    #[test]
+    fn resolve_vd_lavc_threads_caps_only_low_ram_tier() {
+        assert_eq!(resolve_vd_lavc_threads(nuvio_core::RamTier::Low), Some("4"));
+        assert_eq!(resolve_vd_lavc_threads(nuvio_core::RamTier::Standard), None);
+        assert_eq!(resolve_vd_lavc_threads(nuvio_core::RamTier::High), None);
+    }
+
+    #[test]
+    fn macos_and_linux_options_never_emit_windows_only_flags() {
+        let forbidden_keys = ["fbo-format", "swapchain-depth", "hwdec-extra-frames"];
+        for backend in [
+            crate::surface::macos::MacVideoBackend::VulkanGpuNext,
+            crate::surface::macos::MacVideoBackend::CocoaGlFallback,
+        ] {
+            let opts = crate::surface::macos::macos_video_options(backend);
+            for (k, v) in &opts {
+                assert!(
+                    !forbidden_keys.contains(k),
+                    "macOS backend {backend:?} must not emit Windows-only option {k}={v}"
+                );
+            }
+        }
+
+        let probes = [
+            crate::surface::linux::LinuxSessionProbe {
+                wayland_display: Some("wayland-0".into()),
+                has_nvidia_drm: true,
+                ..Default::default()
+            },
+            crate::surface::linux::LinuxSessionProbe {
+                xdg_session_type: Some("wayland".into()),
+                has_nvidia_drm: false,
+                ..Default::default()
+            },
+            crate::surface::linux::LinuxSessionProbe {
+                xdg_session_type: Some("x11".into()),
+                tier_override_env: Some("2".into()),
+                has_nvidia_drm: true,
+                ..Default::default()
+            },
+            crate::surface::linux::LinuxSessionProbe {
+                persisted_tier2_reason: Some("EGL Error 71".into()),
+                ..Default::default()
+            },
+        ];
+        for probe in &probes {
+            let plan = crate::surface::linux::probe_linux_plan(probe);
+            let json = serde_json::to_string(&plan).expect("serialize LinuxBootPlan");
+            for token in ["fbo-format", "rgb10_a2", "swapchain-depth", "hwdec-extra-frames"] {
+                assert!(
+                    !json.contains(token),
+                    "LinuxBootPlan must not emit Windows-only token {token}: {json}"
+                );
+            }
+        }
     }
 
     #[test]

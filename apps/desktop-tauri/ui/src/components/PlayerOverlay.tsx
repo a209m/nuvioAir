@@ -198,6 +198,30 @@ type NextEpisodeCardState = PlayerNextEpisodeInfo & {
 const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 const HOLD_SPEED_DELAY_MS = 220;
 const HOLD_SPEED_VALUE = 2;
+const WAKE_VK_TO_KEY: Record<number, string> = {
+  0x7a: "F11",
+  0x1b: "Escape",
+  0x20: " ",
+  0x4b: "k",
+  0x0d: "Enter",
+  0x4a: "j",
+  0x4c: "l",
+  0x50: "p",
+  0x43: "c",
+  0x41: "a",
+  0x49: "i",
+  0xbc: ",",
+  0xbe: ".",
+  0x53: "s",
+  0xdb: "[",
+  0xdd: "]",
+  0x25: "ArrowLeft",
+  0x27: "ArrowRight",
+  0x26: "ArrowUp",
+  0x28: "ArrowDown",
+  0x4d: "m",
+  0x46: "f",
+};
 const PARTY_AVATAR_COLORS = [
   "#4F46E5",
   "#0EA5E9",
@@ -639,6 +663,11 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   let lastScrubEmitAt = 0;
   let exitedExplicitly = false;
   let holdKeyOrigin: " " | "ArrowRight" | null = null;
+  let syntheticWakeSpaceGuardUntil = 0;
+  let lastRealSpaceKeyDownAt = -Infinity;
+  const syntheticWakeToggleGuardUntil = new Map<string, number>();
+  const lastRealToggleKeyDownAt = new Map<string, number>();
+  const WAKE_GUARDED_TOGGLE_KEYS = new Set(["k", "m", "f", "f11", "p", "c", "a", "i", "escape", "s"]);
   let disposed = false;
 
   const showToastMsg = (msg: string) => {
@@ -1018,20 +1047,32 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     return clientY <= Math.round(44 * scale);
   };
 
-  const handleKeyDown = (e: KeyboardEvent) => {
-    const target = e.target;
-    if (
-      target instanceof HTMLInputElement ||
-      target instanceof HTMLSelectElement ||
-      target instanceof HTMLTextAreaElement
-    ) {
-      return;
+  const dispatchOverlayKey = (
+    key: string,
+    opts: { shiftKey?: boolean; repeat?: boolean; syntheticWake?: boolean } = {},
+  ): boolean => {
+    const shiftKey = Boolean(opts.shiftKey);
+    const repeat = Boolean(opts.repeat);
+    const syntheticWake = Boolean(opts.syntheticWake);
+    const normalizedToggleKey = key.toLowerCase();
+    if (key !== " " && WAKE_GUARDED_TOGGLE_KEYS.has(normalizedToggleKey)) {
+      const now = performance.now();
+      if (syntheticWake) {
+        const lastReal = lastRealToggleKeyDownAt.get(normalizedToggleKey) ?? -Infinity;
+        if (now - lastReal < HOLD_SPEED_DELAY_MS) {
+          return true;
+        }
+        syntheticWakeToggleGuardUntil.set(normalizedToggleKey, now + HOLD_SPEED_DELAY_MS);
+      } else if (!repeat) {
+        const guardUntil = syntheticWakeToggleGuardUntil.get(normalizedToggleKey) ?? 0;
+        if (now < guardUntil) {
+          return true;
+        }
+        lastRealToggleKeyDownAt.set(normalizedToggleKey, now);
+      }
     }
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    resetHideTimer();
 
-    if (e.key === "Escape") {
-      e.preventDefault();
+    if (key === "Escape") {
       if (partyConfirm()) {
         setPartyConfirm(null);
       } else if (partyDrawerOpen()) {
@@ -1045,129 +1086,139 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       } else {
         handleExit();
       }
-      return;
+      return true;
     }
 
-    if (e.key === "Enter" && !activeModal() && !partyDrawerOpen() && visibleSkipInterval()) {
-      e.preventDefault();
+    if (key === "Enter" && !activeModal() && !partyDrawerOpen() && visibleSkipInterval()) {
       triggerSkip(visibleSkipInterval()!);
-      return;
+      return true;
     }
 
-    if (e.key === "F11") {
-      e.preventDefault();
+    if (key === "F11") {
       requestToggleFullscreen(false);
-      return;
+      return true;
     }
 
-    if (pipLocked() || activeModal() || partyDrawerOpen()) return;
+    if (pipLocked() || activeModal() || partyDrawerOpen()) return false;
 
-    if (e.key === " " && !activeModal()) {
-      e.preventDefault();
-      if (holdKeyOrigin === null && !e.repeat) {
+    if (key === " ") {
+      const now = performance.now();
+      if (syntheticWake) {
+        // Synthetic wakes have no guaranteed paired keyup, so never arm hold-speed.
+        // If a real OS keydown already landed after MoveFocus before this IPC event,
+        // let that keydown/keyup pair own the press instead of double-toggling.
+        if (holdKeyOrigin === " " || now - lastRealSpaceKeyDownAt < HOLD_SPEED_DELAY_MS) {
+          return true;
+        }
+        syntheticWakeSpaceGuardUntil = now + HOLD_SPEED_DELAY_MS;
+        void dispatchAction({ type: "keyboardToggle" });
+        return true;
+      }
+      if (!repeat && now < syntheticWakeSpaceGuardUntil) {
+        return true;
+      }
+      if (holdKeyOrigin === null && !repeat) {
+        lastRealSpaceKeyDownAt = now;
         holdKeyOrigin = " ";
         holdKeyTimer = window.setTimeout(() => startHoldSpeed(), HOLD_SPEED_DELAY_MS);
       }
-      return;
+      return true;
     }
 
-    if (e.key === "ArrowRight" && !activeModal() && !e.shiftKey) {
-      e.preventDefault();
-      if (holdKeyOrigin === null && !e.repeat) {
+    if (key === "ArrowRight" && !shiftKey && !syntheticWake) {
+      if (holdKeyOrigin === null && !repeat) {
         holdKeyOrigin = "ArrowRight";
         holdKeyTimer = window.setTimeout(() => startHoldSpeed(), HOLD_SPEED_DELAY_MS);
       }
-      return;
+      return true;
     }
 
-    switch (e.key.toLowerCase()) {
+    switch (key.toLowerCase()) {
       case "k":
-        e.preventDefault();
         void dispatchAction({ type: "keyboardToggle" });
-        break;
+        return true;
       case "arrowleft":
       case "j":
-        e.preventDefault();
         void dispatchAction({
           type: "seekRelative",
-          delta_secs: e.shiftKey ? -1 : -10,
+          delta_secs: shiftKey ? -1 : -10,
         });
-        break;
+        return true;
       case "arrowright":
       case "l":
-        e.preventDefault();
         void dispatchAction({
           type: "seekRelative",
-          delta_secs: e.shiftKey ? 1 : 10,
+          delta_secs: shiftKey ? 1 : 10,
         });
-        break;
-      case "arrowup":
-        e.preventDefault();
-        {
-          const vol = Math.min(200, Math.round(props.telemetry.volume) + 5);
-          void dispatchAction({ type: "volumeChange", level: vol / 100 });
-          showToastMsg(`Volume ${vol}%`);
-        }
-        break;
-      case "arrowdown":
-        e.preventDefault();
-        {
-          const vol = Math.max(0, Math.round(props.telemetry.volume) - 5);
-          void dispatchAction({ type: "volumeChange", level: vol / 100 });
-          showToastMsg(`Volume ${vol}%`);
-        }
-        break;
+        return true;
+      case "arrowup": {
+        const vol = Math.min(200, Math.round(props.telemetry.volume) + 5);
+        void dispatchAction({ type: "volumeChange", level: vol / 100 });
+        showToastMsg(`Volume ${vol}%`);
+        return true;
+      }
+      case "arrowdown": {
+        const vol = Math.max(0, Math.round(props.telemetry.volume) - 5);
+        void dispatchAction({ type: "volumeChange", level: vol / 100 });
+        showToastMsg(`Volume ${vol}%`);
+        return true;
+      }
       case "m":
-        e.preventDefault();
         toggleMute();
-        break;
+        return true;
       case "f":
-        e.preventDefault();
         requestToggleFullscreen(false);
-        break;
+        return true;
       case "p":
-        e.preventDefault();
         void togglePip();
-        break;
+        return true;
       case "c":
-        e.preventDefault();
         setActiveModal((cur) => (cur?.kind === "subtitles" ? null : { kind: "subtitles" }));
-        break;
+        return true;
       case "a":
-        e.preventDefault();
         setActiveModal((cur) =>
           cur?.kind === "avs" && cur.tab === "audio" ? null : { kind: "avs", tab: "audio" },
         );
-        break;
+        return true;
       case "i":
-        e.preventDefault();
         setStatsHudOpen((v) => !v);
         void dispatchAction({ type: "toggleStatsOverlay" });
-        break;
+        return true;
       case ",":
-        e.preventDefault();
         void dispatchAction({ type: "frameBackStep" });
         showToastMsg("Frame back");
-        break;
+        return true;
       case ".":
-        e.preventDefault();
         void dispatchAction({ type: "frameStep" });
         showToastMsg("Frame forward");
-        break;
+        return true;
       case "s":
-        e.preventDefault();
         triggerScreenshot("subtitles");
-        break;
+        return true;
       case "[":
-        e.preventDefault();
         adjustSpeedStep(-1);
-        break;
+        return true;
       case "]":
-        e.preventDefault();
         adjustSpeedStep(1);
-        break;
+        return true;
       default:
-        break;
+        return false;
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent) => {
+    const target = e.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLSelectElement ||
+      target instanceof HTMLTextAreaElement
+    ) {
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    resetHideTimer();
+    if (dispatchOverlayKey(e.key, { shiftKey: e.shiftKey, repeat: e.repeat })) {
+      e.preventDefault();
     }
   };
 
@@ -1355,44 +1406,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         }
         const vk = event.payload?.vk;
         if (typeof vk === "number") {
-          switch (vk) {
-            case 0x20: // Space
-            case 0x4b: // K
-              if (!activeModal()) {
-                void dispatchAction({ type: "keyboardToggle" });
-              }
-              break;
-            case 0x25: // ArrowLeft
-              void dispatchAction({ type: "seekBack" });
-              break;
-            case 0x27: // ArrowRight
-              void dispatchAction({ type: "seekForward" });
-              break;
-            case 0x26: // ArrowUp
-              {
-                const vol = Math.min(200, Math.round(props.telemetry.volume) + 5);
-                void dispatchAction({ type: "volumeChange", level: vol / 100 });
-                showToastMsg(`Volume ${vol}%`);
-              }
-              break;
-            case 0x28: // ArrowDown
-              {
-                const vol = Math.max(0, Math.round(props.telemetry.volume) - 5);
-                void dispatchAction({ type: "volumeChange", level: vol / 100 });
-                showToastMsg(`Volume ${vol}%`);
-              }
-              break;
-            case 0x4d: // M
-              toggleMute();
-              break;
-            case 0x46: // F
-              requestToggleFullscreen(false);
-              break;
-            case 0x1b: // Escape
-              if (props.isFullscreen) requestToggleFullscreen(true);
-              break;
-            default:
-              break;
+          const mappedKey = WAKE_VK_TO_KEY[vk];
+          if (mappedKey !== undefined) {
+            dispatchOverlayKey(mappedKey, { syntheticWake: true });
           }
         }
       })

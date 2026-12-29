@@ -160,6 +160,22 @@ export function setRuntimeOsHint(os: string): void {
   cachedOs = os.toLowerCase();
 }
 
+export type RamTier = RuntimeInfo["ram_tier"];
+
+let cachedRamTier: RamTier | null = null;
+
+export function setRuntimeRamTierHint(tier: RamTier | null | undefined): void {
+  cachedRamTier = tier ?? null;
+}
+
+export function getRuntimeRamTierHint(): RamTier | null {
+  return cachedRamTier;
+}
+
+export function isLowRamTier(): boolean {
+  return cachedRamTier === "low";
+}
+
 function isWindowsHost(): boolean {
   if (cachedOs) return cachedOs.includes("win");
   if (typeof navigator === "undefined") return false;

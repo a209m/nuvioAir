@@ -356,6 +356,8 @@ function ProfileMiniAvatar(props: {
           <img
             src={url()}
             alt=""
+            loading="lazy"
+            decoding="async"
             class={styles.avatarImg}
             onError={() => setImgFailed(true)}
           />

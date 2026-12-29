@@ -504,11 +504,20 @@ const SHA256_KEY_RE = /^[0-9a-f]{64}$/;
 const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i;
 const CUSTOM_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
+function snapImageWidth(widthHint: number): 160 | 342 | 500 | 780 | 1280 | 1920 {
+  if (widthHint <= 200) return 160;
+  if (widthHint <= 360) return 342;
+  if (widthHint <= 560) return 500;
+  if (widthHint <= 900) return 780;
+  if (widthHint <= 1400) return 1280;
+  return 1920;
+}
+
 /**
  * Returns the viewport- and DPR-aware width bucket for full-width hero backdrops:
- * `1280` when physical viewport width fits within 1440px, else `1920`.
+ * clamps DPR to `1.5`, caps physical width at `1920`, and snaps to the `nuvio-img` ladder.
  */
-export function heroImageWidthHint(viewportWidthPx?: number): number {
+export function heroImageWidthHint(viewportWidthPx?: number, dprOverride?: number): number {
   const cssWidth =
     typeof viewportWidthPx === "number" && Number.isFinite(viewportWidthPx) && viewportWidthPx > 0
       ? viewportWidthPx
@@ -516,10 +525,13 @@ export function heroImageWidthHint(viewportWidthPx?: number): number {
         ? window.innerWidth
         : 1280;
   const dpr =
-    typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-      ? window.devicePixelRatio
-      : 1;
-  return Math.ceil(cssWidth * dpr) <= 1440 ? 1280 : 1920;
+    typeof dprOverride === "number" && Number.isFinite(dprOverride) && dprOverride > 0
+      ? dprOverride
+      : typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+  const physical = Math.min(1920, Math.ceil(cssWidth * Math.min(dpr, 1.5)));
+  return snapImageWidth(physical);
 }
 
 /**
@@ -598,19 +610,7 @@ export function resolveDiscoveryImageUrl(
   }
   if (/^https?:\/\//i.test(trimmed)) {
     if (!isTauriRuntime()) return trimmed;
-    const w = blur
-      ? 160
-      : widthHint <= 200
-        ? 160
-        : widthHint <= 360
-          ? 342
-          : widthHint <= 560
-            ? 500
-            : widthHint <= 900
-              ? 780
-              : widthHint <= 1400
-                ? 1280
-                : 1920;
+    const w = blur ? 160 : snapImageWidth(widthHint);
     const suffix = blur ? "&blur=1" : "";
     return protocolUrl("nuvio-img", `fetch?url=${encodeURIComponent(trimmed)}&w=${w}${suffix}`);
   }

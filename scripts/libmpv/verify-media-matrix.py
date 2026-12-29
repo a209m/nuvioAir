@@ -6,6 +6,7 @@ Python 3 stdlib only. Supports:
   --fixtures-dir <path>        Fixture directory (default: fixtures/generated).
   --libmpv <path>              Load libmpv via ctypes and run full verification.
   --report <path>              JSON report path (default: <fixtures-dir>/media-matrix-report.json).
+  --self-test                  Run offline option/readback helper checks (no ffmpeg/libmpv required).
 """
 
 from __future__ import annotations
@@ -54,8 +55,9 @@ UNIFIED_MPV_OPTIONS = {
     "hdr-compute-peak": "no",
     "hwdec-codecs": "all",
     "gpu-hwdec-interop": "auto",
-    "demuxer-max-bytes": "150MiB",
-    "demuxer-max-back-bytes": "50MiB",
+    # Matches Balanced default in crates/nuvio-core/src/ram.rs.
+    "demuxer-max-bytes": "48MiB",
+    "demuxer-max-back-bytes": "16MiB",
     "demuxer-seekable-cache": "yes",
     "audio-channels": "auto",
     "volume-max": "200",
@@ -64,6 +66,56 @@ UNIFIED_MPV_OPTIONS = {
         "reconnect_on_http_error=408,429,500,502,503,504,reconnect_delay_max=15"
     ),
 }
+
+# Explicit opt-in matching NetworkBufferMode::Large in crates/nuvio-core/src/ram.rs.
+LARGE_DEMUXER_OPTIONS = {
+    "demuxer-max-bytes": "150MiB",
+    "demuxer-max-back-bytes": "50MiB",
+}
+
+# Options scoped strictly to Windows in crates/nuvio-mpv/src/player.rs.
+WINDOWS_ONLY_OPTION_KEYS = frozenset({
+    "fbo-format",
+    "swapchain-depth",
+    "hwdec-extra-frames",
+    "vd-lavc-threads",
+})
+
+
+def parse_byte_size(value: int | str | None) -> int | None:
+    """Normalize mpv byte-size option/property readbacks (int bytes or unit strings)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = value.strip()
+    if not text:
+        return None
+    lower = text.lower()
+    units = (
+        ("gib", 1024 ** 3),
+        ("mib", 1024 ** 2),
+        ("kib", 1024),
+        ("gb", 1000 ** 3),
+        ("mb", 1000 ** 2),
+        ("kb", 1000),
+        ("b", 1),
+    )
+    for suffix, mult in units:
+        if lower.endswith(suffix):
+            num = text[: -len(suffix)].strip()
+            return int(num) * mult if num.isascii() and num.isdigit() else None
+    return int(text) if text.isascii() and text.isdigit() else None
+
+
+def build_mpv_options(buffer_mode: str = "balanced") -> dict[str, str]:
+    """Return cross-platform unified mpv options for balanced (default) or large opt-in."""
+    opts = dict(UNIFIED_MPV_OPTIONS)
+    if buffer_mode == "large":
+        opts.update(LARGE_DEMUXER_OPTIONS)
+    elif buffer_mode != "balanced":
+        raise ValueError(f"Unsupported buffer_mode={buffer_mode!r} (expected balanced|large)")
+    return opts
 
 # libmpv C ABI constants
 MPV_FORMAT_STRING = 1
@@ -651,6 +703,18 @@ def pcm_rms(samples: list[float], sample_rate: int, t0: float, t1: float) -> flo
     return math.sqrt(acc / (i1 - i0))
 
 
+def check_demuxer_readback(mpv: LibMpvHandle, ctx: int, expected_opts: dict[str, str]) -> list[str]:
+    errs: list[str] = []
+    for prop in ("demuxer-max-bytes", "demuxer-max-back-bytes"):
+        expected = parse_byte_size(expected_opts[prop])
+        raw_int = mpv.get_int(ctx, prop)
+        raw_val: int | str | None = raw_int if raw_int is not None else mpv.get_str(ctx, prop)
+        actual = parse_byte_size(raw_val)
+        if actual != expected:
+            errs.append(f"{prop}: expected {expected} B ({expected_opts[prop]}), got {raw_val!r}")
+    return errs
+
+
 def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[str, Any]) -> dict[str, Any]:
     mpv = LibMpvHandle(libmpv_path)
     api_ver = mpv.lib.mpv_client_api_version()
@@ -658,8 +722,16 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
     try:
         mpv_version = mpv.get_str(base_ctx, "mpv-version")
         ffmpeg_version = mpv.get_str(base_ctx, "ffmpeg-version")
+        balanced_demuxer_errors = check_demuxer_readback(mpv, base_ctx, UNIFIED_MPV_OPTIONS)
     finally:
         mpv.lib.mpv_terminate_destroy(base_ctx)
+
+    large_opts = build_mpv_options("large")
+    large_ctx, large_opt_errors = mpv.create_ctx({**large_opts, "vo": "null", "ao": "null"})
+    try:
+        large_demuxer_errors = check_demuxer_readback(mpv, large_ctx, large_opts)
+    finally:
+        mpv.lib.mpv_terminate_destroy(large_ctx)
 
     report: dict[str, Any] = {
         "libmpv_path": str(pathlib.Path(libmpv_path).resolve()),
@@ -676,7 +748,21 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         if not ok:
             report["passed"] = False
 
-    record_check("unified_options", len(base_opt_errors) == 0, {"option_errors": base_opt_errors})
+    windows_keys_present = sorted(WINDOWS_ONLY_OPTION_KEYS & set(UNIFIED_MPV_OPTIONS))
+    record_check(
+        "unified_options",
+        len(base_opt_errors) == 0 and len(balanced_demuxer_errors) == 0 and not windows_keys_present,
+        {
+            "option_errors": base_opt_errors,
+            "demuxer_errors": balanced_demuxer_errors,
+            "windows_only_keys": windows_keys_present,
+        },
+    )
+    record_check(
+        "demuxer_large_opt_in",
+        len(large_opt_errors) == 0 and len(large_demuxer_errors) == 0,
+        {"option_errors": large_opt_errors, "demuxer_errors": large_demuxer_errors},
+    )
 
     null_opts = {"vo": "null", "ao": "null", "keep-open": "no"}
 
@@ -801,13 +887,65 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
     return report
 
 
+def run_self_test() -> int:
+    passed = 0
+
+    def expect(ok: bool, msg: str) -> None:
+        nonlocal passed
+        if not ok:
+            raise AssertionError(msg)
+        passed += 1
+        print(f"PASS: {msg}")
+
+    balanced = build_mpv_options()
+    expect(balanced["demuxer-max-bytes"] == "48MiB", "default demuxer-max-bytes is 48MiB (Balanced)")
+    expect(balanced["demuxer-max-back-bytes"] == "16MiB", "default demuxer-max-back-bytes is 16MiB (Balanced)")
+
+    large = build_mpv_options("large")
+    expect(large["demuxer-max-bytes"] == "150MiB", "large opt-in demuxer-max-bytes is 150MiB")
+    expect(large["demuxer-max-back-bytes"] == "50MiB", "large opt-in demuxer-max-back-bytes is 50MiB")
+    expect(UNIFIED_MPV_OPTIONS["demuxer-max-bytes"] == "48MiB", "large opt-in does not mutate defaults")
+
+    try:
+        build_mpv_options("invalid")
+        expect(False, "invalid buffer_mode must raise ValueError")
+    except ValueError:
+        expect(True, "invalid buffer_mode raises ValueError")
+
+    expect(not (WINDOWS_ONLY_OPTION_KEYS & set(balanced)), "balanced omits Windows-only options")
+    expect(not (WINDOWS_ONLY_OPTION_KEYS & set(large)), "large omits Windows-only options")
+
+    expect(parse_byte_size(48 * 1024 * 1024) == 50331648, "parse_byte_size int bytes")
+    expect(parse_byte_size("50331648") == 50331648, "parse_byte_size numeric string")
+    expect(parse_byte_size("48MiB") == 50331648, "parse_byte_size MiB")
+    expect(parse_byte_size("16mib") == 16 * 1024 * 1024, "parse_byte_size case-insensitive mib")
+    expect(parse_byte_size("150MiB") == 150 * 1024 * 1024, "parse_byte_size 150MiB")
+    expect(parse_byte_size("50MiB") == 50 * 1024 * 1024, "parse_byte_size 50MiB")
+    expect(parse_byte_size("1024KiB") == 1024 * 1024, "parse_byte_size KiB")
+    expect(parse_byte_size("1GiB") == 1024 ** 3, "parse_byte_size GiB")
+    expect(parse_byte_size("16MB") == 16_000_000, "parse_byte_size decimal MB")
+    expect(parse_byte_size("128B") == 128, "parse_byte_size B suffix")
+    expect(parse_byte_size(None) is None, "parse_byte_size None")
+    expect(parse_byte_size(True) is None, "parse_byte_size bool rejected")
+    expect(parse_byte_size(-1) is None, "parse_byte_size negative int rejected")
+    expect(parse_byte_size("abc") is None, "parse_byte_size invalid text rejected")
+    expect(parse_byte_size("²MiB") is None, "parse_byte_size non-ASCII digits rejected")
+
+    print(f"SELF-TEST OK: {passed} assertions passed.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate and verify NuvioAir libmpv media matrix.")
     parser.add_argument("--generate-only", action="store_true", help="Only synthesize fixtures.")
     parser.add_argument("--fixtures-dir", default="fixtures/generated", help="Fixture output directory.")
     parser.add_argument("--libmpv", default=None, help="Path to libmpv shared library.")
     parser.add_argument("--report", default=None, help="Path for JSON report.")
+    parser.add_argument("--self-test", action="store_true", help="Run offline option/readback self-tests.")
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import {
   discoveryIpc,
   normalizeDiscoveryError,
@@ -75,6 +75,7 @@ export function PosterCard(props: {
 
   const [imgFailed, setImgFailed] = createSignal(false);
   const [logoFailed, setLogoFailed] = createSignal(false);
+  const [nearViewport, setNearViewport] = createSignal(typeof IntersectionObserver === "undefined");
   const [zoomOpen, setZoomOpen] = createSignal(false);
   const [hoverOpen, setHoverOpen] = createSignal(false);
   const [hoverClosing, setHoverClosing] = createSignal(false);
@@ -174,6 +175,23 @@ export function PosterCard(props: {
     onCleanup(() => {
       window.removeEventListener("scroll", onScroll, { capture: true });
       window.removeEventListener("wheel", onScroll);
+    });
+  });
+
+  onMount(() => {
+    const el = rootRef;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setNearViewport(entry.isIntersecting);
+      },
+      { rootMargin: "600px" },
+    );
+    io.observe(el);
+    onCleanup(() => {
+      io.unobserve(el);
+      io.disconnect();
     });
   });
 
@@ -291,14 +309,16 @@ export function PosterCard(props: {
               </div>
             }
           >
-            <img
-              src={imageUrl()!}
-              alt={props.item.name}
-              loading="lazy"
-              decoding="async"
-              class={`${styles.img} ${props.spoilerBlur ? styles.blurred : ""}`}
-              onError={() => setImgFailed(true)}
-            />
+            <Show when={nearViewport()}>
+              <img
+                src={imageUrl()!}
+                alt={props.item.name}
+                loading="lazy"
+                decoding="async"
+                class={`${styles.img} ${props.spoilerBlur ? styles.blurred : ""}`}
+                onError={() => setImgFailed(true)}
+              />
+            </Show>
           </Show>
 
           {/* Mutually exclusive corner badge: watched takes priority over inLibrary */}
@@ -323,14 +343,16 @@ export function PosterCard(props: {
                   </Show>
                 }
               >
-                <img
-                  src={logoUrl()!}
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  class={styles.landscapeLogo}
-                  onError={() => setLogoFailed(true)}
-                />
+                <Show when={nearViewport()}>
+                  <img
+                    src={logoUrl()!}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    class={styles.landscapeLogo}
+                    onError={() => setLogoFailed(true)}
+                  />
+                </Show>
               </Show>
             </div>
           </Show>

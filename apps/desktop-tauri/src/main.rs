@@ -319,12 +319,31 @@ fn set_custom_theme_gradient(
     Ok(settings)
 }
 
-fn sync_gamepad_poller(state: &Arc<AppState>, enabled: bool) {
+#[cfg(any(target_os = "windows", test))]
+fn should_wake_on_gamepad_event(ev: &GamepadEvent) -> bool {
+    matches!(ev, GamepadEvent::Nav { .. } | GamepadEvent::Action { .. })
+}
+
+fn sync_gamepad_poller(app: &AppHandle, state: &Arc<AppState>, enabled: bool) {
     let mut slot = state.gamepad_poller.lock().unwrap_or_else(|e| e.into_inner());
     if enabled {
         if slot.is_none() {
             let pad_channel = Arc::clone(&state.gamepad_channel);
+            #[cfg(target_os = "windows")]
+            let app_clone = app.clone();
+            #[cfg(target_os = "windows")]
+            let state_clone = Arc::clone(state);
+            #[cfg(not(target_os = "windows"))]
+            let _ = app;
             let poller = GamepadPoller::start(move |ev| {
+                #[cfg(target_os = "windows")]
+                if should_wake_on_gamepad_event(&ev)
+                    && state_clone
+                        .webview_hidden_for_idle_playback
+                        .load(Ordering::Acquire)
+                {
+                    trigger_idle_wake(&app_clone, &state_clone, "gamepad", None);
+                }
                 let mut guard = pad_channel.lock().unwrap();
                 if let Some(ch) = guard.as_ref() {
                     if ch.send(ev).is_err() {
@@ -344,24 +363,36 @@ fn sync_gamepad_poller(state: &Arc<AppState>, enabled: bool) {
     }
 }
 
-fn trim_host_memory_after_idle_or_teardown(state: &AppState) {
+fn trim_after_player_teardown(state: &AppState) {
     if let Ok(facade) = state.facade() {
         facade.storage().shrink_memory();
     }
     #[cfg(target_os = "windows")]
     unsafe {
         use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         let heap = GetProcessHeap();
         if !heap.is_null() {
             let _ = HeapCompact(heap, 0);
         }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
+fn trim_after_tray_hide(state: &AppState) {
+    trim_after_player_teardown(state);
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
 #[tauri::command]
 fn set_shell_prefs(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     prefs: ShellPrefsPatch,
 ) -> Result<ShellPrefs, String> {
@@ -369,7 +400,7 @@ fn set_shell_prefs(
         .facade()?
         .set_shell_prefs(prefs)
         .map_err(|e| e.to_string())?;
-    sync_gamepad_poller(&state, updated.controller_enabled);
+    sync_gamepad_poller(&app, &state, updated.controller_enabled);
     Ok(updated)
 }
 
@@ -1618,7 +1649,7 @@ async fn wipe_local_data(
         .pending_bounds
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    sync_gamepad_poller(&state, true);
+    sync_gamepad_poller(&app, &state, true);
     apply_chrome_for_theme(&window, &ThemeSettings::default());
     let _ = update_tray_and_window_icon(&app, AppIconOption::default());
     Ok(())
@@ -4002,6 +4033,7 @@ fn settings_update_playback(
 
 #[tauri::command]
 fn settings_update_system(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     patch: SystemSettingsPatch,
 ) -> Result<SystemSettingsDto, String> {
@@ -4009,7 +4041,7 @@ fn settings_update_system(
         .facade()?
         .settings_update_system(patch)
         .map_err(|e| e.to_string())?;
-    sync_gamepad_poller(&state, updated.controller_enabled);
+    sync_gamepad_poller(&app, &state, updated.controller_enabled);
     Ok(updated)
 }
 
@@ -4240,6 +4272,8 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
         set_windows_webview2_transparent(&window, state, false, Some(teardown_gen));
         sync_windows_idle_playback_visibility(app, &window, state, false);
         sync_windows_webview2_memory_level(&window, state);
+        #[cfg(target_os = "macos")]
+        prune_macos_wkwebview_caches(&window, state);
     } else {
         state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
         state
@@ -4248,7 +4282,7 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
     }
     write_bench_telemetry(state, None, true);
     if !state.quitting.load(Ordering::SeqCst) {
-        trim_host_memory_after_idle_or_teardown(state);
+        trim_after_player_teardown(state);
     }
 }
 
@@ -5056,10 +5090,199 @@ pub(crate) fn sync_windows_webview2_memory_level(window: &WebviewWindow, state: 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn sync_windows_webview2_memory_level(_window: &WebviewWindow, _state: &Arc<AppState>) {}
 
+#[cfg(target_os = "linux")]
+fn apply_linux_prelaunch_memory_pressure() {
+    use webkit2gtk::{MemoryPressureSettings, WebsiteDataManager};
+
+    let tier = nuvio_core::RamTier::from_total_bytes(nuvio_core::detect_total_ram_bytes());
+    let policy = nuvio_mpv::surface::linux::resolve_webkit_memory_policy(tier);
+    let mut settings = MemoryPressureSettings::new();
+    settings.set_memory_limit(policy.memory_limit_mb);
+    settings.set_conservative_threshold(policy.conservative_threshold);
+    settings.set_strict_threshold(policy.strict_threshold);
+    settings.set_poll_interval(policy.poll_interval_secs);
+    settings.set_kill_threshold(policy.kill_threshold);
+    // Applies to WebKit network processes created after this call. Tauri v2 /
+    // tauri-runtime-wry 2.14.0 constructs `WebContext` internally without exposing
+    // the construct-only `memory-pressure-settings` property for WebProcesses.
+    WebsiteDataManager::set_memory_pressure_settings(&settings);
+    tracing::debug!(?tier, ?policy, "configured WebKitGTK memory pressure policy");
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webkitgtk(window: &WebviewWindow) {
+    let _ = window.with_webview(move |wv| {
+        use webkit2gtk::{CacheModel, WebContextExt, WebViewExt};
+        let wk_webview = wv.inner();
+        if let Some(context) = wk_webview.context() {
+            context.set_cache_model(CacheModel::DocumentViewer);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn prune_macos_wkwebview_caches(window: &WebviewWindow, state: &Arc<AppState>) {
+    if state.window_destroyed.load(Ordering::SeqCst) || state.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    let st = Arc::clone(state);
+    let _ = window.with_webview(move |_wv| {
+        if st.window_destroyed.load(Ordering::SeqCst) || st.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        use objc2_foundation::{MainThreadMarker, NSDate, NSSet, NSString};
+        use objc2_web_kit::{
+            WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        unsafe {
+            let store = WKWebsiteDataStore::defaultDataStore(mtm);
+            // Prune only regenerable disk/memory caches; never touch cookies or web storage.
+            let types: objc2::rc::Retained<NSSet<NSString>> = NSSet::from_slice(&[
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+            ]);
+            let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+            let handler = block2::RcBlock::new(|| {});
+            store.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &handler);
+        }
+    });
+}
+
+fn has_active_background_jobs(state: &AppState) -> bool {
+    let Ok(facade) = state.facade() else {
+        return true;
+    };
+    if facade.party_is_active() {
+        return true;
+    }
+    let p2p_active = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+        || facade.active_p2p_stream_id().is_some();
+    if p2p_active {
+        return true;
+    }
+    let downloads_active = facade.has_active_downloads_any_profile().unwrap_or(true);
+    if downloads_active {
+        return true;
+    }
+    let f = Arc::clone(&facade);
+    tauri::async_runtime::block_on(async move {
+        tokio::time::timeout(Duration::from_millis(50), f.usenet_get_stats()).await
+    })
+    .ok()
+    .and_then(|v| v.get("running").and_then(|b| b.as_bool()))
+    .unwrap_or(true)
+}
+
+fn current_resume_state_path() -> Result<std::path::PathBuf, String> {
+    let data_dir = nuvio_daemon::resolve_app_data_dir()
+        .ok_or_else(|| "cannot resolve NuvioAir app data directory".to_owned())?;
+    Ok(nuvio_daemon::resume_state_path(&data_dir))
+}
+
+#[tauri::command]
+fn save_ui_resume_state(
+    state: State<'_, Arc<AppState>>,
+    route: String,
+    profile_index: i64,
+    scroll_anchor: f64,
+) -> Result<(), String> {
+    let path = current_resume_state_path()?;
+    let ultra_low_active = state
+        .facade()
+        .ok()
+        .map(|f| {
+            let sys = f.system_settings();
+            sys.minimize_to_tray && sys.ultra_low_tray_ram
+        })
+        .unwrap_or(false);
+    if !ultra_low_active {
+        // Keep ordinary launches clean: remove any stale resume state file when disabled.
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    let active_profile = if profile_index >= 1 {
+        profile_index
+    } else {
+        state
+            .facade()
+            .ok()
+            .map(|f| f.active_profile_index())
+            .unwrap_or(1)
+    };
+    let resume = nuvio_daemon::UiResumeState {
+        route,
+        profile_index: active_profile,
+        scroll_anchor,
+        updated_at_ms: nuvio_daemon::now_epoch_ms(),
+    };
+    nuvio_daemon::save_resume_state_atomic(&path, &resume).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn take_ui_resume_state() -> Result<Option<nuvio_daemon::UiResumeState>, String> {
+    let path = current_resume_state_path()?;
+    Ok(nuvio_daemon::take_resume_state(
+        &path,
+        nuvio_daemon::now_epoch_ms(),
+    ))
+}
+
 pub(crate) fn hide_main_window_to_tray(
     window: &WebviewWindow,
     state: &Arc<AppState>,
 ) -> Result<(), String> {
+    // When Ultra-Low Tray RAM mode is enabled and all playback/background jobs are idle,
+    // hand tray ownership off to `nuvio-daemon` and exit cleanly to release 100% of WebView RAM.
+    if state.tray_available.load(Ordering::SeqCst)
+        && !state.quitting.load(Ordering::SeqCst)
+        && let Ok(facade) = state.facade()
+    {
+        let sys = facade.system_settings();
+        if sys.minimize_to_tray && sys.ultra_low_tray_ram {
+            let can_suspend = can_suspend_webview(state);
+            let busy = if can_suspend {
+                has_active_background_jobs(state)
+            } else {
+                true
+            };
+            if nuvio_daemon::should_handoff_to_daemon(sys.ultra_low_tray_ram, can_suspend, busy) {
+                let now_ms = nuvio_daemon::now_epoch_ms();
+                let resume_state = current_resume_state_path()
+                    .ok()
+                    .and_then(|p| nuvio_daemon::load_resume_state(&p, now_ms))
+                    .unwrap_or_else(|| {
+                        nuvio_daemon::UiResumeState::fallback(facade.active_profile_index(), now_ms)
+                    });
+                match crate::tray::handoff_to_daemon(resume_state, std::process::id()) {
+                    Ok(()) => {
+                        let app = window.app_handle().clone();
+                        state.quitting.store(true, Ordering::SeqCst);
+                        flush_pending_bounds(state);
+                        crate::tray::remove_tray(&app, &state._tray);
+                        sync_windows_idle_playback_visibility(&app, window, state, false);
+                        teardown_player(&app, state);
+                        shutdown_facade_blocking(state);
+                        app.exit(0);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "nuvio-daemon handoff failed; falling back to in-process tray hide"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     window.hide().map_err(|e| e.to_string())?;
     state.webview_idle_hide_gen.fetch_add(1, Ordering::AcqRel);
     state
@@ -5075,7 +5298,7 @@ pub(crate) fn hide_main_window_to_tray(
     {
         return Ok(());
     }
-    trim_host_memory_after_idle_or_teardown(state);
+    trim_after_tray_hide(state);
     let my_gen = state.webview_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(target_os = "windows")]
     {
@@ -5124,6 +5347,8 @@ pub(crate) fn hide_main_window_to_tray(
             }
         });
     }
+    #[cfg(target_os = "macos")]
+    prune_macos_wkwebview_caches(window, state);
     #[cfg(not(target_os = "windows"))]
     let _ = my_gen;
     Ok(())
@@ -5213,6 +5438,11 @@ fn forward_deep_links<'a>(state: &AppState, args: impl IntoIterator<Item = &'a s
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Cap glibc malloc arenas before Tokio/GTK/libmpv spawn worker threads.
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     // Set C numeric locale once before any threads (Tauri/Tokio/tracing) start (MT-Safety).
     nuvio_mpv::init_process_locale();
     nuvio_core::ensure_rustls_ring_provider();
@@ -5241,6 +5471,9 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    #[cfg(target_os = "linux")]
+    apply_linux_prelaunch_memory_pressure();
 
     let state = Arc::new(AppState {
         started_at,
@@ -5441,7 +5674,7 @@ fn main() {
             let initial_prefs = facade.get_shell_prefs().unwrap_or_default();
             let initial_icon = facade.get_active_icon();
 
-            sync_gamepad_poller(&setup_state, initial_prefs.controller_enabled);
+            sync_gamepad_poller(app.handle(), &setup_state, initial_prefs.controller_enabled);
 
             let quit_app = app.handle().clone();
             let quit_state = Arc::clone(&setup_state);
@@ -5450,6 +5683,7 @@ fn main() {
                 teardown_player(&quit_app, &quit_state);
                 shutdown_facade_blocking(&quit_state);
             });
+            crate::tray::dismiss_running_daemon();
             match build_tray(
                 app.handle(),
                 initial_icon,
@@ -5489,6 +5723,8 @@ fn main() {
                         );
                     }
                 }
+                #[cfg(target_os = "linux")]
+                configure_linux_webkitgtk(&window);
                 #[cfg(not(target_os = "windows"))]
                 {
                     if let Err(err) = facade.os_attach_media_controls_hwnd(0) {
@@ -5913,6 +6149,8 @@ fn main() {
             updater_install,
             about_get_licenses,
             about_get_supporters,
+            save_ui_resume_state,
+            take_ui_resume_state,
         ])
         .build(tauri::generate_context!())
         .expect("error building nuvioAir desktop host");
@@ -5942,10 +6180,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_suspend_webview_flags, format_player_http_headers, pack_point,
-        should_ignore_keydown_repeat, should_wake_on_mouse_move, unpack_point,
-        validate_player_open_target,
+        GamepadEvent, can_suspend_webview_flags, format_player_http_headers, pack_point,
+        should_ignore_keydown_repeat, should_wake_on_gamepad_event, should_wake_on_mouse_move,
+        unpack_point, validate_player_open_target,
     };
+    use nuvio_os::{GamepadButton, NavDirection};
 
     #[test]
     fn pack_unpack_point_round_trips_signed_coordinates() {
@@ -6011,6 +6250,14 @@ mod tests {
     }
 
     #[test]
+    fn daemon_handoff_requires_ultra_low_idle_and_no_background_jobs() {
+        assert!(nuvio_daemon::should_handoff_to_daemon(true, true, false));
+        assert!(!nuvio_daemon::should_handoff_to_daemon(false, true, false));
+        assert!(!nuvio_daemon::should_handoff_to_daemon(true, false, false));
+        assert!(!nuvio_daemon::should_handoff_to_daemon(true, true, true));
+    }
+
+    #[test]
     fn validate_player_open_target_allows_http_and_local_paths_and_rejects_other_schemes() {
         assert!(validate_player_open_target("http://127.0.0.1:12345/stream").is_ok());
         assert!(validate_player_open_target("https://cdn.example.com/movie.mkv").is_ok());
@@ -6036,6 +6283,105 @@ mod tests {
             assert!(
                 validate_player_open_target(bad).is_err(),
                 "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_wake_on_gamepad_event_only_wakes_on_nav_and_action() {
+        assert!(should_wake_on_gamepad_event(&GamepadEvent::Nav {
+            dir: NavDirection::Left,
+            repeated: false,
+        }));
+        assert!(should_wake_on_gamepad_event(&GamepadEvent::Nav {
+            dir: NavDirection::Right,
+            repeated: true,
+        }));
+        assert!(should_wake_on_gamepad_event(&GamepadEvent::Action {
+            button: GamepadButton::South,
+        }));
+        assert!(!should_wake_on_gamepad_event(&GamepadEvent::Connected {
+            id: 0,
+            name: "Pad".to_owned(),
+        }));
+        assert!(!should_wake_on_gamepad_event(&GamepadEvent::Disconnected {
+            id: 0,
+        }));
+        assert!(!should_wake_on_gamepad_event(&GamepadEvent::Scroll {
+            delta_y: 1.5,
+        }));
+    }
+
+    #[test]
+    fn trim_helpers_keep_working_set_trim_tray_only() {
+        let src = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs contains #[cfg(test)]");
+        let fn_body = |sig: &str| {
+            let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+            let rest = &src[start..];
+            let end = rest.find("\n}\r\n").or_else(|| rest.find("\n}\n")).unwrap();
+            &rest[..end]
+        };
+
+        let teardown_body = fn_body("fn trim_after_player_teardown(state: &AppState)");
+        assert!(!teardown_body.contains("SetProcessWorkingSetSize"));
+        assert!(!teardown_body.contains("trim_after_tray_hide"));
+        assert!(teardown_body.contains("shrink_memory()"));
+        assert!(teardown_body.contains("HeapCompact"));
+
+        let tray_body = fn_body("fn trim_after_tray_hide(state: &AppState)");
+        assert!(tray_body.contains("trim_after_player_teardown(state)"));
+        assert!(
+            tray_body.contains("SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)")
+        );
+
+        let legacy_name = concat!("trim_host_memory_", "after_idle_or_teardown");
+        assert!(!src.contains(legacy_name));
+    }
+
+    #[test]
+    fn platform_memory_hooks_guardrails() {
+        let src = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs contains #[cfg(test)]");
+        let fn_body = |sig: &str| {
+            let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+            let rest = &src[start..];
+            let end = rest.find("\n}\r\n").or_else(|| rest.find("\n}\n")).unwrap();
+            &rest[..end]
+        };
+
+        let guard = "#[cfg(all(target_os = \"linux\", target_env = \"gnu\"))]";
+        for needle in ["libc::mallopt(libc::M_ARENA_MAX, 2);", "libc::malloc_trim(0);"] {
+            let idx = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"));
+            let before = &src[idx.saturating_sub(240)..idx];
+            assert!(
+                before.contains(guard),
+                "{needle} must be guarded by {guard}"
+            );
+        }
+
+        assert!(!src.contains("WKProcessPool"));
+        assert!(!src.contains("mimalloc"));
+
+        let prune_body = fn_body("fn prune_macos_wkwebview_caches(window: &WebviewWindow, state: &Arc<AppState>)");
+        assert!(prune_body.contains("WKWebsiteDataTypeDiskCache"));
+        assert!(prune_body.contains("WKWebsiteDataTypeMemoryCache"));
+        for forbidden in [
+            "Cookies",
+            "LocalStorage",
+            "IndexedDB",
+            "SessionStorage",
+            "allWebsiteDataTypes",
+        ] {
+            assert!(
+                !prune_body.contains(forbidden),
+                "prune_macos_wkwebview_caches must not reference {forbidden}"
             );
         }
     }

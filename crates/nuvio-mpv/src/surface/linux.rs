@@ -1,3 +1,4 @@
+use nuvio_core::RamTier;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +97,43 @@ pub fn probe_linux_plan(probe: &LinuxSessionProbe) -> LinuxBootPlan {
 
 pub fn is_nvidia_pci_vendor(vendor_text: &str) -> bool {
     vendor_text.trim().eq_ignore_ascii_case("0x10de")
+}
+
+/// WebKitGTK `MemoryPressureSettings` policy scaled by host RAM tier.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LinuxWebKitMemoryPolicy {
+    pub memory_limit_mb: u32,
+    pub conservative_threshold: f64,
+    pub strict_threshold: f64,
+    pub poll_interval_secs: f64,
+    pub kill_threshold: f64,
+}
+
+/// Resolves WebKitGTK memory pressure limits and thresholds for the detected `RamTier`.
+pub fn resolve_webkit_memory_policy(tier: RamTier) -> LinuxWebKitMemoryPolicy {
+    match tier {
+        RamTier::Low => LinuxWebKitMemoryPolicy {
+            memory_limit_mb: 256,
+            conservative_threshold: 0.45,
+            strict_threshold: 0.70,
+            poll_interval_secs: 10.0,
+            kill_threshold: 0.0,
+        },
+        RamTier::Standard => LinuxWebKitMemoryPolicy {
+            memory_limit_mb: 384,
+            conservative_threshold: 0.50,
+            strict_threshold: 0.75,
+            poll_interval_secs: 15.0,
+            kill_threshold: 0.0,
+        },
+        RamTier::High => LinuxWebKitMemoryPolicy {
+            memory_limit_mb: 512,
+            conservative_threshold: 0.55,
+            strict_threshold: 0.80,
+            poll_interval_secs: 30.0,
+            kill_threshold: 0.0,
+        },
+    }
 }
 
 /// Pure state machine for Tier-2 XComposite `overlay-add` cadence, 90-tick backoff, and 30-tick watchdog.
@@ -286,5 +324,24 @@ mod tests {
         }
         assert_eq!(s.consecutive_resets, 2);
         assert!(!s.overlay_visible);
+    }
+
+    #[test]
+    fn webkit_memory_policy_scales_monotonically_with_ram_tier() {
+        let low = resolve_webkit_memory_policy(RamTier::Low);
+        let standard = resolve_webkit_memory_policy(RamTier::Standard);
+        let high = resolve_webkit_memory_policy(RamTier::High);
+
+        assert!(low.memory_limit_mb <= standard.memory_limit_mb);
+        assert!(standard.memory_limit_mb <= high.memory_limit_mb);
+
+        for policy in [low, standard, high] {
+            assert!(policy.memory_limit_mb > 0);
+            assert!(policy.conservative_threshold > 0.0);
+            assert!(policy.conservative_threshold < policy.strict_threshold);
+            assert!(policy.strict_threshold < 1.0);
+            assert!(policy.poll_interval_secs > 0.0);
+            assert!(policy.kill_threshold == 0.0 || policy.kill_threshold > policy.strict_threshold);
+        }
     }
 }

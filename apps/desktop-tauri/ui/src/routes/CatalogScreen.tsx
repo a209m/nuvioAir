@@ -1,5 +1,7 @@
+import { createWindowVirtualizer } from "@tanstack/solid-virtual";
 import {
   createEffect,
+  createMemo,
   createSignal,
   For,
   onCleanup,
@@ -20,6 +22,14 @@ import { IconBack } from "../core/icons";
 import { router } from "../core/router";
 import styles from "./CatalogScreen.module.css";
 
+function readUiScale(): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return 1;
+  const parsed = Number.parseFloat(
+    window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"),
+  );
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
 export function CatalogScreen(props: {
   launchId: number;
   title: string;
@@ -31,8 +41,8 @@ export function CatalogScreen(props: {
   let alive = true;
   let loadMoreInFlight = false;
   let scrollSaveTimer = 0;
-  let sentinelEl: HTMLDivElement | undefined;
-
+  const [sentinelEl, setSentinelEl] = createSignal<HTMLDivElement | null>(null);
+  const [gridEl, setGridEl] = createSignal<HTMLDivElement | null>(null);
   const [page, setPage] = createSignal<CatalogPageDto | null>(null);
   const [items, setItems] = createSignal<MetaPreviewDto[]>([]);
   const [loading, setLoading] = createSignal(true);
@@ -40,6 +50,66 @@ export function CatalogScreen(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [watchedSet, setWatchedSet] = createSignal<Set<string>>(new Set());
   const [librarySet, setLibrarySet] = createSignal<Set<string>>(new Set());
+  const [uiScale, setUiScale] = createSignal(readUiScale());
+  const [gridCols, setGridCols] = createSignal(5);
+  const [scrollMargin, setScrollMargin] = createSignal(0);
+
+  const measureGrid = () => {
+    const scale = readUiScale();
+    setUiScale(scale);
+    const el = gridEl();
+    if (!el || !el.isConnected || !el.ownerDocument.defaultView) {
+      const w = typeof window !== "undefined" ? Math.max(320, window.innerWidth - 56) : 1024;
+      const cellPx = (props.landscape ? 288 : 176) * scale;
+      const gapPx = 12 * scale;
+      setGridCols(Math.max(1, Math.floor((w + gapPx) / (cellPx + gapPx))));
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0) {
+      const cellPx = (props.landscape ? 288 : 176) * scale;
+      const gapPx = 12 * scale;
+      setGridCols(Math.max(1, Math.floor((rect.width + gapPx) / (cellPx + gapPx))));
+    }
+    if (rect.width > 0 || rect.height > 0) {
+      const next = Math.max(0, Math.round(rect.top + window.scrollY));
+      setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+    }
+  };
+
+  const gridRows = createMemo(() => {
+    const list = items();
+    const cols = gridCols();
+    const rows: Array<{ startIdx: number; items: MetaPreviewDto[] }> = [];
+    for (let i = 0; i < list.length; i += cols) {
+      rows.push({ startIdx: i, items: list.slice(i, i + cols) });
+    }
+    return rows;
+  });
+
+  const rowVirtualizer = createWindowVirtualizer({
+    get count() {
+      return gridRows().length;
+    },
+    get enabled() {
+      return !loading() && gridRows().length > 0;
+    },
+    get scrollMargin() {
+      return scrollMargin();
+    },
+    estimateSize: () => Math.round((props.landscape ? 186 : 332) * uiScale()),
+    overscan: 3,
+  });
+
+  const measureRow = (el: HTMLDivElement) => {
+    if (el.isConnected) {
+      rowVirtualizer.measureElement(el);
+    } else {
+      queueMicrotask(() => {
+        if (alive && el.isConnected) rowVirtualizer.measureElement(el);
+      });
+    }
+  };
 
   const defaultTarget = (): CatalogTargetDto =>
     props.target ?? {
@@ -70,6 +140,7 @@ export function CatalogScreen(props: {
       setLoading(false);
       if (res.saved_scroll_offset > 0) {
         queueMicrotask(() => {
+          measureGrid();
           window.scrollTo({ top: res.saved_scroll_offset, behavior: "auto" });
         });
       }
@@ -114,11 +185,39 @@ export function CatalogScreen(props: {
     void openCatalog();
   });
 
+  createEffect(() => {
+    void props.landscape;
+    void loading();
+    void items().length;
+    void error();
+    queueMicrotask(measureGrid);
+  });
+
+  createEffect(() => {
+    const el = sentinelEl();
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void triggerLoadMore();
+        }
+      },
+      { rootMargin: "600px" },
+    );
+    observer.observe(el);
+    onCleanup(() => observer.disconnect());
+  });
+
+  createEffect(() => {
+    const el = gridEl();
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measureGrid);
+    ro.observe(el);
+    onCleanup(() => ro.disconnect());
+  });
+
   onMount(() => {
-    const computeCols = () => {
-      const cell = props.landscape ? 300 : 188;
-      return Math.max(2, Math.floor((window.innerWidth - 56) / cell));
-    };
+    measureGrid();
 
     const onScroll = () => {
       if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
@@ -129,35 +228,24 @@ export function CatalogScreen(props: {
       const total = items().length;
       const cur = page();
       if (!cur || cur.exhausted || cur.next_skip == null || total === 0) return;
-      const thresholdItems = Math.max(18, computeCols() * 3);
+      const cols = gridCols();
+      const thresholdItems = Math.max(18, cols * 3);
       const docHeight = document.documentElement.scrollHeight;
       const viewBottom = window.scrollY + window.innerHeight;
-      const estItemHeight = props.landscape ? 185 : 300;
+      const estItemHeight = (props.landscape ? 186 : 332) * uiScale();
       const rowsRemaining = Math.max(0, (docHeight - viewBottom) / estItemHeight);
-      if (rowsRemaining * computeCols() <= thresholdItems) {
+      if (rowsRemaining * cols <= thresholdItems) {
         void triggerLoadMore();
       }
     };
 
-    const observer =
-      typeof IntersectionObserver !== "undefined" && sentinelEl
-        ? new IntersectionObserver(
-            (entries) => {
-              if (entries.some((e) => e.isIntersecting)) {
-                void triggerLoadMore();
-              }
-            },
-            { rootMargin: "600px" },
-          )
-        : null;
-    if (observer && sentinelEl) observer.observe(sentinelEl);
-
+    window.addEventListener("resize", measureGrid, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     onCleanup(() => {
       alive = false;
       if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
       void discoveryIpc.catalogSaveScroll(props.launchId, Math.round(window.scrollY));
-      observer?.disconnect();
+      window.removeEventListener("resize", measureGrid);
       window.removeEventListener("scroll", onScroll);
     });
   });
@@ -235,48 +323,74 @@ export function CatalogScreen(props: {
             }
           >
             <div
-              class={`${styles.grid} ${props.landscape ? styles.gridLandscape : ""}`}
+              ref={(el) => {
+                setGridEl(el);
+                queueMicrotask(measureGrid);
+              }}
+              class={styles.virtualList}
               data-focus-group="catalog-grid"
+              style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
             >
-              <For each={items()}>
-                {(item, idx) => {
-                  const key = stableMetaKey(item.type, item.id);
+              <For each={rowVirtualizer.getVirtualItems()}>
+                {(vRow) => {
+                  const row = () => gridRows()[vRow.index];
                   return (
-                    <PosterCard
-                      item={item}
-                      variant="grid"
-                      aspect={props.landscape ? "landscape" : undefined}
-                      watched={watchedSet().has(key)}
-                      inLibrary={librarySet().has(key)}
-                      hoverPreviewEnabled
-                      focusId={`catalog-item-${idx()}`}
-                      onOpenDetails={openDetails}
-                      onWatchedChange={(it, w) => {
-                        const k = stableMetaKey(it.type, it.id);
-                        setWatchedSet((prev) => {
-                          const n = new Set(prev);
-                          if (w) n.add(k);
-                          else n.delete(k);
-                          return n;
-                        });
-                      }}
-                      onLibraryChange={(it, lib) => {
-                        const k = stableMetaKey(it.type, it.id);
-                        setLibrarySet((prev) => {
-                          const n = new Set(prev);
-                          if (lib) n.add(k);
-                          else n.delete(k);
-                          return n;
-                        });
-                      }}
-                    />
+                    <Show when={row()}>
+                      {(r) => (
+                        <div
+                          data-index={vRow.index}
+                          ref={measureRow}
+                          class={`${styles.virtualGridRow} ${props.landscape ? styles.gridLandscape : ""}`}
+                          style={{
+                            transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                            "grid-template-columns": `repeat(${gridCols()}, min(calc(${props.landscape ? 288 : 176} * var(--dp)), 100%))`,
+                          }}
+                        >
+                          <For each={r().items}>
+                            {(item, idx) => {
+                              const key = stableMetaKey(item.type, item.id);
+                              return (
+                                <PosterCard
+                                  item={item}
+                                  variant="grid"
+                                  aspect={props.landscape ? "landscape" : undefined}
+                                  watched={watchedSet().has(key)}
+                                  inLibrary={librarySet().has(key)}
+                                  hoverPreviewEnabled
+                                  focusId={`catalog-item-${r().startIdx + idx()}`}
+                                  onOpenDetails={openDetails}
+                                  onWatchedChange={(it, w) => {
+                                    const k = stableMetaKey(it.type, it.id);
+                                    setWatchedSet((prev) => {
+                                      const n = new Set(prev);
+                                      if (w) n.add(k);
+                                      else n.delete(k);
+                                      return n;
+                                    });
+                                  }}
+                                  onLibraryChange={(it, lib) => {
+                                    const k = stableMetaKey(it.type, it.id);
+                                    setLibrarySet((prev) => {
+                                      const n = new Set(prev);
+                                      if (lib) n.add(k);
+                                      else n.delete(k);
+                                      return n;
+                                    });
+                                  }}
+                                />
+                              );
+                            }}
+                          </For>
+                        </div>
+                      )}
+                    </Show>
                   );
                 }}
               </For>
             </div>
           </Show>
 
-          <div ref={sentinelEl} class={styles.footer}>
+          <div ref={(el) => setSentinelEl(el)} class={styles.footer}>
             <Show when={loadingMore()}>
               <LoadingArc size={22} />
             </Show>

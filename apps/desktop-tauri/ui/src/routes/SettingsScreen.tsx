@@ -149,7 +149,11 @@ export interface SettingsScreenProps {
   onWipeData: () => void;
 }
 
-const DEFAULT_SETTINGS: FullSettingsDto = {
+type SystemSettingsWithUltraLow = SystemSettingsDto & {
+  ultra_low_tray_ram?: boolean;
+};
+
+const DEFAULT_SETTINGS: FullSettingsDto & { system: SystemSettingsWithUltraLow } = {
   layout: {
     layout_mode: "sidebar",
     nav_bar_style: "adaptive",
@@ -191,6 +195,7 @@ const DEFAULT_SETTINGS: FullSettingsDto = {
   },
   system: {
     minimize_to_tray: false,
+    ultra_low_tray_ram: false,
     start_on_boot: false,
     renderer_backend: "gpu-next",
     discord_rpc_enabled: false,
@@ -3558,6 +3563,29 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         onToggle={() =>
                           void patchSystem({ minimize_to_tray: !settings().system.minimize_to_tray })
                         }
+                      />
+                    </div>
+                    <div class={styles.displayCardRow}>
+                      <ToggleRow
+                        label="Ultra-Low Tray RAM Mode (Terminate UI in Tray)"
+                        description={
+                          settings().system.minimize_to_tray
+                            ? "Close the UI process while idle in tray and keep only a lightweight tray helper running. Active playback and downloads fall back to normal tray hide."
+                            : "Applies when Close to system tray is enabled."
+                        }
+                        checked={Boolean(
+                          (settings().system as SystemSettingsWithUltraLow).ultra_low_tray_ram,
+                        )}
+                        disabled={!settings().system.minimize_to_tray}
+                        onToggle={() => {
+                          if (!settings().system.minimize_to_tray) return;
+                          const cur = Boolean(
+                            (settings().system as SystemSettingsWithUltraLow).ultra_low_tray_ram,
+                          );
+                          void patchSystem({
+                            ultra_low_tray_ram: !cur,
+                          } as Partial<SystemSettingsDto>);
+                        }}
                       />
                     </div>
                   </section>

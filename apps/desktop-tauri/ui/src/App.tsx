@@ -19,6 +19,7 @@ import {
 import { DesktopTopBar } from "./components/DesktopTopBar";
 import { OverlayScrollbar } from "./components/OverlayScrollbar";
 import { WindowTitlebar } from "./components/WindowTitlebar";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   hasActiveToasts,
@@ -64,6 +65,7 @@ import {
   normalizeError,
   parseAppDeepLinkPayload,
   setRuntimeOsHint,
+  setRuntimeRamTierHint,
 } from "./core/ipc";
 import { mediaEnginesIpc } from "./core/mediaEnginesIpc";
 import {
@@ -109,6 +111,7 @@ import type {
   TelemetrySnapshot,
   ThemeId,
   ThemeSettings,
+  UiResumeStateDto,
 } from "./core/types";
 import { HomeScreen } from "./routes/HomeScreen";
 
@@ -184,6 +187,136 @@ const ShuffleSheet = lazy(() =>
 const StreamsScreen = lazy(() =>
   import("./routes/StreamsScreen").then((m) => ({ default: m.StreamsScreen })),
 );
+
+const SAFE_RESUME_SEG = /^[A-Za-z0-9._:~-]+$/;
+
+function serializeResumeRoute(route: AppRoute, activeTab: TabName): string {
+  switch (route.name) {
+    case "Tabs": {
+      const tab = route.tab ?? activeTab;
+      if (tab === "Search") return "/search";
+      if (tab === "Library") return "/library";
+      if (tab === "Settings") return "/settings";
+      return "/home";
+    }
+    case "Detail":
+      return SAFE_RESUME_SEG.test(route.type) && SAFE_RESUME_SEG.test(route.id)
+        ? `/detail/${route.type}/${route.id}`
+        : "/home";
+    case "Discover":
+      return "/discover";
+    case "Collections":
+      return "/collections";
+    case "Calendar":
+      return "/calendar";
+    case "Downloads":
+      return "/downloads";
+    case "Addons":
+      return "/addons";
+    case "Plugins":
+      return "/plugins";
+    case "MediaServers":
+      return "/media-servers";
+    case "WatchParty":
+      return route.code && SAFE_RESUME_SEG.test(route.code)
+        ? `/watch-party/${route.code}`
+        : "/watch-party";
+    case "Membership":
+      return "/membership";
+    case "Notifications":
+      return "/notifications";
+    case "SettingsDestination":
+      return route.pageName && SAFE_RESUME_SEG.test(route.pageName)
+        ? `/settings/${route.pageName}`
+        : "/settings";
+    default:
+      return "/home";
+  }
+}
+
+function applyResumedRoute(rawRoute: string): boolean {
+  const clean = rawRoute.trim().replace(/\/+$/, "") || "/home";
+  const lower = clean.toLowerCase();
+  if (lower === "/home") {
+    router.selectTab("Home");
+    return true;
+  }
+  if (lower === "/search") {
+    router.selectTab("Search");
+    return true;
+  }
+  if (lower === "/library") {
+    router.selectTab("Library");
+    return true;
+  }
+  if (lower === "/settings") {
+    router.selectTab("Settings");
+    return true;
+  }
+  if (lower === "/discover") {
+    router.push({ name: "Discover" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/collections") {
+    router.push({ name: "Collections" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/calendar") {
+    router.push({ name: "Calendar" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/downloads") {
+    router.push({ name: "Downloads" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/addons") {
+    router.push({ name: "Addons" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/plugins") {
+    router.push({ name: "Plugins" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/media-servers" || lower === "/servers") {
+    router.push({ name: "MediaServers" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/membership") {
+    router.push({ name: "Membership" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/notifications") {
+    router.push({ name: "Notifications" }, { launchSingleTop: true });
+    return true;
+  }
+  if (lower === "/watch-party") {
+    router.push({ name: "WatchParty" }, { launchSingleTop: true });
+    return true;
+  }
+  const parts = clean.split("/").filter(Boolean);
+  if (parts[0]?.toLowerCase() === "watch-party" && parts.length === 2 && SAFE_RESUME_SEG.test(parts[1])) {
+    router.push({ name: "WatchParty", code: parts[1] }, { launchSingleTop: true });
+    return true;
+  }
+  if (parts[0]?.toLowerCase() === "detail" && parts.length === 3 && SAFE_RESUME_SEG.test(parts[1]) && SAFE_RESUME_SEG.test(parts[2])) {
+    router.push({ name: "Detail", type: parts[1], id: parts[2] }, { launchSingleTop: true });
+    return true;
+  }
+  if (parts[0]?.toLowerCase() === "settings" && parts.length === 2 && SAFE_RESUME_SEG.test(parts[1])) {
+    router.push(
+      {
+        name: "SettingsDestination",
+        preferredTabName: "Settings",
+        destination: "page",
+        pageName: parts[1],
+        title: parts[1],
+      },
+      { launchSingleTop: true },
+    );
+    return true;
+  }
+  return false;
+}
 
 function RouteFallback() {
   return (
@@ -373,6 +506,104 @@ export function App() {
   });
   const [splashVisible, setSplashVisible] = createSignal(true);
   const [bootstrapped, setBootstrapped] = createSignal(!isTauriRuntime());
+  const [resumeHydrationDone, setResumeHydrationDone] = createSignal(!isTauriRuntime());
+  let didStartResumeHydration = false;
+  let startupAutoPlayActive = false;
+
+  createEffect(() => {
+    if (
+      !isTauriRuntime() ||
+      didStartResumeHydration ||
+      !bootstrapped() ||
+      gate() !== "main" ||
+      startupLockedProfileIndex() !== null
+    ) {
+      return;
+    }
+    didStartResumeHydration = true;
+    void invoke<UiResumeStateDto | null>("take_ui_resume_state")
+      .then((saved) => {
+        if (
+          !saved ||
+          appDisposed ||
+          startupAutoPlayActive ||
+          deferredFileDrop !== null ||
+          deferredDeepLinks.length > 0 ||
+          playerActive() ||
+          gate() !== "main"
+        ) {
+          return;
+        }
+        const cur = router.getSnapshot();
+        if (cur.current.route.name !== "Tabs" || cur.activeTab !== "Home") {
+          return;
+        }
+        const restoreRouteAndScroll = () => {
+          if (
+            applyResumedRoute(saved.route) &&
+            Number.isFinite(saved.scroll_anchor) &&
+            saved.scroll_anchor > 0 &&
+            typeof requestAnimationFrame !== "undefined"
+          ) {
+            const anchor = saved.scroll_anchor;
+            requestAnimationFrame(() => {
+              window.scrollTo({ top: anchor, behavior: "instant" as ScrollBehavior });
+            });
+          }
+        };
+        if (saved.profile_index >= 1 && saved.profile_index !== activeProfileIndex()) {
+          void switchProfile(saved.profile_index, true, false).then((ok) => {
+            if (ok && !appDisposed) restoreRouteAndScroll();
+          });
+        } else {
+          restoreRouteAndScroll();
+        }
+      })
+      .catch((err) => {
+        console.debug("take_ui_resume_state failed:", normalizeError(err));
+      })
+      .finally(() => {
+        if (!appDisposed) setResumeHydrationDone(true);
+      });
+  });
+
+  createEffect(() => {
+    if (
+      !isTauriRuntime() ||
+      !resumeHydrationDone() ||
+      gate() !== "main" ||
+      startupLockedProfileIndex() !== null
+    ) {
+      return;
+    }
+    const route = serializeResumeRoute(currentRoute(), navSnap().activeTab);
+    const profileIndex = activeProfileIndex();
+    const persist = (anchor: number) => {
+      void invoke("save_ui_resume_state", {
+        route,
+        profileIndex,
+        scrollAnchor: anchor,
+      }).catch((err) => {
+        console.debug("save_ui_resume_state failed:", normalizeError(err));
+      });
+    };
+    persist(untrack(() => (typeof window !== "undefined" ? Math.max(0, window.scrollY) : 0)));
+    if (typeof window !== "undefined") {
+      let scrollTimer: number | undefined;
+      const onScroll = () => {
+        if (scrollTimer !== undefined) window.clearTimeout(scrollTimer);
+        scrollTimer = window.setTimeout(() => {
+          scrollTimer = undefined;
+          persist(Math.max(0, window.scrollY));
+        }, 500);
+      };
+      window.addEventListener("scroll", onScroll, { passive: true });
+      onCleanup(() => {
+        if (scrollTimer !== undefined) window.clearTimeout(scrollTimer);
+        window.removeEventListener("scroll", onScroll);
+      });
+    }
+  });
   const [pendingUpdate, setPendingUpdate] = createSignal<UpdateCheckDto | null>(null);
   const [updatePromptOpen, setUpdatePromptOpen] = createSignal(false);
   const [installingUpdate, setInstallingUpdate] = createSignal(false);
@@ -1419,6 +1650,7 @@ export function App() {
   ) => {
     setRuntime(res.runtime);
     setRuntimeOsHint(res.runtime.os);
+    setRuntimeRamTierHint(res.runtime.ram_tier);
     applyThemeSettings(res.theme);
     const nextPrefs: ShellPrefs = {
       nav_bar_style: res.nav_bar_style,
@@ -1737,6 +1969,7 @@ export function App() {
           .appReady()
           .then((res) => {
             if (disposed) return;
+            startupAutoPlayActive = Boolean(res.runtime.auto_play_path);
             batch(() => {
               applyBootstrapState(res);
               if (

@@ -200,6 +200,34 @@
   grid-template-columns: repeat(auto-fill, minmax(calc(168 * var(--dp)), 1fr));
 }
 
+.virtualList {
+  position: relative;
+  width: 100%;
+}
+
+.virtualGridRow {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  display: grid;
+  column-gap: calc(12 * var(--dp));
+  padding-block-end: calc(18 * var(--dp));
+}
+
+.virtualSearchRow {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding-block-end: calc(16 * var(--dp));
+}
+
+.virtualGridRow:hover,
+.virtualGridRow:focus-within,
+.virtualSearchRow:hover,
+.virtualSearchRow:focus-within {
+  z-index: 2;
+}
+
 .skeletonCard {
   aspect-ratio: 0.675 / 1;
   border-radius: calc(12 * var(--dp));

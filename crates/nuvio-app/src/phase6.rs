@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nuvio_core::{AppError, PackDownloadSpec, PackProgress};
 use nuvio_p2p::{
@@ -346,6 +347,7 @@ pub struct SiloLoginInput {
 pub(crate) struct PendingPlexAuth {
     pub server: PlexServer,
     pub account: PlexAccount,
+    pub created_at: Instant,
 }
 
 // ---- Downloads DTOs ----
@@ -1639,9 +1641,11 @@ impl AppFacade {
             auth_url,
             expires_at_ms: pin.expires_at_ms,
         };
-        if let Ok(mut guard) = self.plex_pending_pins.lock() {
-            guard.insert(pin.id, pin);
-        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.insert_plex_pending_pin(pin.id, pin, now_ms);
         Ok(dto)
     }
 
@@ -1688,28 +1692,29 @@ impl AppFacade {
                     g.remove(&key);
                 }
                 let mut options = Vec::with_capacity(resources.len());
-                if let Ok(mut auth_map) = self.plex_pending_auth.lock() {
-                    for srv in resources {
-                        let addresses: Vec<String> =
-                            srv.addresses.iter().map(|a| a.uri.clone()).collect();
-                        let address = addresses.first().cloned().unwrap_or_default();
-                        let local = srv.addresses.iter().any(|a| a.local);
-                        options.push(PlexServerCandidateDto {
-                            machine_id: srv.machine_id.clone(),
-                            name: srv.name.clone(),
-                            address,
-                            addresses,
-                            owned: srv.owned,
-                            local,
-                        });
-                        auth_map.insert(
-                            srv.machine_id.clone(),
-                            PendingPlexAuth {
-                                server: srv,
-                                account: account.clone(),
-                            },
-                        );
-                    }
+                let now = Instant::now();
+                for srv in resources {
+                    let addresses: Vec<String> =
+                        srv.addresses.iter().map(|a| a.uri.clone()).collect();
+                    let address = addresses.first().cloned().unwrap_or_default();
+                    let local = srv.addresses.iter().any(|a| a.local);
+                    options.push(PlexServerCandidateDto {
+                        machine_id: srv.machine_id.clone(),
+                        name: srv.name.clone(),
+                        address,
+                        addresses,
+                        owned: srv.owned,
+                        local,
+                    });
+                    self.insert_plex_pending_auth(
+                        srv.machine_id.clone(),
+                        PendingPlexAuth {
+                            server: srv,
+                            account: account.clone(),
+                            created_at: now,
+                        },
+                        now,
+                    );
                 }
                 Ok(PlexPinPollDto {
                     status: "authorized".to_owned(),
@@ -1911,6 +1916,18 @@ impl AppFacade {
             .into_iter()
             .map(redact_download_item)
             .collect())
+    }
+
+    /// Returns `true` if any profile has a `Queued` or `Downloading` item.
+    pub fn has_active_downloads_any_profile(&self) -> Result<bool, AppError> {
+        self.storage.with_conn(|conn| {
+            let active: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM downloads WHERE status IN ('Queued', 'Downloading'))",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(active != 0)
+        })
     }
 
     pub async fn downloads_enqueue(

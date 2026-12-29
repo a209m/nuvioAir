@@ -84,7 +84,7 @@ struct NativeFetchOutput {
     url: String,
     headers: BTreeMap<String, String>,
     body_bytes: Vec<u8>,
-    body_text: String,
+    content_type: Option<String>,
     aborted: bool,
     error: Option<String>,
 }
@@ -96,8 +96,10 @@ impl<'js> IntoJs<'js> for NativeFetchOutput {
         obj.set("status", self.status as i32)?;
         obj.set("statusText", self.status_text)?;
         obj.set("url", self.url)?;
-        obj.set("body", self.body_text)?;
         obj.set("aborted", self.aborted)?;
+        if let Some(ct) = self.content_type {
+            obj.set("contentType", ct)?;
+        }
         if let Some(err) = self.error {
             obj.set("error", err)?;
         }
@@ -122,6 +124,15 @@ pub fn register_fetch_bridge(ctx: &Ctx<'_>, config: FetchBridgeConfig) -> JsResu
         "__parse_url",
         Func::from(|url_str: String, base: Opt<String>| -> String {
             parse_url_json(&url_str, base.0.as_deref())
+        }),
+    )?;
+
+    // __decode_fetch_text(arrayBuffer, contentType?) -> decoded string without detaching buffer
+    globals.set(
+        "__decode_fetch_text",
+        Func::from(|buf: ArrayBuffer<'_>, content_type: Opt<Option<String>>| -> String {
+            let bytes = buf.as_bytes().unwrap_or(&[]);
+            decode_text_with_content_type(bytes, content_type.0.flatten().as_deref())
         }),
     )?;
 
@@ -205,7 +216,7 @@ pub fn register_fetch_bridge(ctx: &Ctx<'_>, config: FetchBridgeConfig) -> JsResu
                                                     url: redact_sensitive(&url),
                                                     headers: BTreeMap::new(),
                                                     body_bytes: Vec::new(),
-                                                    body_text: String::new(),
+                                                    content_type: None,
                                                     aborted: false,
                                                     error: Some(safe_err),
                                                 }
@@ -235,7 +246,7 @@ fn aborted_fetch_output(url: &str) -> NativeFetchOutput {
         url: redact_sensitive(url),
         headers: BTreeMap::new(),
         body_bytes: Vec::new(),
-        body_text: String::new(),
+        content_type: None,
         aborted: true,
         error: Some("The operation was aborted.".to_owned()),
     }
@@ -382,10 +393,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
             raw_bytes.extend_from_slice(&chunk);
         }
 
-        let body_text = decode_text_with_content_type(
-            &raw_bytes,
-            resp_headers.get("content-type").map(String::as_str),
-        );
+        let content_type = resp_headers.get("content-type").cloned();
 
         return Ok(NativeFetchOutput {
             ok: status.is_success(),
@@ -394,7 +402,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
             url: resp_url,
             headers: resp_headers,
             body_bytes: raw_bytes,
-            body_text,
+            content_type,
             aborted: false,
             error: None,
         });

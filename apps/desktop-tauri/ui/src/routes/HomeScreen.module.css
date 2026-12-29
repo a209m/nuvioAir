@@ -479,6 +479,31 @@ html[dir="rtl"] .heroLogo {
   padding-block-start: 0;
 }
 
+.virtualRowsList {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.virtualShelfRow {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding-block-end: calc(24 * var(--dp));
+}
+
+.virtualShelfRow:hover,
+.virtualShelfRow:focus-within {
+  z-index: 2;
+}
+
+.virtualShelfRow > .section {
+  content-visibility: visible;
+  contain-intrinsic-block-size: none;
+  padding-block: 0;
+  margin-block: 0;
+}
+
 .section {
   display: flex;
   flex-direction: column;
