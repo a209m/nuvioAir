@@ -683,7 +683,7 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
                     type="button"
                     class={primitiveStyles.btnSecondary}
                     data-focus-id="sync-activity-now"
-                    disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
+                    disabled={!isSignedInAccount() || syncBusy() || Boolean(props.syncStatus?.refreshing)}
                     onClick={() => void triggerSync("activity")}
                   >
                     Sync Activity
@@ -692,7 +692,7 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
                     type="button"
                     class={primitiveStyles.btnPrimary}
                     data-focus-id="sync-full-now"
-                    disabled={syncBusy() || Boolean(props.syncStatus?.refreshing)}
+                    disabled={!isSignedInAccount() || syncBusy() || Boolean(props.syncStatus?.refreshing)}
                     onClick={() => void triggerSync("full")}
                   >
                     <Show

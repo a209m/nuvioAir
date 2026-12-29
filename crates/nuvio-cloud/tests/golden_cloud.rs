@@ -1034,6 +1034,7 @@ async fn profiles_cap_pin_vault_isolation_and_remembered_startup() {
     // RememberedStartup routing.
     let list = profiles.state().await.profiles;
     assert_eq!(remembered_startup(&list, false, true, 1), RememberedStartup::ChooseProfile);
+    assert_eq!(remembered_startup(&list, true, false, 1), RememberedStartup::ChooseProfile);
     assert!(matches!(remembered_startup(&list, true, true, 1), RememberedStartup::Unlock(_)));
     assert!(matches!(remembered_startup(&list, true, true, 2), RememberedStartup::Enter(_)));
 

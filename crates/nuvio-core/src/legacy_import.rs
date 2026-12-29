@@ -210,10 +210,17 @@ fn import_store_entries(
     match base_store_name.as_str() {
         "nuvio_auth" => {
             let mut flags = Map::new();
+            let mut deferred_session_flags: Vec<(String, Value)> = Vec::new();
+            let mut local_session_migrated = false;
             for (k, v) in entries {
+                if k == "anonymous_user_id" {
+                    // Never auto-sign a fresh NuvioAir install into Guest Mode from legacy prefs.
+                    continue;
+                }
                 if looks_like_secret_key(k) || looks_like_session_json(v) {
                     let vault_key = if looks_like_session_json(v) {
                         report.session_migrated = true;
+                        local_session_migrated = true;
                         "supabase:session:legacy".to_owned()
                     } else {
                         format!("auth:{k}")
@@ -228,7 +235,16 @@ fn import_store_entries(
                         &mut parsed,
                         &mut report.secrets_migrated_count,
                     )?;
-                    flags.insert(k.clone(), parsed);
+                    if k == "had_account_session" || k == "signed_out_notice" {
+                        deferred_session_flags.push((k.clone(), parsed));
+                    } else {
+                        flags.insert(k.clone(), parsed);
+                    }
+                }
+            }
+            if local_session_migrated {
+                for (k, v) in deferred_session_flags {
+                    flags.insert(k, v);
                 }
             }
             if !flags.is_empty() {
@@ -1287,5 +1303,32 @@ mod tests {
         );
         let db_bytes = fs::read(paths.db_path()).unwrap();
         assert!(!db_bytes.windows(20).any(|w| w == b"AUTH_JSON_SECRET_888"));
+    }
+
+    #[test]
+    fn legacy_auth_skips_anonymous_user_id_and_orphan_session_flags() {
+        let tmp = TestDir::new("legacy_auth_skip_guest");
+        let legacy = tmp.0.join("Nuvio");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("nuvio_auth.properties"),
+            b"anonymous_user_id=anon-uuid-123\nhad_account_session=true\nsigned_out_notice=true\ncustom_flag=kept\n",
+        )
+        .unwrap();
+
+        let paths = AppPaths::from_roots(tmp.0.join("NuvioAir"), tmp.0.join("Cache"), Some(legacy.clone()));
+        let storage = AppStorage::open_with_key_provider(paths, Arc::new(MemoryKeyProvider::new())).unwrap();
+
+        let report = import_legacy_from_dir(&storage, &legacy, &[])
+            .unwrap()
+            .expect("import runs");
+        assert!(!report.session_migrated);
+
+        let flags_raw = storage.get_kv("auth_flags").unwrap().unwrap();
+        let flags: Value = serde_json::from_str(&flags_raw).unwrap();
+        assert!(flags.get("anonymous_user_id").is_none());
+        assert!(flags.get("had_account_session").is_none());
+        assert!(flags.get("signed_out_notice").is_none());
+        assert_eq!(flags.get("custom_flag").and_then(Value::as_str), Some("kept"));
     }
 }

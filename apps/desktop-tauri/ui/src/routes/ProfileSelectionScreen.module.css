@@ -237,6 +237,11 @@
   background: var(--avatar-color, var(--accent));
 }
 
+.avatarCircleCustomImage {
+  border: none;
+  background: color-mix(in srgb, var(--avatar-color, var(--accent)) 15%, transparent);
+}
+
 .avatarFallbackIcon {
   width: calc(46 * var(--dp));
   height: calc(46 * var(--dp));

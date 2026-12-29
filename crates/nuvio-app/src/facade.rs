@@ -635,6 +635,8 @@ pub struct AppFacade {
     pub(crate) log_ring: LogRingBuffer,
     pub(crate) sentry_config: Mutex<SentryConfig>,
     pub(crate) profile_switch_mutex: tokio::sync::Mutex<()>,
+    pub(crate) startup_hydrated: tokio::sync::Mutex<bool>,
+    pub(crate) auth_revision: std::sync::atomic::AtomicU64,
     pub(crate) unlocked_profiles: Mutex<HashSet<i64>>,
     pub(crate) device_link_sessions: Mutex<HashMap<String, DeviceLinkPending>>,
     pub(crate) mdblist_oauth_sessions: Mutex<HashMap<String, MdbListOAuthPending>>,
@@ -1155,6 +1157,8 @@ impl AppFacade {
             log_ring,
             sentry_config: Mutex::new(sentry_config),
             profile_switch_mutex: tokio::sync::Mutex::new(()),
+            startup_hydrated: tokio::sync::Mutex::new(false),
+            auth_revision: std::sync::atomic::AtomicU64::new(0),
             unlocked_profiles: Mutex::new(HashSet::new()),
             device_link_sessions: Mutex::new(HashMap::new()),
             mdblist_oauth_sessions: Mutex::new(HashMap::new()),
@@ -1295,12 +1299,14 @@ impl AppFacade {
         let meta = load_profile_meta_sync(&self.storage);
         let remember_last_profile = meta.effective_remember_last_profile();
         let startup_routing = compute_startup_routing(
+            &auth,
             &profiles,
             remember_last_profile,
             meta.has_ever_selected_profile,
             active_profile_index,
         );
         let member_access = load_member_access_dto_sync(&self.storage, &auth);
+        let auth_revision = self.auth_revision.load(std::sync::atomic::Ordering::SeqCst);
 
         Ok(BootstrapState {
             startup_ms,
@@ -1330,6 +1336,7 @@ impl AppFacade {
             pending_deep_links,
             legacy_import,
             using_fallback_vault: self.storage.vault().using_fallback_vault(),
+            auth_revision,
         })
     }
 
@@ -1716,6 +1723,7 @@ impl AppFacade {
         if let Ok(mut u) = self.unlocked_profiles.lock() {
             u.clear();
         }
+        self.auth_revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut m) = self.device_link_sessions.lock() {
             m.clear();
         }
@@ -1746,6 +1754,7 @@ impl AppFacade {
     }
 
     pub(crate) fn emit_post_wipe_events(&self) {
+        self.auth_revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.host.emit_event(AppEvent::AuthChanged {
             state: AuthStateDto::Unauthenticated {
                 signed_out_notice: false,
@@ -2004,32 +2013,39 @@ fn load_member_access_dto_sync(storage: &AppStorage, auth: &AuthStateDto) -> Mem
 }
 
 fn compute_startup_routing(
+    auth: &AuthStateDto,
     profiles: &[ProfileSummary],
     remember_last_profile: bool,
     has_ever_selected_profile: bool,
     active_profile_index: i64,
 ) -> RememberedStartupDto {
-    if !remember_last_profile {
-        return RememberedStartupDto::ChooseProfile;
+    if !matches!(auth, AuthStateDto::Authenticated { .. }) {
+        return RememberedStartupDto::RequireAuth;
     }
-    if !has_ever_selected_profile && profiles.len() > 1 {
-        return RememberedStartupDto::ChooseProfile;
+    if remember_last_profile && has_ever_selected_profile {
+        return match profiles.iter().find(|p| p.profile_index == active_profile_index) {
+            Some(profile) if profile.pin_enabled => RememberedStartupDto::Unlock {
+                profile_index: profile.profile_index,
+            },
+            Some(profile) => RememberedStartupDto::Enter {
+                profile_index: profile.profile_index,
+            },
+            None => RememberedStartupDto::ChooseProfile,
+        };
     }
-    let Some(profile) = profiles
-        .iter()
-        .find(|p| p.profile_index == active_profile_index)
-    else {
-        return RememberedStartupDto::ChooseProfile;
-    };
-    if profile.pin_enabled {
-        RememberedStartupDto::Unlock {
-            profile_index: profile.profile_index,
+    // Matches AppGate.kt:412-421: single profile enters/unlocks directly after RememberedStartup.None.
+    if profiles.len() == 1 {
+        let only = &profiles[0];
+        if only.pin_enabled {
+            return RememberedStartupDto::Unlock {
+                profile_index: only.profile_index,
+            };
         }
-    } else {
-        RememberedStartupDto::Enter {
-            profile_index: profile.profile_index,
-        }
+        return RememberedStartupDto::Enter {
+            profile_index: only.profile_index,
+        };
     }
+    RememberedStartupDto::ChooseProfile
 }
 
 pub(crate) const KV_ACTIVE_PROFILE_INDEX_KEY: &str = KV_ACTIVE_PROFILE_INDEX;

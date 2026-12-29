@@ -256,6 +256,7 @@ impl AppFacade {
     }
 
     fn emit_auth_changed(&self, dto: AuthStateDto) {
+        self.auth_revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.host.emit_event(AppEvent::AuthChanged { state: dto });
     }
 
@@ -273,13 +274,16 @@ impl AppFacade {
 
     // ---- Startup & Reactive Watchers ----
 
-    /// Spawns reactive watchers (auth/sync/network) and runs non-blocking startup hydration.
-    /// Safe to invoke inside any Tokio runtime (Tauri `async_runtime::spawn` or tests).
-    pub async fn run_background_startup(self: &std::sync::Arc<Self>) {
-        self.ensure_watchers_started();
-
+    /// Hydrates local auth, cached profiles (owner-checked), avatar cache, and background cache
+    /// behind a single mutex barrier shared by `app_ready` and `run_background_startup`.
+    pub async fn hydrate_local_startup_state(&self) {
+        let mut hydrated = self.startup_hydrated.lock().await;
+        if *hydrated {
+            return;
+        }
         let _ = self.auth_repo.initialize().await;
-        let _ = self.profile_repo.load_cached().await;
+        let owner = self.auth_repo.state().user_id().map(str::to_owned);
+        let _ = self.profile_repo.load_cached_for_user(owner.as_deref()).await;
 
         let active_idx = self.profile_repo.active_profile_index() as i64;
         if active_idx != self.active_profile_index() {
@@ -299,9 +303,39 @@ impl AppFacade {
             }
         }
 
+        let is_registered = self.auth_repo.state().is_registered_authenticated();
+        let _ = self.avatar_repo.hydrate_from_cache(is_registered).await;
+        if is_registered {
+            let _ = self.profile_bg_repo.hydrate_from_cache().await;
+        }
+        self.auth_revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *hydrated = true;
+    }
+
+    /// Spawns reactive watchers (auth/sync/network) and runs non-blocking startup hydration.
+    /// Safe to invoke inside any Tokio runtime (Tauri `async_runtime::spawn` or tests).
+    pub async fn run_background_startup(self: &std::sync::Arc<Self>) {
+        self.ensure_watchers_started();
+        self.hydrate_local_startup_state().await;
+
         let auth_dto = self.current_auth_dto().await;
         self.emit_auth_changed(auth_dto);
         self.emit_profiles_changed().await;
+
+        // Public standard avatar catalog warms on startup even before sign-in (matches AppGate.kt).
+        let this_avatars = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let is_reg = this_avatars.auth_repo.state().is_registered_authenticated();
+            let entitlements = if is_reg {
+                this_avatars.member_access_repo.access().await.entitlements
+            } else {
+                nuvio_cloud::CosmeticEntitlements::default()
+            };
+            let _ = this_avatars
+                .avatar_repo
+                .refresh_avatars(&entitlements, false, is_reg)
+                .await;
+        });
 
         let auth_state = self.auth_repo.state();
         if let AuthState::Authenticated {
@@ -848,6 +882,7 @@ impl AppFacade {
             .await
             .map_err(|e| AppError::InvalidArgument(e.message))?;
         let hint = mask_hint(&cfg.publishable_key).unwrap_or_default();
+        let is_public_host = cfg.is_public_host();
         Ok(DiscoveredServerDto {
             version: 1,
             service: "nuvio".to_owned(),
@@ -861,6 +896,7 @@ impl AppFacade {
                 watch_party: cfg.capabilities.watch_party,
             },
             discovery_url: cfg.discovery_url.unwrap_or_default(),
+            is_public_host,
         })
     }
 
@@ -1020,7 +1056,8 @@ impl AppFacade {
         if let Some(ref sfx) = self.sfx {
             sfx.set_enabled(preserved_sound);
         }
-        let _ = self.profile_repo.load_cached().await;
+        *self.startup_hydrated.lock().await = false;
+        self.hydrate_local_startup_state().await;
 
         let auth_dto = self.current_auth_dto().await;
         self.emit_auth_changed(auth_dto);
@@ -1431,7 +1468,8 @@ impl AppFacade {
             .set_pin(index as i32, &valid_pin, valid_current.as_deref())
             .await;
         if res.unlocked {
-            self.set_profile_unlocked(index, false);
+            // Keep the current edit session unlocked so Save/Delete right after setting a PIN succeeds.
+            self.set_profile_unlocked(index, true);
             self.emit_profiles_changed().await;
         }
         Ok(PinVerifyResultDto {
@@ -1492,14 +1530,27 @@ impl AppFacade {
     }
 
     pub async fn profile_list_avatars(&self) -> Result<Vec<AvatarCatalogItemDto>, AppError> {
-        let access = self.member_access_repo.access().await;
-        if self.auth_repo.state().is_registered_authenticated() {
-            let _ = self
-                .avatar_repo
-                .refresh_avatars(&access.entitlements, false)
-                .await;
-        }
-        let items = self.avatar_repo.avatars().await;
+        let is_registered = self.auth_repo.state().is_registered_authenticated();
+        let entitlements = if is_registered {
+            self.member_access_repo.access().await.entitlements
+        } else {
+            nuvio_cloud::CosmeticEntitlements::default()
+        };
+        let items = match self
+            .avatar_repo
+            .refresh_avatars(&entitlements, false, is_registered)
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                let cached = self.avatar_repo.avatars().await;
+                if !cached.is_empty() {
+                    cached
+                } else {
+                    return Err(AppError::Network(err.to_string()));
+                }
+            }
+        };
         Ok(items
             .into_iter()
             .map(|item| {
@@ -1540,6 +1591,7 @@ impl AppFacade {
         {
             return Ok(Vec::new());
         }
+        let _ = self.profile_bg_repo.hydrate_from_cache().await;
         if self.auth_repo.state().is_registered_authenticated()
             && self.profile_bg_repo.catalog().await.is_empty()
         {
@@ -1696,8 +1748,8 @@ impl AppFacade {
 
         self.clear_in_memory_caches_after_wipe();
         self.auth_repo.clear_error();
-        let _ = self.auth_repo.initialize().await;
-        let _ = self.profile_repo.load_cached().await;
+        *self.startup_hydrated.lock().await = false;
+        self.hydrate_local_startup_state().await;
         self.emit_post_wipe_events();
         Ok(())
     }
@@ -2909,6 +2961,7 @@ mod tests {
                     watch_party: false,
                 },
                 discovery_url: "https://selfhosted.example.com/.well-known/nuvio".to_owned(),
+                is_public_host: false,
             })
             .await
             .unwrap();
@@ -3185,6 +3238,7 @@ mod tests {
                         watch_party: false,
                     },
                     discovery_url: "".to_owned(),
+                    is_public_host: false,
                 })
                 .await
                 .is_err()
@@ -3208,6 +3262,7 @@ mod tests {
                     watch_party: false,
                 },
                 discovery_url: "https://selfhosted.example.com/.well-known/nuvio".to_owned(),
+                is_public_host: false,
             })
             .await
             .unwrap();
@@ -3404,20 +3459,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_auto_enters_last_profile_and_honors_explicit_opt_out() {
+    async fn startup_requires_auth_then_respects_remember_last_default_off() {
         let (_dir, _host, facade) = setup_facade("startup_auto_enter", "http://127.0.0.1:9");
-        facade.auth_sign_in_offline_guest().await.unwrap();
         let rt = crate::state::RuntimeInfo::collect("same-hwnd".to_owned(), Some(10.0), None);
 
-        // 1. Fresh install defaults to remember_last_profile = true and enters single profile 1.
+        // 0. Unauthenticated / loading startup ALWAYS returns RequireAuth (never Enter).
+        let boot_unauth = facade.bootstrap(9.0, rt.clone()).unwrap();
+        assert_eq!(boot_unauth.startup_routing, RememberedStartupDto::RequireAuth);
+
+        facade.auth_sign_in_offline_guest().await.unwrap();
+
+        // 1. Fresh install defaults to remember_last_profile = false; single unlocked profile enters directly.
         let boot = facade.bootstrap(10.0, rt.clone()).unwrap();
-        assert!(boot.remember_last_profile);
+        assert!(!boot.remember_last_profile);
         assert_eq!(
             boot.startup_routing,
             RememberedStartupDto::Enter { profile_index: 1 }
         );
 
-        // 2. Legacy row written before auto-remember became default still upgrades cleanly.
+        // 2. Legacy row with remember_last_profile_enabled=false stays false (upstream parity).
         facade
             .storage()
             .set_kv(
@@ -3426,21 +3486,13 @@ mod tests {
             )
             .unwrap();
         let boot_legacy = facade.bootstrap(11.0, rt.clone()).unwrap();
-        assert!(boot_legacy.remember_last_profile);
+        assert!(!boot_legacy.remember_last_profile);
         assert_eq!(
             boot_legacy.startup_routing,
             RememberedStartupDto::Enter { profile_index: 1 }
         );
 
-        // 3. Explicit opt-out persists remember_last_profile_explicit = true across load_cached + persist_meta.
-        facade.profile_set_remember_last(false).await.unwrap();
-        let _ = facade.profile_repo.load_cached().await;
-        facade.switch_profile_async(1).await.unwrap();
-        let boot_off = facade.bootstrap(12.0, rt.clone()).unwrap();
-        assert!(!boot_off.remember_last_profile);
-        assert_eq!(boot_off.startup_routing, RememberedStartupDto::ChooseProfile);
-
-        // 4. Multi-profile with has_ever_selected_profile = false asks once until even same index 1 is selected.
+        // 3. Explicit remember_last = true with multi-profile & has_ever_selected_profile = false asks once.
         facade.profile_set_remember_last(true).await.unwrap();
         facade
             .profile_create(ProfileCreateInput {
@@ -3453,11 +3505,14 @@ mod tests {
             })
             .await
             .unwrap();
+        let guest_uid = facade.auth_repo.state().user_id().unwrap_or_default().to_owned();
         facade
             .storage()
             .set_kv(
                 nuvio_cloud::PROFILE_META_KV_KEY,
-                r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":true,"remember_last_profile_explicit":true}"#,
+                &format!(
+                    r#"{{"user_id":"{guest_uid}","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":true,"remember_last_profile_explicit":true}}"#
+                ),
             )
             .unwrap();
         let _ = facade.profile_repo.load_cached().await;
@@ -3472,7 +3527,15 @@ mod tests {
             RememberedStartupDto::Enter { profile_index: 1 }
         );
 
+        // 4. Explicit opt-out on multi-profile returns ChooseProfile.
+        facade.profile_set_remember_last(false).await.unwrap();
+        let _ = facade.profile_repo.load_cached().await;
+        let boot_off = facade.bootstrap(14.5, rt.clone()).unwrap();
+        assert!(!boot_off.remember_last_profile);
+        assert_eq!(boot_off.startup_routing, RememberedStartupDto::ChooseProfile);
+
         // 5. PIN-enabled profile still requires Unlock (never bypassed).
+        facade.profile_set_remember_last(true).await.unwrap();
         facade
             .storage()
             .with_conn(|conn| {
@@ -3488,5 +3551,104 @@ mod tests {
             boot_locked.startup_routing,
             RememberedStartupDto::Unlock { profile_index: 1 }
         );
+    }
+
+    #[tokio::test]
+    async fn guest_profile_list_avatars_uses_public_rpc_and_set_pin_stays_unlocked() {
+        let seen_mem_rpc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_mem_srv = std::sync::Arc::clone(&seen_mem_rpc);
+        let pushed_name = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pushed_srv = std::sync::Arc::clone(&pushed_name);
+        let (base_url, srv) = spawn_mock_http(move |method, path, _body| {
+            if path.starts_with("/auth/v1/token") && method == "POST" {
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": "tok-access-1",
+                        "refresh_token": "tok-refresh-1",
+                        "token_type": "bearer",
+                        "expires_in": 3600,
+                        "user": { "id": "user-1", "email": "dev@nuvio.tv" }
+                    })
+                    .to_string(),
+                )
+            } else if path.contains("get_avatar_catalog") {
+                (
+                    200,
+                    serde_json::json!([
+                        {
+                            "id": "av-1",
+                            "display_name": "Hero",
+                            "storage_path": "core/hero.png",
+                            "category": "core",
+                            "sort_order": 1,
+                            "is_active": true,
+                            "bg_color": "#1E88E5"
+                        }
+                    ])
+                    .to_string(),
+                )
+            } else if path.contains("get_member_profile_avatar_catalog") {
+                seen_mem_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                (
+                    401,
+                    serde_json::json!({ "message": "should not call member rpc" }).to_string(),
+                )
+            } else if path.contains("sync_pull_profiles") {
+                let name = if pushed_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    "Primary Updated"
+                } else {
+                    "Primary"
+                };
+                (
+                    200,
+                    serde_json::json!([
+                        { "id": "p1", "user_id": "user-1", "profile_index": 1, "name": name, "avatar_color_hex": "#1E88E5", "pin_enabled": false }
+                    ])
+                    .to_string(),
+                )
+            } else if path.contains("sync_push_profiles") {
+                pushed_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                (200, serde_json::json!({ "ok": true }).to_string())
+            } else if path.contains("set_profile_pin") {
+                (200, serde_json::json!({ "ok": true }).to_string())
+            } else {
+                (200, serde_json::json!({}).to_string())
+            }
+        })
+        .await;
+        let (_dir, _host, facade) = setup_facade("guest_avatars_pin", &base_url);
+        facade.auth_sign_in_offline_guest().await.unwrap();
+
+        let avatars = facade.profile_list_avatars().await.unwrap();
+        assert_eq!(avatars.len(), 1);
+        assert_eq!(avatars[0].id, "av-1");
+        assert_eq!(avatars[0].image_url, "avatars/core/hero.png");
+        assert!(!seen_mem_rpc.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Registered account: setting a PIN keeps the session unlocked for immediate edit/save.
+        facade
+            .auth_sign_in_email("dev@nuvio.tv", "secret123")
+            .await
+            .unwrap();
+        let pin_res = facade.profile_set_pin(1, "1234", None).await.unwrap();
+        assert!(pin_res.unlocked);
+        assert!(facade.is_profile_unlocked(1));
+        let updated = facade
+            .profile_update(ProfileUpdateInput {
+                profile_index: 1,
+                name: "Primary Updated".to_owned(),
+                avatar_color_hex: "#1E88E5".to_owned(),
+                avatar_id: None,
+                avatar_url: None,
+                profile_background_id: None,
+                profile_background_url: None,
+                uses_primary_addons: Some(false),
+                uses_primary_plugins: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "Primary Updated");
+        srv.abort();
     }
 }

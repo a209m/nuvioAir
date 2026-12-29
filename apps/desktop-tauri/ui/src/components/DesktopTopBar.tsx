@@ -414,6 +414,27 @@ function PopupInlinePinEntry(props: {
     }
   };
 
+  onMount(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key >= "0" && e.key <= "9") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) void pushDigit(e.key);
+      } else if (e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) popDigit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        props.onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    onCleanup(() => window.removeEventListener("keydown", onKey, true));
+  });
+
   return (
     <div class={styles.popupPinWrap}>
       <span class={styles.popupPinLabel}>
@@ -1048,7 +1069,7 @@ interface DesktopTopBarProps {
   profiles?: readonly ProfileEntry[];
   activeProfileIndex?: number;
   onSelectTab: (tab: TabName) => void;
-  onSwitchProfile?: (index: number) => void;
+  onSwitchProfile?: (index: number, pinVerified?: boolean) => void;
   onAddProfileRequested?: () => void;
 }
 
@@ -1158,18 +1179,19 @@ export function DesktopTopBar(props: DesktopTopBarProps) {
   const resolvedActiveIndex = () => props.activeProfileIndex ?? localActiveIdx();
 
   const handleSwitchProfile = (entry: ProfileEntry, pinVerified: boolean) => {
-    if (props.onSwitchProfile && !pinVerified) {
-      props.onSwitchProfile(entry.index);
+    if (props.onSwitchProfile) {
+      props.onSwitchProfile(entry.index, pinVerified);
       return;
     }
     if (isTauriRuntime()) {
       void ipc
         .switchProfile(entry.index)
         .then((res) => setLocalActiveIdx(res.active_profile_index))
-        .catch(() => props.onSwitchProfile?.(entry.index));
+        .catch((err) => {
+          console.warn("switchProfile failed:", err);
+        });
     } else {
       setLocalActiveIdx(entry.index);
-      props.onSwitchProfile?.(entry.index);
     }
   };
 

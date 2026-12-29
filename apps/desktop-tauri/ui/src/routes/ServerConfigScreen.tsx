@@ -7,7 +7,11 @@ import {
   showToast,
 } from "../components/Primitives";
 import { ipc, isTauriRuntime, normalizeError } from "../core/ipc";
-import { serverHostLabel, validateServerUrl } from "../core/phase2Helpers";
+import {
+  formatServerTrustWarning,
+  serverHostLabel,
+  validateServerUrl,
+} from "../core/phase2Helpers";
 import type { DiscoveredServerDto, ServerStatusDto } from "../core/types";
 import styles from "./ServerConfigScreen.module.css";
 
@@ -26,9 +30,9 @@ export function ServerConfigScreen(props: ServerConfigScreenProps) {
   const [switchError, setSwitchError] = createSignal<string | null>(null);
   const [confirmOfficialOpen, setConfirmOfficialOpen] = createSignal(false);
 
-  const isInsecureHttp = createMemo(() => {
+  const warningMessage = createMemo(() => {
     const d = discovered();
-    return Boolean(d && /^http:\/\//i.test(d.backend_url));
+    return formatServerTrustWarning(d?.backend_url ?? "", d?.is_public_host);
   });
 
   const handleDiscover = async (e: Event) => {
@@ -218,9 +222,7 @@ export function ServerConfigScreen(props: ServerConfigScreenProps) {
           <div class={styles.warningBox}>
             <span class={styles.warningTitle}>Security warning</span>
             <p class={styles.warningBody}>
-              {isInsecureHttp()
-                ? "This server uses unencrypted HTTP."
-                : "Only connect to a server you trust."}
+              {warningMessage()}
             </p>
             <p class={styles.warningNote}>
               Your credentials and synced data will be sent to this server.

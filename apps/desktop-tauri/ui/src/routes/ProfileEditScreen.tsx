@@ -8,6 +8,7 @@ import {
   showToast,
   Switch,
 } from "../components/Primitives";
+import { t } from "../core/i18n";
 import { IconCheck, IconUser } from "../core/icons";
 import { ipc, isTauriRuntime, normalizeError, protocolUrl } from "../core/ipc";
 import {
@@ -31,15 +32,18 @@ import styles from "./ProfileEditScreen.module.css";
 interface ProfileEditScreenProps {
   profileIndex?: number;
   profiles: readonly ProfileSummary[];
+  avatars?: readonly AvatarCatalogItemDto[];
   auth: AuthStateDto;
   memberAccess: MemberAccessDto;
   onProfilesUpdated: (profiles: ProfileSummary[]) => void;
   onAvatarsLoaded?: (items: AvatarCatalogItemDto[]) => void;
   onSaved: () => void;
+  onDeleted?: (deletedProfileIndex: number) => void;
   onBack: () => void;
 }
 
-type PinFlowMode = "none" | "set_new" | "change_current" | "change_new" | "clear";
+type PinFlowMode = "none" | "set_new" | "clear";
+type AvatarsStatus = "loading" | "loaded" | "error";
 
 export function ProfileEditScreen(props: ProfileEditScreenProps) {
   const existing = createMemo(() =>
@@ -56,14 +60,21 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
   const [selectedBgUrl, setSelectedBgUrl] = createSignal<string | null>(null);
   const [usesPrimaryAddons, setUsesPrimaryAddons] = createSignal(false);
 
-  const [avatars, setAvatars] = createSignal<AvatarCatalogItemDto[]>([]);
+  const [avatars, setAvatars] = createSignal<AvatarCatalogItemDto[]>(
+    props.avatars ? [...props.avatars] : [],
+  );
+  const [avatarsStatus, setAvatarsStatus] = createSignal<AvatarsStatus>(
+    props.avatars && props.avatars.length > 0 ? "loaded" : "loading",
+  );
+  const [avatarsError, setAvatarsError] = createSignal<string | null>(null);
   const [backgrounds, setBackgrounds] = createSignal<ProfileBackgroundItemDto[]>([]);
+  const [failedAvatarIds, setFailedAvatarIds] = createSignal<Record<string, true>>({});
+  const [previewImgFailed, setPreviewImgFailed] = createSignal(false);
 
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [deleteOpen, setDeleteOpen] = createSignal(false);
   const [pinMode, setPinMode] = createSignal<PinFlowMode>("none");
-  const [verifiedCurrentPin, setVerifiedCurrentPin] = createSignal<string | null>(null);
   const canResetPinWithPassword = createMemo(
     () => props.auth.status === "authenticated" && !props.auth.is_anonymous,
   );
@@ -75,10 +86,15 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
   // Hydrate fields only when switching target profile slot
   let lastHydratedKey: string | null = null;
   let pinReqSeq = 0;
+  let avatarLoadSeq = 0;
+  let localAvatarsSettled = false;
+  let bgLoadSeq = 0;
   let mounted = true;
   onCleanup(() => {
     mounted = false;
     pinReqSeq += 1;
+    avatarLoadSeq += 1;
+    bgLoadSeq += 1;
   });
 
   const unavailablePinResult = (message = "Profile unavailable") => ({
@@ -109,7 +125,6 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
     lastHydratedKey = key;
     pinReqSeq += 1;
     setPinMode("none");
-    setVerifiedCurrentPin(null);
     if (!p) {
       setName("");
       setSelectedAvatarId(null);
@@ -131,28 +146,91 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
     () => !isNew() && hasEntitlement(props.memberAccess, "PROFILE_BACKGROUNDS"),
   );
 
-  onMount(() => {
+  // Keep preloaded parent catalog reflected before local fetch settles (never resurrect stale items after []).
+  createEffect(() => {
+    const incoming = props.avatars;
+    if (!localAvatarsSettled && incoming && incoming.length > 0 && avatars().length === 0) {
+      setAvatars([...incoming]);
+      setAvatarsStatus("loaded");
+      setAvatarsError(null);
+    }
+  });
+
+  // Reactive default avatar selection for NEW profiles only (ProfileEditScreen.kt:104-108).
+  createEffect(() => {
+    if (isNew() && !avatarUrl().trim() && !selectedAvatarId() && avatars().length > 0) {
+      setSelectedAvatarId(avatars()[0].id);
+    }
+  });
+
+  const loadAvatars = (clearFailures = false) => {
+    if (clearFailures) setFailedAvatarIds({});
     if (!isTauriRuntime()) {
+      localAvatarsSettled = true;
       if (import.meta.env.DEV) {
         const mockAvatars = createDevMockAvatars();
         setAvatars(mockAvatars);
+        setAvatarsStatus("loaded");
+        setAvatarsError(null);
         props.onAvatarsLoaded?.(mockAvatars);
+      } else {
+        setAvatarsStatus("error");
+        setAvatarsError("Avatar catalog requires the desktop runtime.");
       }
       return;
     }
-    void Promise.allSettled([
-      ipc.profileListAvatars(),
-      ipc.profileListBackgrounds(),
-    ]).then(([avRes, bgRes]) => {
-      if (avRes.status === "fulfilled") {
-        setAvatars(avRes.value);
-        props.onAvatarsLoaded?.(avRes.value);
-        if (isNew() && !avatarUrl().trim() && !selectedAvatarId() && avRes.value.length > 0) {
-          setSelectedAvatarId(avRes.value[0].id);
+    const seq = ++avatarLoadSeq;
+    setAvatarsStatus(avatars().length > 0 ? "loaded" : "loading");
+    setAvatarsError(null);
+    void ipc
+      .profileListAvatars()
+      .then((list) => {
+        if (!mounted || seq !== avatarLoadSeq) return;
+        localAvatarsSettled = true;
+        setFailedAvatarIds((prev) => {
+          const prevUrls = new Map(avatars().map((a) => [a.id, a.image_url]));
+          const next: Record<string, true> = {};
+          for (const item of list) {
+            if (prev[item.id] && prevUrls.get(item.id) === item.image_url) {
+              next[item.id] = true;
+            }
+          }
+          return next;
+        });
+        setAvatars(list);
+        setAvatarsStatus("loaded");
+        setAvatarsError(null);
+        props.onAvatarsLoaded?.(list);
+      })
+      .catch((err) => {
+        if (!mounted || seq !== avatarLoadSeq) return;
+        localAvatarsSettled = true;
+        if (avatars().length > 0) {
+          setAvatarsStatus("loaded");
+        } else {
+          setAvatarsStatus("error");
+          setAvatarsError(normalizeError(err));
         }
-      }
-      if (bgRes.status === "fulfilled") setBackgrounds(bgRes.value);
-    });
+      });
+  };
+
+  onMount(() => {
+    loadAvatars();
+  });
+
+  // Reactive background preload when entitlement flips true after mount.
+  createEffect(() => {
+    if (!canChooseBackground() || !isTauriRuntime()) return;
+    const seq = ++bgLoadSeq;
+    void ipc
+      .profileListBackgrounds()
+      .then((items) => {
+        if (!mounted || seq !== bgLoadSeq) return;
+        setBackgrounds(items);
+      })
+      .catch(() => {
+        // Non-fatal: keep Normal / Custom background options usable.
+      });
   });
 
   const validCustomAvatarUrl = createMemo(() => normalizedAvatarUrl(avatarUrl()));
@@ -176,8 +254,18 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
       return resolveMediaAssetUrl(custom, (p) => protocolUrl("nuvio-asset", p));
     }
     const item = selectedAvatarItem();
-    if (!item) return null;
+    if (!item || failedAvatarIds()[item.id]) return null;
     return resolveMediaAssetUrl(item.image_url, (p) => protocolUrl("nuvio-asset", p));
+  });
+
+  createEffect(() => {
+    previewAvatarSrc();
+    setPreviewImgFailed(false);
+  });
+
+  const visiblePreviewSrc = createMemo(() => {
+    const src = previewAvatarSrc();
+    return src && !previewImgFailed() ? src : null;
   });
 
   const customBackgroundUrl = createMemo(() => {
@@ -236,7 +324,11 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
     try {
       const remaining = await ipc.profileDelete(p.profile_index);
       props.onProfilesUpdated(remaining);
-      props.onBack();
+      if (props.onDeleted) {
+        props.onDeleted(p.profile_index);
+      } else {
+        props.onBack();
+      }
     } catch (err) {
       setError(normalizeError(err));
     }
@@ -254,7 +346,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
     <div class={styles.page} data-focus-group="profile-edit">
       <div class={styles.stickyHeader}>
         <NuvioScreenHeader
-          title={isNew() ? "Add Profile" : "Edit Profile"}
+          title={isNew() ? t("profile_edit_add_title") : t("profile_edit_edit_title")}
           onBack={props.onBack}
           onToggleFullscreen={() => {
             void ipc.toggleFullscreen().catch((err) => {
@@ -271,12 +363,12 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
             <div class={styles.identityRow}>
               <div
                 class={`${styles.previewAvatar} ${
-                  previewAvatarSrc() ? styles.previewAvatarImage : ""
+                  visiblePreviewSrc() ? styles.previewAvatarImage : ""
                 }`}
                 style={{ "--preview-color": previewAccent() }}
               >
                 <Show
-                  when={previewAvatarSrc()}
+                  when={visiblePreviewSrc()}
                   fallback={
                     name().trim() ? (
                       <span class="type-display-large">
@@ -288,29 +380,36 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                   }
                 >
                   {(src) => (
-                    <img src={src()} alt={name() || "Profile"} class={styles.previewImg} />
+                    <img
+                      src={src()}
+                      alt={name() || "Profile"}
+                      class={styles.previewImg}
+                      onError={() => setPreviewImgFailed(true)}
+                    />
                   )}
                 </Show>
               </div>
 
               <div class={styles.identityMeta}>
                 <span class={`type-title-large ${styles.identityTitle}`}>
-                  {name().trim() || (isNew() ? "New profile" : "Unnamed profile")}
+                  {name().trim() || (isNew() ? t("profile_new") : t("profile_unnamed"))}
                 </span>
                 <span class={styles.identitySubtitle}>
                   {[
-                    isNew() ? "New profile" : `Profile ${existing()!.profile_index}`,
-                    usesPrimaryAddons() ? "Primary addons on" : "Primary addons off",
+                    isNew() ? t("profile_new") : t("profile_label_number", existing()!.profile_index),
+                    usesPrimaryAddons() ? t("profile_primary_addons_on") : t("profile_primary_addons_off"),
                   ].join("  |  ")}
                 </span>
                 <span class={styles.identitySubtitle}>
                   {validCustomAvatarUrl()
-                    ? "Custom avatar URL selected."
+                    ? t("profile_custom_avatar_selected")
                     : selectedAvatarItem()
-                      ? `Avatar: ${selectedAvatarItem()!.display_name}`
+                      ? t("profile_avatar_selected", selectedAvatarItem()!.display_name)
                       : avatars().length > 0
-                        ? "Choose an avatar below."
-                        : "Avatar options pending"}
+                        ? t("profile_choose_avatar_below")
+                        : avatarsStatus() === "error"
+                          ? "Avatar catalog unavailable. You can still use initials or a custom URL."
+                          : t("profile_avatar_options_pending")}
                 </span>
               </div>
             </div>
@@ -319,8 +418,8 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
               type="text"
               class={styles.nuvioInput}
               data-focus-id="profile-edit-name"
-              placeholder="Profile name"
-              maxLength={32}
+              placeholder={t("profile_name_placeholder")}
+              maxLength={40}
               value={name()}
               onInput={(e) => {
                 setName(e.currentTarget.value);
@@ -330,14 +429,14 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
 
             <div class={styles.optionRow}>
               <div class={styles.optionText}>
-                <span class={styles.optionTitle}>Use Primary Addons</span>
+                <span class={styles.optionTitle}>{t("profile_use_primary_addons")}</span>
                 <span class={styles.optionDesc}>
-                  Share the main profile&apos;s addon setup instead of managing a separate list.
+                  {t("profile_use_primary_addons_description")}
                 </span>
               </div>
               <Switch
                 checked={usesPrimaryAddons()}
-                ariaLabel="Use primary addons"
+                ariaLabel={t("profile_use_primary_addons")}
                 focusId="profile-edit-primary-addons"
                 onChange={setUsesPrimaryAddons}
               />
@@ -348,15 +447,15 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
         {/* Custom Avatar URL Card (ProfileEditScreen.kt:150-185) */}
         <NuvioSurfaceCard>
           <div class={styles.cardColumnTight}>
-            <h2 class={`type-title-large ${styles.cardHeading}`}>Custom avatar URL</h2>
+            <h2 class={`type-title-large ${styles.cardHeading}`}>{t("profile_custom_avatar_url")}</h2>
             <p class={styles.cardDescTight}>
-              Paste an image link, or leave this empty to use the built-in avatar catalog.
+              {t("profile_custom_avatar_url_description")}
             </p>
             <input
               type="url"
               class={styles.nuvioInput}
               data-focus-id="profile-edit-avatar-url"
-              placeholder="https://example.com/avatar.png"
+              placeholder={t("profile_custom_avatar_url_placeholder")}
               value={avatarUrl()}
               onInput={(e) => {
                 const val = e.currentTarget.value;
@@ -366,7 +465,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
             />
             <Show when={avatarUrlInvalid()}>
               <p class={styles.errorText}>
-                Enter a valid http:// or https:// image URL.
+                {t("profile_avatar_url_invalid")}
               </p>
             </Show>
           </div>
@@ -376,9 +475,9 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
         <Show when={canChooseBackground()}>
           <NuvioSurfaceCard>
             <div class={styles.cardColumn}>
-              <h2 class="type-title-large">Choose background</h2>
+              <h2 class="type-title-large">{t("profile_choose_background")}</h2>
               <p class={styles.cardDesc}>
-                Member perk: customize the background shown on your profile.
+                {t("profile_background_member_note")}
               </p>
 
               <div class={styles.bgFlow}>
@@ -409,7 +508,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                       !selectedBgId() && !selectedBgUrl() ? styles.bgLabelSelected : ""
                     }`}
                   >
-                    Normal
+                    {t("profile_background_normal")}
                   </span>
                 </button>
 
@@ -453,7 +552,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                             selected() ? styles.bgLabelSelected : ""
                           }`}
                         >
-                          Custom
+                          {t("profile_background_custom")}
                         </span>
                       </button>
                     );
@@ -510,11 +609,27 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
         {/* AvatarPicker Card (ProfileEditScreen.kt:220-250, AvatarPicker.kt — no category tabs, no lock overlay) */}
         <NuvioSurfaceCard>
           <div class={styles.cardColumn}>
-            <h2 class={`type-title-large ${styles.cardHeading}`}>Choose an avatar</h2>
+            <h2 class={`type-title-large ${styles.cardHeading}`}>{t("profile_choose_avatar")}</h2>
             <p class={styles.cardDesc}>
               {selectedAvatarItem()?.display_name ??
-                (avatars().length === 0 ? "Loading avatars…" : "Select an avatar for this profile.")}
+                (avatars().length > 0
+                  ? t("profile_select_avatar")
+                  : avatarsStatus() === "loading"
+                    ? t("profile_loading_avatars")
+                    : avatarsError() || t("profile_avatar_options_pending"))}
             </p>
+            <Show when={avatars().length === 0 && avatarsStatus() !== "loading"}>
+              <div>
+                <button
+                  type="button"
+                  class={primitiveStyles.btnSecondary}
+                  data-focus-id="profile-avatars-retry"
+                  onClick={() => loadAvatars(true)}
+                >
+                  Retry
+                </button>
+              </div>
+            </Show>
             <Show when={avatars().length > 0}>
               <div class={styles.avatarGrid}>
                 <For each={avatars()}>
@@ -522,9 +637,11 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                     const selected = () =>
                       !validCustomAvatarUrl() && selectedAvatarId() === item.id;
                     const src = () =>
-                      resolveMediaAssetUrl(item.image_url, (p) =>
-                        protocolUrl("nuvio-asset", p),
-                      );
+                      failedAvatarIds()[item.id]
+                        ? null
+                        : resolveMediaAssetUrl(item.image_url, (p) =>
+                            protocolUrl("nuvio-asset", p),
+                          );
                     return (
                       <button
                         type="button"
@@ -540,9 +657,25 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                           setSelectedAvatarId(item.id);
                         }}
                       >
-                        <Show when={src()}>
+                        <Show
+                          when={src()}
+                          fallback={
+                            <span class={styles.avatarInitial}>
+                              {item.display_name.slice(0, 1).toUpperCase()}
+                            </span>
+                          }
+                        >
                           {(u) => (
-                            <img src={u()} alt={item.display_name} class={styles.previewImg} />
+                            <img
+                              src={u()}
+                              alt={item.display_name}
+                              class={styles.previewImg}
+                              onError={() =>
+                                setFailedAvatarIds((prev) =>
+                                  prev[item.id] ? prev : { ...prev, [item.id]: true },
+                                )
+                              }
+                            />
                           )}
                         </Show>
                       </button>
@@ -559,11 +692,11 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
           {(p) => (
             <NuvioSurfaceCard>
               <div class={styles.cardColumn}>
-                <h2 class="type-title-large">Security</h2>
+                <h2 class="type-title-large">{t("profile_security")}</h2>
                 <p class={styles.cardDesc}>
                   {p().pin_enabled
-                    ? "This profile is protected by a PIN lock."
-                    : "Protect this profile with a 4-digit PIN lock."}
+                    ? t("profile_security_pin_enabled")
+                    : t("profile_security_pin_disabled")}
                 </p>
                 <Show
                   when={p().pin_enabled}
@@ -572,29 +705,16 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
                       focusId="profile-pin-set"
                       onClick={() => setPinMode("set_new")}
                     >
-                      Set PIN lock
+                      {t("profile_set_pin_lock")}
                     </NuvioPrimaryButton>
                   }
                 >
-                  <div class={styles.footerActions}>
-                    <NuvioPrimaryButton
-                      focusId="profile-pin-change"
-                      onClick={() => {
-                        setVerifiedCurrentPin(null);
-                        setPinMode("change_current");
-                      }}
-                    >
-                      Change PIN
-                    </NuvioPrimaryButton>
-                    <button
-                      type="button"
-                      class={primitiveStyles.btnSecondary}
-                      data-focus-id="profile-pin-clear"
-                      onClick={() => setPinMode("clear")}
-                    >
-                      Remove PIN lock
-                    </button>
-                  </div>
+                  <NuvioPrimaryButton
+                    focusId="profile-pin-clear"
+                    onClick={() => setPinMode("clear")}
+                  >
+                    {t("profile_remove_pin_lock")}
+                  </NuvioPrimaryButton>
                 </Show>
               </div>
             </NuvioSurfaceCard>
@@ -615,7 +735,11 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
             focusId="profile-edit-save"
             disabled={!name().trim() || avatarUrlInvalid() || saving()}
           >
-            {saving() ? "Saving…" : isNew() ? "Create Profile" : "Save Changes"}
+            {saving()
+              ? t("profile_saving")
+              : isNew()
+                ? t("profile_create_profile")
+                : t("profile_save_changes")}
           </NuvioPrimaryButton>
 
           <Show when={!isNew() && (existing()?.profile_index ?? 0) > 1}>
@@ -626,7 +750,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
               disabled={saving()}
               onClick={() => setDeleteOpen(true)}
             >
-              Delete Profile
+              {t("profile_delete_title")}
             </button>
           </Show>
         </div>
@@ -634,7 +758,7 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
 
       <DialogSurface
         open={deleteOpen()}
-        title="Delete Profile"
+        title={t("profile_delete_title")}
         onClose={() => setDeleteOpen(false)}
         actions={
           <>
@@ -643,26 +767,26 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
               class={primitiveStyles.btnSecondary}
               onClick={() => setDeleteOpen(false)}
             >
-              Cancel
+              {t("action_cancel")}
             </button>
             <button
               type="button"
               class={primitiveStyles.btnDanger}
               onClick={() => void handleDelete()}
             >
-              Delete
+              {t("action_delete")}
             </button>
           </>
         }
       >
         <p class={styles.cardDesc}>
-          Permanently delete {existing()?.name ?? ""}?
+          {t("profile_delete_confirm_message", existing()?.name ?? "")}
         </p>
       </DialogSurface>
 
       <PinEntryModal
         open={pinMode() === "set_new"}
-        title="Enter new PIN"
+        title={t("profile_set_pin_lock")}
         profileName={existing()?.name ?? ""}
         onVerify={(pin) => runPinRequest((profileIndex) => ipc.profileSetPin(profileIndex, pin, null))}
         onVerified={() => {
@@ -673,44 +797,9 @@ export function ProfileEditScreen(props: ProfileEditScreenProps) {
       />
 
       <PinEntryModal
-        open={pinMode() === "change_current"}
-        title="Enter current PIN"
-        profileName={existing()?.name ?? ""}
-        onVerify={(pin) => runPinRequest((profileIndex) => ipc.profileVerifyPin(profileIndex, pin))}
-        onVerified={(pin) => {
-          setVerifiedCurrentPin(pin);
-          setPinMode("change_new");
-        }}
-        onClose={() => {
-          setVerifiedCurrentPin(null);
-          setPinMode("none");
-        }}
-      />
-
-      <PinEntryModal
-        open={pinMode() === "change_new"}
-        title="Enter new PIN"
-        profileName={existing()?.name ?? ""}
-        onVerify={(pin) =>
-          runPinRequest((profileIndex) =>
-            ipc.profileSetPin(profileIndex, pin, verifiedCurrentPin()),
-          )
-        }
-        onVerified={() => {
-          setVerifiedCurrentPin(null);
-          setPinMode("none");
-          void refreshProfilesList();
-        }}
-        onClose={() => {
-          setVerifiedCurrentPin(null);
-          setPinMode("none");
-        }}
-      />
-
-      <PinEntryModal
         open={pinMode() === "clear"}
-        title="Remove PIN lock"
-        profileName={existing()?.name ?? ""}
+        title={t("profile_enter_pin")}
+        profileName={t("profile_remove_pin_for", existing()?.name ?? "")}
         allowPasswordReset={canResetPinWithPassword()}
         onVerify={(pin) => runPinRequest((profileIndex) => ipc.profileClearPin(profileIndex, pin))}
         onResetWithPassword={(pw) =>

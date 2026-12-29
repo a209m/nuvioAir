@@ -9,6 +9,7 @@ import {
   onMount,
   Show,
   Suspense,
+  untrack,
 } from "solid-js";
 import { ControllerHintToolbar } from "./components/ControllerHintToolbar";
 import {
@@ -34,6 +35,7 @@ import {
   handleGamepadEvent,
   installFocusSystem,
   registerFocusCallbacks,
+  setFocusGateBlocked,
   setFocusPreferences,
   subscribeFocus,
   type FocusState,
@@ -62,6 +64,7 @@ import {
   DEFAULT_AUTH_STATE,
   DEFAULT_MEMBER_ACCESS,
   DEFAULT_SERVER_STATUS,
+  hasEntitlement,
 } from "./core/phase2Helpers";
 import shellStyles from "./components/Shell.module.css";
 import {
@@ -81,6 +84,7 @@ import type {
   LocaleOption,
   MemberAccessDto,
   NetworkConditionDto,
+  ProfileBackgroundItemDto,
   ProfileSummary,
   RuntimeInfo,
   ServerStatusDto,
@@ -289,11 +293,25 @@ export function App() {
   );
   const [server, setServer] = createSignal<ServerStatusDto>(DEFAULT_SERVER_STATUS);
   const [networkCondition, setNetworkCondition] = createSignal<NetworkConditionDto>("unknown");
-  const [rememberLastProfile, setRememberLastProfile] = createSignal(true);
+  const [rememberLastProfile, setRememberLastProfile] = createSignal(false);
   const [hasEverSelectedProfile, setHasEverSelectedProfile] = createSignal(false);
   const [memberAccess, setMemberAccess] = createSignal<MemberAccessDto>(DEFAULT_MEMBER_ACCESS);
   const [avatarCatalog, setAvatarCatalog] = createSignal<readonly AvatarCatalogItemDto[]>([]);
+  const [profileBackgrounds, setProfileBackgrounds] = createSignal<readonly ProfileBackgroundItemDto[]>([]);
   const [signedOutNotice, setSignedOutNotice] = createSignal(false);
+  type AppGateState = "loading" | "auth" | "profile_selection" | "profile_edit" | "main";
+  const [gate, setGate] = createSignal<AppGateState>(isTauriRuntime() ? "loading" : "main");
+  const [gateFromMain, setGateFromMain] = createSignal(false);
+  const [editingProfileIndex, setEditingProfileIndex] = createSignal<number | undefined>(undefined);
+  const [profileEditReturnTo, setProfileEditReturnTo] = createSignal<"profile_selection" | "main">("profile_selection");
+  let lastAuthRevision = 0;
+  let receivedLiveAuthEvent = false;
+  let authTransitionSeq = 0;
+  let lastAuthTransitionUser: string | null = null;
+  let authChangeSeq = 0;
+  let serverChangeSeq = 0;
+  let profileBackgroundsSeq = 0;
+  let switchProfileInFlight: { index: number; promise: Promise<boolean> } | null = null;
   const [syncStatus, setSyncStatus] = createSignal<SyncStatusDto | null>(null);
   const [homeSyncRevision, setHomeSyncRevision] = createSignal(0);
   let lastFullSyncKey: string | null = null;
@@ -320,7 +338,7 @@ export function App() {
   const deferredDeepLinks: unknown[] = [];
   let deferredFileDrop: string | null = null;
   const drainDeferredStartupIntents = () => {
-    if (startupLockedProfileIndex() !== null) return;
+    if (gate() !== "main" || startupLockedProfileIndex() !== null) return;
     while (deferredDeepLinks.length > 0) {
       const next = deferredDeepLinks.shift();
       if (next !== undefined) handleDeepLink(next);
@@ -332,6 +350,11 @@ export function App() {
       if (!playerActive()) void launchPlayer(path);
     }
   };
+  createEffect(() => {
+    if (gate() === "main" && startupLockedProfileIndex() === null) {
+      untrack(() => drainDeferredStartupIntents());
+    }
+  });
   const [splashVisible, setSplashVisible] = createSignal(true);
   const [bootstrapped, setBootstrapped] = createSignal(!isTauriRuntime());
 
@@ -371,26 +394,42 @@ export function App() {
     appDisposed = true;
   });
 
-  // Keep member entitlements and avatar catalog synced across auth transitions.
+  // Keep member entitlements, profile backgrounds, and public avatar catalog synced across auth transitions.
   createEffect(() => {
     const a = auth();
     const ready = bootstrapped();
     if (!isTauriRuntime() || !ready || a.status === "loading") return;
 
     const maSeq = ++memberAccessSeq;
+    const bgSeq = ++profileBackgroundsSeq;
     const avSeq = ++avatarCatalogSeq;
     if (a.status === "authenticated" && !a.is_anonymous) {
       void ipc
         .memberGetAccess()
         .then((next) => {
-          if (!appDisposed && maSeq === memberAccessSeq) setMemberAccess(next);
+          if (appDisposed || maSeq !== memberAccessSeq) return;
+          setMemberAccess(next);
+          if (hasEntitlement(next, "PROFILE_BACKGROUNDS")) {
+            void ipc
+              .profileListBackgrounds()
+              .then((bgs) => {
+                if (!appDisposed && bgSeq === profileBackgroundsSeq) {
+                  setProfileBackgrounds(bgs);
+                }
+              })
+              .catch(() => {
+                // Non-fatal: backdrop falls back to mesh gradient.
+              });
+          } else {
+            setProfileBackgrounds([]);
+          }
         })
         .catch(() => {
           // Keep existing entitlements on transient IPC error.
         });
     } else {
       setMemberAccess(DEFAULT_MEMBER_ACCESS);
-      setAvatarCatalog([]);
+      setProfileBackgrounds([]);
     }
 
     void ipc
@@ -401,6 +440,31 @@ export function App() {
       .catch(() => {
         // Keep current catalog on transient failure.
       });
+  });
+
+  createEffect(() => {
+    setFocusGateBlocked(gate() !== "main");
+  });
+
+  // Bridge legacy router.push calls to Auth / ProfileSelection / ProfileEdit into top-level AppGate.
+  createEffect(() => {
+    if (gate() !== "main") return;
+    const r = currentRoute();
+    if (r.name === "Auth") {
+      router.pop();
+      setGateFromMain(true);
+      setGate("auth");
+    } else if (r.name === "ProfileSelection") {
+      router.pop();
+      setGateFromMain(true);
+      setGate("profile_selection");
+    } else if (r.name === "ProfileEdit") {
+      router.pop();
+      setEditingProfileIndex(r.profileIndex);
+      setProfileEditReturnTo("main");
+      setGateFromMain(true);
+      setGate("profile_edit");
+    }
   });
 
   const currentRoute = createMemo(() => navSnap().current.route);
@@ -857,59 +921,219 @@ export function App() {
     }
   };
 
-  const switchProfile = async (
+  const enterProfileGateAfterAuth = (
+    nextAuth: AuthStateDto,
+    list: readonly ProfileSummary[],
+    remember: boolean,
+    hasEver: boolean,
+    activeIdx: number,
+  ) => {
+    if (nextAuth.status !== "authenticated") {
+      setStartupUnlockProfileIndex(null);
+      setStartupLockedProfileIndex(null);
+      setGateFromMain(false);
+      setGate("auth");
+      return;
+    }
+    if (remember && hasEver) {
+      const target = list.find((p) => p.profile_index === activeIdx);
+      if (target) {
+        if (target.pin_enabled) {
+          setStartupUnlockProfileIndex(target.profile_index);
+          setStartupLockedProfileIndex(target.profile_index);
+          setGateFromMain(false);
+          setGate("profile_selection");
+        } else {
+          setActiveProfileIndex(target.profile_index);
+          setStartupUnlockProfileIndex(null);
+          setStartupLockedProfileIndex(null);
+          setGateFromMain(false);
+          setGate("main");
+          drainDeferredStartupIntents();
+        }
+        return;
+      }
+    }
+    if (list.length === 1) {
+      const only = list[0];
+      if (only.pin_enabled) {
+        setStartupUnlockProfileIndex(only.profile_index);
+        setStartupLockedProfileIndex(only.profile_index);
+        setGateFromMain(false);
+        setGate("profile_selection");
+      } else {
+        setActiveProfileIndex(only.profile_index);
+        setStartupUnlockProfileIndex(null);
+        setStartupLockedProfileIndex(null);
+        setGateFromMain(false);
+        setGate("main");
+        drainDeferredStartupIntents();
+      }
+      return;
+    }
+    setStartupUnlockProfileIndex(null);
+    setStartupLockedProfileIndex(activeIdx);
+    setGateFromMain(false);
+    setGate("profile_selection");
+  };
+
+  const handleAuthenticatedTransition = async (nextAuth: AuthStateDto, allowFromMain = false) => {
+    if (nextAuth.status !== "authenticated") return;
+    const userKey = `${nextAuth.user_id}:${nextAuth.is_anonymous}`;
+    if (!allowFromMain && lastAuthTransitionUser === userKey && gate() === "main") return;
+    authChangeSeq += 1;
+    const seq = ++authTransitionSeq;
+    lastAuthTransitionUser = userKey;
+    setAuth(nextAuth);
+    setSignedOutNotice(false);
+    let list = profileSummaries();
+    if (isTauriRuntime()) {
+      try {
+        const fetched = await ipc.profileList();
+        if (appDisposed || seq !== authTransitionSeq) return;
+        if (fetched.length) {
+          list = fetched;
+          setProfileSummaries(fetched);
+        }
+      } catch {
+        // Keep cached summaries on transient failure.
+      }
+      const avSeq = ++avatarCatalogSeq;
+      void ipc
+        .profileListAvatars()
+        .then((items) => {
+          if (!appDisposed && seq === authTransitionSeq && avSeq === avatarCatalogSeq) {
+            setAvatarCatalog(items);
+          }
+        })
+        .catch(() => {
+          // Non-fatal.
+        });
+    }
+    if (appDisposed || seq !== authTransitionSeq) return;
+    if (auth().status !== "authenticated" || (!allowFromMain && gate() === "main")) return;
+    if (allowFromMain) {
+      router.resetForProfileSwitch();
+    }
+    enterProfileGateAfterAuth(
+      nextAuth,
+      list,
+      rememberLastProfile(),
+      hasEverSelectedProfile(),
+      activeProfileIndex(),
+    );
+  };
+
+  const handleServerChanged = (nextServer: ServerStatusDto) => {
+    const seq = ++serverChangeSeq;
+    const authSeqAtStart = authChangeSeq;
+    const avSeq = ++avatarCatalogSeq;
+    authTransitionSeq += 1;
+    lastAuthTransitionUser = null;
+    setServer(nextServer);
+    lastFullSyncKey = null;
+    setSyncStatus(null);
+    setMemberAccess(DEFAULT_MEMBER_ACCESS);
+    setAvatarCatalog([]);
+    setProfileBackgrounds([]);
+    setStartupUnlockProfileIndex(null);
+    setStartupLockedProfileIndex(null);
+    setGateFromMain(false);
+    if (!isTauriRuntime()) return;
+    void Promise.allSettled([
+      ipc.authGetState(),
+      ipc.profileList(),
+      ipc.profileListAvatars(),
+    ]).then(([authRes, profRes, avRes]) => {
+      if (appDisposed || seq !== serverChangeSeq) return;
+      const authUnchanged = authSeqAtStart === authChangeSeq;
+      if (avRes.status === "fulfilled" && avSeq === avatarCatalogSeq && authUnchanged) {
+        setAvatarCatalog(avRes.value);
+      }
+      if (!authUnchanged) return;
+      if (profRes.status === "fulfilled" && profRes.value.length) {
+        setProfileSummaries(profRes.value);
+      }
+      if (authRes.status === "fulfilled") {
+        setAuth(authRes.value);
+        if (authRes.value.status === "unauthenticated") {
+          router.resetForProfileSwitch();
+          setGate("auth");
+        }
+      } else {
+        setAuth({ status: "unauthenticated", signed_out_notice: false, error: null });
+        router.resetForProfileSwitch();
+        setGate("auth");
+      }
+    });
+  };
+
+  const switchProfile = (
     index: number,
     pinVerified = false,
     confirmSelection = false,
   ): Promise<boolean> => {
-    setProfileStackOpen(false);
-    const target = profileSummaries().find((p) => p.profile_index === index);
-    if (target?.pin_enabled && !pinVerified) {
-      setStartupUnlockProfileIndex(index);
-      setStartupLockedProfileIndex(index);
-      router.push({ name: "ProfileSelection" }, { launchSingleTop: true });
-      return false;
+    if (switchProfileInFlight) {
+      return switchProfileInFlight.index === index
+        ? switchProfileInFlight.promise
+        : Promise.resolve(false);
     }
-    const sameProfile = index === activeProfileIndex();
-    if (sameProfile && !confirmSelection) {
-      if (pinVerified || !target?.pin_enabled) {
+    const run = async (): Promise<boolean> => {
+      setProfileStackOpen(false);
+      const target = profileSummaries().find((p) => p.profile_index === index);
+      if (target?.pin_enabled && !pinVerified) {
+        setStartupUnlockProfileIndex(index);
+        setStartupLockedProfileIndex(index);
+        setGateFromMain(false);
+        setGate("profile_selection");
+        return false;
+      }
+      const sameProfile = index === activeProfileIndex();
+      if (sameProfile && !confirmSelection) {
+        if (pinVerified || !target?.pin_enabled) {
+          setStartupLockedProfileIndex(null);
+        }
+        return true;
+      }
+      if (!isTauriRuntime()) {
+        setActiveProfileIndex(index);
+        setHasEverSelectedProfile(true);
         setStartupLockedProfileIndex(null);
+        if (!sameProfile) {
+          router.resetForProfileSwitch();
+          showToast(`Switched to ${target?.name || `profile #${index}`}`);
+        }
+        return true;
       }
-      return true;
-    }
-    if (!isTauriRuntime()) {
-      setActiveProfileIndex(index);
-      setHasEverSelectedProfile(true);
-      setStartupLockedProfileIndex(null);
-      if (!sameProfile) {
-        router.resetForProfileSwitch();
-        showToast(`Switched to ${target?.name || `profile #${index}`}`);
+      try {
+        const res = await ipc.switchProfile(index);
+        setActiveProfileIndex(res.active_profile_index);
+        setHasEverSelectedProfile(true);
+        setStartupLockedProfileIndex(null);
+        applyThemeSettings(res.theme);
+        shellPrefsTracker.invalidate(["nav_bar_style", "layout_mode"]);
+        setShellPrefs((prev) => ({
+          ...prev,
+          nav_bar_style: res.nav_bar_style,
+          layout_mode: res.layout_mode,
+        }));
+        if (!sameProfile) {
+          router.resetForProfileSwitch();
+          showToast(`Switched to ${target?.name || `profile #${index}`}`);
+        }
+        return true;
+      } catch (err) {
+        const msg = normalizeError(err);
+        setHomeError(msg);
+        showToast(msg);
+        return false;
       }
-      return true;
-    }
-    try {
-      const res = await ipc.switchProfile(index);
-      setActiveProfileIndex(res.active_profile_index);
-      setHasEverSelectedProfile(true);
-      setStartupLockedProfileIndex(null);
-      applyThemeSettings(res.theme);
-      shellPrefsTracker.invalidate(["nav_bar_style", "layout_mode"]);
-      setShellPrefs((prev) => ({
-        ...prev,
-        nav_bar_style: res.nav_bar_style,
-        layout_mode: res.layout_mode,
-      }));
-      if (!sameProfile) {
-        router.resetForProfileSwitch();
-        showToast(`Switched to ${target?.name || `profile #${index}`}`);
-      }
-      return true;
-    } catch (err) {
-      const msg = normalizeError(err);
-      setHomeError(msg);
-      showToast(msg);
-      return false;
-    }
+    };
+    const pending = run().finally(() => {
+      if (switchProfileInFlight?.promise === pending) switchProfileInFlight = null;
+    });
+    switchProfileInFlight = { index, promise: pending };
+    return pending;
   };
 
   const openPicker = async () => {
@@ -964,7 +1188,22 @@ export function App() {
     }
   };
 
-  const applyBootstrapState = (res: BootstrapState) => {
+  const sameAuthIdentity = (
+    a: AuthStateDto | null | undefined,
+    b: AuthStateDto | null | undefined,
+  ): boolean => {
+    if (!a || !b || a.status !== b.status) return false;
+    if (a.status === "authenticated" && b.status === "authenticated") {
+      return a.user_id === b.user_id && a.is_anonymous === b.is_anonymous;
+    }
+    return true;
+  };
+
+  const applyBootstrapState = (
+    res: BootstrapState,
+    forceAuth = false,
+    forceServer = false,
+  ) => {
     setRuntime(res.runtime);
     setRuntimeOsHint(res.runtime.os);
     applyThemeSettings(res.theme);
@@ -992,42 +1231,82 @@ export function App() {
     setActiveIcon(res.active_icon);
     if (res.icons.length) setIcons(res.icons);
     if (res.policy && typeof res.policy === "object") setPolicy(res.policy);
-    if (res.auth) setAuth(res.auth);
-    if (res.server) setServer(res.server);
     if (res.network_condition) setNetworkCondition(res.network_condition);
-    if (typeof res.remember_last_profile === "boolean") {
-      setRememberLastProfile(res.remember_last_profile);
-    }
-    if (typeof res.has_ever_selected_profile === "boolean") {
-      setHasEverSelectedProfile(res.has_ever_selected_profile);
-    }
-    if (res.member_access) setMemberAccess(res.member_access);
-    setSignedOutNotice(Boolean(res.signed_out_notice));
-    if (res.profiles.length) {
-      setProfileSummaries(res.profiles);
-    } else {
-      setProfileSummaries(DEFAULT_PROFILE_SUMMARIES);
-    }
-    setActiveProfileIndex(res.active_profile_index);
     const bundle = applyLocaleState(res.locale);
     setLocaleCode(res.locale.requested || bundle.locale);
     setIsRtl(Boolean(bundle.isRtl));
-    if (res.startup_routing?.kind === "enter") {
-      setStartupLockedProfileIndex(null);
-      setActiveProfileIndex(res.startup_routing.profile_index);
-    } else if (res.startup_routing?.kind === "unlock") {
-      setStartupUnlockProfileIndex(res.startup_routing.profile_index);
-      setStartupLockedProfileIndex(res.startup_routing.profile_index);
-      router.push({ name: "ProfileSelection" }, { launchSingleTop: true });
-    } else if (res.startup_routing?.kind === "choose_profile") {
-      setStartupUnlockProfileIndex(null);
-      setStartupLockedProfileIndex(res.active_profile_index);
-      router.push({ name: "ProfileSelection" }, { launchSingleTop: true });
-    } else {
-      setStartupLockedProfileIndex(null);
+
+    const rev = res.auth_revision;
+    const staleRevision = rev !== undefined && rev < lastAuthRevision;
+    if (!staleRevision && rev !== undefined) {
+      lastAuthRevision = rev;
+    }
+    if (!staleRevision && (!receivedLiveAuthEvent || forceAuth)) {
+      if (res.server && (serverChangeSeq === 0 || forceServer)) {
+        setServer(res.server);
+      }
+      if (typeof res.remember_last_profile === "boolean") {
+        setRememberLastProfile(res.remember_last_profile);
+      }
+      if (typeof res.has_ever_selected_profile === "boolean") {
+        setHasEverSelectedProfile(res.has_ever_selected_profile);
+      }
+      if (res.member_access) setMemberAccess(res.member_access);
+      setSignedOutNotice(Boolean(res.signed_out_notice));
+      if (res.profiles.length) {
+        setProfileSummaries(res.profiles);
+      } else {
+        setProfileSummaries(DEFAULT_PROFILE_SUMMARIES);
+      }
+      setActiveProfileIndex(res.active_profile_index);
+      if (res.auth) setAuth(res.auth);
+      if (!isTauriRuntime()) {
+        setStartupLockedProfileIndex(null);
+        setGate("main");
+      } else if (res.auth?.status === "loading") {
+        setGate("loading");
+      } else if (
+        res.auth?.status === "unauthenticated" ||
+        res.startup_routing?.kind === "require_auth"
+      ) {
+        setStartupUnlockProfileIndex(null);
+        setStartupLockedProfileIndex(null);
+        setGateFromMain(false);
+        setGate("auth");
+      } else if (res.startup_routing?.kind === "enter") {
+        setStartupUnlockProfileIndex(null);
+        setStartupLockedProfileIndex(null);
+        setActiveProfileIndex(res.startup_routing.profile_index);
+        setGateFromMain(false);
+        setGate("main");
+      } else if (res.startup_routing?.kind === "unlock") {
+        setStartupUnlockProfileIndex(res.startup_routing.profile_index);
+        setStartupLockedProfileIndex(res.startup_routing.profile_index);
+        setGateFromMain(false);
+        setGate("profile_selection");
+      } else if (res.startup_routing?.kind === "choose_profile") {
+        setStartupUnlockProfileIndex(null);
+        setStartupLockedProfileIndex(res.active_profile_index);
+        setGateFromMain(false);
+        setGate("profile_selection");
+      } else {
+        setStartupLockedProfileIndex(null);
+        setGate("main");
+      }
+    } else if (!staleRevision) {
+      if (res.server && (serverChangeSeq === 0 || forceServer)) setServer(res.server);
+      if (sameAuthIdentity(res.auth, auth())) {
+        if (typeof res.remember_last_profile === "boolean") {
+          setRememberLastProfile(res.remember_last_profile);
+        }
+        if (typeof res.has_ever_selected_profile === "boolean") {
+          setHasEverSelectedProfile(res.has_ever_selected_profile);
+        }
+        if (res.member_access) setMemberAccess(res.member_access);
+      }
     }
     if (Array.isArray(res.pending_deep_links)) {
-      if (startupLockedProfileIndex() !== null) {
+      if (gate() !== "main" || startupLockedProfileIndex() !== null) {
         deferredDeepLinks.push(...res.pending_deep_links);
       } else {
         for (const link of res.pending_deep_links) {
@@ -1057,9 +1336,24 @@ export function App() {
       deferredFileDrop = null;
       setMemberAccess(DEFAULT_MEMBER_ACCESS);
       setAvatarCatalog([]);
+      setProfileBackgrounds([]);
+      setSignedOutNotice(false);
+      setProfileSummaries(DEFAULT_PROFILE_SUMMARIES);
+      setActiveProfileIndex(1);
+      setGateFromMain(false);
+      lastAuthTransitionUser = null;
+      const wipeAuthSeq = ++authChangeSeq;
+      authTransitionSeq += 1;
+      const wipeServerSeq = ++serverChangeSeq;
+      receivedLiveAuthEvent = false;
       const fresh = await ipc.appReady();
-      applyBootstrapState(fresh);
-      router.resetForProfileSwitch();
+      const allowForceServer = wipeServerSeq === serverChangeSeq;
+      const allowForceAuth =
+        allowForceServer && wipeAuthSeq === authChangeSeq && !receivedLiveAuthEvent;
+      applyBootstrapState(fresh, allowForceAuth, allowForceServer);
+      if (allowForceAuth) {
+        router.resetForProfileSwitch();
+      }
       showToast("Local data and keyring cleared");
     } catch (err) {
       setHomeError(normalizeError(err));
@@ -1112,7 +1406,7 @@ export function App() {
       void Promise.allSettled([
         attach(
           ipc.onFileDrop((droppedPath) => {
-            if (startupLockedProfileIndex() !== null) {
+            if (gate() !== "main" || startupLockedProfileIndex() !== null) {
               deferredFileDrop = droppedPath;
               return;
             }
@@ -1122,7 +1416,7 @@ export function App() {
         ),
         attach(
           ipc.onDeepLink((payload) => {
-            if (startupLockedProfileIndex() !== null) {
+            if (gate() !== "main" || startupLockedProfileIndex() !== null) {
               deferredDeepLinks.push(payload);
               return;
             }
@@ -1169,13 +1463,29 @@ export function App() {
         ),
         attach(
           ipc.onAuthChanged((nextAuth) => {
+            receivedLiveAuthEvent = true;
+            authChangeSeq += 1;
             setAuth(nextAuth);
-            if (nextAuth.status === "unauthenticated" && nextAuth.signed_out_notice) {
-              setSignedOutNotice(true);
-            }
-            if (nextAuth.status === "authenticated") {
+            if (nextAuth.status === "unauthenticated") {
+              authTransitionSeq += 1;
+              lastAuthTransitionUser = null;
+              if (nextAuth.signed_out_notice) {
+                setSignedOutNotice(true);
+              }
+              if (isTauriRuntime()) {
+                setStartupUnlockProfileIndex(null);
+                setStartupLockedProfileIndex(null);
+                setGateFromMain(false);
+                router.resetForProfileSwitch();
+                setGate("auth");
+              }
+            } else if (nextAuth.status === "authenticated") {
               setSignedOutNotice(false);
-              void refreshProfilesFromBackend();
+              if (gate() === "loading" || gate() === "auth") {
+                void handleAuthenticatedTransition(nextAuth);
+              } else {
+                void refreshProfilesFromBackend();
+              }
             }
           }),
         ),
@@ -1342,8 +1652,35 @@ export function App() {
       }
     }
 
+    const onGateKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || focusState().overlayActive) return;
+      const cur = gate();
+      if (cur === "main" || cur === "loading") return;
+      if (cur === "profile_edit") {
+        e.preventDefault();
+        setGate(profileEditReturnTo());
+      } else if (
+        cur === "profile_selection" &&
+        gateFromMain() &&
+        startupLockedProfileIndex() === null
+      ) {
+        e.preventDefault();
+        setGateFromMain(false);
+        setGate("main");
+      } else if (cur === "auth" && gateFromMain()) {
+        const a = auth();
+        if (a.status === "authenticated" && a.is_anonymous) {
+          e.preventDefault();
+          setGateFromMain(false);
+          setGate("main");
+        }
+      }
+    };
+    window.addEventListener("keydown", onGateKeyDown);
+
     onCleanup(() => {
       disposed = true;
+      window.removeEventListener("keydown", onGateKeyDown);
       unsubRouter();
       unsubFocus();
       uninstallFocus();
@@ -1364,8 +1701,18 @@ export function App() {
     policy: policy(),
     activeProfileIndex: activeProfileIndex(),
     onAuthChange: (next: AuthStateDto) => {
+      receivedLiveAuthEvent = true;
+      authChangeSeq += 1;
       setAuth(next);
-      if (next.status === "authenticated") {
+      if (next.status === "unauthenticated" && isTauriRuntime()) {
+        authTransitionSeq += 1;
+        lastAuthTransitionUser = null;
+        setStartupUnlockProfileIndex(null);
+        setStartupLockedProfileIndex(null);
+        setGateFromMain(false);
+        router.resetForProfileSwitch();
+        setGate("auth");
+      } else if (next.status === "authenticated") {
         setSignedOutNotice(false);
         void refreshProfilesFromBackend();
       }
@@ -1432,6 +1779,120 @@ export function App() {
   return (
     <>
       <Show
+        when={gate() === "main"}
+        fallback={
+          <Suspense fallback={<div class={shellStyles.splashBackdrop} aria-hidden="true" />}>
+            <Show when={gate() === "loading"}>
+              <div class={shellStyles.splashBackdrop} aria-hidden="true" />
+            </Show>
+            <Show when={gate() === "auth"}>
+              <AuthScreen
+                auth={auth()}
+                server={server()}
+                networkCondition={networkCondition()}
+                signedOutNotice={signedOutNotice()}
+                policy={policy()}
+                onAuthChange={(next) => {
+                  receivedLiveAuthEvent = true;
+                  authChangeSeq += 1;
+                  setAuth(next);
+                  if (next.status === "authenticated") {
+                    setSignedOutNotice(false);
+                  }
+                }}
+                onServerChanged={handleServerChanged}
+                onRefreshNetwork={() => refreshNetworkStatus()}
+                onDismissSignedOutNotice={() => dismissSignedOutNotice()}
+                onAuthenticated={() => {
+                  const curAuth = auth();
+                  if (curAuth.status === "authenticated") {
+                    void handleAuthenticatedTransition(curAuth);
+                  } else {
+                    setGate("profile_selection");
+                  }
+                }}
+                onBack={
+                  gateFromMain() &&
+                  (() => {
+                    const a = auth();
+                    return a.status === "authenticated" && a.is_anonymous;
+                  })()
+                    ? () => {
+                        setGateFromMain(false);
+                        setGate("main");
+                      }
+                    : undefined
+                }
+              />
+            </Show>
+            <Show when={gate() === "profile_selection"}>
+              <ProfileSelectionScreen
+                profiles={profileSummaries()}
+                activeProfileIndex={gateFromMain() ? activeProfileIndex() : null}
+                rememberLastProfile={rememberLastProfile()}
+                auth={auth()}
+                startupUnlockProfileIndex={startupUnlockProfileIndex()}
+                avatarUrlsById={avatarUrlsById()}
+                avatars={avatarCatalog()}
+                backgrounds={profileBackgrounds()}
+                memberAccess={memberAccess()}
+                meshPaused={focusState().overlayActive}
+                onSelectProfile={(profile) => {
+                  void switchProfile(profile.profile_index, true, !hasEverSelectedProfile()).then(
+                    (ok) => {
+                      if (ok) {
+                        setGateFromMain(false);
+                        setGate("main");
+                        router.selectTab("Home");
+                        drainDeferredStartupIntents();
+                      }
+                    },
+                  );
+                }}
+                onEditProfile={(profileIndex) => {
+                  setEditingProfileIndex(profileIndex);
+                  setProfileEditReturnTo("profile_selection");
+                  setGate("profile_edit");
+                }}
+                onRememberLastChange={(enabled) => handleRememberLastChange(enabled)}
+                onProfilesUpdated={setProfileSummaries}
+                onAvatarsLoaded={setAvatarCatalog}
+                onClearStartupUnlock={() => setStartupUnlockProfileIndex(null)}
+                onBack={
+                  gateFromMain() && startupLockedProfileIndex() === null
+                    ? () => {
+                        setGateFromMain(false);
+                        setGate("main");
+                      }
+                    : undefined
+                }
+              />
+            </Show>
+            <Show when={gate() === "profile_edit"}>
+              <ProfileEditScreen
+                profileIndex={editingProfileIndex()}
+                profiles={profileSummaries()}
+                avatars={avatarCatalog()}
+                auth={auth()}
+                memberAccess={memberAccess()}
+                onProfilesUpdated={setProfileSummaries}
+                onAvatarsLoaded={setAvatarCatalog}
+                onSaved={() => setGate(profileEditReturnTo())}
+                onDeleted={(deletedIdx) => {
+                  if (deletedIdx === activeProfileIndex()) {
+                    setGateFromMain(false);
+                    setGate("profile_selection");
+                  } else {
+                    setGate(profileEditReturnTo());
+                  }
+                }}
+                onBack={() => setGate(profileEditReturnTo())}
+              />
+            </Show>
+          </Suspense>
+        }
+      >
+      <Show
         when={!playerActive()}
         fallback={
           <Suspense fallback={null}>
@@ -1496,7 +1957,13 @@ export function App() {
           profileStackOpen={profileStackOpen()}
           onToggleProfileStack={() => setProfileStackOpen((v) => !v)}
           onSelectTab={(tab) => router.selectTab(tab)}
-          onSwitchProfile={(idx) => void switchProfile(idx)}
+          onSwitchProfile={(idx, pinVerified) => void switchProfile(idx, Boolean(pinVerified))}
+          onAddProfileRequested={() => {
+            setEditingProfileIndex(undefined);
+            setProfileEditReturnTo("main");
+            setGateFromMain(true);
+            setGate("profile_edit");
+          }}
         />
       </Show>
 
@@ -1508,7 +1975,16 @@ export function App() {
           isSettings={isSettingsTab()}
           isRtl={isRtl()}
           scrollY={scrollY()}
+          profiles={profiles()}
+          activeProfileIndex={activeProfileIndex()}
           onSelectTab={(tab) => router.selectTab(tab)}
+          onSwitchProfile={(idx, pinVerified) => void switchProfile(idx, Boolean(pinVerified))}
+          onAddProfileRequested={() => {
+            setEditingProfileIndex(undefined);
+            setProfileEditReturnTo("main");
+            setGateFromMain(true);
+            setGate("profile_edit");
+          }}
         />
       </Show>
 
@@ -1592,36 +2068,12 @@ export function App() {
         </For>
 
         <Suspense fallback={<RouteFallback />}>
-          <Show when={currentRoute().name === "Auth"}>
-          <AuthScreen
-            auth={auth()}
-            server={server()}
-            networkCondition={networkCondition()}
-            signedOutNotice={signedOutNotice()}
-            onAuthChange={(next) => {
-              setAuth(next);
-              if (next.status === "authenticated") {
-                setSignedOutNotice(false);
-                void refreshProfilesFromBackend();
-              }
-            }}
-            onRefreshNetwork={() => refreshNetworkStatus()}
-            onDismissSignedOutNotice={() => dismissSignedOutNotice()}
-            onOpenDeviceLink={() => router.push({ name: "DeviceLink" }, { launchSingleTop: true })}
-            onOpenServerConfig={() => router.push({ name: "ServerConfig" }, { launchSingleTop: true })}
-            onAuthenticated={() => router.push({ name: "ProfileSelection" }, { launchSingleTop: true })}
-            onBack={navSnap().stack.length > 1 ? () => router.pop() : undefined}
-          />
-        </Show>
-
         <Show when={currentRoute().name === "DeviceLink"}>
           <DeviceLinkScreen
             onBack={() => router.pop()}
             onApproved={(nextAuth) => {
-              setAuth(nextAuth);
-              setSignedOutNotice(false);
-              void refreshProfilesFromBackend();
-              router.push({ name: "ProfileSelection" }, { popUpTo: "Auth", inclusive: true });
+              router.pop();
+              void handleAuthenticatedTransition(nextAuth, true);
             }}
           />
         </Show>
@@ -1629,69 +2081,7 @@ export function App() {
         <Show when={currentRoute().name === "ServerConfig"}>
           <ServerConfigScreen
             server={server()}
-            onServerChanged={(next) => {
-              setServer(next);
-              lastFullSyncKey = null;
-              setSyncStatus(null);
-              setMemberAccess(DEFAULT_MEMBER_ACCESS);
-              setAvatarCatalog([]);
-              setStartupUnlockProfileIndex(null);
-              setStartupLockedProfileIndex(null);
-              if (!isTauriRuntime()) return;
-              void Promise.allSettled([ipc.authGetState(), ipc.profileList()]).then(
-                ([authRes, profRes]) => {
-                  if (appDisposed) return;
-                  if (authRes.status === "fulfilled") setAuth(authRes.value);
-                  if (profRes.status === "fulfilled" && profRes.value.length) {
-                    setProfileSummaries(profRes.value);
-                  }
-                },
-              );
-            }}
-            onBack={() => router.pop()}
-          />
-        </Show>
-
-        <Show when={currentRoute().name === "ProfileSelection"}>
-          <ProfileSelectionScreen
-            profiles={profileSummaries()}
-            activeProfileIndex={activeProfileIndex()}
-            rememberLastProfile={rememberLastProfile()}
-            auth={auth()}
-            startupUnlockProfileIndex={startupUnlockProfileIndex()}
-            avatarUrlsById={avatarUrlsById()}
-            meshPaused={focusState().overlayActive}
-            onSelectProfile={(profile) => {
-              void switchProfile(profile.profile_index, true, !hasEverSelectedProfile()).then((ok) => {
-                if (ok) {
-                  router.selectTab("Home");
-                  drainDeferredStartupIntents();
-                }
-              });
-            }}
-            onEditProfile={(profileIndex) =>
-              router.push({ name: "ProfileEdit", profileIndex }, { launchSingleTop: true })
-            }
-            onRememberLastChange={(enabled) => handleRememberLastChange(enabled)}
-            onProfilesUpdated={setProfileSummaries}
-            onClearStartupUnlock={() => setStartupUnlockProfileIndex(null)}
-            onBack={
-              startupLockedProfileIndex() === null && navSnap().stack.length > 1
-                ? () => router.pop()
-                : undefined
-            }
-          />
-        </Show>
-
-        <Show when={currentRoute().name === "ProfileEdit"}>
-          <ProfileEditScreen
-            profileIndex={(currentRoute() as Extract<AppRoute, { name: "ProfileEdit" }>).profileIndex}
-            profiles={profileSummaries()}
-            auth={auth()}
-            memberAccess={memberAccess()}
-            onProfilesUpdated={setProfileSummaries}
-            onAvatarsLoaded={setAvatarCatalog}
-            onSaved={() => router.pop()}
+            onServerChanged={handleServerChanged}
             onBack={() => router.pop()}
           />
         </Show>
@@ -2011,23 +2401,24 @@ export function App() {
         routeKey={`${navSnap().current.key}:${navSnap().activeTab}`}
       />
 
-      <ToastHost />
-
       <ControllerHintToolbar
         visible={focusState().isControllerActive}
         routeName={currentRoute().name}
         overlayActive={focusState().overlayActive}
       />
+    </Show>
+    </Show>
+
+      <ToastHost />
 
       <Show when={splashVisible()}>
         <Show
-          when={bootstrapped()}
+          when={bootstrapped() && gate() !== "loading"}
           fallback={<div class={shellStyles.splashBackdrop} aria-hidden="true" />}
         >
           <SplashLottie iconKey={activeIcon()} onDone={() => setSplashVisible(false)} />
         </Show>
       </Show>
-    </Show>
 
     <Show when={showWindowTitlebar()}>
       <WindowTitlebar

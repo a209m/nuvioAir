@@ -5,8 +5,9 @@ import {
   primitiveStyles,
   showToast,
 } from "../components/Primitives";
-import { ProfileMeshBackground } from "../components/ProfileMeshBackground";
+import { ProfileBackgroundBackdrop } from "../components/ProfileBackgroundBackdrop";
 import { setOverlayActive } from "../core/focus";
+import { t } from "../core/i18n";
 import {
   IconAdd,
   IconBack,
@@ -25,8 +26,10 @@ import {
 import { router } from "../core/router";
 import type {
   AuthStateDto,
+  AvatarCatalogItemDto,
   MemberAccessDto,
   PinVerifyResultDto,
+  ProfileBackgroundItemDto,
   ProfileSummary,
 } from "../core/types";
 import styles from "./ProfileSelectionScreen.module.css";
@@ -361,16 +364,19 @@ export function PinEntryModal(props: {
 /* ---- Main Profile Selection Screen ---- */
 interface ProfileSelectionScreenProps {
   profiles: readonly ProfileSummary[];
-  activeProfileIndex: number;
+  activeProfileIndex: number | null;
   rememberLastProfile: boolean;
   auth: AuthStateDto;
   startupUnlockProfileIndex: number | null;
   avatarUrlsById?: ReadonlyMap<string, string>;
+  avatars?: readonly AvatarCatalogItemDto[];
+  backgrounds?: readonly ProfileBackgroundItemDto[];
   memberAccess?: MemberAccessDto;
   onSelectProfile: (profile: ProfileSummary) => void;
   onEditProfile: (profileIndex?: number) => void;
   onRememberLastChange: (enabled: boolean) => Promise<void>;
   onProfilesUpdated: (profiles: ProfileSummary[]) => void;
+  onAvatarsLoaded?: (items: AvatarCatalogItemDto[]) => void;
   onClearStartupUnlock: () => void;
   meshPaused?: boolean;
   onBack?: () => void;
@@ -381,14 +387,38 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
   const [pinTarget, setPinTarget] = createSignal<ProfileSummary | null>(null);
   const [pinIntent, setPinIntent] = createSignal<"select" | "edit">("select");
   const [fetchedMemberAccess, setFetchedMemberAccess] = createSignal<MemberAccessDto | null>(null);
+  const [hoveredProfileIndex, setHoveredProfileIndex] = createSignal<number | null>(null);
   const preloadedSet = new Set<number>();
 
-  const resolvedTier = createMemo<"supporter" | "supporter_plus" | null>(() => {
-    if (props.memberAccess) return props.memberAccess.tier;
-    return fetchedMemberAccess()?.tier ?? null;
+  const resolvedMemberAccess = createMemo<MemberAccessDto | null>(
+    () => props.memberAccess ?? fetchedMemberAccess(),
+  );
+  const resolvedTier = createMemo<"supporter" | "supporter_plus" | null>(
+    () => resolvedMemberAccess()?.tier ?? null,
+  );
+  const avatarsById = createMemo(() => {
+    const map = new Map<string, AvatarCatalogItemDto>();
+    for (const item of props.avatars ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
   });
 
   onMount(() => {
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+    });
+    if (isTauriRuntime()) {
+      void ipc
+        .profileListAvatars()
+        .then((items) => {
+          if (!disposed) props.onAvatarsLoaded?.(items);
+        })
+        .catch(() => {
+          // Non-fatal: initials/custom URLs remain usable.
+        });
+    }
     if (
       !props.memberAccess &&
       isTauriRuntime() &&
@@ -397,7 +427,9 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
     ) {
       void ipc
         .memberGetAccess()
-        .then((res) => setFetchedMemberAccess(res))
+        .then((res) => {
+          if (!disposed) setFetchedMemberAccess(res);
+        })
         .catch((err) => {
           console.warn("memberGetAccess failed:", err);
         });
@@ -443,6 +475,18 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
         return;
       }
       props.onEditProfile(profile.profile_index);
+      return;
+    }
+    if (
+      props.activeProfileIndex !== null &&
+      profile.profile_index === props.activeProfileIndex
+    ) {
+      showToast(
+        t(
+          "profile_already_active",
+          profile.name || t("profile_label_number", profile.profile_index),
+        ),
+      );
       return;
     }
     if (profile.pin_enabled) {
@@ -500,16 +544,44 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
     () => manageMode() && props.profiles.length < MAX_PROFILES,
   );
 
+  const backdropProfile = createMemo(() => {
+    const hovered = hoveredProfileIndex();
+    if (hovered !== null) {
+      const found = props.profiles.find((p) => p.profile_index === hovered);
+      if (found) return found;
+    }
+    if (props.activeProfileIndex !== null) {
+      const active = props.profiles.find((p) => p.profile_index === props.activeProfileIndex);
+      if (active) return active;
+    }
+    return props.profiles[0] ?? null;
+  });
+
+  const backdropColorOverride = createMemo(() => {
+    const hovered = hoveredProfileIndex();
+    if (hovered === null) return null;
+    const found = props.profiles.find((p) => p.profile_index === hovered);
+    if (!found) return null;
+    const av = found.avatar_id ? avatarsById().get(found.avatar_id) : undefined;
+    return (!found.avatar_url && av?.bg_color) || found.avatar_color_hex;
+  });
+
   return (
     <div class={styles.page} data-focus-group="profile-selection">
-      <ProfileMeshBackground paused={props.meshPaused} />
+      <ProfileBackgroundBackdrop
+        profile={backdropProfile()}
+        colorOverride={backdropColorOverride()}
+        memberAccess={resolvedMemberAccess()}
+        backgrounds={props.backgrounds}
+        paused={props.meshPaused}
+      />
 
       <Show when={props.onBack}>
         <button
           type="button"
           class={`${primitiveStyles.iconActionBtn} ${styles.backBtn}`}
           data-focus-id="profiles-back"
-          aria-label="Back"
+          aria-label={t("action_back")}
           onClick={props.onBack}
         >
           <IconBack size={22} />
@@ -519,27 +591,44 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
       <div class={styles.center}>
         <MemberBrandWordmark tier={resolvedTier()} />
 
-        <h1 class={styles.heading}>Who's watching?</h1>
+        <h1 class={styles.heading}>{t("profile_who_is_watching")}</h1>
 
         <div class={styles.gridScroll}>
           <div class={styles.grid}>
             <For each={props.profiles}>
               {(p, idx) => {
                 const imgUrl = () => avatarSrc(p);
+                const catalogAvatar = () =>
+                  !p.avatar_url && p.avatar_id ? avatarsById().get(p.avatar_id) : undefined;
+                const isCustomUrl = () => Boolean(p.avatar_url?.trim());
+                const circleBgColor = () =>
+                  catalogAvatar()?.bg_color || p.avatar_color_hex;
                 return (
                   <button
                     type="button"
                     class={styles.card}
                     data-focus-id={`profile-card-${p.profile_index}`}
                     style={{
-                      "--avatar-color": p.avatar_color_hex,
+                      "--avatar-color": circleBgColor(),
                       "--card-delay": `${idx() * 80 + 150}ms`,
                     }}
                     onPointerEnter={() => {
+                      setHoveredProfileIndex(p.profile_index);
                       preloadProfile(p.profile_index);
                     }}
+                    onPointerLeave={() => {
+                      setHoveredProfileIndex((cur) =>
+                        cur === p.profile_index ? null : cur,
+                      );
+                    }}
                     onFocus={() => {
+                      setHoveredProfileIndex(p.profile_index);
                       preloadProfile(p.profile_index);
+                    }}
+                    onBlur={() => {
+                      setHoveredProfileIndex((cur) =>
+                        cur === p.profile_index ? null : cur,
+                      );
                     }}
                     onClick={() => handleCardClick(p)}
                   >
@@ -549,7 +638,11 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
                       </Show>
                       <div
                         class={`${styles.avatarCircle} ${
-                          imgUrl() ? styles.avatarCircleImage : ""
+                          imgUrl()
+                            ? isCustomUrl()
+                              ? styles.avatarCircleCustomImage
+                              : styles.avatarCircleImage
+                            : ""
                         }`}
                       >
                         <Show
@@ -605,7 +698,7 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
                     <IconAdd class={styles.addIcon} />
                   </div>
                 </div>
-                <span class={styles.addProfileName}>Add Profile</span>
+                <span class={styles.addProfileName}>{t("profile_edit_add_title")}</span>
               </button>
             </Show>
           </div>
@@ -617,13 +710,13 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
           data-focus-id="profiles-manage-toggle"
           onClick={() => setManageMode((v) => !v)}
         >
-          {manageMode() ? "Done" : "Manage Profiles"}
+          {manageMode() ? "Done" : t("profile_manage_profiles")}
         </button>
       </div>
 
       <PinEntryModal
         open={pinTarget() !== null}
-        title="Enter PIN"
+        title={t("profile_enter_pin")}
         profileName={pinTarget()?.name ?? ""}
         initialLockoutSeconds={getPinLockoutSeconds(pinTarget()?.pin_locked_until)}
         allowPasswordReset={canResetWithPassword()}

@@ -262,6 +262,7 @@ export interface DiscoveredServerDto {
   publishable_key_hint: string;
   capabilities: ServerCapabilitiesDto;
   discovery_url: string;
+  is_public_host?: boolean;
 }
 
 export interface DeviceLinkSessionDto {
@@ -324,6 +325,7 @@ export interface PinVerifyResultDto {
 }
 
 export type RememberedStartupDto =
+  | { kind: "require_auth" }
   | { kind: "choose_profile" }
   | { kind: "enter"; profile_index: number }
   | { kind: "unlock"; profile_index: number };
@@ -428,6 +430,7 @@ export interface BootstrapState {
   pending_deep_links: unknown[];
   legacy_import: unknown | null;
   using_fallback_vault: boolean;
+  auth_revision?: number;
 }
 
 export type SfxKind = "navigate" | "select" | "back";

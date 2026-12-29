@@ -531,6 +531,25 @@ impl ProfileBackgroundRepository {
         self.catalog.read().await.clone()
     }
 
+    pub async fn hydrate_from_cache(&self) -> Vec<ProfileBackgroundCatalogItem> {
+        if !self.catalog.read().await.is_empty() {
+            return self.catalog.read().await.clone();
+        }
+        let storage = self.storage.clone();
+        let raw = tokio::task::spawn_blocking(move || storage.get_kv(PROFILE_BACKGROUND_CATALOG_KV_KEY))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let items: Vec<ProfileBackgroundCatalogItem> = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if !items.is_empty() {
+            *self.catalog.write().await = items.clone();
+        }
+        items
+    }
+
     pub async fn fetch_catalog(
         &self,
         entitlements: &CosmeticEntitlements,

@@ -33,6 +33,7 @@ let state: FocusState = {
 
 let controllerEnabled = true;
 let soundEnabled = true;
+let gateBlocked = false;
 let lastPointerX = -1;
 let lastPointerY = -1;
 let autoscrollActive = false;
@@ -69,6 +70,10 @@ function playSfx(kind: "navigate" | "select" | "back") {
   void ipc.playSfx(kind).catch(() => {
     // Ignore outside Tauri or headless audio devices.
   });
+}
+
+export function setFocusGateBlocked(blocked: boolean): void {
+  gateBlocked = blocked;
 }
 
 export function setFocusPreferences(opts: {
@@ -381,6 +386,7 @@ export function handleGamepadEvent(event: GamepadEvent): void {
         activateFocused(true);
         break;
       case "east":
+        if (gateBlocked) break;
         if (isPlayer && exitPlayerCallback) {
           exitPlayerCallback();
           playSfx("back");
@@ -389,6 +395,7 @@ export function handleGamepadEvent(event: GamepadEvent): void {
         }
         break;
       case "west": {
+        if (gateBlocked) break;
         const el = state.focusedId
           ? document.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(state.focusedId)}"]`)
           : null;
@@ -396,22 +403,26 @@ export function handleGamepadEvent(event: GamepadEvent): void {
         break;
       }
       case "north":
+        if (gateBlocked) break;
         if (isPlayer) exitPlayerCallback?.();
         router.selectTab("Search");
         searchFocusCallback?.();
         playSfx("select");
         break;
       case "left_bumper":
+        if (gateBlocked) break;
         if (isPlayer) exitPlayerCallback?.();
         router.cycleTab(-1);
         playSfx("navigate");
         break;
       case "right_bumper":
+        if (gateBlocked) break;
         if (isPlayer) exitPlayerCallback?.();
         router.cycleTab(1);
         playSfx("navigate");
         break;
       case "start":
+        if (gateBlocked) break;
         navFocusCallback?.();
         playSfx("navigate");
         break;
@@ -501,7 +512,7 @@ export function installFocusSystem(): () => void {
     }
 
     if (e.key === "Escape") {
-      if (isPlayer) return; // Player handles Escape via its own back handler.
+      if (isPlayer || gateBlocked) return; // Player & top-level AppGate handle Escape themselves.
       if (router.handleBack("escape")) {
         e.preventDefault();
         playSfx("back");
@@ -512,6 +523,7 @@ export function installFocusSystem(): () => void {
     if (isPlayer) return;
 
     if (mod && e.key.toLowerCase() === "k") {
+      if (gateBlocked) return;
       e.preventDefault();
       state = { ...state, isNavigationActive: true, isControllerActive: false };
       emit();
@@ -521,6 +533,7 @@ export function installFocusSystem(): () => void {
     }
 
     if (mod && e.key.toLowerCase() === "b") {
+      if (gateBlocked) return;
       e.preventDefault();
       state = { ...state, isNavigationActive: true, isControllerActive: false };
       emit();
@@ -529,6 +542,7 @@ export function installFocusSystem(): () => void {
     }
 
     if (e.ctrlKey && e.key === "Tab") {
+      if (gateBlocked) return;
       e.preventDefault();
       state = { ...state, isNavigationActive: true, isControllerActive: false };
       emit();
@@ -538,6 +552,7 @@ export function installFocusSystem(): () => void {
     }
 
     if (!isEditable(document.activeElement) && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+      if (gateBlocked) return;
       e.preventDefault();
       const el = state.focusedId
         ? document.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(state.focusedId)}"]`)
@@ -596,6 +611,7 @@ export function installFocusSystem(): () => void {
       return;
     }
     if (e.button === 3) {
+      if (gateBlocked) return;
       // Mouse thumb Back button -> unified LIFO stack (a1 §3.5)
       if (router.getSnapshot().current.route.name === "Player" && exitPlayerCallback) {
         e.preventDefault();

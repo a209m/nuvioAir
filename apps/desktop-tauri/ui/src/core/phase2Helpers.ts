@@ -375,3 +375,22 @@ export function extractPolicyBool(
   const val = policy[key];
   return typeof val === "boolean" ? val : fallback;
 }
+
+/** Trust dialog warning copy matching Kotlin ServerConnectionDialogs.kt (4 host/scheme branches). */
+export function formatServerTrustWarning(
+  backendUrl: string,
+  isPublicHost?: boolean,
+): string {
+  const insecureHttp = /^http:\/\//i.test(backendUrl.trim());
+  const publicHost = Boolean(isPublicHost);
+  if (insecureHttp && publicHost) {
+    return "This server uses unencrypted HTTP over the public internet. Your credentials and data could be exposed.";
+  }
+  if (insecureHttp) {
+    return "This server uses unencrypted HTTP on your local network.";
+  }
+  if (publicHost) {
+    return "This is a third-party public server. Only connect if you trust its operator.";
+  }
+  return "Only connect to a server you trust.";
+}

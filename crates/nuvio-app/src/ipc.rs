@@ -327,6 +327,7 @@ pub enum AuthStateDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RememberedStartupDto {
+    RequireAuth,
     ChooseProfile,
     Enter { profile_index: i64 },
     Unlock { profile_index: i64 },
@@ -369,6 +370,8 @@ pub struct DiscoveredServerDto {
     pub capabilities: ServerCapabilitiesDto,
     #[serde(default)]
     pub discovery_url: String,
+    #[serde(default)]
+    pub is_public_host: bool,
 }
 
 fn default_discovery_version() -> u32 {
@@ -590,6 +593,8 @@ pub struct BootstrapState {
     pub pending_deep_links: Vec<AppDeepLink>,
     pub legacy_import: Option<LegacyImportReport>,
     pub using_fallback_vault: bool,
+    #[serde(default)]
+    pub auth_revision: u64,
 }
 
 /// Strictly validates external browser URLs (`http://` or `https://` with non-empty host,

@@ -34,7 +34,7 @@ interface DesktopHoverSidebarProps {
   profileStackOpen: boolean;
   onToggleProfileStack: () => void;
   onSelectTab: (tab: TabName) => void;
-  onSwitchProfile: (index: number) => void;
+  onSwitchProfile: (index: number, pinVerified?: boolean) => void;
   onAddProfileRequested?: () => void;
   sidebarRef?: (el: HTMLElement) => void;
 }
@@ -341,13 +341,7 @@ export function DesktopHoverSidebar(props: DesktopHoverSidebarProps) {
   const handlePinVerified = (entry: ProfileEntry) => {
     setPinProfile(null);
     props.onToggleProfileStack();
-    if (isTauriRuntime()) {
-      void ipc.switchProfile(entry.index).catch(() => {
-        props.onSwitchProfile(entry.index);
-      });
-    } else {
-      props.onSwitchProfile(entry.index);
-    }
+    props.onSwitchProfile(entry.index, true);
   };
 
   const handleAddProfile = () => {

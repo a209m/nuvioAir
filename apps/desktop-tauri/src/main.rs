@@ -168,7 +168,7 @@ enum PlayerCommand {
 }
 
 #[tauri::command]
-fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
+async fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
     let ms = state.started_at.elapsed().as_secs_f64() * 1000.0;
     let startup_ms = {
         let mut slot = state.startup_ms.lock().unwrap();
@@ -228,6 +228,7 @@ fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Bootstra
     }
 
     let facade = state.facade()?;
+    facade.hydrate_local_startup_state().await;
     facade
         .bootstrap(startup_ms, runtime)
         .map_err(|e| e.to_string())

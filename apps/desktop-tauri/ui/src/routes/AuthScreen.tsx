@@ -25,6 +25,7 @@ import { ipc, isTauriRuntime, normalizeError } from "../core/ipc";
 import { safeExternalUrl } from "../core/librarySourcesIpc";
 import {
   clampPollIntervalSeconds,
+  formatServerTrustWarning,
   validateServerUrl,
 } from "../core/phase2Helpers";
 import type {
@@ -41,11 +42,11 @@ interface AuthScreenProps {
   server: ServerStatusDto;
   networkCondition: NetworkConditionDto;
   signedOutNotice: boolean;
+  policy?: Record<string, unknown>;
   onAuthChange: (next: AuthStateDto) => void;
+  onServerChanged?: (next: ServerStatusDto) => void;
   onRefreshNetwork: () => Promise<void>;
   onDismissSignedOutNotice: () => Promise<void>;
-  onOpenDeviceLink: () => void;
-  onOpenServerConfig: () => void;
   onAuthenticated: () => void;
   onBack?: () => void;
 }
@@ -73,6 +74,10 @@ export function AuthScreen(props: AuthScreenProps) {
   const [passwordVisible, setPasswordVisible] = createSignal(false);
   const [isLoading, setIsLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  const [dismissedRemoteError, setDismissedRemoteError] = createSignal<string | null>(null);
+  const customServersEnabled = createMemo(
+    () => props.policy?.custom_server_connections_enabled !== false,
+  );
 
   // Width-based scaling matching AuthScreen.kt:170,269
   const [largeScale, setLargeScale] = createSignal(1);
@@ -277,16 +282,33 @@ export function AuthScreen(props: AuthScreenProps) {
   const authError = createMemo(() => {
     const local = error();
     if (local) return local;
-    if (props.auth.status === "unauthenticated" && props.auth.error) {
+    if (
+      props.auth.status === "unauthenticated" &&
+      props.auth.error &&
+      props.auth.error !== dismissedRemoteError()
+    ) {
       return props.auth.error;
+    }
+    if (props.signedOutNotice) {
+      return "Your session ended. Please sign in again.";
     }
     return null;
   });
 
+  const clearFeedback = () => {
+    setError(null);
+    if (props.auth.status === "unauthenticated" && props.auth.error) {
+      setDismissedRemoteError(props.auth.error);
+    }
+    if (props.signedOutNotice) {
+      void props.onDismissSignedOutNotice();
+    }
+  };
+
   const toggleAuthMode = () => {
     cancelDeviceLink();
     setIsSignUp((v) => !v);
-    setError(null);
+    clearFeedback();
   };
 
   const handleSubmit = async (e: Event) => {
@@ -379,10 +401,12 @@ export function AuthScreen(props: AuthScreenProps) {
     setSwitchingServer(true);
     setSwitchError(null);
     try {
-      await ipc.serverUseCustom(cfg);
+      const next = await ipc.serverUseCustom(cfg);
       setDiscoveredServer(null);
       setServerUrl("");
-      window.location.reload();
+      setError(null);
+      setDismissedRemoteError(null);
+      props.onServerChanged?.(next);
     } catch (err) {
       setSwitchError(normalizeError(err));
     } finally {
@@ -395,9 +419,11 @@ export function AuthScreen(props: AuthScreenProps) {
     setSwitchingServer(true);
     setSwitchError(null);
     try {
-      await ipc.serverUseOfficial();
+      const next = await ipc.serverUseOfficial();
       setShowOfficialDialog(false);
-      window.location.reload();
+      setError(null);
+      setDismissedRemoteError(null);
+      props.onServerChanged?.(next);
     } catch (err) {
       setSwitchError(normalizeError(err));
     } finally {
@@ -405,9 +431,9 @@ export function AuthScreen(props: AuthScreenProps) {
     }
   };
 
-  const isInsecureHttp = createMemo(() => {
+  const serverWarningMessage = createMemo(() => {
     const s = discoveredServer();
-    return Boolean(s && /^http:\/\//i.test(s.backend_url));
+    return formatServerTrustWarning(s?.backend_url ?? "", s?.is_public_host);
   });
 
   const formHorizontalPaddingDp = createMemo(() =>
@@ -438,52 +464,54 @@ export function AuthScreen(props: AuthScreenProps) {
       </Show>
 
       {/* ServerConnectionMenu: TopStart per AuthScreen.kt:365, TopEnd when onBack occupies TopStart */}
-      <div
-        ref={(el) => (menuAnchorRef = el)}
-        class={`${styles.menuAnchor} ${props.onBack ? styles.menuAnchorEnd : ""}`}
-      >
-        <button
-          type="button"
-          class={styles.moreBtn}
-          data-focus-id="auth-server-menu"
-          aria-label="Server connection options"
-          aria-expanded={menuOpen()}
-          onClick={() => setMenuOpen((v) => !v)}
+      <Show when={customServersEnabled()}>
+        <div
+          ref={(el) => (menuAnchorRef = el)}
+          class={`${styles.menuAnchor} ${props.onBack ? styles.menuAnchorEnd : ""}`}
         >
-          <IconMoreVert class={styles.moreIcon} />
-        </button>
-        <Show when={menuOpen()}>
-          <div class={`${styles.menuPanel} nuvio-surface-edge`} role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              class={styles.menuItem}
-              disabled={!props.server.is_custom}
-              onClick={() => {
-                setMenuOpen(false);
-                setSwitchError(null);
-                setShowOfficialDialog(true);
-              }}
-            >
-              Use official server
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class={styles.menuItem}
-              onClick={() => {
-                setMenuOpen(false);
-                setDiscoveryError(null);
-                setSwitchError(null);
-                setDiscoveredServer(null);
-                setShowServerSheet(true);
-              }}
-            >
-              {props.server.is_custom ? "Change custom server" : "Connect to custom server"}
-            </button>
-          </div>
-        </Show>
-      </div>
+          <button
+            type="button"
+            class={styles.moreBtn}
+            data-focus-id="auth-server-menu"
+            aria-label="Server connection options"
+            aria-expanded={menuOpen()}
+            onClick={() => setMenuOpen((v) => !v)}
+          >
+            <IconMoreVert class={styles.moreIcon} />
+          </button>
+          <Show when={menuOpen()}>
+            <div class={`${styles.menuPanel} nuvio-surface-edge`} role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                class={styles.menuItem}
+                disabled={!props.server.is_custom}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setSwitchError(null);
+                  setShowOfficialDialog(true);
+                }}
+              >
+                Use official server
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class={styles.menuItem}
+                onClick={() => {
+                  setMenuOpen(false);
+                  setDiscoveryError(null);
+                  setSwitchError(null);
+                  setDiscoveredServer(null);
+                  setShowServerSheet(true);
+                }}
+              >
+                {props.server.is_custom ? "Change custom server" : "Connect to custom server"}
+              </button>
+            </div>
+          </Show>
+        </div>
+      </Show>
 
       <div class={styles.layout}>
         {/* Wide brand pane (>=900dp) */}
@@ -529,7 +557,7 @@ export function AuthScreen(props: AuthScreenProps) {
                   disabled={isLoading()}
                   onInput={(e) => {
                     setEmail(e.currentTarget.value);
-                    setError(null);
+                    clearFeedback();
                   }}
                 />
               </div>
@@ -547,7 +575,7 @@ export function AuthScreen(props: AuthScreenProps) {
                   disabled={isLoading()}
                   onInput={(e) => {
                     setPassword(e.currentTarget.value);
-                    setError(null);
+                    clearFeedback();
                   }}
                 />
                 <button
@@ -744,7 +772,7 @@ export function AuthScreen(props: AuthScreenProps) {
       </div>
 
       {/* ServerConnectionSheet (ServerConnectionDialogs.kt:141-251) */}
-      <Show when={showServerSheet() && !discoveredServer()}>
+      <Show when={customServersEnabled() && showServerSheet() && !discoveredServer()}>
         <div
           class={styles.sheetBackdrop}
           data-focus-zone="overlay"
@@ -797,7 +825,7 @@ export function AuthScreen(props: AuthScreenProps) {
 
       {/* ServerTrustDialog (ServerConnectionDialogs.kt:254-334) */}
       <DialogSurface
-        open={Boolean(discoveredServer())}
+        open={customServersEnabled() && Boolean(discoveredServer())}
         title="Review custom server"
         onClose={() => {
           if (!switchingServer()) {
@@ -848,9 +876,7 @@ export function AuthScreen(props: AuthScreenProps) {
           <div class={styles.serverWarningBox}>
             <span class={styles.serverWarningTitle}>Security warning</span>
             <p class={styles.serverWarningBody}>
-              {isInsecureHttp()
-                ? "This server uses unencrypted HTTP."
-                : "Only connect to a server you trust."}
+              {serverWarningMessage()}
             </p>
             <p class={styles.serverWarningNote}>
               Your credentials and synced data will be sent to this server.
@@ -864,7 +890,7 @@ export function AuthScreen(props: AuthScreenProps) {
 
       {/* OfficialServerDialog (ServerConnectionDialogs.kt:337-368) */}
       <DialogSurface
-        open={showOfficialDialog()}
+        open={customServersEnabled() && showOfficialDialog()}
         title="Use official server"
         onClose={() => {
           if (!switchingServer()) {

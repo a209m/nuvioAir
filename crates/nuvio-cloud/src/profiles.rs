@@ -149,7 +149,7 @@ pub struct StoredProfileMeta {
     pub active_profile_index: i32,
     #[serde(default)]
     pub has_ever_selected_profile: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub remember_last_profile_enabled: bool,
     #[serde(default)]
     pub remember_last_profile_explicit: bool,
@@ -157,7 +157,7 @@ pub struct StoredProfileMeta {
 
 impl StoredProfileMeta {
     pub fn effective_remember_last_profile(&self) -> bool {
-        self.remember_last_profile_enabled || !self.remember_last_profile_explicit
+        self.remember_last_profile_enabled
     }
 }
 
@@ -167,7 +167,7 @@ impl Default for StoredProfileMeta {
             user_id: String::new(),
             active_profile_index: 1,
             has_ever_selected_profile: false,
-            remember_last_profile_enabled: true,
+            remember_last_profile_enabled: false,
             remember_last_profile_explicit: false,
         }
     }
@@ -190,7 +190,7 @@ impl Default for ProfileState {
             active_profile: None,
             is_loaded: false,
             has_ever_selected_profile: false,
-            remember_last_profile_enabled: true,
+            remember_last_profile_enabled: false,
             remember_last_profile_explicit: false,
         }
     }
@@ -340,10 +340,7 @@ pub fn remembered_startup(
     has_ever_selected_profile: bool,
     active_profile_index: i32,
 ) -> RememberedStartup {
-    if !remember_last_profile_enabled {
-        return RememberedStartup::ChooseProfile;
-    }
-    if !has_ever_selected_profile && profiles.len() > 1 {
+    if !remember_last_profile_enabled || !has_ever_selected_profile {
         return RememberedStartup::ChooseProfile;
     }
     let Some(profile) = profiles.iter().find(|p| p.profile_index == active_profile_index) else {
@@ -407,6 +404,7 @@ pub struct AvatarRepository {
     storage: Arc<AppStorage>,
     cache_dir: PathBuf,
     avatars: RwLock<Vec<AvatarCatalogItem>>,
+    cache_mutex: Mutex<()>,
     last_standard_refresh: Mutex<Option<Instant>>,
     last_member_refresh: Mutex<Option<Instant>>,
     signed_url_cache: Mutex<HashMap<String, (String, Instant)>>,
@@ -420,10 +418,20 @@ impl AvatarRepository {
             storage,
             cache_dir,
             avatars: RwLock::new(Vec::new()),
+            cache_mutex: Mutex::new(()),
             last_standard_refresh: Mutex::new(None),
             last_member_refresh: Mutex::new(None),
             signed_url_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn normalize_standard_items(items: &mut Vec<AvatarCatalogItem>) {
+        items.retain(|i| i.is_active);
+        items.sort_by(|a, b| {
+            a.category
+                .cmp(&b.category)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+        });
     }
 
     pub async fn avatars(&self) -> Vec<AvatarCatalogItem> {
@@ -433,6 +441,7 @@ impl AvatarRepository {
     /// Clears in-memory avatar catalog, refresh timestamps, signed URL cache, KV cache,
     /// and cached member avatar files on disk (used on sign-out, wipe, server switch, AuthInvalidated).
     pub async fn invalidate(&self) -> Result<(), AppError> {
+        let _cache_guard = self.cache_mutex.lock().await;
         self.avatars.write().await.clear();
         *self.last_standard_refresh.lock().await = None;
         *self.last_member_refresh.lock().await = None;
@@ -451,13 +460,49 @@ impl AvatarRepository {
         Ok(())
     }
 
+    pub async fn hydrate_from_cache(&self, include_member: bool) -> Vec<AvatarCatalogItem> {
+        let mut stored = self.load_cached().await.ok().flatten().unwrap_or_default();
+        Self::normalize_standard_items(&mut stored.items);
+        let mut combined = stored.items;
+        if include_member && !stored.member_items.is_empty() {
+            let mut member_cached = self.load_cached_member_items(&stored.member_items).await;
+            member_cached
+                .sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.sort_order.cmp(&b.sort_order)));
+            combined.extend(member_cached);
+        }
+        if !combined.is_empty() {
+            *self.avatars.write().await = combined.clone();
+        }
+        combined
+    }
+
     pub async fn refresh_avatars(
         &self,
         entitlements: &CosmeticEntitlements,
         force: bool,
+        allow_member_rpc: bool,
     ) -> Result<Vec<AvatarCatalogItem>, SupabaseError> {
-        let has_member = entitlements.includes(CosmeticEntitlement::ProfileAvatars);
-        let mut stored = self.load_cached().await.unwrap_or_default();
+        let has_member =
+            allow_member_rpc && entitlements.includes(CosmeticEntitlement::ProfileAvatars);
+        let mut stored = self.load_cached().await.ok().flatten().unwrap_or_default();
+        Self::normalize_standard_items(&mut stored.items);
+
+        // Publish warm disk cache before touching the network so offline/failing calls still render.
+        let cached_member_preview = if has_member && !stored.member_items.is_empty() {
+            let mut m = self.load_cached_member_items(&stored.member_items).await;
+            m.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.sort_order.cmp(&b.sort_order)));
+            m
+        } else {
+            Vec::new()
+        };
+        if !stored.items.is_empty() || !cached_member_preview.is_empty() {
+            let mut guard = self.avatars.write().await;
+            if guard.is_empty() {
+                let mut initial = stored.items.clone();
+                initial.extend(cached_member_preview.clone());
+                *guard = initial;
+            }
+        }
 
         let std_due = force
             || self
@@ -465,26 +510,72 @@ impl AvatarRepository {
                 .lock()
                 .await
                 .is_none_or(|t| t.elapsed() >= AVATAR_CATALOG_REFRESH_INTERVAL);
-        if std_due {
-            let mut items = self.client.rpc_get_avatar_catalog().await?;
-            items.retain(|i| i.is_active);
-            items.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.sort_order.cmp(&b.sort_order)));
-            stored.items = items;
-            *self.last_standard_refresh.lock().await = Some(Instant::now());
-        }
-
-        let mut member_resolved = Vec::new();
-        if has_member {
-            let mem_due = force
+        let mem_due = has_member
+            && (force
                 || self
                     .last_member_refresh
                     .lock()
                     .await
-                    .is_none_or(|t| t.elapsed() >= AVATAR_CATALOG_REFRESH_INTERVAL);
-            if mem_due {
-                stored.member_items = self.client.rpc_get_member_profile_avatar_catalog().await?;
-                *self.last_member_refresh.lock().await = Some(Instant::now());
+                    .is_none_or(|t| t.elapsed() >= AVATAR_CATALOG_REFRESH_INTERVAL));
+
+        let mut std_updated = false;
+        let mut mem_updated = false;
+        let mut std_err: Option<SupabaseError> = None;
+
+        match (std_due, mem_due) {
+            (true, true) => {
+                let (std_res, mem_res) = tokio::join!(
+                    self.client.rpc_get_avatar_catalog(),
+                    self.client.rpc_get_member_profile_avatar_catalog()
+                );
+                match std_res {
+                    Ok(mut items) => {
+                        Self::normalize_standard_items(&mut items);
+                        stored.items = items;
+                        *self.last_standard_refresh.lock().await = Some(Instant::now());
+                        std_updated = true;
+                    }
+                    Err(err) => {
+                        std_err = Some(err);
+                    }
+                }
+                match mem_res {
+                    Ok(items) => {
+                        stored.member_items = items;
+                        *self.last_member_refresh.lock().await = Some(Instant::now());
+                        mem_updated = true;
+                    }
+                    Err(_) => {
+                        // Member catalog failure must never discard standard avatars.
+                    }
+                }
             }
+            (true, false) => match self.client.rpc_get_avatar_catalog().await {
+                Ok(mut items) => {
+                    Self::normalize_standard_items(&mut items);
+                    stored.items = items;
+                    *self.last_standard_refresh.lock().await = Some(Instant::now());
+                    std_updated = true;
+                }
+                Err(err) => {
+                    std_err = Some(err);
+                }
+            },
+            (false, true) => match self.client.rpc_get_member_profile_avatar_catalog().await {
+                Ok(items) => {
+                    stored.member_items = items;
+                    *self.last_member_refresh.lock().await = Some(Instant::now());
+                    mem_updated = true;
+                }
+                Err(_) => {
+                    // Non-fatal: keep cached member metadata.
+                }
+            },
+            (false, false) => {}
+        }
+
+        let mut member_resolved = Vec::new();
+        if has_member {
             for item in &stored.member_items {
                 if let Ok(path) = self.ensure_member_avatar_cached(item).await {
                     member_resolved.push(AvatarCatalogItem {
@@ -504,11 +595,112 @@ impl AvatarRepository {
                 .sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.sort_order.cmp(&b.sort_order)));
         }
 
-        let _ = self.save_cached(&stored).await;
-        let mut combined = stored.items;
-        combined.extend(member_resolved);
-        *self.avatars.write().await = combined.clone();
+        if std_updated || mem_updated {
+            let _cache_guard = self.cache_mutex.lock().await;
+            if !std_updated || !mem_updated {
+                if let Ok(opt) = self.load_cached().await {
+                    let mut latest = opt.unwrap_or_default();
+                    Self::normalize_standard_items(&mut latest.items);
+                    if !std_updated {
+                        stored.items = latest.items;
+                    }
+                    if !mem_updated {
+                        stored.member_items = latest.member_items;
+                    }
+                }
+            }
+            let _ = self.save_cached(&stored).await;
+        }
+
+        let mut guard = self.avatars.write().await;
+        let standard_items = if std_updated {
+            stored.items
+        } else {
+            let existing_std: Vec<AvatarCatalogItem> =
+                guard.iter().filter(|a| !a.member_only).cloned().collect();
+            if !existing_std.is_empty() {
+                existing_std
+            } else {
+                stored.items
+            }
+        };
+        let member_items = if !has_member {
+            Vec::new()
+        } else if mem_updated {
+            member_resolved
+        } else {
+            let existing_mem: Vec<AvatarCatalogItem> =
+                guard.iter().filter(|a| a.member_only).cloned().collect();
+            if !existing_mem.is_empty() {
+                existing_mem
+            } else {
+                member_resolved
+            }
+        };
+
+        let mut combined = standard_items;
+        combined.extend(member_items);
+        if combined.is_empty()
+            && let Some(err) = std_err
+        {
+            return Err(err);
+        }
+        *guard = combined.clone();
         Ok(combined)
+    }
+
+    async fn load_cached_member_items(
+        &self,
+        items: &[MemberAvatarCatalogItem],
+    ) -> Vec<AvatarCatalogItem> {
+        let mut candidates = Vec::with_capacity(items.len());
+        for item in items {
+            if let Ok(file_path) = self.member_avatar_cache_path(item) {
+                candidates.push((item.clone(), file_path));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter_map(|(item, path)| {
+                    if path.exists() {
+                        Some(AvatarCatalogItem {
+                            id: item.id,
+                            display_name: item.display_name,
+                            storage_path: item.storage_path,
+                            category: item.category,
+                            sort_order: item.sort_order,
+                            is_active: true,
+                            bg_color: item.bg_color,
+                            local_image_path: Some(path.to_string_lossy().into_owned()),
+                            member_only: true,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    fn member_avatar_cache_path(
+        &self,
+        item: &MemberAvatarCatalogItem,
+    ) -> Result<PathBuf, SupabaseError> {
+        let ext = item
+            .storage_path
+            .rsplit_once('.')
+            .map(|(_, e)| e)
+            .filter(|e| (2..=5).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("img");
+        let cache_key = sanitize_cache_key(&format!("{}-v{}.{ext}", item.id, item.asset_version))?;
+        let _ = validate_storage_path(&item.storage_path)?;
+        Ok(self.cache_dir.join(&cache_key))
     }
 
     pub async fn shareable_image_url(&self, profile: &NuvioProfile) -> Option<String> {
@@ -612,14 +804,12 @@ impl AvatarRepository {
         Ok(file_path.to_string_lossy().into_owned())
     }
 
-    async fn load_cached(&self) -> Result<StoredAvatarCatalog, AppError> {
+    async fn load_cached(&self) -> Result<Option<StoredAvatarCatalog>, AppError> {
         let storage = self.storage.clone();
         let raw = tokio::task::spawn_blocking(move || storage.get_kv(AVATAR_CATALOG_KV_KEY))
             .await
             .map_err(|e| AppError::Platform(format!("avatar cache load join error: {e}")))??;
-        Ok(raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     async fn save_cached(&self, stored: &StoredAvatarCatalog) -> Result<(), AppError> {
@@ -712,6 +902,14 @@ impl ProfileRepository {
     }
 
     pub async fn load_cached(&self) -> Result<bool, AppError> {
+        let owner = self.auth_repo.state().user_id().map(str::to_owned);
+        self.load_cached_for_user(owner.as_deref()).await
+    }
+
+    pub async fn load_cached_for_user(
+        &self,
+        expected_user_id: Option<&str>,
+    ) -> Result<bool, AppError> {
         let storage = self.storage.clone();
         let (meta, profiles) = tokio::task::spawn_blocking(move || {
                 let meta = storage
@@ -754,6 +952,21 @@ impl ProfileRepository {
         })
         .await
         .map_err(|e| AppError::Platform(format!("profile cache load join error: {e}")))??;
+
+        let expected = expected_user_id.map(str::trim).filter(|s| !s.is_empty());
+        let cached_owner = Some(meta.user_id.trim()).filter(|s| !s.is_empty());
+        let is_anonymous = self.auth_repo.state().is_anonymous();
+        let owner_mismatch = match (expected, cached_owner) {
+            (Some(exp), Some(owner)) => exp != owner,
+            (None, Some(_)) => true,
+            (Some(_), None) => !is_anonymous,
+            (None, None) => false,
+        };
+        if owner_mismatch {
+            self.active_profile_index.store(1, Ordering::Release);
+            *self.state.write().await = ProfileState::default();
+            return Ok(false);
+        }
 
         let active_idx = meta.active_profile_index.clamp(1, MAX_PROFILES as i32);
         let active_profile = profiles
@@ -1510,20 +1723,20 @@ mod tests {
     }
 
     #[test]
-    fn remembered_last_profile_defaults_on_and_upgrades_legacy_rows() {
-        assert!(StoredProfileMeta::default().effective_remember_last_profile());
+    fn remembered_last_profile_defaults_off_matching_upstream() {
+        assert!(!StoredProfileMeta::default().effective_remember_last_profile());
 
         let legacy: StoredProfileMeta = serde_json::from_str(
             r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":false,"remember_last_profile_enabled":false}"#,
         )
         .unwrap();
-        assert!(legacy.effective_remember_last_profile());
+        assert!(!legacy.effective_remember_last_profile());
 
-        let explicit_off: StoredProfileMeta = serde_json::from_str(
-            r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":true,"remember_last_profile_enabled":false,"remember_last_profile_explicit":true}"#,
+        let explicit_on: StoredProfileMeta = serde_json::from_str(
+            r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":true,"remember_last_profile_enabled":true,"remember_last_profile_explicit":true}"#,
         )
         .unwrap();
-        assert!(!explicit_off.effective_remember_last_profile());
+        assert!(explicit_on.effective_remember_last_profile());
 
         let p1 = NuvioProfile {
             id: "p1".to_owned(),
@@ -1548,16 +1761,15 @@ mod tests {
         p2.id = "p2".to_owned();
         p2.profile_index = 2;
 
-        // Single profile + never selected -> Enter (or Unlock if PIN enabled)
+        // Strictly requires both remember_last_profile_enabled AND has_ever_selected_profile.
         assert_eq!(
             remembered_startup(std::slice::from_ref(&p1), true, false, 1),
-            RememberedStartup::Enter(p1.clone())
+            RememberedStartup::ChooseProfile
         );
         assert_eq!(
             remembered_startup(std::slice::from_ref(&p1_locked), true, false, 1),
-            RememberedStartup::Unlock(p1_locked.clone())
+            RememberedStartup::ChooseProfile
         );
-        // Multi-profile + never selected -> ChooseProfile until chosen
         assert_eq!(
             remembered_startup(&[p1.clone(), p2.clone()], true, false, 1),
             RememberedStartup::ChooseProfile
@@ -1566,7 +1778,10 @@ mod tests {
             remembered_startup(&[p1.clone(), p2.clone()], true, true, 1),
             RememberedStartup::Enter(p1.clone())
         );
-        // Explicit remember_last = false -> always ChooseProfile
+        assert_eq!(
+            remembered_startup(std::slice::from_ref(&p1_locked), true, true, 1),
+            RememberedStartup::Unlock(p1_locked.clone())
+        );
         assert_eq!(
             remembered_startup(std::slice::from_ref(&p1), false, true, 1),
             RememberedStartup::ChooseProfile
@@ -1575,5 +1790,367 @@ mod tests {
             remembered_startup(&[p1, p2], false, false, 1),
             RememberedStartup::ChooseProfile
         );
+    }
+
+    #[tokio::test]
+    async fn avatar_repo_cache_fallback_and_decoupled_member_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, k: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*k);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let p = phase_srv.load(Ordering::SeqCst);
+                let resp = if p == 0 {
+                    if raw.contains("get_avatar_catalog") {
+                        let body = r##"[{"id":"a1","display_name":"Alpha","storage_path":"cat/a1.png","category":"core","sort_order":1,"is_active":true,"bg_color":"#1E88E5"}]"##;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"message\":\"mem_boom!\"}".to_owned()
+                    }
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"message\":\"down!\"}".to_owned()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("nuvio_avatar_repo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(std::sync::Mutex::new(None))))
+                .unwrap(),
+        );
+        let client = SupabaseClient::new(
+            crate::ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+            Arc::clone(&storage),
+            Arc::new(crate::BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let repo = AvatarRepository::new(Arc::clone(&client), Arc::clone(&storage));
+
+        // 1. Standard succeeds + member RPC fails -> still returns standard avatar.
+        let ents = CosmeticEntitlements::new([CosmeticEntitlement::ProfileAvatars]);
+        let list = repo.refresh_avatars(&ents, true, true).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "a1");
+
+        // 2. Warm disk cache + network failure -> returns Ok(cached).
+        phase.store(1, Ordering::SeqCst);
+        let repo_warm = AvatarRepository::new(Arc::clone(&client), Arc::clone(&storage));
+        let warm = repo_warm
+            .refresh_avatars(&CosmeticEntitlements::default(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].id, "a1");
+
+        // 3. Empty cache + network failure -> returns Err.
+        repo_warm.invalidate().await.unwrap();
+        let err = repo_warm
+            .refresh_avatars(&CosmeticEntitlements::default(), true, false)
+            .await;
+        assert!(err.is_err());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn avatar_repo_failed_refresh_preserves_fresher_in_memory_catalog() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, k: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*k);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let std_hits = Arc::new(AtomicUsize::new(0));
+        let mem_hits = Arc::new(AtomicUsize::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let std_hits_srv = Arc::clone(&std_hits);
+        let mem_hits_srv = Arc::clone(&mem_hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let is_member = raw.contains("get_member_profile_avatar_catalog");
+                if is_member {
+                    mem_hits_srv.fetch_add(1, Ordering::SeqCst);
+                } else if raw.contains("get_avatar_catalog") {
+                    std_hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let p = phase_srv.load(Ordering::SeqCst);
+                let resp = if p == 0 {
+                    let body = r##"[{"id":"a1","display_name":"Alpha","storage_path":"cat/a1.png","category":"core","sort_order":1,"is_active":true,"bg_color":"#1E88E5"}]"##;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else if p == 1 && is_member {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".to_owned()
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"message\":\"down!\"}".to_owned()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("nuvio_avatar_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(std::sync::Mutex::new(None))))
+                .unwrap(),
+        );
+        let client = SupabaseClient::new(
+            crate::ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+            Arc::clone(&storage),
+            Arc::new(crate::BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let repo = AvatarRepository::new(Arc::clone(&client), Arc::clone(&storage));
+
+        // Seed disk cache with [a1].
+        let seeded = repo
+            .refresh_avatars(&CosmeticEntitlements::default(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].id, "a1");
+        assert_eq!(std_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mem_hits.load(Ordering::SeqCst), 0);
+
+        // Simulate a concurrent refresh having populated fresher [a1, a2] in memory.
+        let mut a2 = seeded[0].clone();
+        a2.id = "a2".to_owned();
+        a2.sort_order = 2;
+        *repo.avatars.write().await = vec![seeded[0].clone(), a2.clone()];
+
+        // Subsequent failed refresh must return and retain [a1, a2], not stale disk [a1].
+        phase.store(1, Ordering::SeqCst);
+        let res = repo
+            .refresh_avatars(&CosmeticEntitlements::default(), true, false)
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].id, "a1");
+        assert_eq!(res[1].id, "a2");
+        assert_eq!(std_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(mem_hits.load(Ordering::SeqCst), 0);
+        let current = repo.avatars.read().await.clone();
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[1].id, "a2");
+
+        // (true, true) partial failure: standard RPC 500 while member RPC succeeds 200 [] must
+        // preserve fresher in-memory standard items [a1, a2] and disk [a1].
+        let ents = CosmeticEntitlements::new([CosmeticEntitlement::ProfileAvatars]);
+        let partial = repo.refresh_avatars(&ents, true, true).await.unwrap();
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0].id, "a1");
+        assert_eq!(partial[1].id, "a2");
+        assert_eq!(repo.avatars.read().await.len(), 2);
+        assert_eq!(std_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(mem_hits.load(Ordering::SeqCst), 1);
+        let disk = repo.load_cached().await.unwrap().unwrap();
+        assert_eq!(disk.items.len(), 1);
+        assert_eq!(disk.items[0].id, "a1");
+
+        // (false, false) non-forced no-op within refresh TTL must hit 0 RPCs and preserve [a1, a2].
+        let noop = repo
+            .refresh_avatars(&CosmeticEntitlements::default(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(noop.len(), 2);
+        assert_eq!(noop[1].id, "a2");
+        assert_eq!(repo.avatars.read().await.len(), 2);
+        assert_eq!(std_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(mem_hits.load(Ordering::SeqCst), 1);
+
+        // Member preservation when !mem_updated && has_member, then drop when !has_member.
+        let mut m1 = seeded[0].clone();
+        m1.id = "m1".to_owned();
+        m1.member_only = true;
+        *repo.avatars.write().await = vec![seeded[0].clone(), a2, m1];
+        phase.store(2, Ordering::SeqCst);
+        let kept_mem = repo.refresh_avatars(&ents, true, true).await.unwrap();
+        assert_eq!(kept_mem.len(), 3);
+        assert!(kept_mem.iter().any(|a| a.id == "m1" && a.member_only));
+        let dropped_mem = repo
+            .refresh_avatars(&CosmeticEntitlements::default(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(dropped_mem.len(), 2);
+        assert!(dropped_mem.iter().all(|a| !a.member_only));
+
+        // Emptied disk list must NOT be resurrected by a partial (mem_updated && !std_updated) save.
+        repo.save_cached(&StoredAvatarCatalog::default()).await.unwrap();
+        phase.store(1, Ordering::SeqCst);
+        let _ = repo.refresh_avatars(&ents, true, true).await.unwrap();
+        assert!(repo.load_cached().await.unwrap().unwrap().items.is_empty());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn profile_repo_load_cached_for_user_asymmetric_owner_checks() {
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, k: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*k);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("nuvio_profile_owner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(std::sync::Mutex::new(None))))
+                .unwrap(),
+        );
+        let server_store = Arc::new(crate::ServerConfigurationStore::new(
+            Arc::clone(&storage),
+            &nuvio_core::RuntimeConfig::default(),
+        ));
+        let client = SupabaseClient::new(
+            crate::ServerConfiguration::custom_for_test("http://127.0.0.1:9", "anon"),
+            Arc::clone(&storage),
+            Arc::new(crate::BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let auth_repo = AuthRepository::new(
+            Arc::clone(&client),
+            Arc::clone(&storage),
+            server_store,
+        );
+        let repo = ProfileRepository::new(
+            Arc::clone(&client),
+            Arc::clone(&auth_repo),
+            Arc::clone(&storage),
+        );
+
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO profiles (
+                        profile_index, id, user_id, name, avatar_color_hex, avatar_id, avatar_url,
+                        profile_background_id, profile_background_url, uses_primary_addons,
+                        uses_primary_plugins, pin_enabled, pin_locked_until,
+                        pin_cache_salt, pin_cache_digest, pin_cache_profile_ts,
+                        created_at, updated_at
+                    ) VALUES (1, 'p1', 'user-a', 'Alpha', '#1E88E5', NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, NULL, NULL, '', '')",
+                    (),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        storage
+            .set_kv(
+                PROFILE_META_KV_KEY,
+                &serde_json::to_string(&StoredProfileMeta {
+                    user_id: "user-a".to_owned(),
+                    active_profile_index: 1,
+                    has_ever_selected_profile: true,
+                    remember_last_profile_enabled: false,
+                    remember_last_profile_explicit: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        // (None, Some("user-a")) -> mismatch
+        assert!(!repo.load_cached_for_user(None).await.unwrap());
+        assert!(repo.state().await.profiles.is_empty());
+
+        // (Some("user-b"), Some("user-a")) -> mismatch
+        assert!(!repo.load_cached_for_user(Some("user-b")).await.unwrap());
+        assert!(repo.state().await.profiles.is_empty());
+
+        // (Some("user-a"), Some("user-a")) -> match
+        assert!(repo.load_cached_for_user(Some("user-a")).await.unwrap());
+        assert_eq!(repo.state().await.profiles.len(), 1);
+
+        // Empty cached owner: rejected when non-anonymous, allowed when anonymous guest.
+        storage
+            .set_kv(
+                PROFILE_META_KV_KEY,
+                &serde_json::to_string(&StoredProfileMeta {
+                    user_id: String::new(),
+                    active_profile_index: 1,
+                    has_ever_selected_profile: false,
+                    remember_last_profile_enabled: false,
+                    remember_last_profile_explicit: false,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!repo.load_cached_for_user(Some("user-a")).await.unwrap());
+        assert!(repo.state().await.profiles.is_empty());
+
+        let anon = auth_repo.sign_in_anonymously().await.unwrap();
+        assert!(repo.load_cached_for_user(anon.user_id()).await.unwrap());
+        assert_eq!(repo.state().await.profiles.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

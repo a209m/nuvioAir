@@ -751,10 +751,18 @@ impl SupabaseClient {
         let base_url = require_configured_base_url(&cfg)?;
         let endpoints = cfg.endpoint_config();
         let primary_url = format!("{base_url}{path_and_query}");
+        let mut using_user_token = false;
         let mut token = if let Some(ov) = access_token_override {
             Some(ov.to_owned())
         } else if with_bearer {
-            self.access_token.read().await.clone()
+            if let Some(user_tok) = self.access_token.read().await.clone() {
+                using_user_token = true;
+                Some(user_tok)
+            } else if is_jwt_token(&cfg.publishable_key) {
+                Some(cfg.publishable_key.trim().to_owned())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -812,7 +820,7 @@ impl SupabaseClient {
                     }
 
                     let body_text = read_bounded_text(resp, API_RESPONSE_MAX_BYTES).await?;
-                    if with_bearer
+                    if using_user_token
                         && !refreshed_once
                         && status == StatusCode::UNAUTHORIZED.as_u16()
                         && let Some(failed_token) = token.clone()
@@ -930,6 +938,15 @@ pub fn query_headers_map(api_key: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     map.insert("apikey".to_owned(), api_key.to_owned());
     map
+}
+
+fn is_jwt_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && !p.chars().any(char::is_whitespace))
 }
 
 fn require_configured_base_url(cfg: &ServerConfiguration) -> Result<String, SupabaseError> {
@@ -1074,5 +1091,104 @@ mod tests {
         assert!(validate_storage_path("a.png#frag").is_err());
         assert!(validate_storage_path("/leading.png").is_err());
         assert!(validate_storage_path("").is_err());
+    }
+
+    #[tokio::test]
+    async fn anon_jwt_sends_bearer_without_refresh_and_publishable_omits_bearer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_bearer = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let saw_apikey = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let saw_bearer_srv = Arc::clone(&saw_bearer);
+        let saw_apikey_srv = Arc::clone(&saw_apikey);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_owned();
+                let mut auth_hdr = None;
+                let mut api_hdr = None;
+                for line in raw.lines().skip(1) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            auth_hdr = Some(v.trim().to_owned());
+                        } else if k.eq_ignore_ascii_case("apikey") {
+                            api_hdr = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                saw_bearer_srv.lock().unwrap().push(auth_hdr);
+                saw_apikey_srv.lock().unwrap().push(api_hdr);
+                let idx = req_count_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"message\":\"JWT expired\"}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("nuvio_cloud_anon_jwt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKeyProvider(Mutex::new(None))))
+                .unwrap(),
+        );
+        let anon_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig123";
+        let client = SupabaseClient::new(
+            ServerConfiguration::custom_for_test(&format!("http://{addr}"), anon_jwt),
+            storage,
+            Arc::new(BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let refreshed_cb = Arc::clone(&refreshed);
+        client.set_token_refresher(Some(Arc::new(move |_| {
+            refreshed_cb.store(true, Ordering::SeqCst);
+            Box::pin(async { Err(SupabaseError::InvalidInput("should not refresh anon".to_owned())) })
+        })));
+
+        let r1 = client
+            .send_json_request(Method::POST, "/rest/v1/rpc/get_avatar_catalog", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, 401);
+        assert!(!refreshed.load(Ordering::SeqCst));
+
+        client
+            .reset_for_server_switch(ServerConfiguration::custom_for_test(
+                &format!("http://{addr}"),
+                "sb_publishable_abc123",
+            ))
+            .await;
+        let r2 = client
+            .send_json_request(Method::POST, "/rest/v1/rpc/get_avatar_catalog", None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+
+        srv.await.unwrap();
+        let bearers = saw_bearer.lock().unwrap().clone();
+        let apikeys = saw_apikey.lock().unwrap().clone();
+        assert_eq!(bearers[0].as_deref(), Some("Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig123"));
+        assert_eq!(apikeys[0].as_deref(), Some(anon_jwt));
+        assert_eq!(bearers[1], None);
+        assert_eq!(apikeys[1].as_deref(), Some("sb_publishable_abc123"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

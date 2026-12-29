@@ -13,13 +13,13 @@
   inset-block-start: 0;
   z-index: var(--z-sticky);
   background: var(--color-bg);
-  padding-inline: calc(16 * var(--dp));
+  padding-inline: var(--space-screen-x);
   padding-block-start: max(var(--space-screen-top), var(--window-controls-inset-top, 0px));
 }
 
 .content {
   width: 100%;
-  padding-inline: calc(16 * var(--dp));
+  padding-inline: var(--space-screen-x);
   padding-block-start: calc(12 * var(--dp));
   padding-block-end: calc(18 * var(--dp));
   display: flex;
@@ -42,7 +42,7 @@
 .cardColumnTight {
   display: flex;
   flex-direction: column;
-  gap: calc(8 * var(--dp));
+  gap: calc(10 * var(--dp));
 }
 
 .cardHeading {
@@ -60,7 +60,7 @@
   margin: 0;
   color: var(--text-muted);
   font-size: calc(14 * var(--sp));
-  line-height: calc(18 * var(--sp));
+  line-height: calc(20 * var(--sp));
 }
 
 .identityRow {
@@ -183,9 +183,23 @@
   aspect-ratio: 1 / 1;
   padding: 0;
   border-radius: calc(999 * var(--dp));
-  border: calc(1 * var(--dp)) solid var(--border-strong);
+  border: calc(1 * var(--dp)) solid var(--border-subtle, var(--border-default));
   background: var(--avatar-bg, var(--surface-card));
   overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatarItem:focus-visible {
+  outline: calc(2 * var(--dp)) solid var(--accent);
+  outline-offset: calc(2 * var(--dp));
+}
+
+.avatarInitial {
+  font-size: calc(18 * var(--sp));
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .avatarItemSelected {

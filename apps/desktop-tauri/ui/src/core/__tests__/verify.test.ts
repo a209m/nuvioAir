@@ -40,7 +40,8 @@ import {
   protocolUrl,
   setRuntimeOsHint,
 } from "../ipc.ts";
-import { ALL_ROUTE_NAMES, createRouter, routeHidesNav, type AppRoute } from "../router.ts";
+import { ALL_ROUTE_NAMES, createRouter, routeHidesNav, router, type AppRoute } from "../router.ts";
+import type { DiscoveredServerDto, RememberedStartupDto } from "../types.ts";
 import { applySplashColorway } from "../splashColorway.ts";
 
 registerHooks({
@@ -66,6 +67,7 @@ const {
   extractPolicyBool,
   formatDeviceLinkCode,
   formatLockoutRemaining,
+  formatServerTrustWarning,
   getPinLockoutSeconds,
   hasEntitlement,
   isSafeDataImageUri,
@@ -80,7 +82,14 @@ const {
   serverHostLabel,
   validateServerUrl,
 } = await import("../phase2Helpers.ts");
-const { computeAutoscrollDelta, pickSpatialCandidateIndex } = await import("../focus.ts");
+const {
+  computeAutoscrollDelta,
+  handleGamepadEvent,
+  pickSpatialCandidateIndex,
+  registerFocusCallbacks,
+  setFocusGateBlocked,
+  setFocusPreferences,
+} = await import("../focus.ts");
 const {
   BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
   calculateLiveAge,
@@ -1803,4 +1812,82 @@ test("customTheme HSV round-trip, strict 6-hex parsing, and tier resolution", ()
     "#EC70A9",
     "#FFB37A",
   ]);
+});
+
+test("profile i18n seeds and updated auth/server wire DTOs", () => {
+  assert.equal(t("profile_already_active", "Alex"), 'You\'re already on "Alex"');
+  assert.equal(t("profile_avatar_selected", "Hero"), "Avatar: Hero");
+  assert.equal(t("profile_label_number", 2), "Profile 2");
+  assert.equal(
+    t("profile_delete_confirm_message", "Kids"),
+    'All data for "Kids" will be permanently deleted.',
+  );
+  assert.equal(t("profile_remove_pin_for", "Main"), "Remove PIN for Main");
+
+  const startup: RememberedStartupDto = { kind: "require_auth" };
+  assert.equal(startup.kind, "require_auth");
+
+  const discovered: DiscoveredServerDto = {
+    version: 1,
+    service: "nuvio",
+    self_hosted: true,
+    backend_url: "https://example.com",
+    publishable_key: "sb_publishable_x",
+    publishable_key_hint: "••••x",
+    capabilities: { email_password_auth: true, tv_login: false, watch_party: false },
+    discovery_url: "https://example.com/.well-known/nuvio",
+    is_public_host: true,
+  };
+  assert.equal(discovered.is_public_host, true);
+});
+
+test("server trust warning 4 branches and focus gate toggle safety", () => {
+  assert.match(
+    formatServerTrustWarning("http://public.example.com", true),
+    /unencrypted HTTP over the public internet/,
+  );
+  assert.match(
+    formatServerTrustWarning("http://192.168.1.10:8000", false),
+    /unencrypted HTTP on your local network/,
+  );
+  assert.match(
+    formatServerTrustWarning("https://public.example.com", true),
+    /third-party public server/,
+  );
+  assert.equal(
+    formatServerTrustWarning("https://nas.local", false),
+    "Only connect to a server you trust.",
+  );
+  assert.equal(
+    formatServerTrustWarning("https://nas.local", undefined),
+    "Only connect to a server you trust.",
+  );
+
+  let navFocusCount = 0;
+  try {
+    setFocusPreferences({ soundEnabled: false, controllerEnabled: true });
+    registerFocusCallbacks({
+      onFocusNav: () => {
+        navFocusCount += 1;
+      },
+    });
+    router.selectTab("Home");
+
+    setFocusGateBlocked(true);
+    handleGamepadEvent({ kind: "action", button: "start" });
+    handleGamepadEvent({ kind: "action", button: "right_bumper" });
+    assert.equal(navFocusCount, 0);
+    assert.equal(router.getSnapshot().activeTab, "Home");
+
+    setFocusGateBlocked(false);
+    handleGamepadEvent({ kind: "action", button: "start" });
+    handleGamepadEvent({ kind: "action", button: "right_bumper" });
+    assert.equal(navFocusCount, 1);
+    assert.notEqual(router.getSnapshot().activeTab, "Home");
+  } finally {
+    setFocusGateBlocked(false);
+    registerFocusCallbacks({ onFocusNav: () => {} });
+    router.selectTab("Home");
+    setFocusPreferences({ soundEnabled: true, controllerEnabled: true });
+  }
 });
