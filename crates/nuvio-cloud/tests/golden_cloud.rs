@@ -1178,13 +1178,19 @@ async fn client_auto_refreshes_expired_jwt_and_pin_rejects_http_errors() {
     storage
         .with_conn(|c| {
             c.execute(
-                "UPDATE profiles SET pin_enabled = 1, updated_at = 'v1' WHERE profile_index = 1",
+                "UPDATE profiles SET user_id = 'u1', pin_enabled = 1, updated_at = 'v1' WHERE profile_index = 1",
                 [],
             )?;
             Ok(())
         })
         .unwrap();
-    profiles.load_cached().await.unwrap();
+    storage
+        .set_kv(
+            PROFILE_META_KV_KEY,
+            r#"{"user_id":"u1","active_profile_index":1,"has_ever_selected_profile":true,"remember_last_profile_enabled":false,"remember_last_profile_explicit":true}"#,
+        )
+        .unwrap();
+    assert!(profiles.load_cached().await.unwrap());
     profiles.remember_verified_pin(1, "1234").await.unwrap();
     assert!(profiles.verify_pin_locally(1, "1234").await.unlocked);
     assert!(!profiles.verify_pin(1, "1234").await.unlocked);
