@@ -91,6 +91,8 @@ pub fn build_core_options(cfg: &MpvOptionsConfig) -> Vec<(&'static str, String)>
         ("config", "no".to_owned()),
         ("osc", "no".to_owned()),
         ("osd-level", "0".to_owned()),
+        ("ytdl", "no".to_owned()),
+        ("load-scripts", "no".to_owned()),
         ("input-default-bindings", "no".to_owned()),
         ("input-vo-keyboard", "no".to_owned()),
         ("input-cursor", "no".to_owned()),
@@ -234,6 +236,142 @@ impl fmt::Debug for ClearKeyLavfOptions {
 impl fmt::Display for ClearKeyLavfOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[REDACTED_CLEARKEY:{}]", self.pairs.len())
+    }
+}
+
+pub const MAX_HTTP_HEADERS: usize = 32;
+pub const MAX_HTTP_HEADER_LINE_BYTES: usize = 4096;
+pub const MAX_HTTP_HEADERS_TOTAL_BYTES: usize = 16384;
+
+/// Sanitized HTTP headers split into dedicated mpv options (`user-agent`, `referrer`)
+/// and safe single-line `Name: Value` entries for `http-header-fields-append`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SanitizedHttpHeaders {
+    pub user_agent: Option<String>,
+    pub referrer: Option<String>,
+    pub extra_headers: Vec<String>,
+}
+
+fn is_rfc7230_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_blocked_http_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "host"
+            | "connection"
+            | "transfer-encoding"
+            | "content-length"
+            | "range"
+            | "upgrade"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+    ) || lower_name.starts_with("proxy-")
+}
+
+/// Validates and splits untrusted `Name: Value` HTTP headers for `libmpv`.
+///
+/// Extracts `User-Agent` and `Referer`/`Referrer` case-insensitively (last wins) so they are
+/// never duplicated in `http-header-fields`, blocks framing/hop-by-hop headers, validates names
+/// as RFC 7230 tokens, rejects CR/LF/NUL, and enforces count and byte caps.
+pub fn sanitize_and_split_http_headers(lines: &[String]) -> SanitizedHttpHeaders {
+    let mut user_agent: Option<String> = None;
+    let mut referrer: Option<String> = None;
+    let mut extras: Vec<(String, String)> = Vec::new();
+    let mut accepted_count = 0usize;
+    let mut total_bytes = 0usize;
+
+    for raw in lines {
+        if raw.chars().any(char::is_control) {
+            continue;
+        }
+        let Some((raw_name, raw_val)) = raw.split_once(':') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.is_empty() || val.is_empty() || !name.bytes().all(is_rfc7230_token_byte) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_blocked_http_header(&lower) {
+            continue;
+        }
+        let formatted = format!("{name}: {val}");
+        if formatted.len() > MAX_HTTP_HEADER_LINE_BYTES {
+            continue;
+        }
+
+        if lower == "user-agent" {
+            let prev_len = user_agent.as_ref().map(|v| "User-Agent: ".len() + v.len());
+            let new_len = "User-Agent: ".len() + val.len();
+            if new_len > MAX_HTTP_HEADER_LINE_BYTES {
+                continue;
+            }
+            let next_count = accepted_count + usize::from(prev_len.is_none());
+            let next_total = total_bytes - prev_len.unwrap_or(0) + new_len;
+            if next_count > MAX_HTTP_HEADERS || next_total > MAX_HTTP_HEADERS_TOTAL_BYTES {
+                continue;
+            }
+            user_agent = Some(val.to_owned());
+            accepted_count = next_count;
+            total_bytes = next_total;
+        } else if lower == "referer" || lower == "referrer" {
+            let prev_len = referrer.as_ref().map(|v| "Referer: ".len() + v.len());
+            let new_len = "Referer: ".len() + val.len();
+            if new_len > MAX_HTTP_HEADER_LINE_BYTES {
+                continue;
+            }
+            let next_count = accepted_count + usize::from(prev_len.is_none());
+            let next_total = total_bytes - prev_len.unwrap_or(0) + new_len;
+            if next_count > MAX_HTTP_HEADERS || next_total > MAX_HTTP_HEADERS_TOTAL_BYTES {
+                continue;
+            }
+            referrer = Some(val.to_owned());
+            accepted_count = next_count;
+            total_bytes = next_total;
+        } else if let Some((_, existing)) = extras.iter_mut().find(|(k, _)| *k == lower) {
+            let next_total = total_bytes - existing.len() + formatted.len();
+            if next_total > MAX_HTTP_HEADERS_TOTAL_BYTES {
+                continue;
+            }
+            total_bytes = next_total;
+            *existing = formatted;
+        } else {
+            if accepted_count + 1 > MAX_HTTP_HEADERS
+                || total_bytes + formatted.len() > MAX_HTTP_HEADERS_TOTAL_BYTES
+            {
+                continue;
+            }
+            accepted_count += 1;
+            total_bytes += formatted.len();
+            extras.push((lower, formatted));
+        }
+    }
+
+    SanitizedHttpHeaders {
+        user_agent,
+        referrer,
+        extra_headers: extras.into_iter().map(|(_, line)| line).collect(),
     }
 }
 
@@ -718,6 +856,8 @@ mod tests {
         assert_eq!(find("config"), Some("no"));
         assert_eq!(find("osc"), Some("no"));
         assert_eq!(find("osd-level"), Some("0"));
+        assert_eq!(find("ytdl"), Some("no"));
+        assert_eq!(find("load-scripts"), Some("no"));
         assert_eq!(find("force-window"), Some("immediate"));
         assert_eq!(find("tone-mapping"), Some("bt.2390"));
         assert_eq!(find("volume-max"), Some("200"));
@@ -944,5 +1084,60 @@ mod tests {
         }
         let capped = parse_track_list(&format!("[{}]", many.join(",")), None, None, None);
         assert_eq!(capped.subtitle_tracks.len(), MAX_PARSED_TRACKS);
+    }
+
+    #[test]
+    fn sanitize_and_split_http_headers_enforces_rfc7230_dedup_and_caps() {
+        let input = vec![
+            "user-agent: OldUA/1.0".to_owned(),
+            "User-Agent: CustomUA/2.0".to_owned(),
+            "Referrer: https://ref1.example/".to_owned(),
+            "referer: https://ref2.example/page".to_owned(),
+            "Accept: text/html, application/json;q=0.9".to_owned(),
+            "Cookie: a=1, b=2; c=3".to_owned(),
+            "X-Custom: first".to_owned(),
+            "x-custom: second".to_owned(),
+            "Bad\r\nInjected: evil".to_owned(),
+            "Bad\0Name: evil".to_owned(),
+            "BadCtrl: val\x01here".to_owned(),
+            "BadDel: val\x7fhere".to_owned(),
+            "Bad Header Name: evil".to_owned(),
+            "NoColonHere".to_owned(),
+            ": empty-name".to_owned(),
+            "EmptyVal:   ".to_owned(),
+            "Host: evil.example".to_owned(),
+            "Connection: keep-alive".to_owned(),
+            "Transfer-Encoding: chunked".to_owned(),
+            "Content-Length: 10".to_owned(),
+            "Range: bytes=0-99".to_owned(),
+            "Upgrade: websocket".to_owned(),
+            "Proxy-Authorization: Basic abc".to_owned(),
+        ];
+        let out = sanitize_and_split_http_headers(&input);
+        assert_eq!(out.user_agent.as_deref(), Some("CustomUA/2.0"));
+        assert_eq!(out.referrer.as_deref(), Some("https://ref2.example/page"));
+        assert_eq!(
+            out.extra_headers,
+            vec![
+                "Accept: text/html, application/json;q=0.9",
+                "Cookie: a=1, b=2; c=3",
+                "x-custom: second",
+            ]
+        );
+
+        let oversized = vec![format!("X-Big: {}", "a".repeat(MAX_HTTP_HEADER_LINE_BYTES))];
+        assert!(sanitize_and_split_http_headers(&oversized).extra_headers.is_empty());
+
+        let many: Vec<String> = (0..40).map(|i| format!("X-H{i}: v{i}")).collect();
+        let capped = sanitize_and_split_http_headers(&many);
+        assert_eq!(capped.extra_headers.len(), MAX_HTTP_HEADERS);
+
+        let big_total: Vec<String> = (0..10)
+            .map(|i| format!("X-T{i}: {}", "b".repeat(3000)))
+            .collect();
+        let capped_total = sanitize_and_split_http_headers(&big_total);
+        let sum_bytes: usize = capped_total.extra_headers.iter().map(|s| s.len()).sum();
+        assert!(sum_bytes <= MAX_HTTP_HEADERS_TOTAL_BYTES);
+        assert!(!capped_total.extra_headers.is_empty());
     }
 }

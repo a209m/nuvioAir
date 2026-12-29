@@ -1761,6 +1761,38 @@ fn validate_player_open_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn format_player_http_headers(
+    target: &str,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Vec<String> {
+    let lower = target.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Vec::new();
+    }
+    if nuvio_core::is_loopback_url(target) {
+        return Vec::new();
+    }
+    let Some(map) = headers else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty()
+                || val.is_empty()
+                || key.contains(':')
+                || key.chars().any(char::is_whitespace)
+                || key.chars().any(char::is_control)
+                || val.chars().any(char::is_control)
+            {
+                return None;
+            }
+            Some(format!("{key}: {val}"))
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn player_open(
     app: AppHandle,
@@ -1772,6 +1804,7 @@ async fn player_open(
     rtx_vsr: Option<bool>,
     rtx_hdr: Option<bool>,
     has_clear_key: Option<bool>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
     on_telemetry: Channel<TelemetrySnapshot>,
 ) -> Result<TelemetrySnapshot, String> {
     let trimmed = path.trim().to_owned();
@@ -1811,6 +1844,7 @@ async fn player_open(
             title,
             rtx_vsr,
             rtx_hdr,
+            headers,
             on_telemetry,
         )
     })
@@ -1834,6 +1868,7 @@ fn player_open_blocking(
     title: Option<String>,
     rtx_vsr: Option<bool>,
     rtx_hdr: Option<bool>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
     on_telemetry: Channel<TelemetrySnapshot>,
 ) -> Result<TelemetrySnapshot, String> {
     if state.window_destroyed.load(Ordering::SeqCst) {
@@ -1883,6 +1918,7 @@ fn player_open_blocking(
         hw_decode: Some(playback_cfg.hw_decode),
         rtx_vsr: rtx_vsr.unwrap_or(playback_cfg.rtx_vsr_enabled),
         rtx_hdr: rtx_hdr.unwrap_or(playback_cfg.rtx_hdr_enabled),
+        headers: format_player_http_headers(&trimmed, headers),
         ..Default::default()
     };
 
@@ -4970,7 +5006,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_suspend_webview_flags, validate_player_open_target};
+    use super::{can_suspend_webview_flags, format_player_http_headers, validate_player_open_target};
+
+    #[test]
+    fn format_player_http_headers_scopes_to_http_and_strips_controls() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("Referer".to_owned(), "https://example.com/".to_owned());
+        map.insert("Referer: https://evil.example/?".to_owned(), "1".to_owned());
+        map.insert("Bad Key".to_owned(), "1".to_owned());
+        map.insert("Bad\r\nKey".to_owned(), "val".to_owned());
+        map.insert("X-Bad-Val".to_owned(), "ok\nInjected: 1".to_owned());
+        map.insert("Empty".to_owned(), "   ".to_owned());
+        map.insert("Accept".to_owned(), "video/*, */*".to_owned());
+
+        assert!(format_player_http_headers(r"C:\Movies\test.mkv", Some(map.clone())).is_empty());
+        assert!(format_player_http_headers("/tmp/test.mkv", Some(map.clone())).is_empty());
+        assert!(format_player_http_headers("http://127.0.0.1:8080/stream", Some(map.clone())).is_empty());
+        assert!(format_player_http_headers("http://localhost:8080/stream", Some(map.clone())).is_empty());
+        assert!(format_player_http_headers("http://[::1]:8080/stream", Some(map.clone())).is_empty());
+        assert_eq!(
+            format_player_http_headers("https://cdn.example.com/v.m3u8", Some(map)),
+            vec![
+                "Accept: video/*, */*".to_owned(),
+                "Referer: https://example.com/".to_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn can_suspend_webview_flags_requires_all_activity_inactive() {

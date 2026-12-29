@@ -691,6 +691,7 @@ export function App() {
       episode?: number;
       filename?: string;
       videoSizeBytes?: number;
+      headers?: Record<string, string>;
     },
   ) => {
     const trimmed = targetPath.trim();
@@ -745,7 +746,7 @@ export function App() {
             );
           }
         },
-        { title: displayTitle, p2pStreamId: p2pId },
+        { title: displayTitle, p2pStreamId: p2pId, headers: opts?.headers },
       );
       if (seq === openSeq && !receivedLive) {
         setTelemetry((prev) =>
@@ -2414,6 +2415,12 @@ export function App() {
                   const cid = r().contentId ?? r().videoId;
                   const resolvedImdbId =
                     r().imdbId ?? (cid && /^tt\d+/i.test(cid) ? cid : undefined);
+                  const directHeaders =
+                    !opts?.p2pStreamId &&
+                    stream.url != null &&
+                    resolvedUrl === stream.url.trim()
+                      ? stream.request_headers
+                      : undefined;
                   void launchPlayer(resolvedUrl, {
                     title: displayTitle,
                     p2pStreamId: opts?.p2pStreamId ?? null,
@@ -2424,6 +2431,7 @@ export function App() {
                     episode: r().episode,
                     filename: stream.filename ?? undefined,
                     videoSizeBytes: stream.video_size ?? undefined,
+                    headers: directHeaders,
                   });
                 }}
                 onToggleFullscreen={() => void toggleFullscreen()}

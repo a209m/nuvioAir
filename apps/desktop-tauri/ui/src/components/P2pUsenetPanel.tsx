@@ -93,7 +93,7 @@ function makeId(prefix: string): string {
 
 function packPercent(ev: PackProgressEvent | null): number {
   if (!ev) return 0;
-  if (ev.phase === "done") return 100;
+  if (ev.phase === "done" || ev.phase === "verify" || ev.phase === "extract") return 100;
   if (!ev.total_bytes || ev.total_bytes <= 0) return 0;
   return Math.min(100, Math.max(0, (ev.bytes / ev.total_bytes) * 100));
 }
@@ -101,6 +101,7 @@ function packPercent(ev: PackProgressEvent | null): number {
 function packPhaseLabel(ev: PackProgressEvent | null): string {
   if (!ev) return "";
   if (ev.phase === "verify") return "Verifying SHA-256 signature…";
+  if (ev.phase === "extract") return "Extracting engine…";
   if (ev.phase === "done") return "Verified & installed";
   return `Downloading (${formatBytes(ev.bytes)}${
     ev.total_bytes ? ` / ${formatBytes(ev.total_bytes)}` : ""

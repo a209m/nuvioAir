@@ -37,7 +37,8 @@ pub use i18n::{
 };
 pub use lazy_binary::{
     InstalledPack, LazyBinaryManager, MAX_PACK_DOWNLOAD_BYTES, PACK_PROGRESS_THROTTLE,
-    PackDownloadSpec, PackProgress, sha256_file, verify_ed25519_bytes,
+    PackArchiveFormat, PackArchiveSpec, PackDownloadSpec, PackProgress, sha256_file,
+    verify_ed25519_bytes,
 };
 pub use legacy_import::{
     LEGACY_IMPORT_MARKER_KEY, LegacyImportReport, MAX_PROPERTIES_BYTES, decode_java_prefs_name,

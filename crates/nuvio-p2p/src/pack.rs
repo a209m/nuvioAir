@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nuvio_core::{InstalledPack, LazyBinaryManager, PackDownloadSpec, PackProgress};
+use nuvio_core::{
+    InstalledPack, LazyBinaryManager, PackArchiveFormat, PackArchiveSpec, PackDownloadSpec,
+    PackProgress,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::P2pError;
@@ -12,6 +15,9 @@ pub const NUVIO_ENGINE_SOURCE_COMMIT: &str = "735b8918a449a7882c8605cf69f1221fdb
 pub const NUVIO_ENGINE_SOURCE_URL: &str = "https://github.com/NuvioMedia/nuvio-engine";
 pub const NUVIO_ENGINE_BACKEND_VERSION: &str = "2.0.12.0";
 
+pub const NUVIO_ENGINE_MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+pub const NUVIO_ENGINE_MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Single-arch artifact descriptor for lazy on-demand `nuvio_engine` v0.1.9 delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NuvioEngineArtifact {
@@ -20,6 +26,31 @@ pub struct NuvioEngineArtifact {
     pub filename: &'static str,
     pub archive_name: &'static str,
     pub requires_lipo_split: bool,
+    pub download_url: &'static str,
+    pub archive_sha256_hex: &'static str,
+    pub archive_format: PackArchiveFormat,
+    pub archive_binary_path: &'static str,
+    pub archive_licenses_prefix: &'static str,
+}
+
+impl NuvioEngineArtifact {
+    pub fn default_archive_spec(&self) -> PackArchiveSpec {
+        PackArchiveSpec {
+            pack_name: NUVIO_ENGINE_PACK_NAME.to_owned(),
+            version: NUVIO_ENGINE_VERSION.to_owned(),
+            filename: self.filename.to_owned(),
+            download_url: self.download_url.to_owned(),
+            expected_archive_sha256_hex: self.archive_sha256_hex.to_owned(),
+            expected_ed25519_sig_hex: None,
+            verifying_key_hex: None,
+            format: self.archive_format,
+            binary_entry_path: self.archive_binary_path.to_owned(),
+            licenses_entry_prefix: Some(self.archive_licenses_prefix.to_owned()),
+            max_archive_bytes: NUVIO_ENGINE_MAX_ARCHIVE_BYTES,
+            max_uncompressed_bytes: NUVIO_ENGINE_MAX_UNCOMPRESSED_BYTES,
+            allow_private_network: false,
+        }
+    }
 }
 
 /// Supported desktop artifacts (macOS uses single-arch split per `P0-12` / `legal-and-preflight.md`).
@@ -30,6 +61,11 @@ pub const ENGINE_ARTIFACTS: [NuvioEngineArtifact; 4] = [
         filename: "nuvio_engine.dll",
         archive_name: "nuvio-engine-windows-x86_64-0.1.9.zip",
         requires_lipo_split: false,
+        download_url: "https://github.com/NuvioMedia/nuvio-engine/releases/download/v0.1.9/nuvio-engine-windows-x86_64-0.1.9.zip",
+        archive_sha256_hex: "7ed0fe506a077dc620c9c90d5f22c133e6ec65627ffa4af70572348f438ee11f",
+        archive_format: PackArchiveFormat::Zip,
+        archive_binary_path: "nuvio-engine-windows-x86_64/bin/nuvio_engine.dll",
+        archive_licenses_prefix: "nuvio-engine-windows-x86_64/licenses/",
     },
     NuvioEngineArtifact {
         os: "macos",
@@ -37,6 +73,11 @@ pub const ENGINE_ARTIFACTS: [NuvioEngineArtifact; 4] = [
         filename: "libnuvio_engine.dylib",
         archive_name: "nuvio-engine-macos-universal-0.1.9.zip",
         requires_lipo_split: true,
+        download_url: "https://github.com/NuvioMedia/nuvio-engine/releases/download/v0.1.9/nuvio-engine-macos-universal-0.1.9.zip",
+        archive_sha256_hex: "14a230cfcdbee67d9993c24fa9ae7af66705a8c01ae1a5898dd36ac1dd584244",
+        archive_format: PackArchiveFormat::Zip,
+        archive_binary_path: "nuvio-engine-macos-universal/lib/libnuvio_engine.dylib",
+        archive_licenses_prefix: "nuvio-engine-macos-universal/licenses/",
     },
     NuvioEngineArtifact {
         os: "macos",
@@ -44,6 +85,11 @@ pub const ENGINE_ARTIFACTS: [NuvioEngineArtifact; 4] = [
         filename: "libnuvio_engine.dylib",
         archive_name: "nuvio-engine-macos-universal-0.1.9.zip",
         requires_lipo_split: true,
+        download_url: "https://github.com/NuvioMedia/nuvio-engine/releases/download/v0.1.9/nuvio-engine-macos-universal-0.1.9.zip",
+        archive_sha256_hex: "14a230cfcdbee67d9993c24fa9ae7af66705a8c01ae1a5898dd36ac1dd584244",
+        archive_format: PackArchiveFormat::Zip,
+        archive_binary_path: "nuvio-engine-macos-universal/lib/libnuvio_engine.dylib",
+        archive_licenses_prefix: "nuvio-engine-macos-universal/licenses/",
     },
     NuvioEngineArtifact {
         os: "linux",
@@ -51,6 +97,11 @@ pub const ENGINE_ARTIFACTS: [NuvioEngineArtifact; 4] = [
         filename: "libnuvio_engine.so",
         archive_name: "nuvio-engine-linux-x86_64-0.1.9.tar.gz",
         requires_lipo_split: false,
+        download_url: "https://github.com/NuvioMedia/nuvio-engine/releases/download/v0.1.9/nuvio-engine-linux-x86_64-0.1.9.tar.gz",
+        archive_sha256_hex: "bd6a7be607e2a00a20f15fddc6525fb25e5e45ca69519124d634e0e6626090cb",
+        archive_format: PackArchiveFormat::TarGz,
+        archive_binary_path: "nuvio-engine-linux-x86_64/lib/libnuvio_engine.so.0.1.9",
+        archive_licenses_prefix: "nuvio-engine-linux-x86_64/licenses/",
     },
 ];
 
@@ -257,6 +308,24 @@ impl NuvioEnginePackManager {
         Ok(NuvioEnginePackInfo::from(installed))
     }
 
+    pub async fn ensure_archive_installed<F>(
+        &self,
+        spec: &PackArchiveSpec,
+        on_progress: F,
+    ) -> Result<NuvioEnginePackInfo, P2pError>
+    where
+        F: FnMut(PackProgress),
+    {
+        if spec.pack_name != NUVIO_ENGINE_PACK_NAME {
+            return Err(P2pError::InvalidArgument(format!(
+                "expected pack_name '{NUVIO_ENGINE_PACK_NAME}', got '{}'",
+                spec.pack_name
+            )));
+        }
+        let installed = self.inner.ensure_archive_installed(spec, on_progress).await?;
+        Ok(NuvioEnginePackInfo::from(installed))
+    }
+
     pub fn uninstall(&self) -> Result<(), P2pError> {
         self.inner.remove_pack(NUVIO_ENGINE_PACK_NAME)?;
         Ok(())
@@ -268,5 +337,34 @@ impl NuvioEnginePackManager {
 
     pub fn notice_inventory() -> &'static [P2pLegalNotice; 8] {
         &REQUIRED_LICENSE_NOTICES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_artifacts_have_pinned_v019_release_archive_specs() {
+        for artifact in ENGINE_ARTIFACTS {
+            let spec = artifact.default_archive_spec();
+            assert_eq!(spec.pack_name, NUVIO_ENGINE_PACK_NAME);
+            assert_eq!(spec.version, NUVIO_ENGINE_VERSION);
+            assert_eq!(spec.filename, artifact.filename);
+            assert!(
+                spec.download_url
+                    .starts_with("https://github.com/NuvioMedia/nuvio-engine/releases/download/v0.1.9/"),
+                "unexpected url: {}",
+                spec.download_url
+            );
+            assert_eq!(spec.expected_archive_sha256_hex.len(), 64);
+            assert!(
+                spec.expected_archive_sha256_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            );
+            assert!(!spec.allow_private_network);
+            assert!(spec.licenses_entry_prefix.is_some());
+        }
     }
 }

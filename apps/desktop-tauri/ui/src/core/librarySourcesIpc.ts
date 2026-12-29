@@ -684,6 +684,7 @@ export interface StreamItemDto {
   debrid_resolved: boolean;
   nzb_url: string | null;
   action_kind: StreamActionKindDto | string;
+  request_headers?: Record<string, string>;
 }
 
 export interface AddonStreamGroupDto {

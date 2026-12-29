@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::abi::{
     LibMpvApi, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE,
     MPV_EVENT_FILE_LOADED, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_PLAYBACK_RESTART,
-    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvEventEndFile, MpvEventLogMessage,
+    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE,
+    MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
+    MPV_FORMAT_STRING, MpvEventEndFile, MpvEventLogMessage,
     MpvEventProperty, MpvHandleRaw, set_c_numeric_locale,
 };
 use crate::actions::{
@@ -20,11 +21,11 @@ use crate::actions::{
     ScreenshotMode, SubtitleStyle,
 };
 use crate::options::{
-    ClearKeyLavfOptions, EndFileErrorKind, MpvOptionsConfig, MpvTrackState,
+    ClearKeyLavfOptions, EndFileErrorKind, MpvOptionsConfig, MpvTrackState, SanitizedHttpHeaders,
     build_audio_filter_chain, build_core_options, clamp_audio_amp_db, clamp_audio_delay_secs,
     clamp_pan, clamp_speed, clamp_subtitle_delay_secs, clamp_zoom, classify_end_file_error,
-    codec_display_name, escape_http_header_fields, extract_external_subtitle_ids,
-    parse_track_list, seek_by_args, seek_to_args,
+    codec_display_name, extract_external_subtitle_ids, parse_track_list,
+    sanitize_and_split_http_headers, seek_by_args, seek_to_args,
 };
 use crate::pip::PipAspectLock;
 use crate::surface::windows::build_rtx_vf_chain;
@@ -166,7 +167,7 @@ struct SharedState {
     skip_windows: Vec<(f64, f64)>,
     skip_wake_fired: Option<usize>,
     last_emit: Instant,
-    last_log_error: Option<String>,
+    last_log_error: Option<(u8, String)>,
     last_applied_vf: Option<String>,
     last_applied_af: String,
     audio_amp_db: f64,
@@ -647,9 +648,23 @@ fn configure_before_init(
         let _ = api.set_opt(ctx, "hwdec", &plan.hwdec);
     }
 
-    if !cfg.headers.is_empty() {
-        let escaped = escape_http_header_fields(&cfg.headers);
-        let _ = api.set_opt(ctx, "http-header-fields", &escaped);
+    let split = if cfg.options.is_local_media {
+        SanitizedHttpHeaders::default()
+    } else {
+        sanitize_and_split_http_headers(&cfg.headers)
+    };
+    let ua = split
+        .user_agent
+        .as_deref()
+        .unwrap_or(crate::ua::CHROME_133_UA);
+    let _ = api.set_opt(ctx, "user-agent", ua);
+    if let Some(ref_val) = split.referrer.as_deref() {
+        let _ = api.set_opt(ctx, "referrer", ref_val);
+    }
+    for line in &split.extra_headers {
+        // Use single-item append so commas inside Accept / Cookie / If-Modified-Since never split
+        // and cannot inject extra headers.
+        let _ = api.set_opt(ctx, "http-header-fields-append", line);
     }
     if let Some(ck) = cfg.clear_key.as_ref().and_then(|c| c.format_lavf_option()) {
         // NEVER log ClearKey value.
@@ -715,14 +730,26 @@ fn run_event_loop(
 
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
+            MPV_EVENT_START_FILE => {
+                state.lock().unwrap().last_log_error = None;
+            }
             MPV_EVENT_LOG_MESSAGE => {
                 if !ev.data.is_null() {
                     let msg = unsafe { &*(ev.data as *const MpvEventLogMessage) };
+                    let prefix = c_str_lossy(msg.prefix);
                     let text = c_str_lossy(msg.text);
                     let scrubbed = redact_sensitive(text.trim());
-                    if !scrubbed.is_empty() && msg.log_level <= 20 {
-                        state.lock().unwrap().last_log_error = Some(scrubbed.clone());
-                        tracing::warn!(target: "nuvio_mpv", "{scrubbed}");
+                    if !scrubbed.is_empty()
+                        && maybe_update_log_error(
+                            &mut state.lock().unwrap().last_log_error,
+                            msg.log_level,
+                            &prefix,
+                            &scrubbed,
+                        )
+                    {
+                        tracing::warn!(target: "nuvio_mpv", "[{prefix}] {scrubbed}");
+                    } else if !scrubbed.is_empty() && msg.log_level <= 20 {
+                        tracing::warn!(target: "nuvio_mpv", "[{prefix}] {scrubbed}");
                     }
                 }
             }
@@ -779,8 +806,8 @@ fn run_event_loop(
                         let mut g = state.lock().unwrap();
                         let detail = g
                             .last_log_error
-                            .clone()
-                            .map(|l| format!("{base}: {l}"))
+                            .as_ref()
+                            .map(|(_, msg)| format!("{base}: {msg}"))
                             .unwrap_or(base);
                         let kind = classify_end_file_error(end.error, &detail);
                         g.telemetry.end_error = Some(MpvEndFileEvent {
@@ -1365,6 +1392,89 @@ fn apply_property_change(
     }
 }
 
+fn is_network_log_prefix(lower_prefix: &str) -> bool {
+    matches!(lower_prefix, "ffmpeg" | "lavf" | "http" | "https" | "tls")
+        || lower_prefix.starts_with("ffmpeg/")
+}
+
+fn classify_log_error(log_level: i32, prefix: &str, text: &str) -> Option<u8> {
+    let lower_prefix = prefix.trim().to_ascii_lowercase();
+    let lower_text = text.trim().to_ascii_lowercase();
+    let is_network_prefix = is_network_log_prefix(&lower_prefix);
+    let capture = if log_level <= 20 {
+        true
+    } else if log_level <= 30 && is_network_prefix {
+        [
+            "http error",
+            "server returned",
+            "status 403",
+            "status 404",
+            "status 500",
+            "status 502",
+            "status 503",
+            "status 504",
+            "403 forbidden",
+            "404 not found",
+            "500 internal",
+            "502 bad gateway",
+            "503 service",
+            "504 gateway",
+            "tls",
+            "ssl",
+            "connection refused",
+            "connection reset",
+            "timed out",
+        ]
+        .iter()
+        .any(|marker| lower_text.contains(marker))
+    } else {
+        false
+    };
+    if !capture {
+        return None;
+    }
+
+    if lower_prefix == "ytdl_hook" {
+        if lower_text.contains("youtube-dl failed") {
+            return None;
+        }
+        return Some(0);
+    }
+    let is_generic_wrapper = lower_text.starts_with("opening failed")
+        || lower_text.starts_with("failed to open ")
+        || lower_text.starts_with("error opening input");
+    if is_generic_wrapper && (lower_prefix == "cplayer" || lower_prefix == "stream" || is_network_prefix)
+    {
+        return Some(1);
+    }
+    if is_network_prefix || matches!(lower_prefix.as_str(), "ao" | "vo") {
+        return Some(3);
+    }
+    Some(2)
+}
+
+fn maybe_update_log_error(
+    slot: &mut Option<(u8, String)>,
+    log_level: i32,
+    prefix: &str,
+    scrubbed: &str,
+) -> bool {
+    let Some(rank) = classify_log_error(log_level, prefix, scrubbed) else {
+        return false;
+    };
+    let should_replace = match slot.as_ref() {
+        None => true,
+        Some(_) if rank == 0 => false,
+        Some((prev_rank, _)) => rank >= *prev_rank,
+    };
+    if should_replace {
+        *slot = Some((rank, scrubbed.to_owned()));
+        true
+    } else {
+        false
+    }
+}
+
 fn deref_c_str(data: *mut std::ffi::c_void) -> String {
     let ptr = unsafe { *(data as *const *const c_char) };
     c_str_lossy(ptr)
@@ -1410,5 +1520,109 @@ mod tests {
         assert!(!is_in_skip_preroll(80.0, &windows, 1.5));
         assert!(!is_in_skip_preroll(78.4, &windows, 1.5));
         assert!(!is_in_skip_preroll(f64::NAN, &windows, 1.5));
+    }
+
+    #[test]
+    fn log_error_specificity_preserves_ffmpeg_error_over_wrappers_and_ytdl() {
+        let mut slot: Option<(u8, String)> = None;
+        assert!(maybe_update_log_error(
+            &mut slot,
+            30,
+            "ffmpeg",
+            "HTTP error 403 Forbidden",
+        ));
+        assert!(!maybe_update_log_error(
+            &mut slot,
+            20,
+            "stream",
+            "Failed to open https://cdn.example/video.mkv.",
+        ));
+        assert!(!maybe_update_log_error(
+            &mut slot,
+            20,
+            "cplayer",
+            "Opening failed or was aborted: https://cdn.example/video.mkv",
+        ));
+        assert!(!maybe_update_log_error(
+            &mut slot,
+            20,
+            "ytdl_hook",
+            "youtube-dl failed: not found or not enough permissions",
+        ));
+        assert_eq!(
+            slot.as_ref().map(|(_, s)| s.as_str()),
+            Some("HTTP error 403 Forbidden")
+        );
+
+        let mut warn_slot: Option<(u8, String)> = None;
+        assert!(!maybe_update_log_error(
+            &mut warn_slot,
+            30,
+            "ffmpeg",
+            "deprecated pixel format used",
+        ));
+        assert!(warn_slot.is_none());
+
+        let mut upgrade_slot: Option<(u8, String)> = None;
+        assert!(maybe_update_log_error(
+            &mut upgrade_slot,
+            20,
+            "cplayer",
+            "Opening failed",
+        ));
+        assert!(maybe_update_log_error(
+            &mut upgrade_slot,
+            20,
+            "ffmpeg",
+            "Server returned 404 Not Found",
+        ));
+        assert_eq!(
+            upgrade_slot.as_ref().map(|(_, s)| s.as_str()),
+            Some("Server returned 404 Not Found")
+        );
+
+        let mut empty_slot: Option<(u8, String)> = None;
+        assert!(!maybe_update_log_error(
+            &mut empty_slot,
+            20,
+            "ytdl_hook",
+            "youtube-dl failed: not found or not enough permissions",
+        ));
+        assert!(empty_slot.is_none());
+
+        // Subprefix ffmpeg/http warn is captured and survives trailing generic ffmpeg wrapper.
+        let mut sub_slot: Option<(u8, String)> = None;
+        assert!(maybe_update_log_error(
+            &mut sub_slot,
+            30,
+            "ffmpeg/http",
+            "HTTP error 403 Forbidden",
+        ));
+        assert!(!maybe_update_log_error(
+            &mut sub_slot,
+            20,
+            "ffmpeg",
+            "Failed to open https://cdn.example/video.mkv",
+        ));
+        assert!(!maybe_update_log_error(
+            &mut sub_slot,
+            20,
+            "lavf",
+            "Error opening input: Server returned error",
+        ));
+        assert_eq!(
+            sub_slot.as_ref().map(|(_, s)| s.as_str()),
+            Some("HTTP error 403 Forbidden")
+        );
+
+        // Unanchored numbers in warn text (e.g. filename video_500mb.mkv) must not lock rank 3.
+        let mut filename_warn_slot: Option<(u8, String)> = None;
+        assert!(!maybe_update_log_error(
+            &mut filename_warn_slot,
+            30,
+            "ffmpeg",
+            "Skipping metadata for video_500mb.mkv",
+        ));
+        assert!(filename_warn_slot.is_none());
     }
 }

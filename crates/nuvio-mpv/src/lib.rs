@@ -25,12 +25,13 @@ pub use external_players::{
     validate_external_media_url,
 };
 pub use options::{
-    ClearKeyLavfOptions, EndFileErrorKind, MpvOptionsConfig, MpvTrackInfo, MpvTrackState,
-    STREAM_LAVF_O, build_audio_filter_chain, build_core_options, build_edl_separate_audio,
-    clamp_audio_amp_db, clamp_audio_delay_secs, clamp_pan, clamp_speed, clamp_subtitle_delay_secs,
-    clamp_zoom, classify_end_file_error, codec_display_name, escape_http_header_fields,
-    extract_external_subtitle_ids, is_local_media_target, parse_track_list, seek_by_args,
-    seek_to_args,
+    ClearKeyLavfOptions, EndFileErrorKind, MAX_HTTP_HEADER_LINE_BYTES, MAX_HTTP_HEADERS,
+    MAX_HTTP_HEADERS_TOTAL_BYTES, MpvOptionsConfig, MpvTrackInfo, MpvTrackState,
+    STREAM_LAVF_O, SanitizedHttpHeaders, build_audio_filter_chain, build_core_options,
+    build_edl_separate_audio, clamp_audio_amp_db, clamp_audio_delay_secs, clamp_pan, clamp_speed,
+    clamp_subtitle_delay_secs, clamp_zoom, classify_end_file_error, codec_display_name,
+    escape_http_header_fields, extract_external_subtitle_ids, is_local_media_target,
+    parse_track_list, sanitize_and_split_http_headers, seek_by_args, seek_to_args,
 };
 pub use pip::{
     DEFAULT_INSET_PX, DEFAULT_PIP_ASPECT, DEFAULT_PIP_WIDTH, MIN_PIP_HEIGHT, MIN_PIP_WIDTH,

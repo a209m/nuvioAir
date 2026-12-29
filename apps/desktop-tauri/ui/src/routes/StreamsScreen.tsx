@@ -57,6 +57,26 @@ function isDebridAction(stream: StreamItemDto): boolean {
   );
 }
 
+const YOUTUBE_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "youtu.be",
+  "music.youtube.com",
+]);
+
+function isYoutubeWebUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    return YOUTUBE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function youtubeIdOf(stream: StreamItemDto): string | null {
   const kind = stream.action_kind;
   if (typeof kind === "object" && kind !== null && "kind" in kind && kind.kind === "YouTubeTrailer") {
@@ -128,6 +148,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
 
   const [scrollRef, setScrollRef] = createSignal<HTMLDivElement | null>(null);
   let reqSeq = 0;
+  let activationGen = 0;
   let mounted = true;
   let activatingStream = false;
   let countdownTimer: number | undefined;
@@ -191,6 +212,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
 
   onCleanup(() => {
     mounted = false;
+    activationGen += 1;
     stopCountdown();
     void librarySourcesIpc.streamsCancel(props.launchId).catch((err) => {
       console.debug("streams_cancel failed during cleanup:", normalizeError(err));
@@ -484,6 +506,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
   const activateStream = async (stream: StreamItemDto) => {
     if (activatingStream) return;
     activatingStream = true;
+    const myGen = ++activationGen;
     stopCountdown();
     batch(() => {
       setAutoPlay(null);
@@ -554,18 +577,28 @@ export function StreamsScreen(props: StreamsScreenProps) {
       const p2pInfoHash = trimmedHash || magnetHashMatch?.[1] || null;
 
       if (hasDirectUrl) {
+        if (isYoutubeWebUrl(directUrl)) {
+          try {
+            await ipc.openExternalUrl(directUrl);
+          } catch {
+            window.open(directUrl, "_blank", "noopener,noreferrer");
+          }
+          showToast("Opened YouTube stream externally");
+          return;
+        }
         launchPlayback(stream, directUrl);
       } else if (p2pInfoHash) {
         const key = stream.id ?? `${stream.addon_id}:${p2pInfoHash}`;
         setResolvingKey(key);
+        const p2pReq = {
+          info_hash: p2pInfoHash,
+          file_idx: stream.file_idx ?? null,
+          filename: stream.filename ?? null,
+          trackers: extractP2pTrackers(stream.sources),
+        };
         try {
-          const handle = await mediaEnginesIpc.p2pOpenStream({
-            info_hash: p2pInfoHash,
-            file_idx: stream.file_idx ?? null,
-            filename: stream.filename ?? null,
-            trackers: extractP2pTrackers(stream.sources),
-          });
-          if (!mounted) {
+          const handle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
+          if (!mounted || myGen !== activationGen) {
             void mediaEnginesIpc.p2pCloseStream(handle.stream_id).catch((err) => {
               console.debug("p2p_close_stream failed after unmount:", normalizeError(err));
             });
@@ -573,11 +606,31 @@ export function StreamsScreen(props: StreamsScreenProps) {
           }
           launchPlayback(stream, handle.url, { p2pStreamId: handle.stream_id });
         } catch (err) {
-          if (!mounted) return;
+          if (!mounted || myGen !== activationGen) return;
           const msg = normalizeError(err);
           if (msg.includes("p2p_consent_required") || msg.includes("p2p_disabled")) {
             setPendingP2pStream(stream);
             return;
+          }
+          if (msg.includes("p2p_engine_not_installed")) {
+            try {
+              showToast("Installing P2P engine…");
+              await mediaEnginesIpc.p2pInstallEngine();
+              if (!mounted || myGen !== activationGen) return;
+              const retryHandle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
+              if (!mounted || myGen !== activationGen) {
+                void mediaEnginesIpc.p2pCloseStream(retryHandle.stream_id).catch((closeErr) => {
+                  console.debug("p2p_close_stream failed after stale install:", normalizeError(closeErr));
+                });
+                return;
+              }
+              launchPlayback(stream, retryHandle.url, { p2pStreamId: retryHandle.stream_id });
+              return;
+            } catch (retryErr) {
+              if (!mounted || myGen !== activationGen) return;
+              setError(normalizeError(retryErr));
+              return;
+            }
           }
           setError(msg);
         } finally {

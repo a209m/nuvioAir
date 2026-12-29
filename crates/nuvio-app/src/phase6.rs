@@ -472,38 +472,74 @@ fn dir_size_bytes_safe(root: &Path) -> u64 {
     total
 }
 
+struct PackEnvValues<'a> {
+    url: Option<&'a str>,
+    sha256: Option<&'a str>,
+    sig: Option<&'a str>,
+    pubkey: Option<&'a str>,
+}
+
 pub(crate) fn build_pack_spec_from_env(
     pack_name: &str,
     version: &str,
     filename: &str,
     prefix: &str,
 ) -> Result<PackDownloadSpec, AppError> {
-    let url = std::env::var(format!("{prefix}_URL"))
-        .ok()
-        .map(|s| s.trim().to_owned())
+    let url = std::env::var(format!("{prefix}_URL")).ok();
+    let sha256 = std::env::var(format!("{prefix}_SHA256")).ok();
+    let sig = std::env::var(format!("{prefix}_SIG")).ok();
+    let pubkey = std::env::var(format!("{prefix}_PUBKEY")).ok();
+    build_pack_spec_from_values(
+        pack_name,
+        version,
+        filename,
+        prefix,
+        PackEnvValues {
+            url: url.as_deref(),
+            sha256: sha256.as_deref(),
+            sig: sig.as_deref(),
+            pubkey: pubkey.as_deref(),
+        },
+    )
+}
+
+fn build_pack_spec_from_values(
+    pack_name: &str,
+    version: &str,
+    filename: &str,
+    prefix: &str,
+    values: PackEnvValues<'_>,
+) -> Result<PackDownloadSpec, AppError> {
+    let url = values
+        .url
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| {
             AppError::InvalidArgument(format!(
                 "{pack_name} pack download URL is not configured (set {prefix}_URL and {prefix}_SHA256)."
             ))
         })?;
-    let sha256 = std::env::var(format!("{prefix}_SHA256"))
-        .ok()
-        .map(|s| s.trim().to_owned())
+    let sha256 = values
+        .sha256
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| {
             AppError::InvalidArgument(format!(
                 "{pack_name} pack SHA-256 is not configured (set {prefix}_SHA256)."
             ))
         })?;
-    let sig = std::env::var(format!("{prefix}_SIG"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let pubkey = std::env::var(format!("{prefix}_PUBKEY"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let sig = values
+        .sig
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let pubkey = values
+        .pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(PackDownloadSpec {
         pack_name: pack_name.to_owned(),
         version: version.to_owned(),
@@ -867,25 +903,46 @@ impl AppFacade {
     }
 
     pub async fn p2p_install_engine(&self) -> Result<P2pStatusDto, AppError> {
+        let _install_guard = self.p2p_install_lock.lock().await;
         let artifact = current_platform_artifact().map_err(|e| AppError::Platform(e.to_string()))?;
-        let spec = match build_pack_spec_from_env(
-            NUVIO_ENGINE_PACK_NAME,
-            NUVIO_ENGINE_VERSION,
-            artifact.filename,
-            "NUVIO_P2P_PACK",
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                if self.try_import_legacy_nuvio_engine().await {
+
+        let env_url = std::env::var("NUVIO_P2P_PACK_URL").ok();
+        let has_env_override = env_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+        if has_env_override {
+            // Fail closed when an explicit pack URL override is set without a valid SHA-256.
+            let spec = match build_pack_spec_from_env(
+                NUVIO_ENGINE_PACK_NAME,
+                NUVIO_ENGINE_VERSION,
+                artifact.filename,
+                "NUVIO_P2P_PACK",
+            ) {
+                Ok(s) => s,
+                Err(err) => {
                     self.host.emit_event(AppEvent::PackProgress {
                         pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
-                        phase: "done".to_owned(),
+                        phase: "error".to_owned(),
                         bytes: 0,
                         total_bytes: None,
+                        error: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
+            let host = Arc::clone(&self.host);
+            let res = self
+                .p2p_pack_manager
+                .ensure_installed(&spec, move |p: PackProgress| {
+                    host.emit_event(AppEvent::PackProgress {
+                        pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+                        phase: p.phase,
+                        bytes: p.bytes,
+                        total_bytes: p.total_bytes,
                         error: None,
                     });
-                    return self.p2p_status().await;
-                }
+                })
+                .await;
+            if let Err(err) = res {
                 self.host.emit_event(AppEvent::PackProgress {
                     pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
                     phase: "error".to_owned(),
@@ -893,32 +950,76 @@ impl AppFacade {
                     total_bytes: None,
                     error: Some(err.to_string()),
                 });
-                return Err(err);
+                return Err(AppError::Platform(err.to_string()));
             }
-        };
+            return self.p2p_status().await;
+        }
+
+        let already_installed = self
+            .p2p_backend
+            .status()
+            .await
+            .map(|s| s.installed)
+            .unwrap_or(false);
+        if already_installed || self.try_import_legacy_nuvio_engine().await {
+            self.host.emit_event(AppEvent::PackProgress {
+                pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+                phase: "done".to_owned(),
+                bytes: 0,
+                total_bytes: None,
+                error: None,
+            });
+            return self.p2p_status().await;
+        }
+
+        let spec = artifact.default_archive_spec();
         let host = Arc::clone(&self.host);
         let res = self
             .p2p_pack_manager
-            .ensure_installed(&spec, move |p: PackProgress| {
-                host.emit_event(AppEvent::PackProgress {
-                    pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
-                    phase: p.phase,
-                    bytes: p.bytes,
-                    total_bytes: p.total_bytes,
-                    error: None,
-                });
+            .ensure_archive_installed(&spec, move |p: PackProgress| {
+                // Defer terminal "done" event until license notices pass verification below.
+                if p.phase != "done" {
+                    host.emit_event(AppEvent::PackProgress {
+                        pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+                        phase: p.phase,
+                        bytes: p.bytes,
+                        total_bytes: p.total_bytes,
+                        error: None,
+                    });
+                }
             })
             .await;
-        if let Err(err) = res {
+        let installed = match res {
+            Ok(info) => info,
+            Err(err) => {
+                self.host.emit_event(AppEvent::PackProgress {
+                    pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+                    phase: "error".to_owned(),
+                    bytes: 0,
+                    total_bytes: None,
+                    error: Some(err.to_string()),
+                });
+                return Err(AppError::Platform(err.to_string()));
+            }
+        };
+        if let Err(notice_err) = self.p2p_pack_manager.verify_installed_notices() {
+            let _ = self.p2p_pack_manager.uninstall();
             self.host.emit_event(AppEvent::PackProgress {
                 pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
                 phase: "error".to_owned(),
                 bytes: 0,
                 total_bytes: None,
-                error: Some(err.to_string()),
+                error: Some(notice_err.to_string()),
             });
-            return Err(AppError::Platform(err.to_string()));
+            return Err(AppError::Platform(notice_err.to_string()));
         }
+        self.host.emit_event(AppEvent::PackProgress {
+            pack: NUVIO_ENGINE_PACK_NAME.to_owned(),
+            phase: "done".to_owned(),
+            bytes: installed.size_bytes,
+            total_bytes: Some(installed.size_bytes),
+            error: None,
+        });
         self.p2p_status().await
     }
 
@@ -2565,6 +2666,26 @@ mod tests {
         assert!(facade.p2p_active_stream.lock().unwrap().0 > gen_after_disable);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_pack_spec_from_env_fails_closed_without_sha256() {
+        // Test helper logic without mutating process env in parallel Rust 2024 tests.
+        let err = build_pack_spec_from_values(
+            NUVIO_ENGINE_PACK_NAME,
+            NUVIO_ENGINE_VERSION,
+            "nuvio_engine.dll",
+            "NUVIO_P2P_PACK",
+            PackEnvValues {
+                url: Some("https://example.com/nuvio_engine.dll"),
+                sha256: None,
+                sig: None,
+                pubkey: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SHA-256"), "unexpected error: {err}");
     }
 
     #[test]

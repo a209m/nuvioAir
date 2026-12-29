@@ -375,6 +375,7 @@ export const ipc = {
       rtxHdr?: boolean;
       title?: string;
       p2pStreamId?: string | null;
+      headers?: Record<string, string>;
     },
   ) => {
     const channel = new Channel<TelemetrySnapshot>();
@@ -385,6 +386,7 @@ export const ipc = {
       p2pStreamId: options?.p2pStreamId ?? null,
       rtxVsr: options?.rtxVsr ?? false,
       rtxHdr: options?.rtxHdr ?? false,
+      headers: options?.headers ?? null,
       onTelemetry: channel,
     });
   },
