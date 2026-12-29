@@ -39,6 +39,8 @@ pub const HERO_DOMINANT_COLOR_BLEND_ALPHA: f32 = 0.42;
 
 // ─── Home Rows & Prefetch Constants ───
 pub const HOME_CATALOG_FETCH_BATCH_SIZE: usize = 4;
+pub const HOME_CATALOG_FETCH_CONCURRENCY: usize = 6;
+pub const HOME_LOAD_ROWS_BUDGET: Duration = Duration::from_secs(12);
 pub const HOME_CATALOG_PUBLISH_INTERVAL: usize = 2;
 pub const HOME_CATALOG_PREVIEW_FETCH_LIMIT: usize = 18;
 pub const DESKTOP_HOME_ROW_ITEM_LIMIT: usize = 64;
@@ -936,8 +938,39 @@ pub async fn complete_desktop_rows(
     }
 }
 
-/// Loads eligible Home catalog rows (page 1 in batches of 4), merges non-shrinkingly against
-/// `existing_rows`, optionally reads/writes SQLite `local_caches` using invariant FNV-1a keys.
+fn round_robin_owner_indices(ordered: &[CatalogDescriptor]) -> Vec<usize> {
+    let mut owner_order: Vec<&str> = Vec::new();
+    let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, desc) in ordered.iter().enumerate() {
+        let owner = desc.owner_key();
+        let entry = buckets.entry(owner).or_insert_with(|| {
+            owner_order.push(owner);
+            Vec::new()
+        });
+        entry.push(idx);
+    }
+    let mut out = Vec::with_capacity(ordered.len());
+    let mut depth = 0usize;
+    loop {
+        let mut pushed = false;
+        for owner in &owner_order {
+            if let Some(bucket) = buckets.get(*owner)
+                && let Some(&idx) = bucket.get(depth)
+            {
+                out.push(idx);
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+        depth += 1;
+    }
+    out
+}
+
+/// Loads eligible Home catalog rows with bounded concurrency, per-host fail-fast, and an overall
+/// budget, falling back to `existing_rows` or SQLite cache on failed/timed-out rows.
 pub async fn load_home_rows(
     source: Arc<dyn AddonCatalogSource>,
     settings: &HomeCatalogSettings,
@@ -946,6 +979,34 @@ pub async fn load_home_rows(
     today: NaiveDate,
     now_ms: i64,
 ) -> (Vec<HomeCatalogSection>, HashMap<String, DesktopRowContinuation>) {
+    let (rows, continuations, _had_timeout) = load_home_rows_with_budget(
+        source,
+        settings,
+        existing_rows,
+        storage,
+        today,
+        now_ms,
+        HOME_LOAD_ROWS_BUDGET,
+    )
+    .await;
+    (rows, continuations)
+}
+
+/// Like [`load_home_rows`], returning `had_incomplete = true` when the overall `budget` cut off
+/// one or more fetches or any catalog hit a network/timeout/5xx error or task panic.
+pub async fn load_home_rows_with_budget(
+    source: Arc<dyn AddonCatalogSource>,
+    settings: &HomeCatalogSettings,
+    existing_rows: &[HomeCatalogSection],
+    storage: Option<&AppStorage>,
+    today: NaiveDate,
+    now_ms: i64,
+    budget: Duration,
+) -> (
+    Vec<HomeCatalogSection>,
+    HashMap<String, DesktopRowContinuation>,
+    bool,
+) {
     let descriptors = source.list_catalog_descriptors().await.unwrap_or_default();
     let eligible: Vec<CatalogDescriptor> = descriptors
         .into_iter()
@@ -966,92 +1027,162 @@ pub async fn load_home_rows(
             .unwrap_or(usize::MAX)
     });
 
-    let mut rows = Vec::new();
-    let mut continuations = HashMap::new();
-
-    for batch in ordered.chunks(HOME_CATALOG_FETCH_BATCH_SIZE) {
-        let mut join_set = JoinSet::new();
-        for (offset, desc) in batch.iter().cloned().enumerate() {
-            let src = Arc::clone(&source);
-            join_set.spawn(async move {
-                let extra: Vec<CatalogExtraValue> = desc
-                    .required_genre_default()
-                    .map(|g| vec![CatalogExtraValue::new("genre", g)])
-                    .unwrap_or_default();
-                let res = src.fetch_catalog_page(&desc, &extra).await;
-                (offset, desc, res)
-            });
-        }
-        let mut batch_slots: Vec<Option<(CatalogDescriptor, CatalogPage)>> = vec![None; batch.len()];
-        while let Some(res) = join_set.join_next().await {
-            if let Ok((offset, desc, Ok(page))) = res {
-                batch_slots[offset] = Some((desc, page));
-            }
-        }
-        for (desc, page) in batch_slots.into_iter().flatten() {
-            let items = if settings.hide_unreleased_content {
-                filter_released_items(page.items.clone(), today, now_ms)
-            } else {
-                page.items.clone()
+    let spawn_order = round_robin_owner_indices(&ordered);
+    let sem = Arc::new(Semaphore::new(HOME_CATALOG_FETCH_CONCURRENCY));
+    let failed_owners: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut join_set = JoinSet::new();
+    for idx in spawn_order {
+        let src = Arc::clone(&source);
+        let sem = Arc::clone(&sem);
+        let failed_owners = Arc::clone(&failed_owners);
+        let desc = ordered[idx].clone();
+        let owner = desc.owner_key().to_owned();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (idx, Err(AppError::Network("home load cancelled".to_owned())));
             };
-            let title = settings
-                .preferences
-                .get(&desc.key())
-                .and_then(|p| p.custom_title.as_deref())
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if settings.show_catalog_type {
-                        format!("{} - {}", desc.name, desc.content_type)
-                    } else {
-                        desc.name.clone()
-                    }
-                });
-            let supports_pagination = desc.supports_pagination();
-            let target = match &desc.server_connection_id {
-                Some(conn_id) => CatalogTarget::Server {
-                    connection_id: conn_id.clone(),
-                    library_id: Some(desc.catalog_id.clone()),
-                    content_type: desc.content_type.clone(),
-                    collection_id: None,
-                },
-                None => CatalogTarget::Addon {
-                    manifest_url: desc.manifest_url.clone(),
-                    content_type: desc.content_type.clone(),
-                    catalog_id: desc.catalog_id.clone(),
-                    genre: desc.required_genre_default().map(str::to_owned),
-                    supports_pagination,
-                },
-            };
-            let fresh = HomeCatalogSection {
-                key: desc.key(),
-                title,
-                addon_name: desc.addon_name.clone(),
-                owner_key: desc.owner_key().to_owned(),
-                target,
-                available_item_count: page.raw_item_count,
-                has_more: page.next_skip.is_some(),
-                items,
-                is_collection: false,
-                is_pinned_to_top: false,
-            };
-            if let Some(cont) = desktop_row_continuation(supports_pagination, &page, fresh.items.len())
+            if failed_owners
+                .lock()
+                .map(|set| set.contains(&owner))
+                .unwrap_or(false)
             {
-                continuations.insert(desc.key(), cont);
+                return (
+                    idx,
+                    Err(AppError::Network(
+                        "addon host failed earlier in home load".to_owned(),
+                    )),
+                );
             }
-            let merged = match existing_by_key.get(fresh.key.as_str()) {
-                Some(prev) => merge_non_shrinking_row(prev, fresh),
-                None => fresh,
-            };
-            if let Some(store) = storage {
-                let cache_key = home_catalog_cache_key(&desc);
-                let _ = write_home_row_cache(store, &cache_key, &merged);
+            let extra: Vec<CatalogExtraValue> = desc
+                .required_genre_default()
+                .map(|g| vec![CatalogExtraValue::new("genre", g)])
+                .unwrap_or_default();
+            let res = src.fetch_catalog_page(&desc, &extra).await;
+            if let Err(ref err) = res
+                && matches!(
+                    err,
+                    AppError::Network(_) | AppError::Http { status: 500..=599, .. }
+                )
+                && let Ok(mut set) = failed_owners.lock()
+            {
+                set.insert(owner);
             }
-            rows.push(merged);
+            (idx, res)
+        });
+    }
+
+    let mut slots: Vec<Option<CatalogPage>> = vec![None; ordered.len()];
+    let mut had_incomplete = false;
+    let deadline = tokio::time::Instant::now() + budget;
+    while !join_set.is_empty() {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok((idx, Ok(page))))) => {
+                slots[idx] = Some(page);
+            }
+            Ok(Some(Ok((_idx, Err(err))))) => {
+                if matches!(
+                    err,
+                    AppError::Network(_) | AppError::Http { status: 500..=599, .. }
+                ) {
+                    had_incomplete = true;
+                }
+            }
+            Ok(Some(Err(_))) => {
+                had_incomplete = true;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                had_incomplete = true;
+                join_set.abort_all();
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok((idx, Ok(page))) = res {
+                        slots[idx] = Some(page);
+                    }
+                }
+                break;
+            }
         }
     }
 
-    (rows, continuations)
+    let mut rows = Vec::new();
+    let mut continuations = HashMap::new();
+    for (desc, page_opt) in ordered.into_iter().zip(slots.into_iter()) {
+        let Some(page) = page_opt else {
+            // Read-only fallback on failure/timeout: never overwrite SQLite cache or refresh TTL.
+            if let Some(prev) = existing_by_key.get(desc.key().as_str()) {
+                rows.push((*prev).clone());
+            } else if let Some(store) = storage {
+                let cache_key = home_catalog_cache_key(&desc);
+                if let Ok(Some(cached)) = read_home_row_cache(store, &cache_key)
+                    && !cached.items.is_empty()
+                {
+                    rows.push(cached);
+                }
+            }
+            continue;
+        };
+        let items = if settings.hide_unreleased_content {
+            filter_released_items(page.items.clone(), today, now_ms)
+        } else {
+            page.items.clone()
+        };
+        let title = settings
+            .preferences
+            .get(&desc.key())
+            .and_then(|p| p.custom_title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if settings.show_catalog_type {
+                    format!("{} - {}", desc.name, desc.content_type)
+                } else {
+                    desc.name.clone()
+                }
+            });
+        let supports_pagination = desc.supports_pagination();
+        let target = match &desc.server_connection_id {
+            Some(conn_id) => CatalogTarget::Server {
+                connection_id: conn_id.clone(),
+                library_id: Some(desc.catalog_id.clone()),
+                content_type: desc.content_type.clone(),
+                collection_id: None,
+            },
+            None => CatalogTarget::Addon {
+                manifest_url: desc.manifest_url.clone(),
+                content_type: desc.content_type.clone(),
+                catalog_id: desc.catalog_id.clone(),
+                genre: desc.required_genre_default().map(str::to_owned),
+                supports_pagination,
+            },
+        };
+        let fresh = HomeCatalogSection {
+            key: desc.key(),
+            title,
+            addon_name: desc.addon_name.clone(),
+            owner_key: desc.owner_key().to_owned(),
+            target,
+            available_item_count: page.raw_item_count,
+            has_more: page.next_skip.is_some(),
+            items,
+            is_collection: false,
+            is_pinned_to_top: false,
+        };
+        if let Some(cont) = desktop_row_continuation(supports_pagination, &page, fresh.items.len())
+        {
+            continuations.insert(desc.key(), cont);
+        }
+        let merged = match existing_by_key.get(fresh.key.as_str()) {
+            Some(prev) => merge_non_shrinking_row(prev, fresh),
+            None => fresh,
+        };
+        if let Some(store) = storage {
+            let cache_key = home_catalog_cache_key(&desc);
+            let _ = write_home_row_cache(store, &cache_key, &merged);
+        }
+        rows.push(merged);
+    }
+
+    (rows, continuations, had_incomplete)
 }
 
 pub fn write_home_row_cache(
@@ -1149,5 +1280,250 @@ impl DesktopPrefetchTracker {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    fn make_desc(addon_id: &str, url: &str, catalog_id: &str) -> CatalogDescriptor {
+        CatalogDescriptor {
+            addon_id: addon_id.to_owned(),
+            addon_name: addon_id.to_owned(),
+            manifest_url: url.to_owned(),
+            manifest_version: "1.0.0".to_owned(),
+            manifest_description: None,
+            manifest_logo_url: None,
+            manifest_types: vec!["movie".to_owned()],
+            manifest_id_prefixes: Vec::new(),
+            content_type: "movie".to_owned(),
+            catalog_id: catalog_id.to_owned(),
+            name: catalog_id.to_owned(),
+            show_in_home: Some(true),
+            extra: Vec::new(),
+            extra_required: Vec::new(),
+            server_connection_id: None,
+            configurable: false,
+            configuration_required: false,
+            adult: false,
+            p2p: false,
+        }
+    }
+
+    fn make_page(id: &str) -> CatalogPage {
+        CatalogPage {
+            items: vec![MetaPreview {
+                id: id.to_owned(),
+                content_type: "movie".to_owned(),
+                name: id.to_owned(),
+                ..Default::default()
+            }],
+            raw_item_count: 1,
+            next_skip: None,
+        }
+    }
+
+    struct StubCatalogSource {
+        descriptors: Vec<CatalogDescriptor>,
+        calls_by_owner: Arc<Mutex<HashMap<String, usize>>>,
+        mode: &'static str,
+        total_calls: Arc<AtomicUsize>,
+    }
+
+    impl AddonCatalogSource for StubCatalogSource {
+        fn list_catalog_descriptors(
+            &self,
+        ) -> crate::discovery::port::BoxFuture<'_, Result<Vec<CatalogDescriptor>, AppError>>
+        {
+            let out = self.descriptors.clone();
+            Box::pin(async move { Ok(out) })
+        }
+
+        fn fetch_catalog_page(
+            &self,
+            descriptor: &CatalogDescriptor,
+            _extra: &[CatalogExtraValue],
+        ) -> crate::discovery::port::BoxFuture<'_, Result<CatalogPage, AppError>> {
+            let owner = descriptor.owner_key().to_owned();
+            let catalog_id = descriptor.catalog_id.clone();
+            let addon_id = descriptor.addon_id.clone();
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            let calls = {
+                let mut g = self.calls_by_owner.lock().unwrap();
+                let c = g.entry(owner.clone()).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let mode = self.mode;
+            Box::pin(async move {
+                match (mode, addon_id.as_str()) {
+                    ("hang_dead", "dead") => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok(make_page(&catalog_id))
+                    }
+                    ("fail_host", "filler") => {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Ok(make_page(&catalog_id))
+                    }
+                    ("fail_host", "net_fail") => {
+                        Err(AppError::Network("connection refused".to_owned()))
+                    }
+                    ("fail_host", "http_404") => {
+                        if calls == 1 {
+                            Err(AppError::Http {
+                                status: 404,
+                                message: "not found".to_owned(),
+                            })
+                        } else {
+                            Ok(make_page(&catalog_id))
+                        }
+                    }
+                    _ => Ok(make_page(&catalog_id)),
+                }
+            })
+        }
+
+        fn fetch_meta_from_addons(
+            &self,
+            _content_type: &str,
+            _id: &str,
+        ) -> crate::discovery::port::BoxFuture<
+            '_,
+            Result<Vec<crate::discovery::port::AddonMetaPayload>, AppError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_search_targets(
+            &self,
+        ) -> crate::discovery::port::BoxFuture<
+            '_,
+            Result<Vec<crate::discovery::port::ServerSearchTarget>, AppError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn fetch_server_search(
+            &self,
+            _target: &crate::discovery::port::ServerSearchTarget,
+            _query: &str,
+        ) -> crate::discovery::port::BoxFuture<
+            '_,
+            Result<Vec<crate::discovery::port::CatalogItemPreview>, AppError>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn load_home_rows_with_budget_returns_fast_rows_and_preserves_order_when_slow_addon_hangs()
+    {
+        let src = Arc::new(StubCatalogSource {
+            descriptors: vec![
+                make_desc("dead", "https://dead.example/manifest.json", "d1"),
+                make_desc("dead", "https://dead.example/manifest.json", "d2"),
+                make_desc("dead", "https://dead.example/manifest.json", "d3"),
+                make_desc("fast", "https://fast.example/manifest.json", "f1"),
+                make_desc("fast", "https://fast.example/manifest.json", "f2"),
+            ],
+            calls_by_owner: Arc::new(Mutex::new(HashMap::new())),
+            mode: "hang_dead",
+            total_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let started = Instant::now();
+        let (rows, _cont, had_timeout) = load_home_rows_with_budget(
+            src,
+            &HomeCatalogSettings::default(),
+            &[],
+            None,
+            today,
+            0,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(had_timeout);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, vec!["fast:movie:f1", "fast:movie:f2"]);
+    }
+
+    #[tokio::test]
+    async fn load_home_rows_with_budget_short_circuits_failed_host_on_network_error_not_404() {
+        let calls = Arc::new(Mutex::new(HashMap::new()));
+        let src = Arc::new(StubCatalogSource {
+            descriptors: vec![
+                make_desc("net_fail", "https://netfail.example/manifest.json", "n1"),
+                make_desc("net_fail", "https://netfail.example/manifest.json", "n2"),
+                make_desc("http_404", "https://four04.example/manifest.json", "h1"),
+                make_desc("http_404", "https://four04.example/manifest.json", "h2"),
+                make_desc("filler", "https://f0.example/manifest.json", "z0"),
+                make_desc("filler", "https://f1.example/manifest.json", "z1"),
+                make_desc("filler", "https://f2.example/manifest.json", "z2"),
+                make_desc("filler", "https://f3.example/manifest.json", "z3"),
+                make_desc("filler", "https://f4.example/manifest.json", "z4"),
+            ],
+            calls_by_owner: Arc::clone(&calls),
+            mode: "fail_host",
+            total_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let fallback_row = HomeCatalogSection {
+            key: "net_fail:movie:n1".to_owned(),
+            title: "Cached n1".to_owned(),
+            addon_name: "net_fail".to_owned(),
+            owner_key: "https://netfail.example/manifest.json".to_owned(),
+            target: CatalogTarget::Addon {
+                manifest_url: "https://netfail.example/manifest.json".to_owned(),
+                content_type: "movie".to_owned(),
+                catalog_id: "n1".to_owned(),
+                genre: None,
+                supports_pagination: false,
+            },
+            available_item_count: 1,
+            has_more: false,
+            items: vec![MetaPreview {
+                id: "cached_1".to_owned(),
+                content_type: "movie".to_owned(),
+                name: "Cached Movie".to_owned(),
+                ..Default::default()
+            }],
+            is_collection: false,
+            is_pinned_to_top: false,
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let (rows, _cont, had_incomplete) = load_home_rows_with_budget(
+            src,
+            &HomeCatalogSettings::default(),
+            &[fallback_row],
+            None,
+            today,
+            0,
+            Duration::from_secs(2),
+        )
+        .await;
+        // Network error must flag incomplete so partial/fallback rows aren't pinned in home_cache.
+        assert!(had_incomplete);
+        let map = calls.lock().unwrap();
+        // With 7 distinct owners and concurrency 6, round-robin dispatches wave 1 (n1, h1, f0..f3)
+        // before n2 acquires a permit, so n1's network error deterministically short-circuits n2.
+        assert_eq!(map.get("https://netfail.example/manifest.json").copied(), Some(1));
+        assert_eq!(map.get("https://four04.example/manifest.json").copied(), Some(2));
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "net_fail:movie:n1",
+                "http_404:movie:h2",
+                "filler:movie:z0",
+                "filler:movie:z1",
+                "filler:movie:z2",
+                "filler:movie:z3",
+                "filler:movie:z4",
+            ]
+        );
+        assert_eq!(rows[0].title, "Cached n1");
     }
 }

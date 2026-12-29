@@ -296,6 +296,7 @@ export interface HomeLoadDto {
   upcoming: ContinueWatchingItemDto[];
   rows: HomeRowDto[];
   has_active_addons: boolean;
+  has_home_addon_potential?: boolean;
   has_server_libraries: boolean;
   settings: HomeSettingsDto;
   watched_keys?: string[];

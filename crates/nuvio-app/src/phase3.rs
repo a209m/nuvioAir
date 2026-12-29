@@ -17,8 +17,8 @@ use nuvio_catalog::discovery::{
     ContinueWatchingClickAction, ContinueWatchingItem, ContinueWatchingOutput,
     ContinueWatchingSortMode, DesktopRowContinuation, DiscoverCatalogOption,
     DiscoverFilters, EntityBrowseTarget, EpisodeAvailabilityBadge, EpisodeRatingsVisibility,
-    HERO_META_FETCH_CONCURRENCY, HERO_SOURCE_SELECTION_LIMIT, HeroBackgroundMode,
-    HeroEnrichedItem, HomeCatalogPreference,
+    HERO_META_FETCH_CONCURRENCY, HERO_SOURCE_SELECTION_LIMIT, HOME_LOAD_ROWS_BUDGET,
+    HeroBackgroundMode, HeroEnrichedItem, HomeCatalogPreference,
     HomeCatalogSection, HomeCatalogSettings, IndexedSearchSection, META_SCREEN_SETTINGS_NAMESPACE,
     MetaDetailsResolverDeps, MetaEpisodeCardStyle, MetaScreenBackgroundMode,
     MetaScreenSectionConfig, MetaScreenSettings, PersonDetailView, ResolvedEpisode,
@@ -26,7 +26,7 @@ use nuvio_catalog::discovery::{
     build_continue_watching_items, build_discover_catalog_options, build_discover_state,
     complete_desktop_rows, fetch_entity_browse, fetch_entity_rail_page, filter_released_items,
     format_meta_release_line, grouped_episodes_for_display, list_watched_episodes,
-    load_home_rows, load_meta_screen_settings, load_person_detail, load_recent_search_store,
+    load_home_rows_with_budget, load_meta_screen_settings, load_person_detail, load_recent_search_store,
     load_recent_searches, load_season_view_mode,
     mark_previous_watched as catalog_mark_previous_watched,
     mark_season_watched as catalog_mark_season_watched, merge_catalog_items,
@@ -252,6 +252,8 @@ pub struct HomeLoadDto {
     pub upcoming: Vec<ContinueWatchingItem>,
     pub rows: Vec<HomeRowDto>,
     pub has_active_addons: bool,
+    #[serde(default)]
+    pub has_home_addon_potential: bool,
     pub has_server_libraries: bool,
     pub settings: HomeSettingsDto,
     pub watched_keys: Vec<String>,
@@ -864,6 +866,7 @@ pub struct CatalogAddonSource {
     addons: Arc<AddonRepository>,
     client: AddonClient,
     profile_index: i64,
+    skip_hydration: bool,
 }
 
 impl CatalogAddonSource {
@@ -872,6 +875,20 @@ impl CatalogAddonSource {
             addons,
             client,
             profile_index,
+            skip_hydration: false,
+        }
+    }
+
+    pub(crate) fn new_prehydrated(
+        addons: Arc<AddonRepository>,
+        client: AddonClient,
+        profile_index: i64,
+    ) -> Self {
+        Self {
+            addons,
+            client,
+            profile_index,
+            skip_hydration: true,
         }
     }
 
@@ -888,7 +905,9 @@ impl CatalogAddonSource {
 impl AddonCatalogSource for CatalogAddonSource {
     fn list_catalog_descriptors(&self) -> CatalogBoxFuture<'_, Result<Vec<CatalogDescriptor>, AppError>> {
         Box::pin(async move {
-            let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
+            if !self.skip_hydration {
+                let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
+            }
             let mut out = Vec::new();
             for addon in self.active_addons() {
                 let Some(manifest) = addon.manifest else {
@@ -996,7 +1015,9 @@ impl AddonCatalogSource for CatalogAddonSource {
         let item_id = id.to_owned();
         let client = self.client.clone();
         Box::pin(async move {
-            let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
+            if !self.skip_hydration {
+                let _ = self.addons.hydrate_missing_manifests(self.profile_index).await;
+            }
             let targets: Vec<(String, String)> = self
                 .active_addons()
                 .into_iter()
@@ -3028,6 +3049,17 @@ impl AppFacade {
         ))
     }
 
+    pub(crate) fn catalog_source_prehydrated(
+        &self,
+        profile_index: i64,
+    ) -> Arc<dyn AddonCatalogSource> {
+        Arc::new(CatalogAddonSource::new_prehydrated(
+            Arc::clone(&self.addon_repo),
+            self.addon_client.clone(),
+            profile_index,
+        ))
+    }
+
     async fn enrich_cw_and_build_next_up(
         &self,
         profile_index: i64,
@@ -3706,6 +3738,7 @@ impl AppFacade {
                 upcoming: slot.upcoming.clone(),
                 rows: slot.rows.iter().map(home_row_to_dto).collect(),
                 has_active_addons,
+                has_home_addon_potential,
                 has_server_libraries: false,
                 settings: home_settings_to_dto(&stored),
                 watched_keys,
@@ -3715,7 +3748,7 @@ impl AppFacade {
             });
         }
 
-        let source = self.catalog_source(profile_index);
+        let source = self.catalog_source_prehydrated(profile_index);
         let descriptors = source.list_catalog_descriptors().await.unwrap_or_default();
         let descriptors_by_key: HashMap<String, CatalogDescriptor> = descriptors
             .into_iter()
@@ -3730,13 +3763,14 @@ impl AppFacade {
 
         let today = today_iso_date();
         let now_ms = catalog_now_epoch_ms();
-        let (rows, continuations) = load_home_rows(
+        let (rows, continuations, rows_incomplete) = load_home_rows_with_budget(
             source,
             &stored.settings,
             &existing_rows,
             Some(&self.storage),
             today,
             now_ms,
+            HOME_LOAD_ROWS_BUDGET,
         )
         .await;
         let is_complete = continuations.is_empty();
@@ -3775,7 +3809,8 @@ impl AppFacade {
         );
         let (continue_watching, upcoming) = (cw_out.main, cw_out.upcoming);
 
-        if !hero_incomplete
+        if !rows_incomplete
+            && !hero_incomplete
             && let Ok(mut cache) = self.home_cache.lock()
             && self.home_cache_epoch.load(Ordering::Acquire) == start_epoch
         {
@@ -3799,6 +3834,7 @@ impl AppFacade {
             upcoming,
             rows: rows.iter().map(home_row_to_dto).collect(),
             has_active_addons,
+            has_home_addon_potential,
             has_server_libraries: false,
             settings: home_settings_to_dto(&stored),
             watched_keys,

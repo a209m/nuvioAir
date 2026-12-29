@@ -12,9 +12,10 @@ use crate::addons::manifest::{AddonManifest, ManagedAddon, normalize_manifest_ur
 use crate::addons::tracking::TrackingAddonConsent;
 use crate::models::now_unix_ms;
 
-const HYDRATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(8);
+const HYDRATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
+const HYDRATE_OVERALL_BUDGET: Duration = Duration::from_secs(10);
 const HYDRATE_FAILURE_COOLDOWN: Duration = Duration::from_secs(120);
-const HYDRATE_MAX_CONCURRENCY: usize = 4;
+const HYDRATE_MAX_CONCURRENCY: usize = 6;
 const INFLIGHT_DROPPED_ERR: &str = "in-flight addon refresh dropped";
 
 pub enum AddAddonResult {
@@ -403,6 +404,15 @@ impl AddonRepository {
     /// Concurrently hydrates enabled addons missing `manifest_json` for the effective profile.
     /// Uses single-flight deduplication, bounded concurrency, per-addon timeout, and failure backoff.
     pub async fn hydrate_missing_manifests(&self, profile_index: i64) -> usize {
+        self.hydrate_missing_manifests_with_budget(profile_index, HYDRATE_OVERALL_BUDGET)
+            .await
+    }
+
+    pub async fn hydrate_missing_manifests_with_budget(
+        &self,
+        profile_index: i64,
+        budget: Duration,
+    ) -> usize {
         let effective = match self.effective_profile_index(profile_index) {
             Ok(id) => id,
             Err(_) => return 0,
@@ -499,9 +509,21 @@ impl AddonRepository {
         }
 
         let mut hydrated = 0usize;
-        while let Some(res) = join_set.join_next().await {
-            if matches!(res, Ok(true)) {
-                hydrated += 1;
+        let deadline = tokio::time::Instant::now() + budget;
+        while !join_set.is_empty() {
+            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                Ok(Some(Ok(true))) => hydrated += 1,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    join_set.abort_all();
+                    while let Some(res) = join_set.join_next().await {
+                        if matches!(res, Ok(true)) {
+                            hydrated += 1;
+                        }
+                    }
+                    break;
+                }
             }
         }
         hydrated
@@ -729,5 +751,73 @@ mod tests {
             .unwrap();
         assert_eq!(repo.hydrate_missing_manifests(1).await, 0);
         assert_eq!(hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_manifests_with_budget_returns_partial_on_slow_addon() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/slow/manifest.json" {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    let body = r#"{"id":"addon.fast","name":"Fast","version":"1.0.0","resources":["catalog"],"types":["movie"],"catalogs":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        let tmp = TempDir::new("hydrate-budget");
+        let storage = tmp.open_storage();
+        let repo = AddonRepository::new(
+            Arc::clone(&storage),
+            AddonClient::new().unwrap(),
+            Arc::new(TrackingAddonConsent::new()),
+        );
+        let url_slow = format!("{base}/slow/manifest.json");
+        let url_fast = format!("{base}/fast/manifest.json");
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 0, NULL, 1)",
+                    [&url_slow],
+                )?;
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 1, NULL, 1)",
+                    [&url_fast],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let started = Instant::now();
+        let hydrated = repo
+            .hydrate_missing_manifests_with_budget(1, Duration::from_millis(180))
+            .await;
+        assert_eq!(hydrated, 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let list = repo.list(1).unwrap();
+        assert!(list.iter().find(|x| x.manifest_url == url_fast).unwrap().manifest.is_some());
+        assert!(list.iter().find(|x| x.manifest_url == url_slow).unwrap().manifest.is_none());
+        // Aborted slow manifest must NOT be negative-cached.
+        assert!(repo.failed_hydrations.lock().unwrap().is_empty());
     }
 }

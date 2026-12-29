@@ -8,6 +8,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
 } from "solid-js";
 import { PosterCard } from "../components/PosterCard";
 import {
@@ -809,6 +810,8 @@ function ContinueWatchingShelf(props: {
 
 export function HomeScreen(props: HomeScreenProps) {
   let loadSeq = 0;
+  let inFlightHome = false;
+  let queuedForceRefresh = false;
   let alive = true;
   let springRafId = 0;
   let activePointerId: number | null = null;
@@ -959,35 +962,70 @@ export function HomeScreen(props: HomeScreenProps) {
   };
 
   const fetchHome = async (force = false) => {
-    const seq = ++loadSeq;
-    if (!data()) setLoading(true);
-    setError(null);
+    if (inFlightHome) {
+      if (force) queuedForceRefresh = true;
+      return;
+    }
+    inFlightHome = true;
+    let nextForce = force;
     try {
-      const res = await discoveryIpc.homeLoad(force);
-      if (!alive || seq !== loadSeq) return;
-      batch(() => {
-        setData(res);
-        setRows(res.rows);
-        setWatchedSet(new Set(res.watched_keys ?? []));
-        setLibrarySet(new Set(res.library_keys ?? []));
-        setLoading(false);
-      });
-
-      if (!res.is_complete) {
-        void discoveryIpc
-          .homeCompleteRows()
-          .then((expanded) => {
-            if (!alive || seq !== loadSeq) return;
-            setRows((prev) => rowExtendedWithoutShrinking(prev, expanded));
-          })
-          .catch(() => {
-            // Keep initial paint rows on background row-expansion failure.
-          });
+      while (alive) {
+        const seq = ++loadSeq;
+        if (!untrack(data)) setLoading(true);
+        setError(null);
+        try {
+          const res = await discoveryIpc.homeLoad(nextForce);
+          if (!alive) return;
+          const hasAnyContent =
+            res.rows.length > 0 ||
+            res.hero_items.length > 0 ||
+            res.continue_watching.length > 0 ||
+            res.upcoming.length > 0;
+          if (hasAnyContent || !queuedForceRefresh) {
+            batch(() => {
+              setData(res);
+              setRows(res.rows);
+              setWatchedSet(new Set(res.watched_keys ?? []));
+              setLibrarySet(new Set(res.library_keys ?? []));
+              setLoading(false);
+            });
+          }
+          if (!res.is_complete && !queuedForceRefresh) {
+            void discoveryIpc
+              .homeCompleteRows()
+              .then((expanded) => {
+                if (!alive || seq !== loadSeq) return;
+                setRows((prev) => rowExtendedWithoutShrinking(prev, expanded));
+              })
+              .catch(() => {
+                // Keep initial paint rows on background row-expansion failure.
+              });
+          }
+        } catch (err) {
+          if (!alive) return;
+          const cur = untrack(data);
+          const hadContent =
+            (cur?.rows.length ?? 0) > 0 ||
+            (cur?.hero_items.length ?? 0) > 0 ||
+            (cur?.continue_watching.length ?? 0) > 0 ||
+            (cur?.upcoming.length ?? 0) > 0;
+          if (!hadContent && !queuedForceRefresh) {
+            setError(normalizeDiscoveryError(err));
+          }
+          if (!queuedForceRefresh) {
+            setLoading(false);
+          }
+        }
+        if (queuedForceRefresh) {
+          queuedForceRefresh = false;
+          nextForce = true;
+          continue;
+        }
+        break;
       }
-    } catch (err) {
-      if (!alive || seq !== loadSeq) return;
-      setError(normalizeDiscoveryError(err));
-      setLoading(false);
+    } finally {
+      inFlightHome = false;
+      if (alive) setLoading(false);
     }
   };
 
@@ -2106,10 +2144,15 @@ export function HomeScreen(props: HomeScreenProps) {
             when={rows().length > 0 || cwItems().length > 0 || heroItems().length > 0}
             fallback={
               <section class={styles.stateCard}>
-                <h2 class="type-title-large">No discovery sources active</h2>
+                <h2 class="type-title-large">
+                  {data()?.has_home_addon_potential
+                    ? "Catalogs didn't respond in time"
+                    : "No discovery sources active"}
+                </h2>
                 <p class={styles.stateBody}>
-                  Install a Stremio catalog addon or enable a plugin source to populate Home shelves
-                  and the hero carousel.
+                  {data()?.has_home_addon_potential
+                    ? "Your addons are active, but home catalogs timed out or returned no items. Try Retry or check Addons."
+                    : "Install a Stremio catalog addon or enable a plugin source to populate Home shelves and the hero carousel."}
                 </p>
                 <div class={styles.stateActions}>
                   <button

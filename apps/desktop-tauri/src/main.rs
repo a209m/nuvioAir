@@ -49,7 +49,7 @@ use nuvio_app::{
 };
 use nuvio_core::{AppPaths, NetworkBufferMode};
 use nuvio_mpv::pip::{PipAspectLock, PipBounds, WorkArea, current_pip_capability};
-use nuvio_mpv::surface::windows::{NUVIO_CHROME_TEXT_RGB, SavedWindowRect, VideoHostMode};
+use nuvio_mpv::surface::windows::{NUVIO_CHROME_TEXT_RGB, VideoHostMode};
 use nuvio_mpv::{
     ActionLane, MpvHandle, MpvOptionsConfig, MpvPlayerConfig, TelemetrySnapshot,
     VLC_DEFAULT_POLL_INTERVAL, is_local_media_target, monitor_mpv_ipc, monitor_vlc_telnet,
@@ -125,7 +125,7 @@ pub(crate) struct AppState {
     tray_available: AtomicBool,
     webview_suspend_gen: AtomicU64,
     webview_hidden_to_tray: AtomicBool,
-    saved_rect: Mutex<Option<SavedWindowRect>>,
+    fullscreen_restore_maximized: Mutex<bool>,
     fullscreen: AtomicBool,
     maximized: AtomicBool,
     pip_active: AtomicBool,
@@ -1640,6 +1640,7 @@ fn window_toggle_maximize(
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
     if state.fullscreen.load(Ordering::SeqCst)
+        || window.is_fullscreen().unwrap_or(false)
         || state
             .pip_state
             .lock()
@@ -1676,7 +1677,7 @@ fn window_start_dragging(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    if state.fullscreen.load(Ordering::SeqCst) {
+    if state.fullscreen.load(Ordering::SeqCst) || window.is_fullscreen().unwrap_or(false) {
         return Ok(());
     }
     window.start_dragging().map_err(|e| e.to_string())
@@ -2111,38 +2112,123 @@ fn sync_pip_aspect_from_player(state: &AppState) {
     }
 }
 
-fn toggle_fullscreen_inner(window: &WebviewWindow, state: &AppState) -> Result<bool, String> {
-    #[cfg(target_os = "windows")]
-    let next = {
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-        let mut saved = state.saved_rect.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = state.fullscreen.load(Ordering::SeqCst);
-        let target = !cur;
-        let applied = nuvio_mpv::surface::windows::set_borderless_fullscreen(hwnd, target, &mut saved);
-        if !applied {
-            return Ok(state.fullscreen.load(Ordering::SeqCst));
+fn set_fullscreen_locked(
+    window: &WebviewWindow,
+    state: &AppState,
+    restore_maximized: &mut bool,
+    target: bool,
+    allow_restore_maximized: bool,
+) -> Result<bool, String> {
+    let cur = window
+        .is_fullscreen()
+        .unwrap_or_else(|_| state.fullscreen.load(Ordering::SeqCst));
+    if cur == target {
+        if !target {
+            *restore_maximized = false;
+            let was_stale = state.fullscreen.swap(false, Ordering::SeqCst);
+            if was_stale {
+                let is_max = window.is_maximized().unwrap_or(false);
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = window.hwnd() {
+                    nuvio_mpv::surface::windows::apply_window_corner_preference(
+                        hwnd.0 as isize,
+                        !is_max,
+                    );
+                }
+                let _ = window.emit("window:fullscreen-changed", false);
+                let prev = state.maximized.swap(is_max, Ordering::SeqCst);
+                if prev != is_max {
+                    let _ = window.emit("window:maximized-changed", is_max);
+                }
+            }
+        } else {
+            state.fullscreen.store(true, Ordering::SeqCst);
         }
-        state.fullscreen.store(target, Ordering::SeqCst);
-        target
-    };
-    #[cfg(not(target_os = "windows"))]
-    let next = {
-        let mut saved = state.saved_rect.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = &mut *saved;
-        let target = !state.fullscreen.load(Ordering::SeqCst);
-        window.set_fullscreen(target).map_err(|e| e.to_string())?;
-        state.fullscreen.store(target, Ordering::SeqCst);
-        target
-    };
-    let _ = window.emit("window:fullscreen-changed", next);
-    if !next {
-        let is_max = window.is_maximized().unwrap_or(false);
+        return Ok(target);
+    }
+    let mut unmaximized_for_fs = false;
+    if target {
+        // Mark fullscreen before unminimizing/unmaximizing/`set_fullscreen(true)` so transition
+        // `WindowEvent::Resized` events never clobber corners, maximized state, or saved bounds.
+        state.fullscreen.store(true, Ordering::SeqCst);
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let was_max = window.is_maximized().unwrap_or(false);
+        *restore_maximized = was_max;
+        if was_max {
+            let _ = window.unmaximize();
+            unmaximized_for_fs = true;
+        }
+    }
+    if let Err(err) = window.set_fullscreen(target) {
+        if target {
+            *restore_maximized = false;
+            if unmaximized_for_fs {
+                let _ = window.maximize();
+            }
+            state.fullscreen.store(cur, Ordering::SeqCst);
+        }
+        return Err(err.to_string());
+    }
+    if !target {
+        let should_restore_max = std::mem::replace(restore_maximized, false);
+        if allow_restore_maximized && should_restore_max {
+            let _ = window.maximize();
+        }
+    }
+    // `is_maximized()` round-trips through the main event loop behind `SetFullscreen`
+    // (and optional `Maximize`), ensuring `tao` has applied styles/placement before
+    // reading state or updating DWM corner preference.
+    let is_max = window.is_maximized().unwrap_or(false);
+    if !target {
+        state.fullscreen.store(false, Ordering::SeqCst);
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        nuvio_mpv::surface::windows::apply_window_corner_preference(
+            hwnd.0 as isize,
+            !target && !is_max,
+        );
+    }
+    let _ = window.emit("window:fullscreen-changed", target);
+    if !target {
         let prev = state.maximized.swap(is_max, Ordering::SeqCst);
         if prev != is_max {
             let _ = window.emit("window:maximized-changed", is_max);
         }
     }
-    Ok(next)
+    Ok(target)
+}
+
+fn set_fullscreen_inner(
+    window: &WebviewWindow,
+    state: &AppState,
+    target: bool,
+    allow_restore_maximized: bool,
+) -> Result<bool, String> {
+    let mut restore_maximized = state
+        .fullscreen_restore_maximized
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set_fullscreen_locked(
+        window,
+        state,
+        &mut restore_maximized,
+        target,
+        allow_restore_maximized,
+    )
+}
+
+fn toggle_fullscreen_inner(window: &WebviewWindow, state: &AppState) -> Result<bool, String> {
+    let mut restore_maximized = state
+        .fullscreen_restore_maximized
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur = window
+        .is_fullscreen()
+        .unwrap_or_else(|_| state.fullscreen.load(Ordering::SeqCst));
+    set_fullscreen_locked(window, state, &mut restore_maximized, !cur, true)
 }
 
 fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipStateDto, String> {
@@ -2156,8 +2242,10 @@ fn toggle_pip_inner(window: &WebviewWindow, state: &AppState) -> Result<PipState
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .active;
-    if !already_active && state.fullscreen.load(Ordering::SeqCst) {
-        let _ = toggle_fullscreen_inner(window, state);
+    if !already_active
+        && (state.fullscreen.load(Ordering::SeqCst) || window.is_fullscreen().unwrap_or(false))
+    {
+        let _ = set_fullscreen_inner(window, state, false, false);
     }
     #[cfg(target_os = "windows")]
     if !already_active && window.is_maximized().unwrap_or(false) {
@@ -4237,7 +4325,7 @@ fn main() {
         tray_available: AtomicBool::new(false),
         webview_suspend_gen: AtomicU64::new(0),
         webview_hidden_to_tray: AtomicBool::new(false),
-        saved_rect: Mutex::new(None),
+        fullscreen_restore_maximized: Mutex::new(false),
         fullscreen: AtomicBool::new(false),
         maximized: AtomicBool::new(false),
         pip_active: AtomicBool::new(false),
@@ -4514,7 +4602,23 @@ fn main() {
                 if let Some(corrected) = pip_correction {
                     let _ = window.set_size(corrected);
                 }
-                if !event_state.fullscreen.load(Ordering::SeqCst) && !pip_active {
+                let actual_fs = window.is_fullscreen().unwrap_or(false);
+                if !actual_fs && event_state.fullscreen.load(Ordering::SeqCst) {
+                    if let Ok(mut restore_max) = event_state.fullscreen_restore_maximized.try_lock() {
+                        *restore_max = false;
+                        event_state.fullscreen.store(false, Ordering::SeqCst);
+                        #[cfg(target_os = "windows")]
+                        if let Ok(hwnd) = window.hwnd() {
+                            let is_max = window.is_maximized().unwrap_or(false);
+                            nuvio_mpv::surface::windows::apply_window_corner_preference(
+                                hwnd.0 as isize,
+                                !is_max,
+                            );
+                        }
+                        let _ = window.emit("window:fullscreen-changed", false);
+                    }
+                }
+                if !event_state.fullscreen.load(Ordering::SeqCst) && !actual_fs && !pip_active {
                     let is_max = window.is_maximized().unwrap_or(false);
                     let prev = event_state.maximized.swap(is_max, Ordering::SeqCst);
                     if prev != is_max {

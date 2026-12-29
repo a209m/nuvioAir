@@ -16,6 +16,7 @@ use crate::models::{
 };
 
 pub const ADDON_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const ADDON_CATALOG_TIMEOUT: Duration = Duration::from_secs(6);
 pub const ADDON_META_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ADDON_SUBTITLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -65,7 +66,10 @@ impl AddonClient {
         }
         let body = read_bounded_text(resp, API_RESPONSE_MAX_BYTES).await?;
         if body.trim().is_empty() {
-            return Err(AppError::Network("addon returned empty response body".to_owned()));
+            return Err(AppError::Http {
+                status: status.as_u16(),
+                message: "addon returned empty response body".to_owned(),
+            });
         }
         Ok(body)
     }
@@ -92,7 +96,9 @@ impl AddonClient {
         force_refresh: bool,
     ) -> Result<Value, AppError> {
         let url = build_catalog_url(manifest_url, catalog_type, catalog_id, search, genre, skip);
-        let text = self.fetch_text(&url, force_refresh, None).await?;
+        let text = self
+            .fetch_text(&url, force_refresh, Some(ADDON_CATALOG_TIMEOUT))
+            .await?;
         Ok(serde_json::from_str(&text)?)
     }
 
