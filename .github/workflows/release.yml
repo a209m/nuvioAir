@@ -193,6 +193,19 @@ jobs:
 
       - name: Build UI and Tauri Windows bundles (MSI + NSIS)
         shell: pwsh
+        env:
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+          NUVIO_TMDB_API_KEY: ${{ secrets.NUVIO_TMDB_API_KEY }}
+          NUVIO_MDBLIST_CLIENT_ID: ${{ secrets.NUVIO_MDBLIST_CLIENT_ID }}
+          NUVIO_IMDB_RATINGS_API_BASE_URL: ${{ secrets.NUVIO_IMDB_RATINGS_API_BASE_URL }}
+          NUVIO_TRAKT_CLIENT_ID: ${{ secrets.NUVIO_TRAKT_CLIENT_ID }}
+          NUVIO_TRAKT_CLIENT_SECRET: ${{ secrets.NUVIO_TRAKT_CLIENT_SECRET }}
+          NUVIO_TRAKT_REDIRECT_URI: ${{ secrets.NUVIO_TRAKT_REDIRECT_URI }}
+          NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
+          NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
+          NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
@@ -397,6 +410,18 @@ jobs:
       - name: Build UI & single-arch macOS app + DMG
         env:
           RUST_TARGET: ${{ matrix.target }}
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+          NUVIO_TMDB_API_KEY: ${{ secrets.NUVIO_TMDB_API_KEY }}
+          NUVIO_MDBLIST_CLIENT_ID: ${{ secrets.NUVIO_MDBLIST_CLIENT_ID }}
+          NUVIO_IMDB_RATINGS_API_BASE_URL: ${{ secrets.NUVIO_IMDB_RATINGS_API_BASE_URL }}
+          NUVIO_TRAKT_CLIENT_ID: ${{ secrets.NUVIO_TRAKT_CLIENT_ID }}
+          NUVIO_TRAKT_CLIENT_SECRET: ${{ secrets.NUVIO_TRAKT_CLIENT_SECRET }}
+          NUVIO_TRAKT_REDIRECT_URI: ${{ secrets.NUVIO_TRAKT_REDIRECT_URI }}
+          NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
+          NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
+          NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
@@ -525,6 +550,18 @@ jobs:
       - name: Build UI & Tauri Linux DEB/RPM/AppDir
         env:
           NO_STRIP: "true"
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ secrets.NUVIO_SUPABASE_FALLBACK_URL }}
+          NUVIO_TMDB_API_KEY: ${{ secrets.NUVIO_TMDB_API_KEY }}
+          NUVIO_MDBLIST_CLIENT_ID: ${{ secrets.NUVIO_MDBLIST_CLIENT_ID }}
+          NUVIO_IMDB_RATINGS_API_BASE_URL: ${{ secrets.NUVIO_IMDB_RATINGS_API_BASE_URL }}
+          NUVIO_TRAKT_CLIENT_ID: ${{ secrets.NUVIO_TRAKT_CLIENT_ID }}
+          NUVIO_TRAKT_CLIENT_SECRET: ${{ secrets.NUVIO_TRAKT_CLIENT_SECRET }}
+          NUVIO_TRAKT_REDIRECT_URI: ${{ secrets.NUVIO_TRAKT_REDIRECT_URI }}
+          NUVIO_SIMKL_CLIENT_ID: ${{ secrets.NUVIO_SIMKL_CLIENT_ID }}
+          NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
+          NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
