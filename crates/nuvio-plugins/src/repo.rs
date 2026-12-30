@@ -107,17 +107,44 @@ pub fn normalize_manifest_url(raw_url: &str) -> Result<String, AppError> {
 
 pub fn resolve_scraper_url(manifest_url: &str, filename: &str) -> Result<String, AppError> {
     let trimmed = filename.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(trimmed.to_owned());
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidArgument(
+            "scraper filename cannot be empty".to_owned(),
+        ));
     }
-    let base = manifest_url.split('?').next().unwrap_or(manifest_url);
-    let base_dir = base.strip_suffix("/manifest.json").unwrap_or_else(|| {
-        base.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(base)
-    });
-    let joined = format!("{}/{}", base_dir.trim_end_matches('/'), trimmed.trim_start_matches('/'));
-    Url::parse(&joined)
-        .map(|u| u.to_string())
-        .map_err(|e| AppError::InvalidArgument(format!("invalid scraper URL '{joined}': {e}")))
+    if trimmed
+        .split(['/', '\\'])
+        .any(|segment| segment == "..")
+    {
+        return Err(AppError::InvalidArgument(format!(
+            "scraper filename contains path traversal: '{trimmed}'"
+        )));
+    }
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Url::parse(trimmed)
+            .map_err(|e| AppError::InvalidArgument(format!("invalid scraper URL '{trimmed}': {e}")))?
+    } else {
+        let base = manifest_url.split('?').next().unwrap_or(manifest_url);
+        let base_dir = base.strip_suffix("/manifest.json").unwrap_or_else(|| {
+            base.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(base)
+        });
+        let joined = format!("{}/{}", base_dir.trim_end_matches('/'), trimmed.trim_start_matches('/'));
+        Url::parse(&joined)
+            .map_err(|e| AppError::InvalidArgument(format!("invalid scraper URL '{joined}': {e}")))?
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::InvalidArgument(format!(
+            "unsupported scraper URL scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    if parsed.path_segments().is_some_and(|mut segs| segs.any(|s| s == "..")) {
+        return Err(AppError::InvalidArgument(format!(
+            "scraper URL contains path traversal: '{}'",
+            parsed.as_str()
+        )));
+    }
+    Ok(parsed.to_string())
 }
 
 pub fn compute_code_sha256(code: &str) -> String {
@@ -573,9 +600,13 @@ impl PluginRepository {
         ordered_manifest_urls: &[String],
     ) -> Result<(), AppError> {
         let eff = self.effective_profile_index(profile_index)?;
+        let normalized_urls: Vec<String> = ordered_manifest_urls
+            .iter()
+            .map(|url| normalize_manifest_url(url))
+            .collect::<Result<_, _>>()?;
         self.storage.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            for (idx, url) in ordered_manifest_urls.iter().enumerate() {
+            for (idx, url) in normalized_urls.iter().enumerate() {
                 tx.execute(
                     "UPDATE plugins SET sort_order = ?1 WHERE profile_index = ?2 AND manifest_url = ?3",
                     (idx as i64, eff, url),
@@ -868,6 +899,7 @@ async fn fetch_manifest_and_scripts(
     let platform_tags = current_platform_tags();
 
     let mut scripts = BTreeMap::new();
+    let mut failed_scrapers = Vec::new();
     for info in &manifest.scrapers {
         if !info.is_supported_on_platform(&platform_tags) {
             continue;
@@ -879,14 +911,22 @@ async fn fetch_manifest_and_scripts(
                 scripts.insert(info.id.clone(), code);
             }
             Err(err) => {
+                let safe_err = redact_sensitive(&err.to_string());
                 tracing::warn!(
                     scraper_id = %info.id,
                     url = %redact_sensitive(&code_url),
-                    error = %redact_sensitive(&err.to_string()),
+                    error = %safe_err,
                     "failed to fetch plugin scraper script"
                 );
+                failed_scrapers.push(format!("{}: {safe_err}", info.id));
             }
         }
+    }
+    if !failed_scrapers.is_empty() {
+        return Err(AppError::Network(format!(
+            "failed to fetch plugin scraper script(s): {}",
+            failed_scrapers.join("; ")
+        )));
     }
     Ok((manifest, scripts))
 }

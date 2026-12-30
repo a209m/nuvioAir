@@ -75,6 +75,7 @@ pub enum MediaControlCommand {
     Previous,
     SeekRelativeMs(i64),
     SetPositionMs(u64),
+    SetRate(f64),
     SetVolume(f64),
     Raise,
     Quit,

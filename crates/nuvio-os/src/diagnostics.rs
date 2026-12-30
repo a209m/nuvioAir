@@ -496,6 +496,16 @@ fn consume_balanced_brackets(input: &str, start: usize) -> usize {
     consume_balanced(input, start, b'[', b']')
 }
 
+fn is_escaped_by_backslashes(bytes: &[u8], idx: usize, floor: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut j = idx;
+    while j > floor && bytes[j - 1] == b'\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 fn consume_balanced(input: &str, start: usize, open: u8, close: u8) -> usize {
     let bytes = input.as_bytes();
     let mut depth = 0usize;
@@ -504,7 +514,7 @@ fn consume_balanced(input: &str, start: usize, open: u8, close: u8) -> usize {
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            if b == b'"' && bytes[i - 1] != b'\\' {
+            if b == b'"' && !is_escaped_by_backslashes(bytes, i, start) {
                 in_str = false;
             }
         } else if b == b'"' {
@@ -524,9 +534,10 @@ fn consume_balanced(input: &str, start: usize, open: u8, close: u8) -> usize {
 
 fn consume_quoted(input: &str, start: usize, quote: u8) -> usize {
     let bytes = input.as_bytes();
-    let mut i = start + 1;
+    let floor = start + 1;
+    let mut i = floor;
     while i < bytes.len() {
-        if bytes[i] == quote && bytes[i - 1] != b'\\' {
+        if bytes[i] == quote && !is_escaped_by_backslashes(bytes, i, floor) {
             return i + 1;
         }
         i += 1;
@@ -546,4 +557,45 @@ fn is_word_byte(b: u8) -> bool {
 
 fn is_jwt_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consume_quoted_and_balanced_count_consecutive_backslashes() {
+        // Escaped backslash immediately before closing quote closes the string.
+        let even = r#""abc\\","ok":1"#;
+        assert_eq!(&even[..consume_quoted(even, 0, b'"')], r#""abc\\""#);
+
+        // Odd backslash count escapes the quote so scanning continues past it.
+        let odd = r#""abc\\\"still_inside","ok":1"#;
+        assert_eq!(
+            &odd[..consume_quoted(odd, 0, b'"')],
+            r#""abc\\\"still_inside""#
+        );
+
+        let braced_even = r#"{"k":"val\\"},"after":"ok"}"#;
+        assert_eq!(
+            &braced_even[..consume_balanced_braces(braced_even, 0)],
+            r#"{"k":"val\\"}"#
+        );
+
+        let braced_odd = r#"{"k":"val\\\"still_inside}not_end"},"after":"ok"}"#;
+        assert_eq!(
+            &braced_odd[..consume_balanced_braces(braced_odd, 0)],
+            r#"{"k":"val\\\"still_inside}not_end"}"#
+        );
+
+        let scrubbed = scrub_sensitive_text(r#"{"pass":"secret\\","visible":"ok"}"#);
+        assert_eq!(scrubbed, r#"{"pass":[REDACTED],"visible":"ok"}"#);
+
+        let scrubbed_odd = scrub_sensitive_text(r#"{"pass":"secret\\\"still_inside","visible":"ok"}"#);
+        assert_eq!(scrubbed_odd, r#"{"pass":[REDACTED],"visible":"ok"}"#);
+
+        let scrubbed_obj =
+            scrub_sensitive_text(r#"{"clear_keys":{"a":"b\\"},"visible":"ok"}"#);
+        assert_eq!(scrubbed_obj, r#"{"clear_keys":[REDACTED],"visible":"ok"}"#);
+    }
 }

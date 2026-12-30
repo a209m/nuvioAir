@@ -63,9 +63,13 @@ function SidebarCompactPinEntry(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [verifying, setVerifying] = createSignal(false);
   let containerRef: HTMLDivElement | undefined;
+  let disposed = false;
 
   onMount(() => {
     containerRef?.focus();
+  });
+  onCleanup(() => {
+    disposed = true;
   });
 
   const submitDigit = async (digit: string) => {
@@ -77,10 +81,11 @@ function SidebarCompactPinEntry(props: {
     setVerifying(true);
     try {
       if (!isTauriRuntime()) {
-        props.onVerified();
+        if (!disposed) props.onVerified();
         return;
       }
       const res = await ipc.profileVerifyPin(props.profile.index, next);
+      if (disposed) return;
       if (res.unlocked) {
         props.onVerified();
       } else {
@@ -92,10 +97,12 @@ function SidebarCompactPinEntry(props: {
         setPin("");
       }
     } catch {
-      setError("Incorrect PIN.");
-      setPin("");
+      if (!disposed) {
+        setError("Incorrect PIN.");
+        setPin("");
+      }
     } finally {
-      setVerifying(false);
+      if (!disposed) setVerifying(false);
     }
   };
 

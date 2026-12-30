@@ -326,7 +326,7 @@ impl PluginRuntime {
             let _ = watcher.await;
 
             if pause_flag.load(Ordering::Acquire) && !external_cancel.is_cancelled() {
-                continue;
+                return Err(AppError::Platform("plugin execution paused".to_owned()));
             }
             return result;
         }
@@ -750,7 +750,7 @@ fn eval_bytecode_global(ctx: &Ctx<'_>, bytecode: &[u8]) -> Result<(), BytecodeEv
             raw_ctx,
             bytecode.as_ptr(),
             bytecode.len() as _,
-            (qjs::JS_READ_OBJ_BYTECODE | qjs::JS_READ_OBJ_ROM_DATA) as i32,
+            qjs::JS_READ_OBJ_BYTECODE as i32,
         );
         if qjs::JS_IsException(obj) {
             let _ = ctx.catch();

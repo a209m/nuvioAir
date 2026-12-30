@@ -44,15 +44,19 @@ pub struct AffineTimeMapping {
 
 impl SubtitleTimeMapping for AffineTimeMapping {
     fn map_start_ms(&self, original_ms: i64) -> i64 {
-        ((original_ms as f64) * self.scale + self.intercept_ms)
-            .round()
-            .max(0.0) as i64
+        let v = (original_ms as f64) * self.scale + self.intercept_ms;
+        if !v.is_finite() {
+            return 0;
+        }
+        v.round().clamp(0.0, i64::MAX as f64) as i64
     }
 
     fn map_end_ms(&self, original_ms: i64) -> i64 {
-        ((original_ms as f64) * self.scale + self.intercept_ms)
-            .round()
-            .max(1.0) as i64
+        let v = (original_ms as f64) * self.scale + self.intercept_ms;
+        if !v.is_finite() {
+            return 1;
+        }
+        v.round().clamp(1.0, i64::MAX as f64) as i64
     }
 }
 
@@ -106,7 +110,7 @@ pub struct AutoSyncSubtitleTextRetimer;
 
 impl AutoSyncSubtitleTextRetimer {
     pub fn retime<M: SubtitleTimeMapping + ?Sized>(body: &str, mapper: &M) -> Option<String> {
-        let prefix = &body[..body.len().min(512)];
+        let prefix = body.as_bytes().get(..body.len().min(512)).unwrap_or_default();
         if contains_ttml_root(prefix) {
             return None;
         }
@@ -118,16 +122,22 @@ impl AutoSyncSubtitleTextRetimer {
     }
 }
 
-fn contains_ttml_root(prefix: &str) -> bool {
-    let lower = prefix.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for i in 0..bytes.len().saturating_sub(3) {
-        if bytes[i..i + 3] == *b"<tt" && (bytes[i + 3].is_ascii_whitespace() || bytes[i + 3] == b'>')
-        {
-            return true;
-        }
+fn contains_ttml_root(prefix: &[u8]) -> bool {
+    prefix.windows(4).any(|w| {
+        w[0] == b'<'
+            && w[1].eq_ignore_ascii_case(&b't')
+            && w[2].eq_ignore_ascii_case(&b't')
+            && (w[3].is_ascii_whitespace() || w[3] == b'>')
+    })
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        s.get(prefix.len()..)
+    } else {
+        None
     }
-    false
 }
 
 struct TimingEntry {
@@ -148,20 +158,52 @@ struct TimingEntry {
 fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) -> Option<String> {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let is_webvtt = strip_ascii_prefix_ignore_case(
+        text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start(),
+        "WEBVTT",
+    )
+    .is_some();
+    let mut in_vtt_note = false;
     let mut entries = Vec::with_capacity((len / 80).max(16));
     let mut pos = 0usize;
 
     while pos < len {
-        let line_end = text[pos..]
-            .find('\n')
+        let line_end = text
+            .get(pos..)
+            .and_then(|s| s.find('\n'))
             .map(|off| pos + off)
             .unwrap_or(len);
-        let content_end = if line_end > pos && bytes[line_end - 1] == b'\r' {
+        let content_end = if line_end > pos && bytes.get(line_end - 1) == Some(&b'\r') {
             line_end - 1
         } else {
             line_end
         };
-        if let Some(arrow_rel) = text[pos..content_end].find("-->") {
+        if is_webvtt {
+            let line_slice = text.get(pos..content_end).unwrap_or("");
+            if in_vtt_note {
+                if line_slice.trim().is_empty() {
+                    in_vtt_note = false;
+                }
+                if line_end >= len {
+                    break;
+                }
+                pos = line_end.saturating_add(1);
+                continue;
+            }
+            let trimmed = line_slice.trim_start();
+            if trimmed == "NOTE"
+                || trimmed.starts_with("NOTE ")
+                || trimmed.starts_with("NOTE\t")
+            {
+                in_vtt_note = true;
+                if line_end >= len {
+                    break;
+                }
+                pos = line_end.saturating_add(1);
+                continue;
+            }
+        }
+        if let Some(arrow_rel) = text.get(pos..content_end).and_then(|s| s.find("-->")) {
             let arrow = pos + arrow_rel;
             if let Some(entry) = parse_timing_line(text, pos, content_end, arrow, mapper) {
                 entries.push(entry);
@@ -170,7 +212,7 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
         if line_end >= len {
             break;
         }
-        pos = line_end + 1;
+        pos = line_end.saturating_add(1);
     }
 
     if entries.is_empty() {
@@ -178,7 +220,7 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
     }
 
     // Clamp newly introduced overlaps while preserving any source overlaps.
-    for i in 0..entries.len() - 1 {
+    for i in 0..entries.len().saturating_sub(1) {
         if entries[i].orig_end_ms > entries[i + 1].orig_start_ms {
             continue;
         }
@@ -188,16 +230,16 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
         }
     }
 
-    let mut out = String::with_capacity(len + 64);
+    let mut out = String::with_capacity(len.saturating_add(64));
     let mut cursor = 0usize;
     for entry in entries {
-        out.push_str(&text[cursor..entry.start_ts_from]);
+        out.push_str(text.get(cursor..entry.start_ts_from)?);
         append_formatted_like(&mut out, entry.start_ms, entry.start_has_hours, entry.start_sep);
-        out.push_str(&text[entry.start_ts_to..entry.end_ts_from]);
+        out.push_str(text.get(entry.start_ts_to..entry.end_ts_from)?);
         append_formatted_like(&mut out, entry.end_ms, entry.end_has_hours, entry.end_sep);
         cursor = entry.end_ts_to;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(text.get(cursor..)?);
     Some(out)
 }
 
@@ -209,26 +251,28 @@ fn parse_timing_line<M: SubtitleTimeMapping + ?Sized>(
     mapper: &M,
 ) -> Option<TimingEntry> {
     let (start_ts_from, start_ts_to) = trim_bounds(text, line_start, arrow);
-    let start_orig = parse_timestamp_ms(&text[start_ts_from..start_ts_to])?;
+    let s_slice = text.get(start_ts_from..start_ts_to)?;
+    let start_orig = parse_timestamp_ms(s_slice)?;
 
-    let right_start = trim_start(text, arrow + 3, line_end);
+    let right_start = trim_start(text, arrow.saturating_add(3), line_end);
     let mut end_ts_to = right_start;
     let bytes = text.as_bytes();
     while end_ts_to < line_end {
-        let b = bytes[end_ts_to];
+        let Some(&b) = bytes.get(end_ts_to) else {
+            break;
+        };
         if b.is_ascii_digit() || matches!(b, b':' | b'.' | b',') {
             end_ts_to += 1;
         } else {
             break;
         }
     }
-    let end_orig = parse_timestamp_ms(&text[right_start..end_ts_to])?;
-    let orig_end_ms = end_orig.max(start_orig + 1);
+    let e_slice = text.get(right_start..end_ts_to)?;
+    let end_orig = parse_timestamp_ms(e_slice)?;
+    let orig_end_ms = end_orig.max(start_orig.saturating_add(1));
     let start_ms = mapper.map_start_ms(start_orig).max(0);
-    let end_ms = mapper.map_end_ms(orig_end_ms).max(start_ms + 1);
+    let end_ms = mapper.map_end_ms(orig_end_ms).max(start_ms.saturating_add(1));
 
-    let s_slice = &text[start_ts_from..start_ts_to];
-    let e_slice = &text[right_start..end_ts_to];
     Some(TimingEntry {
         start_ts_from,
         start_ts_to,
@@ -260,16 +304,16 @@ fn retime_ass_verbatim<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
     let mut pos = 0usize;
 
     while pos < len {
-        let nl_pos = text[pos..].find('\n').map(|o| pos + o);
+        let nl_pos = text.get(pos..).and_then(|s| s.find('\n')).map(|o| pos + o);
         let content_end = match nl_pos {
-            Some(n) if n > pos && bytes[n - 1] == b'\r' => n - 1,
+            Some(n) if n > pos && bytes.get(n - 1) == Some(&b'\r') => n - 1,
             Some(n) => n,
-            None if len > pos && bytes[len - 1] == b'\r' => len - 1,
+            None if len > pos && bytes.get(len - 1) == Some(&b'\r') => len - 1,
             None => len,
         };
-        let next_pos = nl_pos.map(|n| n + 1).unwrap_or(len);
+        let next_pos = nl_pos.map(|n| n.saturating_add(1)).unwrap_or(len);
         let (t_start, t_end) = trim_bounds(text, pos, content_end);
-        let trimmed = &text[t_start..t_end];
+        let trimmed = text.get(t_start..t_end).unwrap_or("");
 
         let mut handled = false;
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -279,15 +323,14 @@ fn retime_ass_verbatim<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
                     || trimmed.eq_ignore_ascii_case("[Graphics]"));
             if is_bulk {
                 let next_sec = find_next_ass_section_after_bulk(text, next_pos);
-                out.push_str(&text[pos..next_sec]);
+                out.push_str(text.get(pos..next_sec).unwrap_or(""));
                 pos = next_sec;
                 continue;
             }
         } else if in_events
-            && trimmed.len() >= 7
-            && trimmed[..7].eq_ignore_ascii_case("Format:")
+            && let Some(format_rest) = strip_ascii_prefix_ignore_case(trimmed, "Format:")
         {
-            let fields: Vec<&str> = trimmed[7..].split(',').map(str::trim).collect();
+            let fields: Vec<&str> = format_rest.split(',').map(str::trim).collect();
             if !fields.is_empty() {
                 field_count = fields.len();
                 start_idx = fields
@@ -300,46 +343,58 @@ fn retime_ass_verbatim<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
                     .unwrap_or(ASS_DEFAULT_END_INDEX);
             }
         } else if in_events
-            && trimmed.len() >= 9
-            && trimmed[..9].eq_ignore_ascii_case("Dialogue:")
-            && let Some(colon_rel) = text[pos..content_end].find(':')
+            && strip_ascii_prefix_ignore_case(trimmed, "Dialogue:").is_some()
+            && let Some(colon_rel) = text.get(pos..content_end).and_then(|s| s.find(':'))
         {
             let colon = pos + colon_rel;
-            let ranges = split_ass_comma_ranges(text, colon + 1, content_end, field_count);
+            let ranges = split_ass_comma_ranges(text, colon.saturating_add(1), content_end, field_count);
             if start_idx != end_idx && ranges.len() > start_idx.max(end_idx) {
                 let (sr_s, sr_e) = ranges[start_idx];
                 let (st_s, st_e) = trim_bounds(text, sr_s, sr_e);
                 let (er_s, er_e) = ranges[end_idx];
                 let (et_s, et_e) = trim_bounds(text, er_s, er_e);
-                if let (Some(orig_s), Some(orig_e)) = (
-                    parse_timestamp_ms(&text[st_s..st_e]),
-                    parse_timestamp_ms(&text[et_s..et_e]),
-                ) {
+                if let (Some(start_str), Some(end_str)) =
+                    (text.get(st_s..st_e), text.get(et_s..et_e))
+                    && let (Some(orig_s), Some(orig_e)) =
+                        (parse_timestamp_ms(start_str), parse_timestamp_ms(end_str))
+                {
                     let mapped_s = mapper.map_start_ms(orig_s).max(0);
                     let mapped_e = mapper
-                        .map_end_ms(orig_e.max(orig_s + 1))
-                        .max(mapped_s + ASS_MIN_DURATION_MS);
-                    if start_idx < end_idx {
-                        out.push_str(&text[pos..st_s]);
+                        .map_end_ms(orig_e.max(orig_s.saturating_add(1)))
+                        .max(mapped_s.saturating_add(ASS_MIN_DURATION_MS));
+                    if start_idx < end_idx
+                        && let (Some(a), Some(b), Some(c)) = (
+                            text.get(pos..st_s),
+                            text.get(st_e..et_s),
+                            text.get(et_e..next_pos),
+                        )
+                    {
+                        out.push_str(a);
                         append_ass_timestamp(&mut out, mapped_s);
-                        out.push_str(&text[st_e..et_s]);
+                        out.push_str(b);
                         append_ass_timestamp(&mut out, mapped_e);
-                        out.push_str(&text[et_e..next_pos]);
-                    } else {
-                        out.push_str(&text[pos..et_s]);
+                        out.push_str(c);
+                        rewritten += 1;
+                        handled = true;
+                    } else if let (Some(a), Some(b), Some(c)) = (
+                        text.get(pos..et_s),
+                        text.get(et_e..st_s),
+                        text.get(st_e..next_pos),
+                    ) {
+                        out.push_str(a);
                         append_ass_timestamp(&mut out, mapped_e);
-                        out.push_str(&text[et_e..st_s]);
+                        out.push_str(b);
                         append_ass_timestamp(&mut out, mapped_s);
-                        out.push_str(&text[st_e..next_pos]);
+                        out.push_str(c);
+                        rewritten += 1;
+                        handled = true;
                     }
-                    rewritten += 1;
-                    handled = true;
                 }
             }
         }
 
         if !handled {
-            out.push_str(&text[pos..next_pos]);
+            out.push_str(text.get(pos..next_pos).unwrap_or(""));
         }
         pos = next_pos;
     }
@@ -352,21 +407,25 @@ fn find_next_ass_section_after_bulk(text: &str, start_pos: usize) -> usize {
     let len = bytes.len();
     let mut pos = start_pos;
     while pos < len {
-        let nl = text[pos..].find('\n').map(|o| pos + o).unwrap_or(len);
-        let content_end = if nl > pos && bytes[nl - 1] == b'\r' {
+        let nl = text
+            .get(pos..)
+            .and_then(|s| s.find('\n'))
+            .map(|o| pos + o)
+            .unwrap_or(len);
+        let content_end = if nl > pos && bytes.get(nl - 1) == Some(&b'\r') {
             nl - 1
         } else {
             nl
         };
         let (ts, te) = trim_bounds(text, pos, content_end);
-        let trimmed = &text[ts..te];
+        let trimmed = text.get(ts..te).unwrap_or("");
         if is_known_ass_section_header(trimmed) {
             return pos;
         }
         if nl >= len {
             break;
         }
-        pos = nl + 1;
+        pos = nl.saturating_add(1);
     }
     len
 }
@@ -378,7 +437,9 @@ fn is_known_ass_section_header(s: &str) -> bool {
         || s.eq_ignore_ascii_case("[V4+ Styles]")
         || s.eq_ignore_ascii_case("[Fonts]")
         || s.eq_ignore_ascii_case("[Graphics]")
-        || (s.len() >= 10 && s.ends_with(']') && s[..9].eq_ignore_ascii_case("[Aegisub "))
+        || (s.len() >= 10
+            && s.ends_with(']')
+            && strip_ascii_prefix_ignore_case(s, "[Aegisub ").is_some())
 }
 
 fn split_ass_comma_ranges(
@@ -391,11 +452,11 @@ fn split_ass_comma_ranges(
     let mut out = Vec::with_capacity(limit);
     let mut cursor = start;
     while out.len() + 1 < limit {
-        match text[cursor..end].find(',') {
+        match text.get(cursor..end).and_then(|s| s.find(',')) {
             Some(off) => {
                 let comma = cursor + off;
                 out.push((cursor, comma));
-                cursor = comma + 1;
+                cursor = comma.saturating_add(1);
             }
             None => break,
         }
@@ -530,8 +591,8 @@ fn parse_ass(text: &str) -> Vec<CueInterval> {
         if skip_bulk || !in_events {
             continue;
         }
-        if line.len() >= 7 && line[..7].eq_ignore_ascii_case("Format:") {
-            let fields: Vec<&str> = line[7..].split(',').map(str::trim).collect();
+        if let Some(format_rest) = strip_ascii_prefix_ignore_case(line, "Format:") {
+            let fields: Vec<&str> = format_rest.split(',').map(str::trim).collect();
             if !fields.is_empty() {
                 field_count = fields.len();
                 start_idx = fields
@@ -547,18 +608,22 @@ fn parse_ass(text: &str) -> Vec<CueInterval> {
                     .position(|f| f.eq_ignore_ascii_case("Text"))
                     .unwrap_or(9);
             }
-        } else if line.len() >= 9
-            && line[..9].eq_ignore_ascii_case("Dialogue:")
+        } else if strip_ascii_prefix_ignore_case(line, "Dialogue:").is_some()
             && let Some(colon) = line.find(':')
         {
-            let ranges = split_ass_comma_ranges(line, colon + 1, line.len(), field_count);
-            if ranges.len() > start_idx.max(end_idx).max(text_idx) {
-                let s = parse_timestamp_ms(line[ranges[start_idx].0..ranges[start_idx].1].trim());
-                let e = parse_timestamp_ms(line[ranges[end_idx].0..ranges[end_idx].1].trim());
+            let ranges = split_ass_comma_ranges(line, colon.saturating_add(1), line.len(), field_count);
+            if ranges.len() > start_idx.max(end_idx).max(text_idx)
+                && let (Some(s_raw), Some(e_raw), Some(raw_text)) = (
+                    line.get(ranges[start_idx].0..ranges[start_idx].1),
+                    line.get(ranges[end_idx].0..ranges[end_idx].1),
+                    line.get(ranges[text_idx].0..ranges[text_idx].1),
+                )
+            {
+                let s = parse_timestamp_ms(s_raw.trim());
+                let e = parse_timestamp_ms(e_raw.trim());
                 if let (Some(start_ms), Some(end_ms)) = (s, e)
                     && end_ms > start_ms
                 {
-                    let raw_text = &line[ranges[text_idx].0..ranges[text_idx].1];
                     let stripped = strip_ass_tags(raw_text);
                     if !stripped.is_empty() {
                         cues.push(CueInterval::new(start_ms, end_ms, stripped));
@@ -604,17 +669,16 @@ fn strip_ass_tags(raw: &str) -> String {
 
 fn parse_arrow_range(line: &str) -> Option<(i64, i64)> {
     let arrow = line.find("-->")?;
-    if line[arrow + 3..].contains("-->") {
+    let after = line.get(arrow.saturating_add(3)..)?;
+    if after.contains("-->") {
         return None;
     }
-    let left = line[..arrow]
+    let left = line
+        .get(..arrow)?
         .split_ascii_whitespace()
         .next()
         .unwrap_or("");
-    let right = line[arrow + 3..]
-        .split_ascii_whitespace()
-        .next()
-        .unwrap_or("");
+    let right = after.split_ascii_whitespace().next().unwrap_or("");
     let s = parse_timestamp_ms(left)?;
     let e = parse_timestamp_ms(right)?;
     Some((s, e))
@@ -626,8 +690,8 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let (time_part, frac_part) = match s.find(['.', ',']) {
-        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+    let (time_part, frac_part) = match s.split_once(['.', ',']) {
+        Some((t, f)) => (t, Some(f)),
         None => (s, None),
     };
     let mut parts = time_part.split(':');
@@ -668,7 +732,13 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<i64> {
             }
         }
     };
-    Some((hours * 3_600 + minutes * 60 + seconds) * 1_000 + millis)
+    let total_ms = i128::from(hours)
+        .checked_mul(3_600)?
+        .checked_add(i128::from(minutes).checked_mul(60)?)?
+        .checked_add(i128::from(seconds))?
+        .checked_mul(1_000)?
+        .checked_add(i128::from(millis))?;
+    i64::try_from(total_ms).ok()
 }
 
 fn append_formatted_like(out: &mut String, ms: i64, has_hours: bool, sep: char) {
@@ -691,7 +761,7 @@ fn append_formatted_like(out: &mut String, ms: i64, has_hours: bool, sep: char) 
 }
 
 fn append_ass_timestamp(out: &mut String, ms: i64) {
-    let centis = (ms.max(0) + 5) / 10;
+    let centis = ms.max(0).saturating_add(5) / 10;
     out.push_str(&(centis / 360_000).to_string());
     out.push(':');
     push_two_digits(out, ((centis / 6_000) % 60) as u32);
@@ -708,8 +778,9 @@ fn push_two_digits(out: &mut String, value: u32) {
 
 fn trim_start(text: &str, start: usize, end: usize) -> usize {
     let bytes = text.as_bytes();
-    let mut i = start;
-    while i < end && bytes[i].is_ascii_whitespace() {
+    let end = end.min(bytes.len());
+    let mut i = start.min(end);
+    while i < end && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
     i
@@ -717,13 +788,60 @@ fn trim_start(text: &str, start: usize, end: usize) -> usize {
 
 fn trim_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
-    let mut s = start;
-    while s < end && bytes[s].is_ascii_whitespace() {
+    let mut e = end.min(bytes.len());
+    let mut s = start.min(e);
+    while s < e && bytes.get(s).is_some_and(u8::is_ascii_whitespace) {
         s += 1;
     }
-    let mut e = end;
-    while e > s && bytes[e - 1].is_ascii_whitespace() {
+    while e > s && bytes.get(e - 1).is_some_and(u8::is_ascii_whitespace) {
         e -= 1;
     }
     (s, e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AutoSyncSubtitleTextRetimer, ConstantDelayMapping, append_ass_timestamp,
+        is_known_ass_section_header, parse_subtitle_cues, parse_timestamp_ms,
+    };
+
+    #[test]
+    fn non_ascii_utf8_boundaries_do_not_panic() {
+        // Multi-byte char straddling byte 512 in retime().
+        let mut srt = "é".repeat(255); // 510 bytes
+        srt.push('🎉'); // bytes 510..514 (straddles 512)
+        srt.push_str("\n1\n00:00:01,000 --> 00:00:02,000\nHi\n");
+        let retimed = AutoSyncSubtitleTextRetimer::retime(
+            &srt,
+            &ConstantDelayMapping { offset_ms: 500 },
+        )
+        .unwrap();
+        assert!(retimed.contains("00:00:01,500 --> 00:00:02,500"));
+
+        // Non-ASCII bytes at index 7/9 in ASS section/format/dialogue checks.
+        assert!(!is_known_ass_section_header("[Aegisubé]"));
+        let ass = "[Events]\nFormaté: Layer, Start\nDialogueé: 0,0:00:01.00,0:00:02.00\n";
+        assert!(parse_subtitle_cues(ass, Some("x.ass")).is_empty());
+        assert!(
+            AutoSyncSubtitleTextRetimer::retime(ass, &ConstantDelayMapping { offset_ms: 100 })
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn timestamp_arithmetic_handles_i64_max_without_overflow() {
+        assert_eq!(parse_timestamp_ms("999999999999999:00:00.000"), None);
+        let mut buf = String::new();
+        append_ass_timestamp(&mut buf, i64::MAX);
+        assert!(!buf.is_empty());
+
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nMax\n";
+        let retimed = AutoSyncSubtitleTextRetimer::retime(
+            srt,
+            &ConstantDelayMapping { offset_ms: i64::MAX },
+        )
+        .unwrap();
+        assert!(retimed.contains("-->"));
+    }
 }

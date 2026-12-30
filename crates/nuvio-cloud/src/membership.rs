@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -354,6 +355,7 @@ pub struct MemberAccessRepository {
     storage: Arc<AppStorage>,
     access: RwLock<MemberAccess>,
     verified: Mutex<Option<(String, Instant)>>,
+    epoch: AtomicU64,
     retry_delays: Vec<Duration>,
 }
 
@@ -364,6 +366,7 @@ impl MemberAccessRepository {
             storage,
             access: RwLock::new(MemberAccess::none()),
             verified: Mutex::new(None),
+            epoch: AtomicU64::new(0),
             retry_delays: MEMBER_ACCESS_RETRY_DELAYS.to_vec(),
         })
     }
@@ -378,6 +381,7 @@ impl MemberAccessRepository {
             storage,
             access: RwLock::new(MemberAccess::none()),
             verified: Mutex::new(None),
+            epoch: AtomicU64::new(0),
             retry_delays,
         })
     }
@@ -387,6 +391,7 @@ impl MemberAccessRepository {
     }
 
     pub async fn hydrate_cached(&self, user_id: &str) -> Result<MemberAccess, AppError> {
+        let epoch = self.epoch.load(Ordering::Acquire);
         let storage = self.storage.clone();
         let raw = tokio::task::spawn_blocking(move || storage.get_kv(MEMBER_ACCESS_KV_KEY))
             .await
@@ -396,7 +401,11 @@ impl MemberAccessRepository {
             .filter(|stored| stored.user_id == user_id)
             .map(|stored| stored.access)
             .unwrap_or_else(MemberAccess::none);
-        *self.access.write().await = access.clone();
+        let mut guard = self.access.write().await;
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return Ok(guard.clone());
+        }
+        *guard = access.clone();
         Ok(access)
     }
 
@@ -415,19 +424,37 @@ impl MemberAccessRepository {
 
     /// Calls `get_my_member_access` with `[1, 2, 4]s` retries; retains cached access if unreachable.
     pub async fn refresh(&self, user_id: &str) -> MemberAccess {
+        let epoch = self.epoch.load(Ordering::Acquire);
         let _ = self.hydrate_cached(user_id).await;
         let mut last_err = None;
         for attempt in 0..=self.retry_delays.len() {
+            if self.epoch.load(Ordering::Acquire) != epoch {
+                return MemberAccess::none();
+            }
             match self.client.rpc_get_my_member_access().await {
                 Ok(rows) => {
+                    if self.epoch.load(Ordering::Acquire) != epoch {
+                        return MemberAccess::none();
+                    }
                     let remote = rows
                         .into_iter()
                         .next()
                         .map(|r| MemberAccess::from_wire(&r.tier, &r.entitlements))
                         .unwrap_or_else(MemberAccess::none);
                     let _ = self.save_cached(user_id, &remote).await;
-                    *self.access.write().await = remote.clone();
-                    *self.verified.lock().await = Some((user_id.to_owned(), Instant::now()));
+                    let mut access_guard = self.access.write().await;
+                    if self.epoch.load(Ordering::Acquire) != epoch {
+                        drop(access_guard);
+                        let storage = self.storage.clone();
+                        let _ = tokio::task::spawn_blocking(move || storage.delete_kv(MEMBER_ACCESS_KV_KEY)).await;
+                        return MemberAccess::none();
+                    }
+                    *access_guard = remote.clone();
+                    drop(access_guard);
+                    let mut verified_guard = self.verified.lock().await;
+                    if self.epoch.load(Ordering::Acquire) == epoch {
+                        *verified_guard = Some((user_id.to_owned(), Instant::now()));
+                    }
                     return remote;
                 }
                 Err(err) => {
@@ -437,6 +464,9 @@ impl MemberAccessRepository {
                     }
                 }
             }
+        }
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return MemberAccess::none();
         }
         if let Some(err) = last_err {
             tracing::warn!(%err, "member access verification failed; retaining cached access");
@@ -454,6 +484,7 @@ impl MemberAccessRepository {
     }
 
     pub async fn clear_local_state(&self) -> Result<(), AppError> {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         *self.access.write().await = MemberAccess::none();
         *self.verified.lock().await = None;
         let storage = self.storage.clone();

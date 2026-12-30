@@ -1007,7 +1007,10 @@ pub async fn load_home_rows_with_budget(
     HashMap<String, DesktopRowContinuation>,
     bool,
 ) {
-    let descriptors = source.list_catalog_descriptors().await.unwrap_or_default();
+    let (descriptors, mut had_incomplete) = match source.list_catalog_descriptors().await {
+        Ok(list) => (list, false),
+        Err(_) => (Vec::new(), true),
+    };
     let eligible: Vec<CatalogDescriptor> = descriptors
         .into_iter()
         .filter(CatalogDescriptor::should_show_on_home)
@@ -1072,7 +1075,6 @@ pub async fn load_home_rows_with_budget(
     }
 
     let mut slots: Vec<Option<CatalogPage>> = vec![None; ordered.len()];
-    let mut had_incomplete = false;
     let deadline = tokio::time::Instant::now() + budget;
     while !join_set.is_empty() {
         match tokio::time::timeout_at(deadline, join_set.join_next()).await {

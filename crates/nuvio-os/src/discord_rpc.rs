@@ -105,6 +105,7 @@ pub enum SetActivityResult {
 pub trait DiscordTransport: Send {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()>;
+    fn set_timeout(&mut self, _timeout: Duration) {}
     fn close(&mut self) {}
 }
 
@@ -471,7 +472,10 @@ impl DiscordIpcClient {
     }
 
     pub fn clear_and_disconnect(&mut self) {
-        if self.last_activity.is_some() && self.transport.is_some() {
+        if self.last_activity.is_some()
+            && let Some(transport) = self.transport.as_mut()
+        {
+            transport.set_timeout(DISCORD_CLEAR_TIMEOUT);
             let _ = self.set_activity(None);
         }
         self.last_activity = None;
@@ -495,17 +499,21 @@ impl Drop for DiscordIpcClient {
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-struct StdPipeTransport<T> {
-    inner: T,
+struct UnixPipeTransport {
+    inner: std::os::unix::net::UnixStream,
 }
 
 #[cfg(unix)]
-impl<T: Read + Write + Send> DiscordTransport for StdPipeTransport<T> {
+impl DiscordTransport for UnixPipeTransport {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         Write::write_all(&mut self.inner, bytes)
     }
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         Read::read_exact(&mut self.inner, buf)
+    }
+    fn set_timeout(&mut self, timeout: Duration) {
+        let _ = self.inner.set_read_timeout(Some(timeout));
+        let _ = self.inner.set_write_timeout(Some(timeout));
     }
 }
 
@@ -775,6 +783,10 @@ impl DiscordTransport for WindowsPipeTransport {
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         win_pipe::read_exact_timeout(&self.inner, buf, self.timeout)
     }
+
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -823,7 +835,7 @@ fn open_os_transport() -> Option<Box<dyn DiscordTransport>> {
                 && stream.set_read_timeout(Some(DISCORD_IO_TIMEOUT)).is_ok()
                 && stream.set_write_timeout(Some(DISCORD_IO_TIMEOUT)).is_ok()
             {
-                return Some(Box::new(StdPipeTransport { inner: stream }));
+                return Some(Box::new(UnixPipeTransport { inner: stream }));
             }
         }
     }

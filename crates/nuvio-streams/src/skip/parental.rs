@@ -109,7 +109,13 @@ impl ParentalGuideClient {
         let Some(normalized) = extract_parental_guide_imdb_id(imdb_id) else {
             return Ok(None);
         };
-        if let Some(cached) = self.cache.lock().unwrap().get(&normalized).cloned() {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&normalized)
+            .cloned()
+        {
             return Ok(cached);
         }
 
@@ -146,13 +152,16 @@ impl ParentalGuideClient {
 
         self.cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put(normalized, result.clone());
         Ok(result)
     }
 
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().clear();
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 

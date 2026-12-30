@@ -51,6 +51,7 @@ impl Default for AutoPlayTimeout {
 impl AutoPlayTimeout {
     pub fn effective_duration(self) -> Duration {
         match self {
+            Self::Seconds(0) => Duration::from_secs(DEFAULT_AUTOPLAY_TIMEOUT_SECS as u64),
             Self::Seconds(s) => Duration::from_secs(s.min(MAX_BOUNDED_AUTOPLAY_TIMEOUT_SECS) as u64),
             Self::Unlimited => Duration::from_secs(UNLIMITED_AUTOPLAY_HARD_FALLBACK_SECS as u64),
         }

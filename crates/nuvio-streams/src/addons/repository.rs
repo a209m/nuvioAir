@@ -340,12 +340,14 @@ impl AddonRepository {
         let item = addons.remove(from_index);
         addons.insert(to_index, item);
         self.storage.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
             for (idx, addon) in addons.iter().enumerate() {
-                conn.execute(
+                tx.execute(
                     "UPDATE addons SET sort_order = ?1 WHERE profile_index = ?2 AND manifest_url = ?3",
                     (idx as i64, profile_index, &addon.manifest_url),
                 )?;
             }
+            tx.commit()?;
             Ok(())
         })?;
         self.list(profile_index)
@@ -547,12 +549,14 @@ impl AddonRepository {
     fn compact_sort_order(&self, profile_index: i64) -> Result<(), AppError> {
         let addons = self.list(profile_index)?;
         self.storage.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
             for (idx, addon) in addons.iter().enumerate() {
-                conn.execute(
+                tx.execute(
                     "UPDATE addons SET sort_order = ?1 WHERE profile_index = ?2 AND manifest_url = ?3",
                     (idx as i64, profile_index, &addon.manifest_url),
                 )?;
             }
+            tx.commit()?;
             Ok(())
         })
     }

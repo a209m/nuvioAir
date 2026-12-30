@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Merge NuvioDesktop 0.1.45-beta Android XML string resources into 31 canonical locale XMLs.
+"""Merge NuvioDesktop Android XML string resources into canonical locale XMLs.
 
 - Drops drifted legacy Android aliases `values-iw` (missing 80 strings vs `he`) and `values-in` (dup of `id`).
 - Merges multi-file directories (e.g. `values/` 10 XMLs, `values-ta/` 32 XMLs) into one canonical XML per locale.
-- Preserves `<string>`, `<plurals>`, and `<string-array>` elements verbatim (last key wins on duplicate within a locale).
+- Preserves `<string>`, `<plurals>`, and `<string-array>` elements verbatim and fails on duplicate keys within a locale.
 """
 
 from __future__ import annotations
@@ -41,10 +41,16 @@ def merge_locale_dir(src_dir: pathlib.Path, out_file: pathlib.Path) -> tuple[int
             if not name:
                 continue
             if child.tag == "string":
+                if name in strings:
+                    raise ValueError(f"Duplicate <string> key {name!r} in {xml_path}")
                 strings[name] = child
             elif child.tag == "plurals":
+                if name in plurals:
+                    raise ValueError(f"Duplicate <plurals> key {name!r} in {xml_path}")
                 plurals[name] = child
             elif child.tag == "string-array":
+                if name in arrays:
+                    raise ValueError(f"Duplicate <string-array> key {name!r} in {xml_path}")
                 arrays[name] = child
 
     merged = ET.Element("resources")
@@ -63,7 +69,7 @@ def merge_locale_dir(src_dir: pathlib.Path, out_file: pathlib.Path) -> tuple[int
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Extract 31 canonical locale XMLs from NuvioDesktop reference.")
+    ap = argparse.ArgumentParser(description="Extract canonical locale XMLs from NuvioDesktop reference.")
     ap.add_argument("--ref-resources", type=pathlib.Path, required=True)
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("assets/locales"))
     args = ap.parse_args()
@@ -76,11 +82,14 @@ def main() -> int:
         d for d in args.ref_resources.iterdir()
         if d.is_dir() and (d.name == "values" or d.name.startswith("values-"))
     )
+    canonical_dirs = [d for d in value_dirs if d.name not in SKIP_DIRS]
+    expected_count = len(canonical_dirs)
+    if expected_count == 0:
+        print(f"ERROR: no canonical locale directories found in {args.ref_resources}", file=sys.stderr)
+        return 1
 
     count = 0
-    for d in value_dirs:
-        if d.name in SKIP_DIRS:
-            continue
+    for d in canonical_dirs:
         tag = dir_to_locale_tag(d.name)
         s_n, p_n, a_n = merge_locale_dir(d, args.out_dir / f"{tag}.xml")
         count += 1
@@ -88,8 +97,8 @@ def main() -> int:
             print(f"  {tag:8s}: {s_n:4d} strings, {p_n:2d} plurals, {a_n:2d} arrays")
 
     print(f"EXTRACTED_LOCALES={count} (skipped={sorted(SKIP_DIRS)})")
-    if count != 31:
-        print(f"ERROR: expected 31 canonical locales, got {count}", file=sys.stderr)
+    if count != expected_count:
+        print(f"ERROR: expected {expected_count} canonical locales, got {count}", file=sys.stderr)
         return 1
     return 0
 

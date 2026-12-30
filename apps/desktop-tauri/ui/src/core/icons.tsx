@@ -582,17 +582,17 @@ export const IconGamepadBadge = (props: {
   glyph: "B" | "X" | "Y" | "LB" | "RB" | "Menu";
   color?: string;
 }) => {
-  const wide = props.glyph === "LB" || props.glyph === "RB" || props.glyph === "Menu";
+  const wide = () => props.glyph === "LB" || props.glyph === "RB" || props.glyph === "Menu";
   return (
     <span
       style={{
         display: "inline-flex",
         "align-items": "center",
         "justify-content": "center",
-        "min-width": wide ? "26px" : "20px",
+        "min-width": wide() ? "26px" : "20px",
         height: "20px",
-        "padding-inline": wide ? "6px" : "0",
-        "border-radius": wide ? "5px" : "999px",
+        "padding-inline": wide() ? "6px" : "0",
+        "border-radius": wide() ? "5px" : "999px",
         border: `1.7px solid ${props.color ?? "var(--color-white)"}`,
         color: props.color ?? "var(--color-white)",
         "font-size": "0.625rem",

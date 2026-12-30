@@ -1332,6 +1332,11 @@ impl AppFacade {
         {
             prev.cancel();
         }
+        let cancel_guard = crate::facade::CancelMapGuard::new(
+            Arc::clone(&self.active_stream_cancels),
+            launch_id,
+            cancel_token.clone(),
+        );
 
         let _ = self.addon_repo.hydrate_missing_manifests(profile_index).await;
         let addons = self.addon_repo.list(profile_index)?;
@@ -1422,7 +1427,6 @@ impl AppFacade {
             .map(|a| a.display_title().to_owned())
             .collect();
         let installed_names: HashSet<String> = installed_order.iter().cloned().collect();
-        let active_cancels = Arc::clone(&self.active_stream_cancels);
         let sessions = Arc::clone(&self.stream_sessions);
         let badge_pres = Arc::clone(&self.badge_presentation);
         let client = self.addon_client.clone();
@@ -1471,11 +1475,7 @@ impl AppFacade {
                         .map(|s| auto_play_winner_dto(s, auto_play_mode_enum))
                 })
             };
-            if let Ok(mut map) = active_cancels.lock()
-                && !cancel_token.is_cancelled()
-            {
-                map.remove(&launch_id);
-            }
+            drop(cancel_guard);
             let completed_sources = cached_groups.len();
             on_update(StreamsUpdateEventDto {
                 launch_id,
@@ -1502,6 +1502,7 @@ impl AppFacade {
         }
 
         tokio::spawn(async move {
+            let _cancel_guard = cancel_guard;
             let mut join_set = JoinSet::new();
 
             for addon in addon_sources {
@@ -1673,12 +1674,6 @@ impl AppFacade {
                     done: true,
                     error: None,
                 });
-            }
-
-            if let Ok(mut map) = active_cancels.lock()
-                && !cancel_token.is_cancelled()
-            {
-                map.remove(&launch_id);
             }
         });
 

@@ -57,10 +57,10 @@ FAST_FLOAT_URL="https://github.com/fastfloat/fast_float/archive/refs/tags/v${FAS
 : "${SHADER_COMPILER:=glslang}"
 export SHADER_COMPILER
 
-# Optional SHA-256 overrides (empty = compute and record in ccs-manifest.json;
-# set STRICT_SHA256=1 in release CI once verified lockfile digests are populated).
+# SHA-256 verification is enforced by default (STRICT_SHA256=1). Override with
+# STRICT_SHA256=0 for local dev only while verified digests remain unpopulated.
 # Never guess unverified digests here.
-: "${STRICT_SHA256:=0}"
+: "${STRICT_SHA256:=1}"
 : "${FFMPEG_SHA256:=}"
 : "${MPV_SHA256:=}"
 : "${LIBPLACEBO_SHA256:=}"
@@ -211,17 +211,23 @@ fetch_tarball() {
   mkdir -p "${dest_dir}"
   local archive="${dest_dir}/$(basename "${url}")"
   if [[ ! -f "${archive}" ]]; then
-    curl -fL --retry 3 --retry-delay 2 -o "${archive}.part" "${url}"
+    if ! curl -fL --retry 3 --retry-delay 2 -o "${archive}.part" "${url}"; then
+      rm -f "${archive}.part"
+      return 1
+    fi
     mv "${archive}.part" "${archive}"
   fi
-  local actual_sha
-  actual_sha="$(sha256_file "${archive}")"
-  if [[ -n "${expected_sha}" ]]; then
-    if [[ "${actual_sha}" != "${expected_sha}" ]]; then
-      echo "ERROR: SHA-256 mismatch for ${name}: expected ${expected_sha}, got ${actual_sha}" >&2
+  local actual_sha expected_sha_lc
+  actual_sha="$(sha256_file "${archive}" | tr '[:upper:]' '[:lower:]')"
+  expected_sha_lc="$(printf '%s' "${expected_sha}" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "${expected_sha_lc}" ]]; then
+    if [[ "${actual_sha}" != "${expected_sha_lc}" ]]; then
+      rm -f "${archive}"
+      echo "ERROR: SHA-256 mismatch for ${name}: expected ${expected_sha_lc}, got ${actual_sha}" >&2
       return 1
     fi
   elif [[ "${STRICT_SHA256}" == "1" ]]; then
+    rm -f "${archive}"
     echo "ERROR: STRICT_SHA256=1 requires pinned SHA-256 for ${name} (computed ${actual_sha})" >&2
     return 1
   fi
@@ -294,7 +300,18 @@ sources = [
     entry("libplacebo", os.environ["LIBPLACEBO_VERSION"], f"https://code.videolan.org/videolan/libplacebo/-/archive/v{os.environ['LIBPLACEBO_VERSION']}/libplacebo-v{os.environ['LIBPLACEBO_VERSION']}.tar.gz", "LGPL-2.1-or-later", os.environ.get("LIBPLACEBO_SHA256", "")),
     entry("libass", os.environ["LIBASS_VERSION"], f"https://github.com/libass/libass/releases/download/{os.environ['LIBASS_VERSION']}/libass-{os.environ['LIBASS_VERSION']}.tar.xz", "ISC", os.environ.get("LIBASS_SHA256", "")),
     entry("dav1d", os.environ["LIBDAV1D_VERSION"], f"https://code.videolan.org/videolan/dav1d/-/archive/{os.environ['LIBDAV1D_VERSION']}/dav1d-{os.environ['LIBDAV1D_VERSION']}.tar.gz", "BSD-2-Clause", os.environ.get("LIBDAV1D_SHA256", "")),
+    entry("glad", os.environ["GLAD_VERSION"], f"https://github.com/Dav1dde/glad/archive/refs/tags/v{os.environ['GLAD_VERSION']}.tar.gz", "MIT", os.environ.get("GLAD_SHA256", "")),
+    entry("fast_float", os.environ["FAST_FLOAT_VERSION"], f"https://github.com/fastfloat/fast_float/archive/refs/tags/v{os.environ['FAST_FLOAT_VERSION']}.tar.gz", "Apache-2.0 OR MIT", os.environ.get("FAST_FLOAT_SHA256", "")),
 ]
+
+if os.environ.get("ENABLE_NVDEC") == "1" or (cache / f"n{os.environ['NV_CODEC_HEADERS_VERSION']}.tar.gz").is_file():
+    sources.append(entry(
+        "nv-codec-headers",
+        os.environ["NV_CODEC_HEADERS_VERSION"],
+        f"https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n{os.environ['NV_CODEC_HEADERS_VERSION']}.tar.gz",
+        "MIT",
+        os.environ.get("NV_CODEC_HEADERS_SHA256", ""),
+    ))
 
 if include_openssl == "1":
     sources.append(entry(
@@ -310,6 +327,15 @@ if shader_compiler == "shaderc":
     sources.append(entry("shaderc", os.environ["SHADERC_VERSION"], f"https://github.com/google/shaderc/archive/refs/tags/v{os.environ['SHADERC_VERSION']}.tar.gz", "Apache-2.0", os.environ.get("SHADERC_SHA256", "")))
 elif shader_compiler == "glslang":
     sources.append(entry("glslang", os.environ["GLSLANG_VERSION"], f"https://github.com/KhronosGroup/glslang/archive/refs/tags/{os.environ['GLSLANG_VERSION']}.tar.gz", "BSD-3-Clause AND Apache-2.0", os.environ.get("GLSLANG_SHA256", "")))
+
+if (cache / f"{os.environ['SPIRV_CROSS_VERSION']}.tar.gz").is_file():
+    sources.append(entry(
+        "SPIRV-Cross",
+        os.environ["SPIRV_CROSS_VERSION"],
+        f"https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/{os.environ['SPIRV_CROSS_VERSION']}.tar.gz",
+        "Apache-2.0",
+        os.environ.get("SPIRV_CROSS_SHA256", ""),
+    ))
 
 if platform == "macos":
     sources.append(entry("MoltenVK", os.environ["MOLTENVK_VERSION"], f"https://github.com/KhronosGroup/MoltenVK/archive/refs/tags/v{os.environ['MOLTENVK_VERSION']}.tar.gz", "Apache-2.0", os.environ.get("MOLTENVK_SHA256", "")))

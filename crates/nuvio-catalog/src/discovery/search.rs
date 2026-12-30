@@ -351,7 +351,7 @@ pub async fn stream_search(
                         IndexedSearchSection {
                             index: idx,
                             section: None,
-                            error: Some(format!("no results for server {}", target.server_name)),
+                            error: None,
                         }
                     } else {
                         let raw_count = items.len();

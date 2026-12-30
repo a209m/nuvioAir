@@ -23,24 +23,21 @@ fn extract_command_exe(cmd: &str) -> &str {
     }
 }
 
-/// Returns `true` when `existing_command` points to this nuvioAir executable.
+fn normalize_exe_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let normalized = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    stripped.to_ascii_lowercase()
+}
+
+/// Returns `true` when `existing_command` points to this exact nuvioAir executable path.
 pub fn is_our_nuvio_handler(existing_command: Option<&str>, our_exe: &Path) -> bool {
     let Some(cmd) = existing_command.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let existing_exe = extract_command_exe(cmd).to_ascii_lowercase();
-    let ours = our_exe.to_string_lossy().to_ascii_lowercase();
-    if existing_exe == ours {
-        return true;
-    }
-    let file_name = existing_exe
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&existing_exe);
-    matches!(
-        file_name,
-        "nuvioair.exe" | "nuvio-air.exe" | "nuvio-desktop-tauri.exe"
-    )
+    let existing_exe = normalize_exe_path(Path::new(extract_command_exe(cmd)));
+    let ours = normalize_exe_path(our_exe);
+    existing_exe == ours
 }
 
 /// Returns `true` only when `stremio://` is unregistered or already points to NuvioAir.
@@ -53,114 +50,93 @@ pub fn should_register_stremio_handler(existing_command: Option<&str>, our_exe: 
     is_our_nuvio_handler(Some(cmd), our_exe)
 }
 
-/// Registers per-user `HKCU\Software\Classes\{nuvio,nuvioair,stremio}` URI handlers on Windows
-/// without elevation (`P1-04`). Fires `SHChangeNotify` only when a value changed.
 #[cfg(target_os = "windows")]
-fn write_scheme_keys(schemes: &[(&str, &str)], guard_stremio: bool) -> Result<bool, String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
-    };
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
-    fn read_default_sz(root_key: HKEY, subkey: &str) -> Option<String> {
-        let subkey_w = to_wide(subkey);
-        let mut hkey: HKEY = std::ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(root_key, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc != 0 || hkey.is_null() {
-            return None;
-        }
-        let mut val_type = 0u32;
-        let mut buf = vec![0u8; 1024];
-        let mut len = buf.len() as u32;
-        let mut q = unsafe {
+#[cfg(target_os = "windows")]
+fn read_reg_sz(
+    root_key: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    const ERROR_MORE_DATA: u32 = 234;
+    const MAX_REG_VALUE_BYTES: usize = 65536;
+
+    let subkey_w = to_wide_null(subkey);
+    let name_w = value_name.map(to_wide_null);
+    let name_ptr = name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(root_key, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+    let mut val_type = 0u32;
+    let mut buf = vec![0u8; 1024];
+    let mut len = buf.len() as u32;
+    let mut q = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    while q == ERROR_MORE_DATA && (len as usize) > buf.len() && (len as usize) <= MAX_REG_VALUE_BYTES
+    {
+        buf.resize(len as usize, 0);
+        q = unsafe {
             RegQueryValueExW(
                 hkey,
-                std::ptr::null(),
+                name_ptr,
                 std::ptr::null_mut(),
                 &mut val_type,
                 buf.as_mut_ptr(),
                 &mut len,
             )
         };
-        if q == 234 && (len as usize) > buf.len() && (len as usize) <= 65536 {
-            buf.resize(len as usize, 0);
-            q = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    &mut val_type,
-                    buf.as_mut_ptr(),
-                    &mut len,
-                )
-            };
-        }
-        unsafe { RegCloseKey(hkey) };
-        if q != 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
-            return None;
-        }
-        let words: Vec<u16> = buf[..len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&w| w != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&words))
     }
+    unsafe { RegCloseKey(hkey) };
+    if q != 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let words: Vec<u16> = buf[..len as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&words))
+}
+
+/// Registers per-user `HKCU\Software\Classes\{nuvio,nuvioair,stremio}` URI handlers on Windows
+/// without elevation (`P1-04`). Fires `SHChangeNotify` only when a value changed.
+#[cfg(target_os = "windows")]
+fn write_scheme_keys(schemes: &[(&str, &str)], guard_stremio: bool) -> Result<bool, String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    };
 
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current_exe for URI registration: {e}"))?;
     let command = build_command_value(&exe);
     let default_icon = format!("\"{}\",0", exe.to_string_lossy());
 
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     fn set_sz_if_changed(
         subkey: &str,
         value_name: Option<&str>,
         data: &str,
     ) -> Result<bool, String> {
-        let existing = read_default_sz(HKEY_CURRENT_USER, subkey);
-        if value_name.is_none() && existing.as_deref() == Some(data) {
+        if read_reg_sz(HKEY_CURRENT_USER, subkey, value_name).as_deref() == Some(data) {
             return Ok(false);
         }
-        if value_name == Some("URL Protocol") {
-            let subkey_w = to_wide(subkey);
-            let name_w = to_wide("URL Protocol");
-            let mut hkey: HKEY = std::ptr::null_mut();
-            let rc = unsafe {
-                RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey)
-            };
-            if rc == 0 && !hkey.is_null() {
-                let mut val_type = 0u32;
-                let mut buf = vec![0u8; 64];
-                let mut len = buf.len() as u32;
-                let q = unsafe {
-                    RegQueryValueExW(
-                        hkey,
-                        name_w.as_ptr(),
-                        std::ptr::null_mut(),
-                        &mut val_type,
-                        buf.as_mut_ptr(),
-                        &mut len,
-                    )
-                };
-                unsafe { RegCloseKey(hkey) };
-                if q == 0 && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) {
-                    let words: Vec<u16> = buf[..len as usize]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .take_while(|&w| w != 0)
-                        .collect();
-                    if String::from_utf16_lossy(&words) == data {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        let subkey_w = to_wide(subkey);
+        let subkey_w = to_wide_null(subkey);
         let mut hkey: HKEY = std::ptr::null_mut();
         let rc = unsafe {
             RegCreateKeyExW(
@@ -178,9 +154,9 @@ fn write_scheme_keys(schemes: &[(&str, &str)], guard_stremio: bool) -> Result<bo
         if rc != 0 || hkey.is_null() {
             return Err(format!("RegCreateKeyExW({subkey}) failed with code {rc}"));
         }
-        let name_w = value_name.map(to_wide);
+        let name_w = value_name.map(to_wide_null);
         let name_ptr = name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
-        let data_w = to_wide(data);
+        let data_w = to_wide_null(data);
         let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;
         let src = unsafe {
             RegSetValueExW(
@@ -204,8 +180,8 @@ fn write_scheme_keys(schemes: &[(&str, &str)], guard_stremio: bool) -> Result<bo
         let root = format!("Software\\Classes\\{scheme}");
         let cmd_key = format!("{root}\\shell\\open\\command");
         if guard_stremio && *scheme == "stremio" {
-            let existing = read_default_sz(HKEY_CURRENT_USER, &cmd_key)
-                .or_else(|| read_default_sz(HKEY_LOCAL_MACHINE, &cmd_key));
+            let existing = read_reg_sz(HKEY_CURRENT_USER, &cmd_key, None)
+                .or_else(|| read_reg_sz(HKEY_LOCAL_MACHINE, &cmd_key, None));
             if !should_register_stremio_handler(existing.as_deref(), &exe) {
                 tracing::info!(
                     existing = ?existing,
@@ -251,46 +227,11 @@ pub fn register_windows_uri_schemes() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn get_nuvio_uri_handler_status() -> UriHandlerStatusDto {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    fn read_cmd(root_key: HKEY, subkey: &str) -> Option<String> {
-        let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut hkey: HKEY = std::ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(root_key, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc != 0 || hkey.is_null() {
-            return None;
-        }
-        let mut val_type = 0u32;
-        let mut buf = vec![0u8; 1024];
-        let mut len = buf.len() as u32;
-        let q = unsafe {
-            RegQueryValueExW(
-                hkey,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                &mut val_type,
-                buf.as_mut_ptr(),
-                &mut len,
-            )
-        };
-        unsafe { RegCloseKey(hkey) };
-        if q != 0 || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
-            return None;
-        }
-        let words: Vec<u16> = buf[..len as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&w| w != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&words))
-    }
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let cmd_key = r"Software\Classes\nuvio\shell\open\command";
-    let current = read_cmd(HKEY_CURRENT_USER, cmd_key)
-        .or_else(|| read_cmd(HKEY_LOCAL_MACHINE, cmd_key));
+    let current = read_reg_sz(HKEY_CURRENT_USER, cmd_key, None)
+        .or_else(|| read_reg_sz(HKEY_LOCAL_MACHINE, cmd_key, None));
     let is_default = std::env::current_exe()
         .ok()
         .is_some_and(|exe| is_our_nuvio_handler(current.as_deref(), &exe));
@@ -360,7 +301,11 @@ mod tests {
             Some(r#""c:\program files\nuvioair\nuvio-desktop-tauri.exe" "%1""#),
             our_exe
         ));
-        assert!(should_register_stremio_handler(
+        assert!(!should_register_stremio_handler(
+            Some(r#""D:\Apps\NuvioAir\nuvio-desktop-tauri.exe" "%1""#),
+            our_exe
+        ));
+        assert!(!should_register_stremio_handler(
             Some(r#""D:\Apps\NuvioAir\NuvioAir.exe" "%1""#),
             our_exe
         ));

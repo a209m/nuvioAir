@@ -4,8 +4,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 
-use fancy_regex::Regex;
-
 use crate::autoplay::{AutoPlayRequest, StreamAutoPlayMode, StreamAutoPlaySelector};
 use crate::models::{AddonStreamGroup, StreamItem, now_unix_ms};
 
@@ -121,8 +119,13 @@ impl DirectDebridStreamPreparer {
             }
         }
 
+        let raw_pat = req.regex_pattern.trim();
         if req.mode == StreamAutoPlayMode::RegexMatch
-            && let Ok(re) = Regex::new(&format!("(?i){}", req.regex_pattern.trim()))
+            && !raw_pat.is_empty()
+            && raw_pat.chars().count() <= 512
+            && let Ok(re) = fancy_regex::RegexBuilder::new(&format!("(?i){raw_pat}"))
+                .backtrack_limit(10_000)
+                .build()
         {
             for c in &candidates {
                 let key = preparation_key(c);
@@ -137,7 +140,11 @@ impl DirectDebridStreamPreparer {
                     c.description.as_deref().unwrap_or(""),
                     c.playable_direct_url().unwrap_or(""),
                 );
-                if re.is_match(&text).unwrap_or(false) {
+                let bounded = match text.char_indices().nth(2048) {
+                    Some((idx, _)) => &text[..idx],
+                    None => &text,
+                };
+                if re.is_match(bounded).unwrap_or(false) {
                     chosen_keys.insert(key);
                     prioritized.push(c.clone());
                 }

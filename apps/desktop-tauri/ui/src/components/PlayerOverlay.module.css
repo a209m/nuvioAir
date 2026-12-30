@@ -647,7 +647,7 @@
   top: 0;
   width: 2px;
   height: 10px;
-  margin-left: -1px;
+  margin-inline-start: -1px;
   background: rgba(0, 0, 0, 0.6);
   pointer-events: none;
   z-index: 2;
@@ -802,7 +802,7 @@
 }
 
 .playbackStatus {
-  margin-left: auto;
+  margin-inline-start: auto;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -823,7 +823,7 @@
   align-items: center;
   justify-content: center;
   padding: 0;
-  padding-right: 2px;
+  padding-inline-end: 2px;
   border: 0;
   background: transparent;
   width: 42px;
@@ -1092,11 +1092,11 @@
   line-height: 1;
   font-weight: 600;
   box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.5);
-  margin-left: -8.4px;
+  margin-inline-start: -8.4px;
 }
 
 .partyMiniAvatar:first-child {
-  margin-left: 0;
+  margin-inline-start: 0;
 }
 
 .partyDriftDot {
@@ -1264,7 +1264,7 @@
   color: var(--theme-text-secondary);
   font-size: 16px;
   line-height: 24px;
-  text-align: left;
+  text-align: start;
 }
 
 .partyOpenSeatRow:hover {
@@ -1296,7 +1296,7 @@
   border: 0;
   background: transparent;
   color: inherit;
-  text-align: left;
+  text-align: start;
 }
 
 .partySwitchCopy {
@@ -1507,7 +1507,7 @@
   flex: 0 0 auto;
   border-radius: 999px;
   border: 2px solid currentColor;
-  border-right-color: transparent;
+  border-inline-end-color: transparent;
   animation: partySpin 800ms linear infinite;
 }
 
@@ -1622,7 +1622,7 @@
   flex: 1 1 auto;
   min-height: 0;
   margin-top: 16px;
-  margin-right: -12px;
+  margin-inline-end: -12px;
   padding: 0 12px 24px 0;
   display: flex;
   flex-direction: column;

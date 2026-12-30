@@ -860,6 +860,13 @@ async fn opensubtitles_hash_exact_vector_and_http_range_mock() {
                 MockResp::json(416, "")
             }
         } else if req.method == "GET" && req.target.starts_with("/subtitles/") {
+            if req.target.contains("tt0000000") {
+                assert!(
+                    !req.target.contains("videoHash="),
+                    "default public SSRF policy must not hash loopback 127.0.0.1"
+                );
+                return MockResp::json(200, json!({ "subtitles": [] }).to_string());
+            }
             assert!(req.target.contains(&format!("videoHash={expected_for_server}")));
             assert!(req.target.contains(&format!("videoSize={file_size}")));
             MockResp::json(
@@ -876,32 +883,59 @@ async fn opensubtitles_hash_exact_vector_and_http_range_mock() {
     .await;
 
     let addon_client = AddonClient::new().unwrap();
-    let got = compute_opensubtitles_hash_http(
+    // Default public SSRF policy blocks loopback 127.0.0.1 URLs.
+    assert_eq!(
+        compute_opensubtitles_hash_http(
+            addon_client.http_client(),
+            &format!("{}/movie.mkv", server.base_url),
+            &[],
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let (_, default_extras) = fetch_online_subtitles(
+        &addon_client,
+        &format!("{}/manifest.json", server.base_url),
+        "movie",
+        "tt0000000",
+        Some(&format!("{}/movie.mkv", server.base_url)),
+        &[],
+        SubtitleLookupExtras::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_extras.video_hash, None);
+
+    let got = compute_opensubtitles_hash_http_with_policy(
         addon_client.http_client(),
         &format!("{}/movie.mkv", server.base_url),
         &[],
+        true,
     )
     .await
     .unwrap();
     assert_eq!(got, Some((expected.clone(), file_size)));
 
-    let no_range = compute_opensubtitles_hash_http(
+    let no_range = compute_opensubtitles_hash_http_with_policy(
         addon_client.http_client(),
         &format!("{}/no-range.mkv", server.base_url),
         &[],
+        true,
     )
     .await
     .unwrap();
     assert_eq!(no_range, None);
 
-    let (subs, extras) = fetch_online_subtitles(
+    let movie_url = format!("{}/movie.mkv", server.base_url);
+    let (subs, extras) = fetch_online_subtitles_with_policy(
         &addon_client,
         &format!("{}/manifest.json", server.base_url),
         "movie",
         "tt0133093",
-        Some(&format!("{}/movie.mkv", server.base_url)),
-        &[],
+        Some((movie_url.as_str(), &[])),
         SubtitleLookupExtras::default(),
+        true,
     )
     .await
     .unwrap();

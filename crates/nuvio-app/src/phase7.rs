@@ -1614,7 +1614,7 @@ impl AppFacade {
             .clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS);
         let party_media = build_party_media_from_input(media);
         self.party_service
-            .create(&identity, &party_media, None)
+            .create_with_max_members(&identity, &party_media, None, Some(cap))
             .await
             .map_err(map_party_error)?;
         self.reset_party_nudge_if_active().await;
@@ -2168,6 +2168,7 @@ impl AppFacade {
         }
         let body = sanitize_chat_body(trimmed)
             .ok_or_else(|| AppError::InvalidArgument("Chat message cannot be empty.".to_owned()))?;
+        let session_gen = self.party_service.session_gen().await;
         let active = self
             .party_service
             .active_party()
@@ -2192,6 +2193,15 @@ impl AppFacade {
             .ok_or_else(|| AppError::Platform("Server returned empty chat message.".to_owned()))?;
         let msg_dto = chat_payload_to_dto(payload, Some(&active.member_id));
 
+        let still_same = self.party_service.session_gen().await == session_gen
+            && self
+                .party_service
+                .active_party()
+                .await
+                .is_some_and(|p| p.id == active.id);
+        if !still_same {
+            return Ok(msg_dto);
+        }
         if let Ok(mut guard) = self.party_cache_state.lock() {
             upsert_party_chat_message(&mut guard.messages, msg_dto.clone());
         }
@@ -2202,6 +2212,7 @@ impl AppFacade {
     }
 
     pub async fn party_fetch_chat(&self) -> Result<Vec<PartyChatMessageDto>, AppError> {
+        let session_gen = self.party_service.session_gen().await;
         let Some(active) = self.party_service.active_party().await else {
             return Ok(Vec::new());
         };
@@ -2226,6 +2237,15 @@ impl AppFacade {
         if msgs.len() > CHAT_MAX_HISTORY {
             let drop_n = msgs.len() - CHAT_MAX_HISTORY;
             msgs.drain(0..drop_n);
+        }
+        let still_same = self.party_service.session_gen().await == session_gen
+            && self
+                .party_service
+                .active_party()
+                .await
+                .is_some_and(|p| p.id == active.id);
+        if !still_same {
+            return Ok(Vec::new());
         }
         if let Ok(mut guard) = self.party_cache_state.lock() {
             guard.messages = msgs.clone();
@@ -2278,6 +2298,9 @@ impl AppFacade {
         if let Ok(mut g) = self.pending_simkl_auth.lock() {
             *g = None;
         }
+        if let Ok(mut g) = self.tracker_last_synced.lock() {
+            g.clear();
+        }
     }
 
     pub(crate) fn clear_phase78_caches_on_wipe(&self) {
@@ -2286,9 +2309,6 @@ impl AppFacade {
         self.party_active.store(false, Ordering::Release);
         if let Ok(mut guard) = self.party_cache_state.lock() {
             *guard = WatchPartyStateDto::inactive();
-        }
-        if let Ok(mut g) = self.tracker_last_synced.lock() {
-            *g = (None, None, None);
         }
         self.log_ring.clear();
     }

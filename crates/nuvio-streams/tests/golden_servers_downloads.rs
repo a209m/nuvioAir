@@ -8,6 +8,7 @@ use std::time::Duration;
 use nuvio_core::{AppError, AppPaths, AppStorage, MasterKeyProvider};
 use nuvio_streams::downloads::*;
 use nuvio_streams::models::{StreamBehaviorHints, StreamItem, StreamSubtitle};
+use nuvio_streams::servers::models::{is_same_origin, scrub_url_tokens};
 use nuvio_streams::servers::*;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2049,21 +2050,46 @@ async fn download_vault_headers_cross_origin_redirect_strip_200_truncate_and_dyn
     }
 
     let completed = wait_for_status(&engine, &out.id, Duration::from_secs(5)).await;
-    assert_eq!(completed.status, DownloadStatus::Completed);
-    assert_eq!(fs::read(&completed.local_path).unwrap(), b"redirected-ok");
+    // Cross-port redirect (`127.0.0.1:p1` -> `127.0.0.1:p2`) changes full origin and MUST be SSRF-blocked.
+    assert_eq!(completed.status, DownloadStatus::Failed);
 
-    // Origin hop received sensitive headers; cross-origin target hop stripped ALL of them.
+    // Origin hop received sensitive headers; cross-origin target hop was blocked and received nothing.
     let origin_reqs = origin_server.recorded();
     assert_eq!(origin_reqs[0].headers.get("authorization").map(String::as_str), Some("Bearer AUTH_SECRET_ZZZ"));
     let target_reqs = target_server.recorded();
-    assert_eq!(target_reqs.len(), 1);
-    for forbidden in ["authorization", "cookie", "x-plex-token", "x-api-key", "x-custom-secret"] {
-        assert!(!target_reqs[0].headers.contains_key(forbidden), "leaked header {forbidden}");
-    }
-    assert_eq!(target_reqs[0].headers.get("x-public-header").map(String::as_str), Some("pub-val"));
+    assert!(target_reqs.is_empty(), "cross-port loopback redirect must be SSRF-blocked");
+
+    // Same-origin download completes cleanly and deletes its vault key on completion.
+    let mut ok_req_headers = BTreeMap::new();
+    ok_req_headers.insert("Authorization".to_owned(), "Bearer AUTH_OK_ZZZ".to_owned());
+    let mut ok_stream = base_stream(&format!("{}/Items/direct-ok/Download", origin_server.base_url));
+    ok_stream.behavior_hints.proxy_headers = Some(nuvio_streams::models::StreamProxyHeaders {
+        request: Some(ok_req_headers),
+        response: None,
+    });
+    let ok_out = engine
+        .enqueue(DownloadEnqueueRequest {
+            profile_index: 1,
+            content_type: "movie".to_owned(),
+            parent_meta_id: "direct-ok-1".to_owned(),
+            parent_meta_type: "movie".to_owned(),
+            video_id: "direct-ok-1".to_owned(),
+            title: "DirectOk".to_owned(),
+            season_number: None,
+            episode_number: None,
+            episode_title: None,
+            stream: ok_stream,
+            is_media_server_download: true,
+            p2p_enabled: false,
+        })
+        .await
+        .unwrap();
+    let ok_done = wait_for_status(&engine, &ok_out.id, Duration::from_secs(5)).await;
+    assert_eq!(ok_done.status, DownloadStatus::Completed);
+    assert_eq!(fs::read(&ok_done.local_path).unwrap(), b"ok");
 
     // Vault key MUST be deleted on completion.
-    assert!(store.load_sensitive_headers(&out.id).unwrap().is_empty());
+    assert!(store.load_sensitive_headers(&ok_out.id).unwrap().is_empty());
 
     // Redirect from pinned LAN host 127.0.0.1 to different LAN host 127.0.0.2 MUST be SSRF-blocked.
     let blocked_out = engine
@@ -2217,4 +2243,407 @@ async fn download_vault_headers_cross_origin_redirect_strip_200_truncate_and_dyn
         let _ = wait_for_status(&engine, &id, Duration::from_secs(5)).await;
         engine.remove(&id).await.unwrap();
     }
+}
+
+#[test]
+fn origin_check_scrub_url_tokens_and_utf8_models_safety() {
+    // Default port normalization (`https://host:443` == `https://host`, `http://host:80` == `http://host`).
+    assert!(is_same_origin("https://silo.example.com", "https://silo.example.com:443/stream.mkv"));
+    assert!(is_same_origin("https://silo.example.com:443", "https://silo.example.com/sub.vtt"));
+    assert!(is_same_origin("http://silo.example.com:80", "http://SILO.EXAMPLE.COM/stream.mkv"));
+    // Cross-host, cross-scheme, cross-port, and invalid URLs must fail closed.
+    assert!(!is_same_origin("https://silo.example.com", "https://cdn.other.example/stream.mkv"));
+    assert!(!is_same_origin("https://silo.example.com", "http://silo.example.com/stream.mkv"));
+    assert!(!is_same_origin("https://silo.example.com", "https://silo.example.com:8443/stream.mkv"));
+    assert!(!is_same_origin("https://silo.example.com", "not-a-url"));
+    assert!(!is_same_origin("file:///tmp/a", "file:///tmp/b"));
+
+    // Scrub sensitive query parameters from standalone URLs and embedded error strings.
+    let scrubbed_tb = scrub_url_tokens(
+        "https://api.torbox.app/v1/api/torrents/requestdl?token=TB_SECRET_99&torrent_id=42&file_id=7",
+    );
+    assert_eq!(
+        scrubbed_tb,
+        "https://api.torbox.app/v1/api/torrents/requestdl?torrent_id=42&file_id=7"
+    );
+    assert!(!scrubbed_tb.contains("token="));
+    assert!(!scrubbed_tb.contains("TB_SECRET_99"));
+
+    let scrubbed_jf = scrub_url_tokens(
+        "https://jf.example.com/Videos/1/stream?static=true&api_key=JF_SECRET_11&ApiKey=JF_SECRET_22&tag=abc",
+    );
+    assert_eq!(
+        scrubbed_jf,
+        "https://jf.example.com/Videos/1/stream?static=true&tag=abc"
+    );
+    assert!(!scrubbed_jf.to_ascii_lowercase().contains("api_key="));
+    assert!(!scrubbed_jf.to_ascii_lowercase().contains("apikey="));
+    assert!(!scrubbed_jf.contains("JF_SECRET_11"));
+    assert!(!scrubbed_jf.contains("JF_SECRET_22"));
+
+    let scrubbed_only_secret = scrub_url_tokens("https://jf.example.com/sub.vtt?TOKEN=XYZ123");
+    assert_eq!(scrubbed_only_secret, "https://jf.example.com/sub.vtt");
+
+    let scrubbed_err = scrub_url_tokens(
+        "error sending request for url (https://api.torbox.app/v1/api/torrents/requestdl?token=TB_SECRET_ERR&torrent_id=1)",
+    );
+    assert!(!scrubbed_err.contains("TB_SECRET_ERR"));
+
+    // Multibyte UTF-8 / Arabic inputs must never panic in `models.rs`.
+    let decoded_pct = decode_server_id("srv1:conn:%1é").unwrap();
+    assert_eq!(decoded_pct.connection_id, "conn");
+    assert_eq!(decoded_pct.item_id, "%1é");
+    let decoded_ar = decode_server_id("srv1:conn:فيلم%3A١").unwrap();
+    assert_eq!(decoded_ar.item_id, "فيلم:١");
+    assert!(normalize_server_address("https://media.example.com/فيلم", "/emby").is_some());
+    assert_eq!(
+        normalize_server_address("https://media.example.com/أأأ/EMBY", "/emby"),
+        Some("https://media.example.com/%D8%A3%D8%A3%D8%A3".to_owned())
+    );
+    assert_eq!(ExternalIds::parse("tt12345").imdb.as_deref(), Some("tt12345"));
+    assert_eq!(ExternalIds::parse("ttأأ").imdb, None);
+}
+
+#[tokio::test]
+async fn silo_strips_auth_headers_for_cross_origin_stream_and_subtitles() {
+    let cases = [
+        // (stream_url, sub_url, expect_stream_auth, expect_sub_auth)
+        ("same_origin_default_port", true),
+        ("cross_host", false),
+        ("cross_scheme", false),
+        ("cross_port", false),
+    ];
+
+    for (label, expect_auth) in cases {
+        let server = MockServer::start(move |req| {
+            if req.target == "/api/v2/playback/capabilities" {
+                return MockResp::json(
+                    200,
+                    json!({
+                        "installation_id": "inst-1",
+                        "state": "available",
+                        "allowed": true,
+                        "protocol_versions": [3],
+                        "features": ["sequenced_progress_v1"]
+                    }),
+                );
+            }
+            if req.target == "/api/v2/watch/item-1" {
+                return MockResp::json(
+                    200,
+                    json!({
+                        "versions": [{
+                            "file_id": "file-1",
+                            "resolution": "1080p",
+                            "codec_video": "h264",
+                            "container": "mp4"
+                        }]
+                    }),
+                );
+            }
+            if req.target == "/api/v2/playback/start" {
+                let host = req.headers.get("host").cloned().unwrap();
+                let (stream_url, sub_url) = match label {
+                    "same_origin_default_port" => (
+                        format!("http://{host}/stream/file-1"),
+                        format!("http://{host}/subs/en.vtt"),
+                    ),
+                    "cross_host" => (
+                        "https://cdn.third-party.example/stream/file-1".to_owned(),
+                        "https://subs.third-party.example/en.vtt".to_owned(),
+                    ),
+                    "cross_scheme" => (
+                        format!("https://{host}/stream/file-1"),
+                        format!("https://{host}/subs/en.vtt"),
+                    ),
+                    _ => (
+                        "http://127.0.0.1:1/stream/file-1".to_owned(),
+                        "http://127.0.0.1:1/subs/en.vtt".to_owned(),
+                    ),
+                };
+                return MockResp::json(
+                    200,
+                    json!({
+                        "outcome": "playable",
+                        "session_id": "silo-sid-origin",
+                        "playback_plan": {
+                            "plan_id": "p1",
+                            "plan_attempt_key": "k1",
+                            "delivery": "original_http",
+                            "stream": { "url": stream_url },
+                            "timeline": { "timeline_offset_seconds": 0.0, "can_seek_anywhere": true },
+                            "subtitle": {
+                                "inventory": [{
+                                    "combined_index": 0,
+                                    "source": "sidecar",
+                                    "language": "eng",
+                                    "label": "English",
+                                    "delivery": "sidecar",
+                                    "url": sub_url,
+                                    "unplayable": false
+                                }]
+                            }
+                        }
+                    }),
+                );
+            }
+            MockResp::json(404, json!({}))
+        })
+        .await;
+
+        let cred = SiloCredential {
+            access: "SILO_ACCESS_SECRET".to_owned(),
+            refresh: String::new(),
+            issued_at_ms: 1_000,
+            access_expires_at_ms: 3_600_000,
+            profile_id: "prof-42".to_owned(),
+            profile_token: Some("PROF_TOKEN_SECRET".to_owned()),
+            sign_in_id: "sig-1".to_owned(),
+            synced_at_ms: 1_000,
+        };
+        let session = ServerSession {
+            connection: ServerConnection {
+                id: "silo-orig".to_owned(),
+                provider_id: SILO_ID.to_owned(),
+                name: "Silo".to_owned(),
+                address: server.base_url.clone(),
+                remote_server_id: "srv-1".to_owned(),
+                remote_user_id: "u1/prof-42".to_owned(),
+                user_name: "dave".to_owned(),
+                credential_ref: String::new(),
+                libraries: Vec::new(),
+                enabled: true,
+                use_catalog_metadata: false,
+                import_watch_state: false,
+            },
+            token: serde_json::to_string(&cred).unwrap(),
+            refresh_token: None,
+        };
+
+        let silo = SiloProvider::new("dev-silo-origin").unwrap();
+        let pb = silo
+            .prepare_playback(
+                &session,
+                &ServerPlaybackRequest {
+                    target: ServerPlaybackTarget {
+                        item: ServerItemRef {
+                            connection_id: "silo-orig".to_owned(),
+                            item_id: "item-1".to_owned(),
+                        },
+                        media_source_id: None,
+                    },
+                    capabilities: desktop_default_capabilities(),
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        if expect_auth {
+            assert_eq!(pb.headers.get("Authorization").map(String::as_str), Some("Bearer SILO_ACCESS_SECRET"), "{label}");
+            assert_eq!(pb.headers.get("X-Profile-Id").map(String::as_str), Some("prof-42"), "{label}");
+            assert_eq!(pb.headers.get("X-Profile-Token").map(String::as_str), Some("PROF_TOKEN_SECRET"), "{label}");
+            let sub_h = pb.subtitles[0].headers.as_ref().expect("same-origin subtitle must carry auth headers");
+            assert_eq!(sub_h.get("Authorization").map(String::as_str), Some("Bearer SILO_ACCESS_SECRET"), "{label}");
+            assert_eq!(sub_h.get("X-Profile-Id").map(String::as_str), Some("prof-42"), "{label}");
+            assert_eq!(sub_h.get("X-Profile-Token").map(String::as_str), Some("PROF_TOKEN_SECRET"), "{label}");
+        } else {
+            assert!(pb.headers.is_empty(), "{label} must strip stream auth headers, got {:?}", pb.headers.keys().collect::<Vec<_>>());
+            assert!(pb.subtitles[0].headers.is_none(), "{label} must strip subtitle auth headers");
+        }
+    }
+}
+
+#[tokio::test]
+async fn jellyfin_playback_uses_header_auth_without_api_key_in_urls() {
+    let secret = "JF_HEADER_ONLY_TOKEN_4455";
+    let server = MockServer::start(move |req| {
+        if req.target.starts_with("/Items/mov-hdr/PlaybackInfo") {
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let enable_dp = body["EnableDirectPlay"].as_bool().unwrap();
+            return MockResp::json(
+                200,
+                json!({
+                    "PlaySessionId": "ps-hdr",
+                    "MediaSources": [{
+                        "Id": "ms-hdr",
+                        "SupportsDirectPlay": enable_dp,
+                        "SupportsDirectStream": false,
+                        "TranscodingUrl": "/Videos/mov-hdr/master.m3u8?TranscodeReasons=AudioCodecNotSupported",
+                        "MediaStreams": [
+                            {
+                                "Type": "Subtitle",
+                                "Index": 1,
+                                "Language": "eng",
+                                "DisplayTitle": "English",
+                                "DeliveryMethod": "External",
+                                "DeliveryUrl": "/Videos/mov-hdr/ms-hdr/Subtitles/1/Stream.srt"
+                            }
+                        ]
+                    }]
+                }),
+            );
+        }
+        MockResp::json(404, json!({}))
+    })
+    .await;
+
+    let session = ServerSession {
+        connection: ServerConnection {
+            id: "jf-hdr".to_owned(),
+            provider_id: JELLYFIN_ID.to_owned(),
+            name: "JF".to_owned(),
+            address: server.base_url.clone(),
+            remote_server_id: "s1".to_owned(),
+            remote_user_id: "u1".to_owned(),
+            user_name: "alice".to_owned(),
+            credential_ref: String::new(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: false,
+            import_watch_state: false,
+        },
+        token: secret.to_owned(),
+        refresh_token: None,
+    };
+
+    let jf = JellyfinProvider::jellyfin("dev-jf-hdr").unwrap();
+    let dp = jf
+        .prepare_playback(
+            &session,
+            &ServerPlaybackRequest {
+                target: ServerPlaybackTarget {
+                    item: ServerItemRef {
+                        connection_id: "jf-hdr".to_owned(),
+                        item_id: "mov-hdr".to_owned(),
+                    },
+                    media_source_id: Some("ms-hdr".to_owned()),
+                },
+                capabilities: desktop_default_capabilities(),
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!dp.url.to_ascii_lowercase().contains("api_key="));
+    assert!(!dp.url.contains(secret));
+    assert!(dp.headers.contains_key("Authorization"));
+    assert!(!dp.subtitles[0].url.to_ascii_lowercase().contains("api_key="));
+    assert!(dp.subtitles[0].headers.as_ref().is_some_and(|h| h.contains_key("Authorization")));
+
+    let tx = jf
+        .prepare_playback(
+            &session,
+            &ServerPlaybackRequest {
+                target: ServerPlaybackTarget {
+                    item: ServerItemRef {
+                        connection_id: "jf-hdr".to_owned(),
+                        item_id: "mov-hdr".to_owned(),
+                    },
+                    media_source_id: Some("ms-hdr".to_owned()),
+                },
+                capabilities: ServerPlayerCapabilities {
+                    direct_play_all: true,
+                    allow_direct_play: false,
+                },
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!tx.url.to_ascii_lowercase().contains("api_key="));
+    assert!(!tx.url.contains(secret));
+    assert!(tx.headers.contains_key("Authorization"));
+    assert!(!tx.subtitles[0].url.to_ascii_lowercase().contains("api_key="));
+    assert!(tx.subtitles[0].headers.as_ref().is_some_and(|h| h.contains_key("Authorization")));
+
+    // Verify Emby uses X-Emby-Authorization on same-origin and strips auth headers on cross-origin stream/subtitles.
+    let emby_server = MockServer::start(move |req| {
+        if req.target.starts_with("/emby/Items/em-hdr/PlaybackInfo") {
+            return MockResp::json(
+                200,
+                json!({
+                    "PlaySessionId": "ps-emby",
+                    "MediaSources": [{
+                        "Id": "ms-emby",
+                        "SupportsDirectPlay": false,
+                        "SupportsDirectStream": false,
+                        "TranscodingUrl": "https://cdn.other.example/Videos/em-hdr/master.m3u8",
+                        "MediaStreams": [
+                            {
+                                "Type": "Subtitle",
+                                "Index": 1,
+                                "Language": "eng",
+                                "DisplayTitle": "Same Origin",
+                                "DeliveryMethod": "External",
+                                "DeliveryUrl": "/emby/Videos/em-hdr/ms-emby/Subtitles/1/Stream.srt"
+                            },
+                            {
+                                "Type": "Subtitle",
+                                "Index": 2,
+                                "Language": "eng",
+                                "DisplayTitle": "Cross Origin",
+                                "DeliveryMethod": "External",
+                                "DeliveryUrl": "https://subs.other.example/em-hdr.srt"
+                            }
+                        ]
+                    }]
+                }),
+            );
+        }
+        MockResp::json(404, json!({}))
+    })
+    .await;
+    let emby_session = ServerSession {
+        connection: ServerConnection {
+            id: "em-hdr".to_owned(),
+            provider_id: EMBY_ID.to_owned(),
+            name: "Emby".to_owned(),
+            address: emby_server.base_url.clone(),
+            remote_server_id: "es1".to_owned(),
+            remote_user_id: "eu1".to_owned(),
+            user_name: "bob".to_owned(),
+            credential_ref: String::new(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: false,
+            import_watch_state: false,
+        },
+        token: secret.to_owned(),
+        refresh_token: None,
+    };
+    let emby = EmbyProvider::emby("dev-emby-hdr").unwrap();
+    let emby_tx = emby
+        .prepare_playback(
+            &emby_session,
+            &ServerPlaybackRequest {
+                target: ServerPlaybackTarget {
+                    item: ServerItemRef {
+                        connection_id: "em-hdr".to_owned(),
+                        item_id: "em-hdr".to_owned(),
+                    },
+                    media_source_id: Some("ms-emby".to_owned()),
+                },
+                capabilities: ServerPlayerCapabilities {
+                    direct_play_all: true,
+                    allow_direct_play: false,
+                },
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!emby_tx.url.to_ascii_lowercase().contains("api_key="));
+    assert!(emby_tx.headers.is_empty(), "cross-origin Emby stream must not carry auth headers");
+    assert!(
+        emby_tx.subtitles[0]
+            .headers
+            .as_ref()
+            .is_some_and(|h| h.contains_key("X-Emby-Authorization"))
+    );
+    assert!(emby_tx.subtitles[1].headers.is_none(), "cross-origin Emby subtitle must not carry auth headers");
 }

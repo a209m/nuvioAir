@@ -16,7 +16,7 @@ use crate::client::{SupabaseClient, SupabaseError};
 use crate::party::buffering::{BufferingAction, BufferingCoordinator};
 use crate::party::chat::{PartyChatMessage, PartyChatStore};
 use crate::party::clock::{
-    CLOCK_SAMPLE_COUNT, CLOCK_SAMPLE_INTERVAL_MS, PartyClock, run_clock_sync_samples,
+    CLOCK_SAMPLE_COUNT, CLOCK_SAMPLE_INTERVAL_MS, PartyClock,
 };
 use crate::party::models::{
     ActiveParty, HEARTBEAT_INTERVAL_MS, PLAYBACK_UPDATE_DEBOUNCE_MS, PartyError, PartyEvent,
@@ -130,6 +130,18 @@ impl WatchPartyService {
     ) -> Result<PartySnapshot, SupabaseError> {
         self.client
             .rpc_watch_party_create(identity, media, playback)
+            .await
+    }
+
+    pub async fn rpc_create_with_limit(
+        &self,
+        identity: &PartyIdentity,
+        media: &PartyMedia,
+        playback: Option<&PartyPlayback>,
+        max_members: Option<i32>,
+    ) -> Result<PartySnapshot, SupabaseError> {
+        self.client
+            .rpc_watch_party_create_with_limit(identity, media, playback, max_members)
             .await
     }
 
@@ -249,15 +261,30 @@ impl WatchPartyService {
 
     // ---- Session lifecycle ----
 
+    pub async fn session_gen(&self) -> u64 {
+        self.inner.lock().await.session_gen
+    }
+
     pub async fn create(
         &self,
         identity: &PartyIdentity,
         media: &PartyMedia,
         playback: Option<&PartyPlayback>,
     ) -> Result<ActiveParty, PartyError> {
+        self.create_with_max_members(identity, media, playback, None)
+            .await
+    }
+
+    pub async fn create_with_max_members(
+        &self,
+        identity: &PartyIdentity,
+        media: &PartyMedia,
+        playback: Option<&PartyPlayback>,
+        max_members: Option<i32>,
+    ) -> Result<ActiveParty, PartyError> {
         let sent_at = Instant::now();
         let snapshot = self
-            .rpc_create(identity, media, playback)
+            .rpc_create_with_limit(identity, media, playback, max_members)
             .await
             .map_err(map_supabase_error)?;
         let received_at = Instant::now();
@@ -331,8 +358,10 @@ impl WatchPartyService {
     }
 
     pub async fn set_host_only(&self, host_only: bool) -> Result<ActiveParty, PartyError> {
-        let (party_id, device_id, prev) = {
+        let (session_gen, party_id, device_id, prev) = {
             let mut inner = self.inner.lock().await;
+            let session_gen = inner.session_gen;
+            let device_id = inner.device_id.clone().unwrap_or_default();
             let Some(active) = inner.active.as_mut() else {
                 return Err(PartyError::NotFound);
             };
@@ -341,11 +370,7 @@ impl WatchPartyService {
             }
             let prev = active.host_only;
             active.host_only = host_only;
-            (
-                active.id.clone(),
-                inner.device_id.clone().unwrap_or_default(),
-                prev,
-            )
+            (session_gen, active.id.clone(), device_id, prev)
         };
         match self.rpc_set_host_only(&party_id, &device_id, host_only).await {
             Ok(snapshot) if snapshot.party.is_some() => {
@@ -355,7 +380,11 @@ impl WatchPartyService {
             }
             _ => {
                 let mut inner = self.inner.lock().await;
-                if let Some(active) = inner.active.as_mut() {
+                if inner.session_gen == session_gen
+                    && let Some(active) = inner.active.as_mut()
+                    && active.id == party_id
+                    && active.host_only == host_only
+                {
                     active.host_only = prev;
                 }
                 Err(PartyError::Network)
@@ -753,26 +782,31 @@ impl WatchPartyService {
     /// Runs NTP-style clock sync with a caller-supplied interval between samples.
     pub async fn sync_clock(&self, sample_interval: Duration) -> usize {
         let client = Arc::clone(&self.client);
-        let (session_gen, mut clock) = {
+        let session_gen = {
             let guard = self.inner.lock().await;
             if guard.active.is_none() {
                 return 0;
             }
-            (guard.session_gen, guard.clock.clone())
+            guard.session_gen
         };
-        let accepted = run_clock_sync_samples(
-            &mut clock,
-            CLOCK_SAMPLE_COUNT,
-            sample_interval,
-            || {
-                let c = Arc::clone(&client);
-                async move { c.rpc_watch_party_clock().await.ok() }
-            },
-        )
-        .await;
+        let mut samples = Vec::with_capacity(CLOCK_SAMPLE_COUNT);
+        for i in 0..CLOCK_SAMPLE_COUNT {
+            if i > 0 && !sample_interval.is_zero() {
+                tokio::time::sleep(sample_interval).await;
+            }
+            let sent_at = std::time::Instant::now();
+            if let Ok(server_ms) = client.rpc_watch_party_clock().await {
+                samples.push((server_ms, sent_at, std::time::Instant::now()));
+            }
+        }
         let mut guard = self.inner.lock().await;
         if guard.session_gen == session_gen && guard.active.is_some() {
-            guard.clock = clock;
+            let mut accepted = 0usize;
+            for (server_ms, sent_at, received_at) in samples {
+                if guard.clock.add_sample_at(server_ms, sent_at, received_at) {
+                    accepted += 1;
+                }
+            }
             accepted
         } else {
             0

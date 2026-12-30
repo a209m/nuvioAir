@@ -727,6 +727,14 @@ impl AppFacade {
                     auth: None,
                 });
             };
+            if entry.created_at.elapsed() >= crate::facade::DEVICE_LINK_SESSION_TTL {
+                sessions.remove(&code);
+                return Ok(DeviceLinkPollDto {
+                    status: "expired".to_owned(),
+                    message: Some("Device-link session expired.".to_owned()),
+                    auth: None,
+                });
+            }
             entry.attempts = entry.attempts.saturating_add(1);
             if entry.attempts > DEVICE_LINK_MAX_POLL_ATTEMPTS {
                 sessions.remove(&code);
@@ -1118,25 +1126,36 @@ impl AppFacade {
                     .fetch_catalog(&access.entitlements)
                     .await;
             }
-            let active = self.profile_repo.active_profile_index() as i64;
+            let requested_active = self.profile_repo.active_profile_index() as i64;
             let storage = self.storage.clone();
-            if run_blocking("check_active_after_signin", move || {
-                profile_exists_sync(&storage, active)
+            let resolved_active = run_blocking("reconcile_active_after_signin", move || {
+                if profile_exists_sync(&storage, requested_active)? {
+                    return Ok(requested_active);
+                }
+                let list = list_profiles_sync(&storage)?;
+                Ok(list
+                    .first()
+                    .map(|p| p.profile_index)
+                    .unwrap_or(DEFAULT_PROFILE_INDEX))
             })
             .await
-            .unwrap_or(false)
-            {
-                let storage = self.storage.clone();
-                let _ = run_blocking("save_active_after_signin", move || {
-                    storage.set_kv(KV_ACTIVE_PROFILE_INDEX_KEY, &active.to_string())
-                })
-                .await;
-                if let Ok(mut g) = self.state.lock() {
-                    g.active_profile_index = active;
-                }
+            .unwrap_or(DEFAULT_PROFILE_INDEX);
+            if resolved_active != requested_active {
+                let _ = self
+                    .profile_repo
+                    .switch_to_profile(resolved_active as i32)
+                    .await;
+            }
+            let storage = self.storage.clone();
+            let _ = run_blocking("save_active_after_signin", move || {
+                storage.set_kv(KV_ACTIVE_PROFILE_INDEX_KEY, &resolved_active.to_string())
+            })
+            .await;
+            if let Ok(mut g) = self.state.lock() {
+                g.active_profile_index = resolved_active;
             }
             self.emit_profiles_changed().await;
-            let _ = self.sync_manager.pull_all_for_profile(active as i32);
+            let _ = self.sync_manager.pull_all_for_profile(resolved_active as i32);
         }
         let dto = self.current_auth_dto().await;
         self.emit_auth_changed(dto);
@@ -1336,8 +1355,21 @@ impl AppFacade {
 
         let updated = self.profile_list().await?;
         if self.active_profile_index() == index
-            && let Some(fallback) = updated.first()
+            && let Some(fallback) = updated
+                .iter()
+                .find(|p| !p.pin_enabled || self.is_profile_unlocked(p.profile_index))
+                .or_else(|| updated.first())
         {
+            if fallback.pin_enabled && !self.is_profile_unlocked(fallback.profile_index) {
+                self.host.emit_event(AppEvent::ProfilesChanged {
+                    profiles: updated.clone(),
+                    active_profile_index: fallback.profile_index,
+                });
+                return Err(AppError::Auth(format!(
+                    "PIN verification is required for fallback profile {}.",
+                    fallback.profile_index
+                )));
+            }
             let _ = self.switch_profile_async(fallback.profile_index).await;
         }
         self.host.emit_event(AppEvent::ProfilesChanged {
@@ -2111,6 +2143,7 @@ impl AppFacade {
 
         enum PollLookup {
             Early(MdbListDevicePollDto),
+            Mismatch(i64, u64),
             Expired(u64),
             Ready(i64, MdbListDeviceSession),
         }
@@ -2129,12 +2162,9 @@ impl AppFacade {
             };
             if pending.profile_index != active_idx {
                 let interval = pending.session.interval_seconds;
+                let owner_idx = pending.profile_index;
                 map.remove(&code);
-                PollLookup::Early(MdbListDevicePollDto {
-                    status: "expired".to_owned(),
-                    interval_seconds: interval,
-                    settings: None,
-                })
+                PollLookup::Mismatch(owner_idx, interval)
             } else if now >= pending.session.expires_at_epoch_ms {
                 let interval = pending.session.interval_seconds;
                 map.remove(&code);
@@ -2154,6 +2184,14 @@ impl AppFacade {
 
         let (profile_index, mut session) = match lookup {
             PollLookup::Early(dto) => return Ok(dto),
+            PollLookup::Mismatch(owner_idx, interval) => {
+                self.remove_mdblist_pending(&code, owner_idx).await;
+                return Ok(MdbListDevicePollDto {
+                    status: "expired".to_owned(),
+                    interval_seconds: interval,
+                    settings: None,
+                });
+            }
             PollLookup::Expired(interval) => {
                 let storage = self.storage.clone();
                 let _ = run_blocking("clear_expired_mdblist", move || {
@@ -2234,10 +2272,22 @@ impl AppFacade {
                 session.interval_seconds = next_interval;
                 session.next_poll_at_epoch_ms =
                     now_epoch_ms().saturating_add(saturating_secs_to_ms(next_interval));
-                if let Ok(mut map) = self.mdblist_oauth_sessions.lock()
-                    && let Some(pending) = map.get_mut(&code)
-                {
-                    pending.session = session.clone();
+                let still_active = self
+                    .mdblist_oauth_sessions
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| {
+                        map.get_mut(&code).map(|pending| {
+                            pending.session = session.clone();
+                        })
+                    })
+                    .is_some();
+                if !still_active {
+                    return Ok(MdbListDevicePollDto {
+                        status: "expired".to_owned(),
+                        interval_seconds: next_interval,
+                        settings: None,
+                    });
                 }
                 let storage = self.storage.clone();
                 run_blocking("update_mdblist_slowdown", move || {
@@ -2455,7 +2505,10 @@ fn validate_optional_url(raw: Option<&str>, field: &str) -> Result<Option<String
 }
 
 fn is_account_or_profile_secret_key(key: &str) -> bool {
-    if key.starts_with("supabase:session:") || key.ends_with(":profile_pin_cache") {
+    if key == "introdb:api_key"
+        || key.starts_with("supabase:session:")
+        || key.ends_with(":profile_pin_cache")
+    {
         return true;
     }
     key.strip_prefix('p')

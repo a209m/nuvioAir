@@ -3,7 +3,7 @@ import {
   DEFAULT_RATING_ORDER,
   type MetaExternalRatingDto,
 } from "../core/discoveryIpc";
-import { setOverlayActive } from "../core/focus";
+import { acquireOverlay, releaseOverlay } from "./Primitives";
 import { IconStar, IconStarOutline } from "../core/icons";
 import { router } from "../core/router";
 import styles from "./RatingBadges.module.css";
@@ -241,14 +241,14 @@ export function RatingChip(props: {
 
   createEffect(() => {
     if (!open()) return;
-    setOverlayActive(true);
+    acquireOverlay();
     const unreg = router.registerBackHandler(() => {
       setOpen(false);
       return true;
     });
     onCleanup(() => {
       unreg();
-      setOverlayActive(false);
+      releaseOverlay();
     });
   });
 

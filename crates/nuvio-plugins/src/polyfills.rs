@@ -533,6 +533,12 @@ var fetch = async function(url, options) {
     if (signal && signal.aborted) {
         throw __make_abort_error(signal.reason);
     }
+    var reqUrl = String(url);
+    var method = (options.method || 'GET').toUpperCase();
+    var headers = __normalize_fetch_headers(options.headers);
+    var headersJson = JSON.stringify(headers);
+    var body = __normalize_fetch_body(options.body);
+    var followRedirects = options.redirect !== 'manual';
     var reqId = __fetch_register_abort();
     var onAbort = null;
     if (signal && typeof signal.addEventListener === 'function') {
@@ -540,15 +546,11 @@ var fetch = async function(url, options) {
         signal.addEventListener('abort', onAbort, { once: true });
     }
     try {
-        var method = (options.method || 'GET').toUpperCase();
-        var headers = __normalize_fetch_headers(options.headers);
-        var body = __normalize_fetch_body(options.body);
-        var followRedirects = options.redirect !== 'manual';
         var parsed = await __native_fetch(
             reqId,
-            String(url),
+            reqUrl,
             method,
-            JSON.stringify(headers),
+            headersJson,
             body.kind,
             body.value,
             followRedirects
@@ -565,10 +567,10 @@ var fetch = async function(url, options) {
             headers: {
                 get: function(name) {
                     var key = String(name).toLowerCase();
-                    return parsed.headers.hasOwnProperty(key) ? parsed.headers[key] : null;
+                    return Object.prototype.hasOwnProperty.call(parsed.headers, key) ? parsed.headers[key] : null;
                 },
                 has: function(name) {
-                    return parsed.headers.hasOwnProperty(String(name).toLowerCase());
+                    return Object.prototype.hasOwnProperty.call(parsed.headers, String(name).toLowerCase());
                 },
                 entries: function() { return Object.entries(parsed.headers); },
                 forEach: function(cb) {
@@ -596,6 +598,7 @@ var fetch = async function(url, options) {
             }
         };
     } finally {
+        __fetch_abort(reqId);
         if (signal && onAbort && typeof signal.removeEventListener === 'function') {
             signal.removeEventListener('abort', onAbort);
         }
@@ -1006,6 +1009,9 @@ globalThis.crypto = {
             return __makeCryptoKey(type, algorithm, extractable, usages || [], __toUint8Array(data));
         },
         exportKey: async function(fmt, key) {
+            if (!key || !key.extractable) {
+                throw new Error('Key is not extractable');
+            }
             fmt = String(fmt || 'raw').toLowerCase();
             if (fmt === 'jwk') {
                 var hashName = key.algorithm && key.algorithm.hash ? key.algorithm.hash.name : 'SHA256';
@@ -1053,6 +1059,9 @@ globalThis.crypto = {
             return __bytesToArrayBuffer(__nativeAesBytes(false, mode, __toUint8Array(key._raw), __toUint8Array(params.iv || new Uint8Array(0)), __toUint8Array(data)));
         },
         sign: async function(algo, key, data) {
+            if (!key || !Array.isArray(key.usages) || key.usages.indexOf('sign') === -1) {
+                throw new Error('Key does not support sign usage');
+            }
             if (__normalizeAlgorithmName(algo || key.algorithm) === 'HMAC' || key.algorithm.name === 'HMAC') {
                 var hash = (algo && algo.hash) || (key.algorithm && key.algorithm.hash) || 'SHA-256';
                 return __bytesToArrayBuffer(__nativeHmacBytes(hash, __toUint8Array(key._raw), __toUint8Array(data)));
@@ -1062,6 +1071,9 @@ globalThis.crypto = {
             return __bytesToArrayBuffer(__hexToBytes(sigHex));
         },
         verify: async function(algo, key, sig, data) {
+            if (!key || !Array.isArray(key.usages) || key.usages.indexOf('verify') === -1) {
+                throw new Error('Key does not support verify usage');
+            }
             if (__normalizeAlgorithmName(algo || key.algorithm) === 'HMAC' || key.algorithm.name === 'HMAC') {
                 var expected = __nativeHmacBytes((algo && algo.hash) || (key.algorithm && key.algorithm.hash) || 'SHA-256', __toUint8Array(key._raw), __toUint8Array(data));
                 var actual = __toUint8Array(sig);
@@ -1286,7 +1298,19 @@ function __build_axios(defaults) {
             var txt = await resp.text();
             try { data = JSON.parse(txt); } catch (e) { data = txt; }
         }
-        return { data: data, status: resp.status, statusText: resp.statusText, headers: headersObj, config: config };
+        var response = { data: data, status: resp.status, statusText: resp.statusText, headers: headersObj, config: config };
+        var validateStatus = config.validateStatus !== undefined ? config.validateStatus : defaults.validateStatus;
+        var isValid = typeof validateStatus === 'function'
+            ? !!validateStatus(resp.status)
+            : (validateStatus === null ? true : (resp.status >= 200 && resp.status < 300));
+        if (!isValid) {
+            var err = new Error('Request failed with status code ' + resp.status);
+            err.response = response;
+            err.status = resp.status;
+            err.config = config;
+            throw err;
+        }
+        return response;
     }
     var inst = request;
     inst.request = request;

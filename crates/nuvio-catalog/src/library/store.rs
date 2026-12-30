@@ -365,34 +365,52 @@ impl LibraryStore {
                 dirty = 1"
         };
 
+        let is_srv = is_server_id(&stored.id);
         self.storage.with_conn(|conn| {
-            conn.execute(
-                upsert_sql,
-                (
-                    profile_index,
-                    &stored.id,
-                    &stored.content_type,
-                    &stored.name,
-                    &stored.poster,
-                    poster_shape_str,
-                    &stored.banner,
-                    &stored.logo,
-                    &stored.description,
-                    &stored.release_info,
-                    imdb_rating_num,
-                    &genres_json,
-                    &stored.addon_base_url,
-                    stored.saved_at_epoch_ms,
-                    &status_wire,
-                    stored.status_updated_at,
-                ),
-            )?;
-            Ok(())
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res: Result<(), AppError> = (|| {
+                conn.execute(
+                    upsert_sql,
+                    (
+                        profile_index,
+                        &stored.id,
+                        &stored.content_type,
+                        &stored.name,
+                        &stored.poster,
+                        poster_shape_str,
+                        &stored.banner,
+                        &stored.logo,
+                        &stored.description,
+                        &stored.release_info,
+                        imdb_rating_num,
+                        &genres_json,
+                        &stored.addon_base_url,
+                        stored.saved_at_epoch_ms,
+                        &status_wire,
+                        stored.status_updated_at,
+                    ),
+                )?;
+                if !is_srv {
+                    mutate_pending_deletes_sql!(conn, profile_index, |keys: &mut Vec<LibrarySyncKey>| {
+                        let target = library_item_key(&stored.id, &stored.content_type);
+                        let before = keys.len();
+                        keys.retain(|k| library_item_key(&k.content_id, &k.content_type) != target);
+                        keys.len() != before
+                    });
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
+            }
         })?;
-
-        if !is_server_id(&stored.id) {
-            self.remove_pending_delete(profile_index, &stored.id, &stored.content_type)?;
-        }
         Ok(stored)
     }
 
@@ -414,42 +432,98 @@ impl LibraryStore {
     ) -> Result<bool, AppError> {
         let id = content_id.trim();
         let norm_type = normalize_content_type(content_type);
+        let is_srv = is_server_id(id);
         let affected = self.storage.with_conn(|conn| {
-            let count = conn.execute(
-                "DELETE FROM library_items WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
-                (profile_index, id, &norm_type),
-            )?;
-            Ok(count)
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res: Result<usize, AppError> = (|| {
+                let count = conn.execute(
+                    "DELETE FROM library_items WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
+                    (profile_index, id, &norm_type),
+                )?;
+                if count > 0 && !is_srv {
+                    let target = library_item_key(id, &norm_type);
+                    mutate_pending_deletes_sql!(conn, profile_index, |keys: &mut Vec<LibrarySyncKey>| {
+                        if keys
+                            .iter()
+                            .any(|k| library_item_key(&k.content_id, &k.content_type) == target)
+                        {
+                            false
+                        } else {
+                            keys.push(LibrarySyncKey {
+                                content_id: id.to_owned(),
+                                content_type: norm_type.clone(),
+                            });
+                            true
+                        }
+                    });
+                }
+                Ok(count)
+            })();
+            match res {
+                Ok(v) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(v)
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
+            }
         })?;
-        if affected > 0 && !is_server_id(id) {
-            self.record_pending_delete(profile_index, id, &norm_type)?;
-        }
         Ok(affected > 0)
     }
 
     pub fn remove_by_id(&self, profile_index: i64, content_id: &str) -> Result<usize, AppError> {
         let id = content_id.trim();
+        let is_srv = is_server_id(id);
         let removed_types: Vec<String> = self.storage.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT content_type FROM library_items WHERE profile_index = ?1 AND content_id = ?2",
-            )?;
-            let rows = stmt.query_map((profile_index, id), |r| r.get::<_, String>(0))?;
-            let mut types = Vec::new();
-            for row in rows {
-                types.push(row?);
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res: Result<Vec<String>, AppError> = (|| {
+                let mut stmt = conn.prepare(
+                    "SELECT content_type FROM library_items WHERE profile_index = ?1 AND content_id = ?2",
+                )?;
+                let rows = stmt.query_map((profile_index, id), |r| r.get::<_, String>(0))?;
+                let mut types = Vec::new();
+                for row in rows {
+                    types.push(row?);
+                }
+                drop(stmt);
+                conn.execute(
+                    "DELETE FROM library_items WHERE profile_index = ?1 AND content_id = ?2",
+                    (profile_index, id),
+                )?;
+                if !is_srv && !types.is_empty() {
+                    mutate_pending_deletes_sql!(conn, profile_index, |keys: &mut Vec<LibrarySyncKey>| {
+                        let mut changed = false;
+                        for t in &types {
+                            let target = library_item_key(id, t);
+                            if !keys
+                                .iter()
+                                .any(|k| library_item_key(&k.content_id, &k.content_type) == target)
+                            {
+                                keys.push(LibrarySyncKey {
+                                    content_id: id.to_owned(),
+                                    content_type: t.clone(),
+                                });
+                                changed = true;
+                            }
+                        }
+                        changed
+                    });
+                }
+                Ok(types)
+            })();
+            match res {
+                Ok(v) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(v)
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-            drop(stmt);
-            conn.execute(
-                "DELETE FROM library_items WHERE profile_index = ?1 AND content_id = ?2",
-                (profile_index, id),
-            )?;
-            Ok(types)
         })?;
-        if !is_server_id(id) {
-            for t in &removed_types {
-                self.record_pending_delete(profile_index, id, t)?;
-            }
-        }
         Ok(removed_types.len())
     }
 
@@ -541,29 +615,49 @@ impl LibraryStore {
         synced_upserts: &[LibrarySyncKey],
         synced_deletes: &[LibrarySyncKey],
     ) -> Result<(), AppError> {
-        self.storage.with_conn(|conn| {
-            for key in synced_upserts {
-                conn.execute(
-                    "UPDATE library_items SET dirty = 0
-                     WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
-                    (profile_index, key.content_id.trim(), normalize_content_type(&key.content_type)),
-                )?;
-            }
-            Ok(())
-        })?;
         if !synced_deletes.is_empty() {
-            let remove_set: HashSet<String> = synced_deletes
-                .iter()
-                .map(|k| library_item_key(&k.content_id, &k.content_type))
-                .collect();
-            let remaining: Vec<LibrarySyncKey> = self
-                .list_pending_deletes(profile_index)?
-                .into_iter()
-                .filter(|k| !remove_set.contains(&library_item_key(&k.content_id, &k.content_type)))
-                .collect();
-            self.save_pending_deletes(profile_index, &remaining)?;
+            self.storage.ensure_profile_exists(profile_index)?;
         }
-        Ok(())
+        self.storage.with_conn(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res: Result<(), AppError> = (|| {
+                for key in synced_upserts {
+                    conn.execute(
+                        "UPDATE library_items SET dirty = 0
+                         WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
+                        (
+                            profile_index,
+                            key.content_id.trim(),
+                            normalize_content_type(&key.content_type),
+                        ),
+                    )?;
+                }
+                if !synced_deletes.is_empty() {
+                    let remove_set: HashSet<String> = synced_deletes
+                        .iter()
+                        .map(|k| library_item_key(&k.content_id, &k.content_type))
+                        .collect();
+                    mutate_pending_deletes_sql!(conn, profile_index, |keys: &mut Vec<LibrarySyncKey>| {
+                        let before = keys.len();
+                        keys.retain(|k| {
+                            !remove_set.contains(&library_item_key(&k.content_id, &k.content_type))
+                        });
+                        keys.len() != before
+                    });
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
+            }
+        })
     }
 
     pub fn load_display_settings(&self, profile_index: i64) -> Result<LibraryDisplaySettings, AppError> {
@@ -737,62 +831,47 @@ impl LibraryStore {
         self.storage
             .set_profile_setting(profile_index, LIBRARY_CUSTOM_LISTS_NAMESPACE, &json)
     }
-
-    fn record_pending_delete(
-        &self,
-        profile_index: i64,
-        content_id: &str,
-        content_type: &str,
-    ) -> Result<(), AppError> {
-        if is_server_id(content_id) {
-            return Ok(());
-        }
-        let mut keys = self.list_pending_deletes(profile_index)?;
-        let target = library_item_key(content_id, content_type);
-        if !keys
-            .iter()
-            .any(|k| library_item_key(&k.content_id, &k.content_type) == target)
-        {
-            keys.push(LibrarySyncKey {
-                content_id: content_id.to_owned(),
-                content_type: content_type.to_owned(),
-            });
-            self.save_pending_deletes(profile_index, &keys)?;
-        }
-        Ok(())
-    }
-
-    fn remove_pending_delete(
-        &self,
-        profile_index: i64,
-        content_id: &str,
-        content_type: &str,
-    ) -> Result<(), AppError> {
-        let mut keys = self.list_pending_deletes(profile_index)?;
-        let target = library_item_key(content_id, content_type);
-        let before = keys.len();
-        keys.retain(|k| library_item_key(&k.content_id, &k.content_type) != target);
-        if keys.len() != before {
-            self.save_pending_deletes(profile_index, &keys)?;
-        }
-        Ok(())
-    }
-
-    fn save_pending_deletes(
-        &self,
-        profile_index: i64,
-        keys: &[LibrarySyncKey],
-    ) -> Result<(), AppError> {
-        let clean: Vec<&LibrarySyncKey> = keys
-            .iter()
-            .filter(|k| !is_server_id(&k.content_id))
-            .collect();
-        self.storage.ensure_profile_exists(profile_index)?;
-        let json = serde_json::to_string(&clean)?;
-        self.storage
-            .set_profile_setting(profile_index, LIBRARY_PENDING_DELETES_NAMESPACE, &json)
-    }
 }
+
+macro_rules! mutate_pending_deletes_sql {
+    ($conn:expr, $profile_index:expr, $mutate:expr) => {{
+        let raw: Option<String> = {
+            let mut stmt = $conn.prepare(
+                "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+            )?;
+            let mut rows =
+                stmt.query_map(($profile_index, LIBRARY_PENDING_DELETES_NAMESPACE), |r| {
+                    r.get::<_, String>(0)
+                })?;
+            match rows.next() {
+                Some(row) => Some(row?),
+                None => None,
+            }
+        };
+        let mut keys: Vec<LibrarySyncKey> = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        keys.retain(|k| !is_server_id(&k.content_id));
+        let changed: bool = ($mutate)(&mut keys);
+        if changed {
+            let clean: Vec<&LibrarySyncKey> = keys
+                .iter()
+                .filter(|k| !is_server_id(&k.content_id))
+                .collect();
+            let json = serde_json::to_string(&clean)?;
+            let now = crate::tmdb::cache::now_unix_ms();
+            $conn.execute(
+                "INSERT INTO profile_settings (profile_index, namespace, payload_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_index, namespace)
+                 DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                ($profile_index, LIBRARY_PENDING_DELETES_NAMESPACE, &json, now),
+            )?;
+        }
+    }};
+}
+use mutate_pending_deletes_sql;
 
 fn validate_item_identity(item: &LibraryItem) -> Result<(), AppError> {
     if item.id.trim().is_empty() {

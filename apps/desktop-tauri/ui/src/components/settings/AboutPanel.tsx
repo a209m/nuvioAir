@@ -91,29 +91,33 @@ export function AboutPanel(props: AboutPanelProps) {
   const [error, setError] = createSignal<string | null>(null);
 
   let disposed = false;
+  let loadModeSeq = 0;
 
   const loadModeData = async (mode: AboutPanelProps["mode"]) => {
+    const seq = ++loadModeSeq;
     setError(null);
     if (mode === "licenses_attributions") {
       setLoading(true);
       try {
         const items = await aboutGetLicenses();
-        if (!disposed) setLicenses(Array.isArray(items) ? items : []);
+        if (!disposed && seq === loadModeSeq) setLicenses(Array.isArray(items) ? items : []);
       } catch (err) {
-        if (!disposed) setError(normalizeError(err));
+        if (!disposed && seq === loadModeSeq) setError(normalizeError(err));
       } finally {
-        if (!disposed) setLoading(false);
+        if (!disposed && seq === loadModeSeq) setLoading(false);
       }
     } else if (mode === "supporters_contributors") {
       setLoading(true);
       try {
         const items = await aboutGetSupporters();
-        if (!disposed) setSupporters(Array.isArray(items) ? items : []);
+        if (!disposed && seq === loadModeSeq) setSupporters(Array.isArray(items) ? items : []);
       } catch (err) {
-        if (!disposed) setError(normalizeError(err));
+        if (!disposed && seq === loadModeSeq) setError(normalizeError(err));
       } finally {
-        if (!disposed) setLoading(false);
+        if (!disposed && seq === loadModeSeq) setLoading(false);
       }
+    } else {
+      setLoading(false);
     }
   };
 

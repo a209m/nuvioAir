@@ -20,7 +20,7 @@ unsafe extern "C" {
 static LOCALE_INIT: Once = Once::new();
 
 /// Enforces C numeric locale once at process startup (before spawning threads) so comma-decimal locales do not fail `mpv_create()`.
-pub fn init_process_locale() {
+pub fn init_process_locale_early() {
     LOCALE_INIT.call_once(|| {
         let locale = c"C";
         unsafe {
@@ -29,9 +29,19 @@ pub fn init_process_locale() {
     });
 }
 
-/// Alias ensuring C numeric locale has been initialized at least once before `mpv_create()`.
+/// Returns whether [`init_process_locale_early`] has completed in this process.
+pub(crate) fn is_process_locale_initialized() -> bool {
+    LOCALE_INIT.is_completed()
+}
+
+/// Backward-compatible alias for [`init_process_locale_early`].
+pub fn init_process_locale() {
+    init_process_locale_early();
+}
+
+/// Legacy alias for [`init_process_locale_early`]; do not call lazily after spawning threads.
 pub fn set_c_numeric_locale() {
-    init_process_locale();
+    init_process_locale_early();
 }
 
 #[repr(C)]
@@ -539,6 +549,15 @@ pub fn candidate_library_paths() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             list.push(dir.join(lib_name));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = dir.parent() {
+                list.push(contents_dir.join("Resources").join(lib_name));
+                list.push(contents_dir.join("Frameworks").join(lib_name));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(usr_dir) = dir.parent() {
+                list.push(usr_dir.join("lib").join(lib_name));
+            }
             // Allow running release/debug binary straight from target/{debug,release} during Phase 0.
             let mut ancestor = dir;
             for _ in 0..3 {

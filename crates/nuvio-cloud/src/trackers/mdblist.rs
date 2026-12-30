@@ -107,6 +107,7 @@ pub struct MdbListClient {
     config: MdbListConfig,
     http: Client,
     storage: Arc<AppStorage>,
+    journal_mutex: tokio::sync::Mutex<()>,
     clock: TrackerClock,
 }
 
@@ -121,6 +122,7 @@ impl MdbListClient {
             config,
             http,
             storage,
+            journal_mutex: tokio::sync::Mutex::new(()),
             clock: system_clock(),
         }
     }
@@ -254,6 +256,14 @@ impl MdbListClient {
         &self,
         profile_id: i64,
     ) -> Result<Vec<MdbListJournalEntry>, TrackerError> {
+        let _guard = self.journal_mutex.lock().await;
+        self.load_journal_locked(profile_id).await
+    }
+
+    async fn load_journal_locked(
+        &self,
+        profile_id: i64,
+    ) -> Result<Vec<MdbListJournalEntry>, TrackerError> {
         let now_ms = (self.clock)();
         let key = format!("p{profile_id}");
         let raw = cache_get_text(&self.storage, MDBLIST_JOURNAL_CACHE_NS, key.clone()).await?;
@@ -275,8 +285,9 @@ impl MdbListClient {
         profile_id: i64,
         entry: MdbListJournalEntry,
     ) -> Result<Vec<MdbListJournalEntry>, TrackerError> {
+        let _guard = self.journal_mutex.lock().await;
         let now_ms = (self.clock)();
-        let mut entries = self.load_journal(profile_id).await?;
+        let mut entries = self.load_journal_locked(profile_id).await?;
         entries.push(entry);
         prune_expired_journal(&mut entries, now_ms);
         self.persist_journal(profile_id, &entries, now_ms).await?;

@@ -673,11 +673,11 @@ pub fn filter_and_sort_debrid_streams(
         .iter()
         .filter(|s| {
             if prefs.cached_only {
-                let not_cached = s
+                let is_cached = s
                     .debrid_cache_status
                     .as_ref()
-                    .is_some_and(|st| st.state == StreamDebridCacheState::NotCached);
-                if not_cached {
+                    .is_some_and(|st| st.state == StreamDebridCacheState::Cached);
+                if !is_cached {
                     return false;
                 }
             }
@@ -872,10 +872,13 @@ fn compare_facts(
                 let base = left.language_rank.cmp(&right.language_rank);
                 if dir { base.reverse() } else { base }
             }
-            DebridStreamSortKey::ReleaseGroup => left
-                .release_group
-                .to_ascii_lowercase()
-                .cmp(&right.release_group.to_ascii_lowercase()),
+            DebridStreamSortKey::ReleaseGroup => {
+                let base = left
+                    .release_group
+                    .to_ascii_lowercase()
+                    .cmp(&right.release_group.to_ascii_lowercase());
+                if dir { base } else { base.reverse() }
+            }
         };
         if ord != Ordering::Equal {
             return ord;

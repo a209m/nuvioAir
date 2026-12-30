@@ -66,9 +66,15 @@ pub const COMPANION_EVENTS: &[&str] = &["chat", "media", "member_left", "ended"]
 /// `/realtime/v1?nuvio_realtime=1&apikey=<key>&vsn=1.0.0`.
 pub fn realtime_url(backend_url: &str, api_key: &str) -> String {
     let base = normalize_base_url(backend_url);
-    let ws_base = if let Some(rest) = base.get(8..).filter(|_| base[..8].eq_ignore_ascii_case("https://")) {
+    let ws_base = if let Some(rest) = base
+        .get(8..)
+        .filter(|_| base.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+    {
         format!("wss://{rest}")
-    } else if let Some(rest) = base.get(7..).filter(|_| base[..7].eq_ignore_ascii_case("http://")) {
+    } else if let Some(rest) = base
+        .get(7..)
+        .filter(|_| base.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+    {
         format!("ws://{rest}")
     } else {
         base
@@ -96,16 +102,56 @@ pub fn watch_party_topic(party_id: &str) -> String {
 }
 
 fn scrub_url_secrets(raw: &str) -> String {
+    const SECRET_KEYS: &[&str] = &[
+        "apikey=",
+        "api_key=",
+        "access_token=",
+        "refresh_token=",
+        "token=",
+        "auth=",
+        "authorization=",
+        "password=",
+        "secret=",
+        "client_secret=",
+        "sig=",
+        "signature=",
+        "jwt=",
+        "session=",
+        "cookie=",
+        "x-api-key=",
+        "x-emby-token=",
+        "x-plex-token=",
+        "code=",
+    ];
     let mut out = raw.to_owned();
-    for key in ["apikey=", "access_token=", "token="] {
-        let mut start = 0usize;
-        while let Some(rel) = out[start..].find(key) {
-            let val_start = start + rel + key.len();
+    for key in SECRET_KEYS {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(key) else {
+                break;
+            };
+            let key_start = search_from + rel;
+            let at_boundary = key_start == 0
+                || out[..key_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| {
+                        c == '?'
+                            || c == '&'
+                            || c.is_ascii_whitespace()
+                            || matches!(c, '(' | '\'' | '"')
+                    });
+            let val_start = key_start + key.len();
+            if !at_boundary {
+                search_from = val_start;
+                continue;
+            }
             let val_end = out[val_start..]
-                .find(['&', ' ', '\'', '"', ')'])
+                .find(['&', '#', ' ', '\'', '"', ')'])
                 .map_or(out.len(), |off| val_start + off);
             out.replace_range(val_start..val_end, "[REDACTED]");
-            start = val_start + "[REDACTED]".len();
+            search_from = val_start + "[REDACTED]".len();
         }
     }
     out
@@ -178,6 +224,7 @@ pub struct PhoenixRealtimeClient {
     reconnect_delay: Duration,
     reconnect_attempt: AtomicU32,
     tracker: Arc<Mutex<PhoenixHeartbeatTracker>>,
+    connect_mutex: Mutex<()>,
     sink: Mutex<Option<WsSink>>,
     stream: Mutex<Option<WsStreamHalf>>,
     disconnect_token: std::sync::Mutex<CancellationToken>,
@@ -194,6 +241,7 @@ impl PhoenixRealtimeClient {
             reconnect_delay,
             reconnect_attempt: AtomicU32::new(0),
             tracker: Arc::new(Mutex::new(PhoenixHeartbeatTracker::default())),
+            connect_mutex: Mutex::new(()),
             sink: Mutex::new(None),
             stream: Mutex::new(None),
             disconnect_token: std::sync::Mutex::new(CancellationToken::new()),
@@ -219,6 +267,11 @@ impl PhoenixRealtimeClient {
 
     /// Connects (or reconnects) and replays any unanswered Phoenix heartbeat verbatim.
     pub async fn connect(&self) -> Result<(), AppError> {
+        let _connect_guard = self.connect_mutex.lock().await;
+        self.connect_locked().await
+    }
+
+    async fn connect_locked(&self) -> Result<(), AppError> {
         ensure_rustls_ring_provider();
         let url = self.url.read().await.clone();
         let (mut ws, _resp) = connect_async(&url)
@@ -245,6 +298,7 @@ impl PhoenixRealtimeClient {
     }
 
     pub async fn reconnect(&self) -> Result<(), AppError> {
+        let _connect_guard = self.connect_mutex.lock().await;
         self.disconnect().await;
         if !self.reconnect_delay.is_zero() {
             let attempt = self.reconnect_attempt.load(Ordering::Acquire);
@@ -252,7 +306,7 @@ impl PhoenixRealtimeClient {
             let delay = reconnect_backoff_delay_from_base(self.reconnect_delay, attempt, jitter_ms);
             tokio::time::sleep(delay).await;
         }
-        match self.connect().await {
+        match self.connect_locked().await {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.reconnect_attempt.fetch_add(1, Ordering::AcqRel);
@@ -264,16 +318,17 @@ impl PhoenixRealtimeClient {
     pub async fn send(&self, msg: &RealtimeMessage) -> Result<(), AppError> {
         let text = serde_json::to_string(msg)?;
         {
-            self.tracker.lock().await.on_send(msg);
+            let mut guard = self.sink.lock().await;
+            let ws_sink = guard
+                .as_mut()
+                .ok_or_else(|| AppError::Network("realtime WebSocket not connected".to_owned()))?;
+            ws_sink
+                .send(Message::Text(text.into()))
+                .await
+                .map_err(|e| AppError::Network(format!("realtime WS send failed: {e}")))?;
         }
-        let mut guard = self.sink.lock().await;
-        let ws_sink = guard
-            .as_mut()
-            .ok_or_else(|| AppError::Network("realtime WebSocket not connected".to_owned()))?;
-        ws_sink
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(|e| AppError::Network(format!("realtime WS send failed: {e}")))
+        self.tracker.lock().await.on_send(msg);
+        Ok(())
     }
 
     pub async fn send_heartbeat(&self, ref_id: impl Into<String>) -> Result<(), AppError> {
@@ -330,6 +385,7 @@ impl PhoenixRealtimeClient {
         if let Ok(tok) = self.disconnect_token.lock() {
             tok.cancel();
         }
+        *self.stream.lock().await = None;
         if let Some(mut ws_sink) = self.sink.lock().await.take() {
             let _ = ws_sink.close().await;
         }
@@ -380,5 +436,28 @@ mod tests {
         assert_eq!(reconnect_backoff_delay_with_jitter(0, 500), Duration::from_millis(3_500));
         assert_eq!(reconnect_backoff_delay_with_jitter(1, 0), Duration::from_secs(6));
         assert_eq!(reconnect_backoff_delay_with_jitter(5, 1_000), MAX_RECONNECT_DELAY);
+    }
+
+    #[test]
+    fn realtime_url_handles_multibyte_utf8_without_panicking() {
+        for raw in [
+            "aaaaaaaé",
+            "aaaaaaéé",
+            "ééééé",
+            "🚀https://example.supabase.co",
+            "http://é",
+            "https://é",
+        ] {
+            let out = realtime_url(raw, "k");
+            assert!(out.ends_with("/realtime/v1/websocket?nuvio_realtime=1&apikey=k&vsn=1.0.0"));
+        }
+        assert_eq!(
+            realtime_url("HTTPS://example.supabase.co", "k"),
+            "wss://example.supabase.co/realtime/v1/websocket?nuvio_realtime=1&apikey=k&vsn=1.0.0"
+        );
+        assert_eq!(
+            realtime_url("HTTP://example.supabase.co", "k"),
+            "ws://example.supabase.co/realtime/v1/websocket?nuvio_realtime=1&apikey=k&vsn=1.0.0"
+        );
     }
 }

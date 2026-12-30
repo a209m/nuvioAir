@@ -157,19 +157,35 @@ pub fn effective_min_size(aspect: f32, min: MinPipSize) -> (i32, i32) {
     (eff_w, eff_h)
 }
 
-/// Computes default bottom-right anchored PiP bounds inside `work_area` with `DEFAULT_INSET_PX`.
+/// Computes default bottom-right anchored PiP bounds inside `work_area` with `DEFAULT_INSET_PX`,
+/// scaling uniformly by `aspect` when the work area is smaller than the default footprint.
 pub fn default_pip_bounds(work_area: WorkArea, aspect: f32) -> PipBounds {
     let ratio = sanitize_aspect(aspect) as f64;
     let (eff_w, eff_h) = effective_min_size(aspect, MinPipSize::default());
-    let width = DEFAULT_PIP_WIDTH.max(eff_w);
-    let height = ((width as f64 / ratio).round() as i32).max(eff_h);
+    let mut width = DEFAULT_PIP_WIDTH.max(eff_w);
+    let mut height = ((width as f64 / ratio).round() as i32).max(eff_h);
+    let avail_w = (work_area.width - DEFAULT_INSET_PX * 2)
+        .max(1)
+        .min(work_area.width.max(1));
+    let avail_h = (work_area.height - DEFAULT_INSET_PX * 2)
+        .max(1)
+        .min(work_area.height.max(1));
+    if width > avail_w || height > avail_h {
+        let scale = (avail_w as f64 / width as f64).min(avail_h as f64 / height as f64);
+        width = ((width as f64 * scale).floor() as i32).max(1);
+        height = ((width as f64 / ratio).round() as i32).max(1);
+        if height > avail_h {
+            height = avail_h;
+            width = ((height as f64 * ratio).round() as i32).clamp(1, avail_w);
+        }
+    }
     let raw = PipBounds {
         x: work_area.right() - width - DEFAULT_INSET_PX,
         y: work_area.bottom() - height - DEFAULT_INSET_PX,
         width,
         height,
     };
-    clamp_pip_bounds(raw, work_area, MinPipSize::default())
+    clamp_pip_bounds(raw, work_area, MinPipSize { width: 1, height: 1 })
 }
 
 /// Clamps PiP size and position strictly inside the monitor `work_area`.
@@ -227,7 +243,7 @@ pub fn aspect_locked_resize(
             let (w, h) = from_width(cur_w);
             PipBounds {
                 x: right - w,
-                y: bottom - h,
+                y: new_rect.y,
                 width: w,
                 height: h,
             }
@@ -444,8 +460,26 @@ impl PipState {
             return None;
         }
         let aspect = self.aspect.load();
-        let resized = aspect_locked_resize(edge, new_rect, aspect, MinPipSize::default());
-        self.bounds = clamp_pip_bounds(resized, work_area, MinPipSize::default());
+        let mut resized = aspect_locked_resize(edge, new_rect, aspect, MinPipSize::default());
+        let max_w = work_area.width.max(1);
+        let max_h = work_area.height.max(1);
+        let min_for_clamp = if resized.width > max_w || resized.height > max_h {
+            let ratio = sanitize_aspect(aspect) as f64;
+            let scale = (max_w as f64 / resized.width as f64)
+                .min(max_h as f64 / resized.height as f64);
+            let mut w = ((resized.width as f64 * scale).floor() as i32).clamp(1, max_w);
+            let mut h = ((w as f64 / ratio).round() as i32).max(1);
+            if h > max_h {
+                h = max_h;
+                w = ((h as f64 * ratio).round() as i32).clamp(1, max_w);
+            }
+            resized.width = w;
+            resized.height = h;
+            MinPipSize { width: 1, height: 1 }
+        } else {
+            MinPipSize::default()
+        };
+        self.bounds = clamp_pip_bounds(resized, work_area, min_for_clamp);
         Some(self.bounds)
     }
 }

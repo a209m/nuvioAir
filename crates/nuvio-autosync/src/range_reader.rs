@@ -306,7 +306,6 @@ impl RangeSource for HttpRangeSource {
         let range_value = format!("bytes={start}-{end}");
 
         let mut current_url = self.url.clone();
-        let initial_origin = origin_tuple(&self.url);
         let mut drop_auth = false;
         let mut hops = 0usize;
 
@@ -317,7 +316,7 @@ impl RangeSource for HttpRangeSource {
                 .header(RANGE, &range_value)
                 .header(ACCEPT_ENCODING, "identity");
             for (name, value) in &self.headers {
-                if drop_auth && name.eq_ignore_ascii_case("authorization") {
+                if drop_auth && is_sensitive_redirect_header(name) {
                     continue;
                 }
                 if name.eq_ignore_ascii_case(HOST.as_str())
@@ -361,7 +360,7 @@ impl RangeSource for HttpRangeSource {
                 })?;
                 let validated =
                     validate_url_for_ssrf(next_url.as_str(), self.allow_private_network)?;
-                if origin_tuple(&validated) != initial_origin {
+                if current_url.origin() != validated.origin() {
                     drop_auth = true;
                 }
                 current_url = validated;
@@ -435,12 +434,8 @@ impl RangeSource for HttpRangeSource {
     }
 }
 
-fn origin_tuple(url: &Url) -> (&str, &str, Option<u16>) {
-    (
-        url.scheme(),
-        url.host_str().unwrap_or(""),
-        url.port_or_known_default(),
-    )
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    nuvio_core::is_sensitive_redirect_header(name)
 }
 
 /// In-memory `RangeSource` for deterministic unit and integration testing.
@@ -635,4 +630,153 @@ pub async fn load_container_index_cached(
     cache
         .load_or_fetch(&key, || load_container_index(http))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{HttpRangeSource, RangeSource};
+
+    async fn read_http_headers(stream: &mut tokio::net::TcpStream) -> HashMap<String, String> {
+        let mut buf = vec![0u8; 4096];
+        let mut total = 0usize;
+        loop {
+            let n = stream.read(&mut buf[total..]).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") || total == buf.len() {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&buf[..total]);
+        text.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect()
+    }
+
+    fn auth_headers() -> HashMap<String, String> {
+        HashMap::from([
+            ("Authorization".to_owned(), "Bearer tok".to_owned()),
+            ("Proxy-Authorization".to_owned(), "Basic px".to_owned()),
+            ("Cookie".to_owned(), "sid=abc".to_owned()),
+            ("X-Api-Key".to_owned(), "key1".to_owned()),
+            ("X-Emby-Authorization".to_owned(), "MediaBrowser Token=\"emby1\"".to_owned()),
+            ("X-Emby-Token".to_owned(), "emby1".to_owned()),
+            ("X-MediaBrowser-Token".to_owned(), "mb1".to_owned()),
+            ("X-Plex-Token".to_owned(), "plex1".to_owned()),
+            ("X-Profile-Token".to_owned(), "prof1".to_owned()),
+            ("X-Profile-Id".to_owned(), "pid1".to_owned()),
+            ("X-Keep".to_owned(), "visible".to_owned()),
+        ])
+    }
+
+    #[test]
+    fn url_origin_matches_default_ports() {
+        let a = Url::parse("https://example.com/a").unwrap();
+        let b = Url::parse("https://example.com:443/b").unwrap();
+        let c = Url::parse("https://example.com:8443/b").unwrap();
+        assert_eq!(a.origin(), b.origin());
+        assert_ne!(a.origin(), c.origin());
+    }
+
+    #[tokio::test]
+    async fn same_origin_redirect_keeps_headers_and_cross_origin_strips_sensitive_headers() {
+        let same_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let same_addr = same_listener.local_addr().unwrap();
+        let same_server = tokio::spawn(async move {
+            // First hop: 302 to same origin.
+            let (mut s1, _) = same_listener.accept().await.unwrap();
+            let _ = read_http_headers(&mut s1).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{same_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s1.write_all(resp.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // Second hop: return captured headers.
+            let (mut s2, _) = same_listener.accept().await.unwrap();
+            let hdrs = read_http_headers(&mut s2).await;
+            s2.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+            )
+            .await
+            .unwrap();
+            hdrs
+        });
+
+        let src_same =
+            HttpRangeSource::new(&format!("http://{same_addr}/start"), auth_headers(), true)
+                .unwrap();
+        let _ = src_same.fetch_range(0, 4).await.unwrap();
+        let same_hdrs = same_server.await.unwrap();
+        for h in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "x-emby-authorization",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-plex-token",
+            "x-profile-token",
+            "x-profile-id",
+            "x-keep",
+        ] {
+            assert!(same_hdrs.contains_key(h), "same-origin dropped {h}");
+        }
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let origin_server = tokio::spawn(async move {
+            let (mut s, _) = origin_listener.accept().await.unwrap();
+            let _ = read_http_headers(&mut s).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let target_server = tokio::spawn(async move {
+            let (mut s, _) = target_listener.accept().await.unwrap();
+            let hdrs = read_http_headers(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+            )
+            .await
+            .unwrap();
+            hdrs
+        });
+
+        let src_cross =
+            HttpRangeSource::new(&format!("http://{origin_addr}/start"), auth_headers(), true)
+                .unwrap();
+        let _ = src_cross.fetch_range(0, 4).await.unwrap();
+        origin_server.await.unwrap();
+        let cross_hdrs = target_server.await.unwrap();
+        for h in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "x-emby-authorization",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-plex-token",
+            "x-profile-token",
+            "x-profile-id",
+        ] {
+            assert!(!cross_hdrs.contains_key(h), "cross-origin leaked {h}");
+        }
+        assert_eq!(cross_hdrs.get("x-keep").map(String::as_str), Some("visible"));
+    }
 }

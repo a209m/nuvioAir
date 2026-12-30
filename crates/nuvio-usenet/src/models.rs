@@ -94,6 +94,10 @@ static URL_REDACT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static KEY_REF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{indexer-key:([^}]+)\}").expect("valid key ref regex"));
 
+static QUERY_API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)([?&](?:apikey|api_key)=)([^&#]*)").expect("valid query apikey regex")
+});
+
 static SESSION_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^http://127\.0\.0\.1:(\d{1,5})/stream/[0-9a-f]{48}/")
         .expect("valid session url regex")
@@ -688,10 +692,7 @@ impl UsenetIndexer {
         if self.api_key.is_empty() {
             return text.to_owned();
         }
-        let token = self.redacted_key_token();
-        let replaced = text.replace(&self.api_key, &token);
-        let encoded = encode_url_component(&self.api_key);
-        replaced.replace(&encoded, &token)
+        replace_api_key_variants(text, &self.api_key, &self.redacted_key_token())
     }
 
     pub fn without_secret(&self) -> Self {
@@ -1033,6 +1034,85 @@ impl UsenetSourceConfiguration {
     }
 }
 
+/// Replaces raw and percent-encoded variants (case-insensitive hex escapes) of `key`.
+fn replace_api_key_variants(text: &str, key: &str, replacement: &str) -> String {
+    if key.is_empty() {
+        return text.to_owned();
+    }
+    let mut pattern = String::with_capacity(key.len() * 6);
+    let mut utf8_buf = [0u8; 4];
+    for ch in key.chars() {
+        let raw: &str = ch.encode_utf8(&mut utf8_buf);
+        let encoded = encode_url_component(raw);
+        if encoded == raw {
+            pattern.push_str(&regex::escape(raw));
+        } else {
+            pattern.push_str("(?:");
+            pattern.push_str(&regex::escape(raw));
+            pattern.push('|');
+            push_case_insensitive_percent(&mut pattern, &encoded);
+            pattern.push(')');
+        }
+    }
+    match Regex::new(&pattern) {
+        Ok(re) => re
+            .replace_all(text, regex::NoExpand(replacement))
+            .into_owned(),
+        Err(_) => {
+            let replaced = text.replace(key, replacement);
+            let encoded = encode_url_component(key);
+            if encoded.is_empty() {
+                replaced
+            } else {
+                replaced.replace(&encoded, replacement)
+            }
+        }
+    }
+}
+
+fn push_case_insensitive_percent(out: &mut String, encoded: &str) {
+    let bytes = encoded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            out.push('%');
+            for &hex_byte in &bytes[i + 1..i + 3] {
+                if hex_byte.is_ascii_alphabetic() {
+                    out.push('[');
+                    out.push(hex_byte.to_ascii_lowercase() as char);
+                    out.push(hex_byte.to_ascii_uppercase() as char);
+                    out.push(']');
+                } else {
+                    out.push(hex_byte as char);
+                }
+            }
+            i += 3;
+        } else {
+            out.push_str(&regex::escape(&(bytes[i] as char).to_string()));
+            i += 1;
+        }
+    }
+}
+
+fn scrub_remaining_api_key_params(url: &str) -> String {
+    QUERY_API_KEY_RE
+        .replace_all(url, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let val = &caps[2];
+            if val.is_empty()
+                || val == "[REDACTED]"
+                || KEY_REF_RE
+                    .find(val)
+                    .is_some_and(|m| m.start() == 0 && m.end() == val.len())
+            {
+                caps[0].to_owned()
+            } else {
+                format!("{prefix}[REDACTED]")
+            }
+        })
+        .into_owned()
+}
+
 /// Replaces API keys in persisted NZB links with `{indexer-key:<id>}` placeholders.
 pub struct UsenetKeptLinks;
 
@@ -1041,12 +1121,13 @@ impl UsenetKeptLinks {
         let mut indexers: Vec<&UsenetIndexer> = config
             .indexers
             .iter()
-            .filter(|i| i.api_key.len() >= MIN_REFERENCED_KEY_LEN)
+            .filter(|i| !i.api_key.is_empty() && i.api_key.len() >= MIN_REFERENCED_KEY_LEN)
             .collect();
         indexers.sort_by(|a, b| b.api_key.len().cmp(&a.api_key.len()));
-        indexers.into_iter().fold(nzb_url.to_owned(), |url, indexer| {
-            url.replace(&indexer.api_key, &indexer.redacted_key_token())
-        })
+        let replaced = indexers.into_iter().fold(nzb_url.to_owned(), |url, indexer| {
+            replace_api_key_variants(&url, &indexer.api_key, &indexer.redacted_key_token())
+        });
+        scrub_remaining_api_key_params(&replaced)
     }
 
     pub fn with_api_keys(stored: &str, config: &UsenetSourceConfiguration) -> Option<String> {
@@ -1201,5 +1282,66 @@ mod tests {
             UsenetMemoryProfile::Balanced
         );
         assert_eq!(UsenetMemoryProfile::Balanced.memory_mib(), 144);
+    }
+
+    #[test]
+    fn api_key_redaction_handles_percent_encoding_and_empty_keys() {
+        let special_key = "ab+cd/ef=12";
+        let idx = UsenetIndexer {
+            id: "idx1".to_owned(),
+            api_key: special_key.to_owned(),
+            ..UsenetIndexer::default()
+        };
+        let empty_idx = UsenetIndexer {
+            id: "empty".to_owned(),
+            api_key: String::new(),
+            ..UsenetIndexer::default()
+        };
+        let cfg = UsenetSourceConfiguration {
+            indexers: vec![empty_idx.clone(), idx.clone()],
+            ..UsenetSourceConfiguration::default()
+        };
+
+        // Empty key must leave text untouched.
+        assert_eq!(
+            empty_idx.scrub_api_key("https://example.test/api?t=get"),
+            "https://example.test/api?t=get"
+        );
+
+        let raw = "https://example.test/api?t=get&apikey=ab+cd/ef=12&id=9";
+        let upper = "https://example.test/api?t=get&apikey=ab%2Bcd%2Fef%3D12&id=9";
+        let lower = "https://example.test/api?t=get&api_key=ab%2bcd%2fef%3d12&id=9";
+        let mixed = "https://example.test/api?t=get&apikey=ab%2bcd/ef%3D12&id=9";
+        for url in [raw, upper, lower, mixed] {
+            let scrubbed = UsenetKeptLinks::without_api_keys(url, &cfg);
+            assert!(
+                scrubbed.contains("{indexer-key:idx1}"),
+                "missing placeholder for {url}: {scrubbed}"
+            );
+            assert!(!scrubbed.contains("ab+cd"), "raw key leaked: {scrubbed}");
+            assert!(!scrubbed.contains("%2b"), "lowercase encoded leaked: {scrubbed}");
+            assert!(!scrubbed.contains("%2B"), "uppercase encoded leaked: {scrubbed}");
+            assert_eq!(idx.scrub_api_key(url).contains("{indexer-key:idx1}"), true);
+        }
+
+        // Unmatched / short apikey query params must still be scrubbed.
+        assert_eq!(
+            UsenetKeptLinks::without_api_keys("https://example.test/api?t=get&apikey=short+1&id=9", &cfg),
+            "https://example.test/api?t=get&apikey=[REDACTED]&id=9"
+        );
+        assert_eq!(
+            UsenetKeptLinks::without_api_keys("https://example.test/api?t=get&API_KEY=xyz%2b1", &cfg),
+            "https://example.test/api?t=get&API_KEY=[REDACTED]"
+        );
+
+        // Config with only empty key must not corrupt URL.
+        let empty_cfg = UsenetSourceConfiguration {
+            indexers: vec![empty_idx],
+            ..UsenetSourceConfiguration::default()
+        };
+        assert_eq!(
+            UsenetKeptLinks::without_api_keys("https://example.test/get?id=9", &empty_cfg),
+            "https://example.test/get?id=9"
+        );
     }
 }

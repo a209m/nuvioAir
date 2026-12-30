@@ -65,7 +65,7 @@ use nuvio_catalog::{
     PosterShape, TmdbEntityBrowseData, TmdbEntityKind, TmdbEntityMediaType, TmdbEntityRailType,
     TmdbSettings,
 };
-use nuvio_cloud::{LibrarySyncItem, WatchedItemRecord};
+use nuvio_cloud::{LibrarySyncItem, LibrarySyncKey, WatchedDeleteKey, WatchedItemRecord};
 use nuvio_core::{AppError, AppStorage, redact_sensitive};
 use nuvio_streams::{AddonClient, AddonRepository, ManagedAddon};
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::facade::{AppFacade, RemoteImageFetchRequest, fetch_remote_image_with_client};
+use crate::facade::{AppFacade, CancelMapGuard, RemoteImageFetchRequest, fetch_remote_image_with_client};
 
 const NS_HOME_SETTINGS: &str = "home_catalog_settings";
 const NS_CW_ENRICHMENT: &str = "continue_watching_enrichment";
@@ -2081,6 +2081,7 @@ fn entity_rail_title(rail_type: TmdbEntityRailType) -> &'static str {
 fn entity_browse_to_dto(data: TmdbEntityBrowseData, media_type: TmdbEntityMediaType, page: u32, has_more: bool) -> EntityBrowseDto {
     let available_media_types = match data.header.kind {
         TmdbEntityKind::Network => vec![TmdbEntityMediaType::Tv],
+        TmdbEntityKind::Collection => vec![TmdbEntityMediaType::Movie],
         TmdbEntityKind::Company => vec![TmdbEntityMediaType::Movie, TmdbEntityMediaType::Tv],
     };
     let item_count = data.rails.iter().map(|r| r.items.len()).max();
@@ -3467,6 +3468,50 @@ impl AppFacade {
         }
     }
 
+    pub(crate) fn schedule_library_delete(&self, profile_index: i64, keys: Vec<LibrarySyncKey>) {
+        if !self.auth_repo.state().is_registered_authenticated() {
+            return;
+        }
+        let filtered: Vec<LibrarySyncKey> = keys
+            .into_iter()
+            .filter(|k| !is_server_id(&k.content_id))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.state.lock().ok().and_then(|g| g.runtime_handle.clone()));
+        if let Some(h) = handle {
+            let sync = Arc::clone(&self.sync_manager.services().library);
+            h.spawn(async move {
+                let _ = sync.delete_items(profile_index as i32, &filtered).await;
+            });
+        }
+    }
+
+    pub(crate) fn schedule_watched_delete(&self, profile_index: i64, keys: Vec<WatchedDeleteKey>) {
+        if !self.auth_repo.state().is_registered_authenticated() {
+            return;
+        }
+        let filtered: Vec<WatchedDeleteKey> = keys
+            .into_iter()
+            .filter(|k| !is_server_id(&k.content_id))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.state.lock().ok().and_then(|g| g.runtime_handle.clone()));
+        if let Some(h) = handle {
+            let sync = Arc::clone(&self.sync_manager.services().watched);
+            h.spawn(async move {
+                let _ = sync.delete_items(profile_index as i32, &filtered).await;
+            });
+        }
+    }
+
     fn alloc_launch_id(&self) -> i64 {
         self.next_launch_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -4489,6 +4534,11 @@ impl AppFacade {
         if let Ok(mut map) = self.active_search_cancels.lock() {
             map.insert(req_id, token.clone());
         }
+        let cancel_guard = CancelMapGuard::new(
+            Arc::clone(&self.active_search_cancels),
+            req_id,
+            token.clone(),
+        );
 
         let source = self.catalog_source(profile_index);
         let descriptors = source.list_catalog_descriptors().await.unwrap_or_default();
@@ -4507,11 +4557,11 @@ impl AppFacade {
         let stored = load_stored_home_settings(&self.storage, profile_index);
         let hide_unreleased = stored.settings.hide_unreleased_content;
         let on_section = Arc::new(on_section);
-        let active_cancels = Arc::clone(&self.active_search_cancels);
         let cancel_for_task = token.clone();
         let query_for_task = trimmed.clone();
 
         tokio::spawn(async move {
+            let _cancel_guard = cancel_guard;
             let (tx, mut rx) = mpsc::channel::<IndexedSearchSection>(32);
             let fwd_cb = Arc::clone(&on_section);
             let fwd_token = cancel_for_task.clone();
@@ -4539,9 +4589,7 @@ impl AppFacade {
                 batch = stream_search(source, &query_for_task, hide_unreleased, today, now_ms, tx) => Some(batch),
             };
             let _ = fwd.await;
-            if let Ok(mut map) = active_cancels.lock() {
-                map.remove(&req_id);
-            }
+            drop(_cancel_guard);
             if !cancel_for_task.is_cancelled() {
                 let (empty_state_reason, error_message) = match batch_opt {
                     Some(batch) => (batch.empty_state_reason, batch.error_message),
@@ -4842,6 +4890,14 @@ impl AppFacade {
         };
         let _ = format_meta_release_line;
 
+        let stream_autoplay_enabled = self
+            .storage
+            .get_profile_setting(profile_index, crate::phase8::NS_PLAYBACK_CLOUD_SETTINGS)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("auto_play_next_episode").and_then(Value::as_bool))
+            .unwrap_or(true);
         Ok(MetaDetailsDto {
             meta: meta_inner,
             settings: meta_settings_to_dto(&meta_settings, season_view_mode, &meta_extra),
@@ -4858,7 +4914,7 @@ impl AppFacade {
             shuffle_include_watched,
             dominant_color_hex,
             rating_available,
-            stream_autoplay_enabled: true,
+            stream_autoplay_enabled,
             has_library_tracking_removal_warning,
         })
     }
@@ -5222,9 +5278,18 @@ impl AppFacade {
         content_id: &str,
     ) -> Result<(), AppError> {
         let profile_index = self.active_profile_index();
-        let _ = self
+        let removed = self
             .library_store
             .remove_item(profile_index, content_id, content_type)?;
+        if removed {
+            self.schedule_library_delete(
+                profile_index,
+                vec![LibrarySyncKey {
+                    content_id: content_id.to_owned(),
+                    content_type: content_type.to_owned(),
+                }],
+            );
+        }
         Ok(())
     }
 
@@ -5300,6 +5365,14 @@ impl AppFacade {
                 )?;
                 Ok(())
             })?;
+            self.schedule_watched_delete(
+                profile_index,
+                vec![WatchedDeleteKey {
+                    content_id: req.content_id,
+                    season: req.season,
+                    episode: req.episode,
+                }],
+            );
         }
         self.invalidate_home_cache();
         Ok(())
@@ -5325,6 +5398,10 @@ impl AppFacade {
             false,
             now,
         )?;
+        if count > 0 {
+            let dirty = self.load_dirty_watched_for_content(profile_index, content_id, None);
+            self.schedule_watched_push(profile_index, dirty);
+        }
         self.invalidate_home_cache();
         Ok(count as u32)
     }
@@ -5337,6 +5414,27 @@ impl AppFacade {
     ) -> Result<u32, AppError> {
         let profile_index = self.active_profile_index();
         if !watched {
+            let to_delete: Vec<WatchedDeleteKey> = self
+                .storage
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT content_id, season, episode FROM watched_items
+                         WHERE profile_index = ?1 AND content_id = ?2 AND season = ?3 AND provider = 'local'",
+                    )?;
+                    let rows = stmt.query_map((profile_index, content_id, season), |r| {
+                        Ok(WatchedDeleteKey {
+                            content_id: r.get(0)?,
+                            season: r.get(1)?,
+                            episode: r.get(2)?,
+                        })
+                    })?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row?);
+                    }
+                    Ok(out)
+                })
+                .unwrap_or_default();
             let count = self.storage.with_conn(|conn| {
                 conn.execute(
                     "DELETE FROM watched_items
@@ -5345,6 +5443,9 @@ impl AppFacade {
                 )
                 .map_err(AppError::from)
             })?;
+            if !to_delete.is_empty() {
+                self.schedule_watched_delete(profile_index, to_delete);
+            }
             self.invalidate_home_cache();
             return Ok(count as u32);
         }
@@ -5359,8 +5460,46 @@ impl AppFacade {
             &details,
             now,
         )?;
+        if count > 0 {
+            let dirty = self.load_dirty_watched_for_content(profile_index, content_id, Some(season));
+            self.schedule_watched_push(profile_index, dirty);
+        }
         self.invalidate_home_cache();
         Ok(count as u32)
+    }
+
+    fn load_dirty_watched_for_content(
+        &self,
+        profile_index: i64,
+        content_id: &str,
+        season: Option<i32>,
+    ) -> Vec<WatchedItemRecord> {
+        self.storage
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT content_id, content_type, title, season, episode, watched_at
+                     FROM watched_items
+                     WHERE profile_index = ?1 AND content_id = ?2 AND provider = 'local'
+                       AND dirty != 0 AND (?3 IS NULL OR season = ?3)",
+                )?;
+                let rows = stmt.query_map((profile_index, content_id, season), |r| {
+                    Ok(WatchedItemRecord {
+                        content_id: r.get(0)?,
+                        content_type: r.get(1)?,
+                        title: r.get(2)?,
+                        season: r.get(3)?,
+                        episode: r.get(4)?,
+                        watched_at: r.get(5)?,
+                        dirty: true,
+                    })
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .unwrap_or_default()
     }
 
     async fn fetch_series_episodes_for_bulk(&self, content_id: &str) -> Vec<ResolvedEpisode> {

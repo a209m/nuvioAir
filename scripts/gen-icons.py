@@ -249,7 +249,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    generate_icons(args.ref_drawables, args.out_dir, args.tauri_icons_dir)
     if args.verify:
         errors = verify_outputs(args.out_dir, args.tauri_icons_dir)
         if errors:
@@ -257,9 +256,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAIL: {err}", file=sys.stderr)
             return 1
         print(
-            f"OK: generated and verified {len(COLORWAYS)} colorways "
+            f"OK: verified {len(COLORWAYS)} colorways "
             f"({len(COLORWAYS) * 3} files in {args.out_dir})."
         )
+        return 0
+    generate_icons(args.ref_drawables, args.out_dir, args.tauri_icons_dir)
     return 0
 
 

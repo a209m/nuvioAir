@@ -355,12 +355,16 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
             }
         }
 
-        let resp_url = resp.url().to_string();
+        let resp_url = redact_sensitive(&resp.url().to_string());
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("").to_owned();
         let mut resp_headers = BTreeMap::new();
+        let conn_tokens = connection_header_tokens(resp.headers());
         for (name, value) in resp.headers() {
             let key = name.as_str().to_ascii_lowercase();
+            if is_hop_by_hop_header(&key) || conn_tokens.iter().any(|t| t == &key) {
+                continue;
+            }
             let val_str = String::from_utf8_lossy(value.as_bytes());
             let truncated = truncate_chars(&val_str, MAX_FETCH_HEADER_VALUE_CHARS);
             resp_headers
@@ -432,17 +436,61 @@ fn decode_text_with_content_type(raw: &[u8], content_type: Option<&str>) -> Stri
     String::from_utf8_lossy(raw).into_owned()
 }
 
+fn is_hop_by_hop_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+    )
+}
+
+fn connection_header_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(HeaderName::from_static("connection"))
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 fn parse_request_headers(headers_json: &str) -> HeaderMap {
     let mut map = HeaderMap::new();
     let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(headers_json) else {
         return map;
     };
+    let mut extra_hop_by_hop = Vec::new();
+    for (k, v) in &entries {
+        if k.trim().eq_ignore_ascii_case("connection")
+            && let Some(val_str) = v.as_str()
+        {
+            for token in val_str.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    extra_hop_by_hop.push(t);
+                }
+            }
+        }
+    }
     for (k, v) in entries {
+        let trimmed = k.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || extra_hop_by_hop.iter().any(|t| t == &lower) {
+            continue;
+        }
         let Some(val_str) = v.as_str() else {
             continue;
         };
         if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.trim().as_bytes()),
+            HeaderName::from_bytes(trimmed.as_bytes()),
             HeaderValue::from_str(val_str),
         ) {
             map.insert(name, val);

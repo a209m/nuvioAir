@@ -248,6 +248,20 @@ pub fn shared_ssrf_http_client(allow_private_network: bool) -> Result<Client, Ap
     Ok(slot.get_or_init(|| built).clone())
 }
 
+/// Returns true for authentication, cookie, and profile headers that must be stripped on cross-origin redirects.
+pub fn is_sensitive_redirect_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-emby-authorization")
+        || name.eq_ignore_ascii_case("x-emby-token")
+        || name.eq_ignore_ascii_case("x-mediabrowser-token")
+        || name.eq_ignore_ascii_case("x-plex-token")
+        || name.eq_ignore_ascii_case("x-profile-token")
+        || name.eq_ignore_ascii_case("x-profile-id")
+}
+
 /// Builds a `reqwest::Client` using `rustls` (`ring`), `.no_proxy()`, and `SafeDnsResolver`.
 /// No cookie jar is used (`reqwest` is built without the `cookies` feature, so cookies never leak).
 /// Redirects are forced to `Policy::none()` whenever `!allow_private_network` (preventing

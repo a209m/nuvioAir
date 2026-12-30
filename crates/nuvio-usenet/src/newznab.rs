@@ -24,6 +24,7 @@ pub const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
 pub const CAPS_TTL_MS: i64 = 7 * 24 * 3_600 * 1_000;
 pub const SEASON_TTL_MS: i64 = 2 * 3_600 * 1_000;
 pub const MAX_SEASONS: usize = 50;
+pub const MAX_PAGES: usize = 20;
 pub const THROTTLE_MS: i64 = 60_000;
 pub const MAX_THROTTLE_MS: i64 = 15 * 60_000;
 pub const QUOTA_MS: i64 = 30 * 60_000;
@@ -195,15 +196,6 @@ pub fn parse_xml_anti_xxe(bytes: &[u8]) -> Result<XmlElement, NewznabError> {
         .map_err(|_| NewznabError::InvalidXml("response is not valid UTF-8".to_owned()))?;
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
-    // Reject <!DOCTYPE and <!ENTITY declarations before feeding bytes into the streaming parser.
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.contains("<!DOCTYPE") {
-        return Err(NewznabError::ForbiddenXml("DOCTYPE declarations are forbidden".to_owned()));
-    }
-    if upper.contains("<!ENTITY") {
-        return Err(NewznabError::ForbiddenXml("ENTITY declarations are forbidden".to_owned()));
-    }
-
     let mut reader = Reader::from_str(trimmed);
     reader.config_mut().trim_text(false);
 
@@ -258,6 +250,11 @@ pub fn parse_xml_anti_xxe(bytes: &[u8]) -> Result<XmlElement, NewznabError> {
             }
             Ok(Event::Decl(_)) | Ok(Event::Comment(_)) | Ok(Event::PI(_)) => {}
             Ok(Event::Eof) => break,
+            Err(quick_xml::Error::Syntax(quick_xml::errors::SyntaxError::InvalidBangMarkup)) => {
+                return Err(NewznabError::ForbiddenXml(
+                    "ENTITY/DTD declarations are forbidden".to_owned(),
+                ));
+            }
             Err(err) => {
                 return Err(NewznabError::InvalidXml(err.to_string()));
             }
@@ -1115,6 +1112,7 @@ struct CachedSeason {
 struct ClientState {
     states: BTreeMap<String, NewznabIndexerState>,
     loaded: bool,
+    corrupt: bool,
     seasons: VecDeque<(String, CachedSeason)>,
 }
 
@@ -1154,6 +1152,7 @@ impl NewznabClient {
             inner: Mutex::new(ClientState {
                 states: BTreeMap::new(),
                 loaded: false,
+                corrupt: false,
                 seasons: VecDeque::new(),
             }),
             ranking_cache: StreamRankingEngineCache::new(),
@@ -1510,7 +1509,7 @@ impl NewznabClient {
         let Some(url) = build_search_url(indexer, req, caps, 0, true)? else {
             return Ok(Vec::new());
         };
-        let cache_key = format!("{url}#{results_limit}");
+        let cache_key = format!("{}#{results_limit}", sha256_hex(url.as_str()));
         let now = (self.clock)();
         if let Ok(mut guard) = self.inner.lock()
             && let Some(pos) = guard.seasons.iter().position(|(k, _)| k == &cache_key)
@@ -1571,8 +1570,10 @@ impl NewznabClient {
         let mut seen_urls = HashSet::new();
         let mut seen_pages = HashSet::new();
         let mut offset = 0usize;
+        let mut pages_fetched = 0usize;
 
-        while results_limit == 0 || offset < results_limit {
+        while pages_fetched < MAX_PAGES && (results_limit == 0 || offset < results_limit) {
+            pages_fetched += 1;
             let page_size = if results_limit == 0 {
                 page_cap
             } else {
@@ -1675,7 +1676,7 @@ impl NewznabClient {
 
         if status == 429 {
             let dur = retry_after_ms
-                .map(|ms| ms.min(MAX_THROTTLE_MS))
+                .map(|ms| ms.clamp(0, MAX_THROTTLE_MS))
                 .unwrap_or(THROTTLE_MS);
             return Err(self.apply_cooldown(&key, dur));
         }
@@ -1693,7 +1694,10 @@ impl NewznabClient {
             if let Ok(root) = parse_xml_anti_xxe(&bytes) {
                 match check_newznab_error_root(&root) {
                     Err(NewznabError::QuotaExhausted) => {
-                        return Err(self.apply_cooldown(&key, retry_after_ms.unwrap_or(QUOTA_MS)));
+                        let dur = retry_after_ms
+                            .map(|ms| ms.clamp(0, MAX_THROTTLE_MS))
+                            .unwrap_or(QUOTA_MS);
+                        return Err(self.apply_cooldown(&key, dur));
                     }
                     Err(NewznabError::AuthFailed) => {
                         self.note_problem(&key, Some(UsenetIndexerProblem::Auth));
@@ -1730,7 +1734,10 @@ impl NewznabClient {
                 Ok(val)
             }
             Err(NewznabError::QuotaExhausted) => {
-                Err(self.apply_cooldown(&key, retry_after_ms.unwrap_or(QUOTA_MS)))
+                let dur = retry_after_ms
+                    .map(|ms| ms.clamp(0, MAX_THROTTLE_MS))
+                    .unwrap_or(QUOTA_MS);
+                Err(self.apply_cooldown(&key, dur))
             }
             Err(NewznabError::AuthFailed) => {
                 self.note_problem(&key, Some(UsenetIndexerProblem::Auth));
@@ -1794,6 +1801,10 @@ impl NewznabClient {
                 };
                 guard.states.remove(&oldest);
             }
+            if guard.corrupt {
+                tracing::warn!("skipping save to corrupt newznab state store to preserve original data");
+                return;
+            }
             serde_json::to_string(&guard.states).ok()
         };
         if let Some(json) = serialized {
@@ -1805,10 +1816,20 @@ impl NewznabClient {
         if state.loaded {
             return;
         }
-        if let Ok(Some(raw)) = self.store.load()
-            && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, NewznabIndexerState>>(&raw)
-        {
-            state.states = parsed;
+        match self.store.load() {
+            Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str::<BTreeMap<String, NewznabIndexerState>>(&raw) {
+                Ok(parsed) => {
+                    state.states = parsed;
+                }
+                Err(err) => {
+                    tracing::warn!("newznab indexer state store contains corrupt JSON; preserving stored payload: {err}");
+                    state.corrupt = true;
+                }
+            },
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!("failed loading newznab indexer state store: {err}");
+            }
         }
         state.loaded = true;
     }

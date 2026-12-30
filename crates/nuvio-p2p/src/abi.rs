@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use libloading::Library;
 
@@ -214,11 +214,17 @@ pub struct NativeStreamStats {
     pub download_rate_bytes_per_second: u64,
 }
 
-#[cfg(target_pointer_width = "64")]
+const PTR_SIZE: usize = std::mem::size_of::<*const c_char>();
 const _: () = {
-    assert!(std::mem::size_of::<NativeConfig>() == 96);
-    assert!(std::mem::size_of::<NativeTorrentRequest>() == 40);
-    assert!(std::mem::size_of::<NativeStreamRequest>() == 32);
+    assert!(std::mem::offset_of!(NativeConfig, struct_size) == 0);
+    assert!(std::mem::size_of::<NativeConfig>() >= 64 + 3 * PTR_SIZE);
+    assert!(std::mem::size_of::<NativeConfig>() <= 96);
+    assert!(std::mem::offset_of!(NativeTorrentRequest, struct_size) == 0);
+    assert!(std::mem::size_of::<NativeTorrentRequest>() >= 8 + 3 * PTR_SIZE);
+    assert!(std::mem::size_of::<NativeTorrentRequest>() <= 40);
+    assert!(std::mem::offset_of!(NativeStreamRequest, struct_size) == 0);
+    assert!(std::mem::size_of::<NativeStreamRequest>() >= 8 + 2 * PTR_SIZE);
+    assert!(std::mem::size_of::<NativeStreamRequest>() <= 32);
 };
 
 const _: () = {
@@ -498,16 +504,17 @@ impl NuvioEngineLibrary {
 
         Ok(NuvioEngineHandle {
             library: Arc::clone(self),
-            ptr: Mutex::new(Some(EnginePtr(nn))),
+            ptr: RwLock::new(Some(EnginePtr(nn))),
         })
     }
 }
 
 struct EnginePtr(NonNull<c_void>);
 
-// Safety: `nuvio_engine` handle operations are safe to invoke across threads; `Mutex` guarantees
-// exclusive destruction on `shutdown` / `Drop`.
+// Safety: `nuvio_engine` handle operations are safe to invoke across threads; `RwLock` write
+// access guarantees exclusive destruction on `shutdown` / `Drop` once all in-flight calls return.
 unsafe impl Send for EnginePtr {}
+unsafe impl Sync for EnginePtr {}
 
 /// RAII wrapper around an opaque `nuvio_engine` instance handle.
 ///
@@ -515,7 +522,7 @@ unsafe impl Send for EnginePtr {}
 /// `Arc<NuvioEngineLibrary>` so the dynamic library cannot unload before the handle is destroyed.
 pub struct NuvioEngineHandle {
     library: Arc<NuvioEngineLibrary>,
-    ptr: Mutex<Option<EnginePtr>>,
+    ptr: RwLock<Option<EnginePtr>>,
 }
 
 impl NuvioEngineHandle {
@@ -792,9 +799,13 @@ impl NuvioEngineHandle {
         })
     }
 
-    /// Idempotently destroys the native engine handle.
+    /// Idempotently destroys the native engine handle after in-flight FFI calls finish.
     pub fn shutdown(&self) {
-        let taken = self.ptr.lock().ok().and_then(|mut g| g.take());
+        let taken = self
+            .ptr
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(EnginePtr(nn)) = taken {
             unsafe { (self.library.fns.destroy)(nn.as_ptr()) };
         }
@@ -803,11 +814,8 @@ impl NuvioEngineHandle {
     fn with_handle<T>(&self, f: impl FnOnce(*mut c_void) -> Result<T, P2pError>) -> Result<T, P2pError> {
         let guard = self
             .ptr
-            .lock()
-            .map_err(|_| P2pError::Native {
-                code: -1,
-                message: "engine handle mutex poisoned".to_owned(),
-            })?;
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let ptr = guard
             .as_ref()
             .map(|h| h.0.as_ptr())

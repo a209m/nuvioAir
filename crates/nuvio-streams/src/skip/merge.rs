@@ -59,12 +59,23 @@ pub fn internal_skip_action(
         None
     };
 
+    if !interval.start_time.is_finite() || !interval.end_time.is_finite() {
+        return None;
+    }
+    let duration_sec = (duration_ms > 0).then(|| duration_ms as f64 / 1_000.0);
+    let clamped_end = duration_sec.map_or(interval.end_time.max(0.0), |d| {
+        interval.end_time.clamp(0.0, d)
+    });
     let has_post_credits_tail = can_have_post_credits
         && interval.has_valid_seek_times()
         && duration_ms > 0
-        && duration_ms - (interval.end_time * 1_000.0) as i64 > POST_CREDITS_GAP_MS;
+        && duration_ms - (clamped_end * 1_000.0) as i64 > POST_CREDITS_GAP_MS;
 
-    let target_sec = scene.map_or(interval.end_time, |s| s.start_time);
+    let raw_target_sec = scene.map_or(clamped_end, |s| s.start_time);
+    if !raw_target_sec.is_finite() {
+        return None;
+    }
+    let target_sec = duration_sec.map_or(raw_target_sec.max(0.0), |d| raw_target_sec.clamp(0.0, d));
     Some(InternalSkipAction {
         target_ms: (target_sec * 1_000.0) as i64,
         skips_to_post_credits: scene.is_some() || has_post_credits_tail,

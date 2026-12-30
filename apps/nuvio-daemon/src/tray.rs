@@ -190,6 +190,8 @@ pub fn run_tray_loop(
         }
     })));
 
+    #[cfg(target_os = "macos")]
+    let macos_stop_tx = action_tx.clone();
     let icon_tx = action_tx;
     let icon_wake = Arc::clone(&wake_main);
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -291,15 +293,19 @@ pub fn run_tray_loop(
 
     #[cfg(target_os = "macos")]
     {
-        use objc2_app_kit::NSApplication;
-        use objc2_foundation::MainThreadMarker;
+        use dispatch2::DispatchQueue;
+        use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::{MainThreadMarker, NSPoint};
         let _ = wake_main;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| "tray daemon must run on macOS main thread".to_owned())?;
         let app = NSApplication::sharedApplication(mtm);
-        // Spawn watcher thread to unblock app run loop when IPC or tray fires an action.
-        // Run `on_exit` before exiting so the Unix socket and IPC thread are cleaned up.
-        // TODO(macos-ci): replace `process::exit(0)` with main-thread `app.stop(None)` + synthetic NSEvent.
+        // Spawn watcher thread to unblock `app.run()` when IPC or tray fires an action.
+        // Run `on_exit` once before stopping the run loop so the Unix socket and IPC thread clean up,
+        // then dispatch `NSApplication::stop(None)` on the main thread followed by a synthetic
+        // ApplicationDefined NSEvent so `app.run()` returns cleanly and tray teardown executes.
+        let exit_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let exit_ran_w = Arc::clone(&exit_ran);
         let exit_hook = Arc::clone(&on_exit);
         let watcher = std::thread::spawn(move || {
             while let Ok(action) = action_rx.recv() {
@@ -307,11 +313,36 @@ pub fn run_tray_loop(
                     break;
                 }
             }
-            exit_hook();
-            std::process::exit(0);
+            if !exit_ran_w.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                exit_hook();
+            }
+            DispatchQueue::main().exec_async(|| {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    app.stop(None);
+                    if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                        NSEventType::ApplicationDefined,
+                        NSPoint::new(0.0, 0.0),
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        0,
+                        None,
+                        0,
+                        0,
+                        0,
+                    ) {
+                        app.postEvent_atStart(&event, true);
+                    }
+                }
+            });
         });
         app.run();
+        // Wake watcher if macOS terminated `app.run()` externally (Cmd+Q / logout).
+        let _ = macos_stop_tx.send(TrayAction::Quit);
         let _ = watcher.join();
+        if !exit_ran.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            on_exit();
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]

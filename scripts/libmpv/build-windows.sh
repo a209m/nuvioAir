@@ -4,7 +4,7 @@
 #
 # Env knobs:
 #   SHADER_COMPILER=glslang|shaderc   (default: glslang; CI benchmarks both)
-#   STRICT_SHA256=0|1                 (default: 0 locally; set 1 in release CI with pinned *_SHA256 digests)
+#   STRICT_SHA256=0|1                 (default: 1; pass STRICT_SHA256=0 only during bootstrap digest discovery)
 #   BUILD_ROOT=<dir>                  (default: ./build/libmpv-windows)
 #   OUT_DIR=<dir>                     (default: ./dist/libmpv/windows-<arch>-<shader>)
 #   ENABLE_NVDEC=0|1                  (default: 0; d3d11va handles RTX VSR/True HDR)

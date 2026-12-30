@@ -194,6 +194,7 @@ pub struct AuthRepository {
     error_tx: watch::Sender<Option<String>>,
     error_rx: watch::Receiver<Option<String>>,
     refresh_mutex: Mutex<()>,
+    commit_mutex: Mutex<()>,
     validated_user_id: Mutex<Option<String>>,
     auth_epoch: AtomicU64,
 }
@@ -217,6 +218,7 @@ impl AuthRepository {
             error_tx,
             error_rx,
             refresh_mutex: Mutex::new(()),
+            commit_mutex: Mutex::new(()),
             validated_user_id: Mutex::new(None),
             auth_epoch: AtomicU64::new(0),
         });
@@ -320,7 +322,7 @@ impl AuthRepository {
                 self.refresh_session(&session.access_token).await.is_ok()
             }
             Err(err) if is_invalid_session_error(&err) => {
-                self.clear_local_session_after_invalidation(err.to_string())
+                self.clear_local_session_after_invalidation(start_epoch, err.to_string())
                     .await;
                 false
             }
@@ -381,6 +383,7 @@ impl AuthRepository {
     }
 
     pub async fn import_session(&self, session: AuthSession) -> Result<(), AppError> {
+        let _commit = self.commit_mutex.lock().await;
         let prev_user_id = self.state().user_id().map(str::to_owned);
         if let Some(prev) = prev_user_id.as_deref()
             && prev != session.user.id
@@ -406,11 +409,11 @@ impl AuthRepository {
         Ok(())
     }
 
-    /// Mutex-guarded refresh deduplication: if another waiter already replaced `access_token`,
-    /// returns the new stored session without issuing another refresh HTTP request.
-    /// Clears in-memory session & bumps `auth_epoch` BEFORE dropping `refresh_mutex` on terminal
-    /// rejection so queued waiters never fire a second failing refresh with the stale token;
-    /// emits `AuthInvalidated` after releasing `refresh_mutex`.
+    /// Refresh deduplication with epoch-checked commit: `refresh_mutex` only serializes
+    /// concurrent `refresh_session()` callers (for rotating refresh tokens) and is never acquired
+    /// by `sign_out()` / `switch_server()` / `delete_account()`. `auth_epoch` is re-checked under
+    /// the short `commit_mutex` right before persisting or clearing state so a mid-flight sign-out
+    /// or server switch can never be resurrected.
     pub async fn refresh_session(
         &self,
         failed_access_token: &str,
@@ -421,6 +424,11 @@ impl AuthRepository {
 
         {
             let _guard = self.refresh_mutex.lock().await;
+            if self.auth_epoch() != start_epoch {
+                return Err(SupabaseError::InvalidInput(
+                    "session was invalidated".to_owned(),
+                ));
+            }
             let current = match self.load_stored_session().await? {
                 Some(s) => s,
                 None => {
@@ -433,34 +441,55 @@ impl AuthRepository {
             };
 
             if current.access_token != failed_access_token && !current.access_token.is_empty() {
+                let _commit = self.commit_mutex.lock().await;
+                if self.auth_epoch() != start_epoch {
+                    return Err(SupabaseError::InvalidInput(
+                        "session was invalidated".to_owned(),
+                    ));
+                }
                 self.client
                     .set_access_token(Some(current.access_token.clone()))
                     .await;
                 return Ok(current);
             }
 
-            match self.client.auth_refresh_token(&current.refresh_token).await {
-                Ok(new_session) => {
-                    self.save_session_to_vault(&new_session).await?;
-                    self.client
-                        .set_access_token(Some(new_session.access_token.clone()))
-                        .await;
-                    *self.validated_user_id.lock().await = None;
-                    let _ = self.state_tx.send(AuthState::Authenticated {
-                        user_id: new_session.user.id.clone(),
-                        email: new_session.user.email.clone(),
-                        is_anonymous: false,
-                    });
-                    return Ok(new_session);
+            if self.auth_epoch() != start_epoch {
+                return Err(SupabaseError::InvalidInput(
+                    "session was invalidated".to_owned(),
+                ));
+            }
+
+            let refresh_res = self.client.auth_refresh_token(&current.refresh_token).await;
+            {
+                let _commit = self.commit_mutex.lock().await;
+                if self.auth_epoch() != start_epoch {
+                    return Err(SupabaseError::InvalidInput(
+                        "session was invalidated".to_owned(),
+                    ));
                 }
-                Err(err) => {
-                    if is_invalid_refresh_error(&err) {
-                        self.clear_session_state_locked().await;
-                        invalidation_reason = Some(err.to_string());
-                    } else {
-                        invalidation_reason = None;
+                match refresh_res {
+                    Ok(new_session) => {
+                        self.save_session_to_vault(&new_session).await?;
+                        self.client
+                            .set_access_token(Some(new_session.access_token.clone()))
+                            .await;
+                        *self.validated_user_id.lock().await = None;
+                        let _ = self.state_tx.send(AuthState::Authenticated {
+                            user_id: new_session.user.id.clone(),
+                            email: new_session.user.email.clone(),
+                            is_anonymous: false,
+                        });
+                        return Ok(new_session);
                     }
-                    result = Err(err);
+                    Err(err) => {
+                        if is_invalid_refresh_error(&err) {
+                            self.clear_session_state_locked().await;
+                            invalidation_reason = Some(err.to_string());
+                        } else {
+                            invalidation_reason = None;
+                        }
+                        result = Err(err);
+                    }
                 }
             }
             // `_guard` drops here before emitting AuthInvalidated!
@@ -475,6 +504,7 @@ impl AuthRepository {
     /// Checks whether a failed auth-scoped error confirms session invalidation.
     /// Generic data-RPC 401s without structured deleted-account or expired-JWT markers do NOT wipe.
     pub async fn sign_out_if_session_invalid(&self, err: &SupabaseError, failed_access_token: &str) -> bool {
+        let start_epoch = self.auth_epoch();
         let invalid = if is_jwt_expired_error(err) {
             match self.refresh_session(failed_access_token).await {
                 Ok(_) => false,
@@ -484,7 +514,7 @@ impl AuthRepository {
             is_deleted_account_error(err)
         };
         if invalid && !is_jwt_expired_error(err) {
-            self.clear_local_session_after_invalidation(err.to_string())
+            self.clear_local_session_after_invalidation(start_epoch, err.to_string())
                 .await;
         }
         invalid
@@ -492,26 +522,30 @@ impl AuthRepository {
 
     pub async fn sign_out(&self) -> Result<(), AppError> {
         self.clear_error();
+        // Bump epoch immediately so any in-flight refresh_session() discards its result.
+        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         let was_anon = self.state().is_anonymous();
         if !was_anon {
             let _ = self.client.auth_logout().await;
         }
-        let _ = self.delete_stored_session().await;
-        self.client.set_access_token(None).await;
-        self.client.clear_cached_origin_client_id().await;
-        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.validated_user_id.lock().await = None;
+        let wipe_res = {
+            let _commit = self.commit_mutex.lock().await;
+            let _ = self.delete_stored_session().await;
+            self.client.set_access_token(None).await;
+            self.client.clear_cached_origin_client_id().await;
+            *self.validated_user_id.lock().await = None;
 
-        let storage = self.storage.clone();
-        tokio::task::spawn_blocking(move || storage.wipe())
-            .await
-            .map_err(|e| AppError::Platform(format!("wipe join error: {e}")))??;
-        self.client
-            .reset_for_server_switch(self.server_store.official().clone())
-            .await;
-
-        let _ = self.state_tx.send(AuthState::Unauthenticated);
-        Ok(())
+            let storage = self.storage.clone();
+            let res = tokio::task::spawn_blocking(move || storage.wipe())
+                .await
+                .map_err(|e| AppError::Platform(format!("wipe join error: {e}")))?;
+            self.client
+                .reset_for_server_switch(self.server_store.official().clone())
+                .await;
+            let _ = self.state_tx.send(AuthState::Unauthenticated);
+            res
+        };
+        wipe_res
     }
 
     /// Gated on `AppFeaturePolicy::desktop().account_deletion_enabled`.
@@ -523,21 +557,25 @@ impl AuthRepository {
         }
         self.clear_error();
         self.client.invoke_delete_account().await?;
-        let _ = self.client.auth_logout().await;
-        let _ = self.delete_stored_session().await;
-        self.client.set_access_token(None).await;
-        self.client.clear_cached_origin_client_id().await;
         self.auth_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.validated_user_id.lock().await = None;
+        let _ = self.client.auth_logout().await;
+        let wipe_res = {
+            let _commit = self.commit_mutex.lock().await;
+            let _ = self.delete_stored_session().await;
+            self.client.set_access_token(None).await;
+            self.client.clear_cached_origin_client_id().await;
+            *self.validated_user_id.lock().await = None;
 
-        let storage = self.storage.clone();
-        let wipe_res = tokio::task::spawn_blocking(move || storage.wipe())
-            .await
-            .map_err(|e| AppError::Platform(format!("wipe join error: {e}")))?;
-        self.client
-            .reset_for_server_switch(self.server_store.official().clone())
-            .await;
-        let _ = self.state_tx.send(AuthState::Unauthenticated);
+            let storage = self.storage.clone();
+            let res = tokio::task::spawn_blocking(move || storage.wipe())
+                .await
+                .map_err(|e| AppError::Platform(format!("wipe join error: {e}")))?;
+            self.client
+                .reset_for_server_switch(self.server_store.official().clone())
+                .await;
+            let _ = self.state_tx.send(AuthState::Unauthenticated);
+            res
+        };
         wipe_res
     }
 
@@ -545,27 +583,32 @@ impl AuthRepository {
     /// per-server capability cache, persists new server config (or reverts to official), and reinitializes.
     pub async fn switch_server(&self, custom: Option<ServerConfiguration>) -> Result<ServerConfiguration, AppError> {
         self.clear_error();
-        if let Some(prev_uid) = self.state().user_id() {
-            self.clear_pin_caches_for_current_server(prev_uid).await;
-        }
-        let _ = self.delete_stored_session().await;
-        let mut flags = self.load_flags().await?;
-        flags.anonymous_user_id = None;
-        flags.had_account_session = false;
-        flags.signed_out_notice = false;
-        self.save_flags(&flags).await?;
+        // Bump epoch immediately so any in-flight refresh_session() discards its result.
         self.auth_epoch.fetch_add(1, Ordering::AcqRel);
-        *self.validated_user_id.lock().await = None;
-
-        let next_cfg = match custom {
-            Some(cfg) => {
-                self.server_store.save_custom(&cfg).await?;
-                cfg
+        let next_cfg = {
+            let _commit = self.commit_mutex.lock().await;
+            if let Some(prev_uid) = self.state().user_id() {
+                self.clear_pin_caches_for_current_server(prev_uid).await;
             }
-            None => self.server_store.use_official().await?,
+            let _ = self.delete_stored_session().await;
+            let mut flags = self.load_flags().await?;
+            flags.anonymous_user_id = None;
+            flags.had_account_session = false;
+            flags.signed_out_notice = false;
+            self.save_flags(&flags).await?;
+            *self.validated_user_id.lock().await = None;
+
+            let next_cfg = match custom {
+                Some(cfg) => {
+                    self.server_store.save_custom(&cfg).await?;
+                    cfg
+                }
+                None => self.server_store.use_official().await?,
+            };
+            self.client.reset_for_server_switch(next_cfg.clone()).await;
+            let _ = self.state_tx.send(AuthState::Loading);
+            next_cfg
         };
-        self.client.reset_for_server_switch(next_cfg.clone()).await;
-        let _ = self.state_tx.send(AuthState::Loading);
         self.initialize().await?;
         Ok(next_cfg)
     }
@@ -652,8 +695,14 @@ impl AuthRepository {
         self.reset_after_lost_session("session invalidated").await;
     }
 
-    async fn clear_local_session_after_invalidation(&self, reason: String) {
-        self.clear_session_state_locked().await;
+    async fn clear_local_session_after_invalidation(&self, expected_epoch: u64, reason: String) {
+        {
+            let _commit = self.commit_mutex.lock().await;
+            if self.auth_epoch() != expected_epoch {
+                return;
+            }
+            self.clear_session_state_locked().await;
+        }
         let _ = self.event_tx.send(AuthEvent::AuthInvalidated { reason });
     }
 
@@ -1000,11 +1049,11 @@ impl DeviceSessionRegistration {
         if !self.auth_repo.state().is_registered_authenticated() {
             return false;
         }
-        let mut last = self.last_registered.lock().await;
-        if !force
-            && last.is_some_and(|t| t.elapsed() < self.interval)
         {
-            return true;
+            let last = self.last_registered.lock().await;
+            if !force && last.is_some_and(|t| t.elapsed() < self.interval) {
+                return true;
+            }
         }
         let Ok(installation_id) = self.client.origin_client_id().await else {
             return false;
@@ -1021,7 +1070,7 @@ impl DeviceSessionRegistration {
             .await
             .is_ok();
         if ok {
-            *last = Some(Instant::now());
+            *self.last_registered.lock().await = Some(Instant::now());
         }
         ok
     }
@@ -1098,5 +1147,202 @@ mod tests {
         };
         assert!(!is_invalid_refresh_error(&net_err));
         assert!(!is_invalid_session_error(&net_err));
+    }
+
+    async fn spawn_gated_refresh_server() -> (
+        String,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refresh_started = Arc::new(tokio::sync::Notify::new());
+        let refresh_release = Arc::new(tokio::sync::Notify::new());
+        let started_tx = Arc::clone(&refresh_started);
+        let release_rx = Arc::clone(&refresh_release);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /auth/v1/token") {
+                        started_tx.notify_one();
+                        release_rx.notified().await;
+                        let body = r#"{"access_token":"resurrected-jwt","refresh_token":"rt-2","token_type":"bearer","expires_in":3600,"user":{"id":"user-1","email":"u@example.com"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), refresh_started, refresh_release, handle)
+    }
+
+    fn make_test_auth_repo(
+        label: &str,
+        base_url: &str,
+    ) -> (Arc<AuthRepository>, Arc<SupabaseClient>, std::path::PathBuf) {
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*key);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "nuvio_auth_race_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(std::sync::Mutex::new(None))))
+                .unwrap(),
+        );
+        let server_store = Arc::new(ServerConfigurationStore::new(
+            Arc::clone(&storage),
+            &nuvio_core::RuntimeConfig::default(),
+        ));
+        let client = SupabaseClient::new(
+            ServerConfiguration::custom_for_test(base_url, "anon"),
+            Arc::clone(&storage),
+            Arc::new(crate::BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let auth_repo = AuthRepository::new(Arc::clone(&client), storage, server_store);
+        (auth_repo, client, tmp)
+    }
+
+    fn test_session(access_token: &str, refresh_token: &str) -> AuthSession {
+        AuthSession {
+            access_token: access_token.to_owned(),
+            refresh_token: refresh_token.to_owned(),
+            token_type: "bearer".to_owned(),
+            expires_in: 3600,
+            expires_at: None,
+            user: crate::client::AuthUser {
+                id: "user-1".to_owned(),
+                email: Some("u@example.com".to_owned()),
+                role: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_during_in_flight_refresh_never_resurrects_session() {
+        let (base_url, refresh_started, refresh_release, server) =
+            spawn_gated_refresh_server().await;
+        let (auth_repo, client, tmp) = make_test_auth_repo("signout", &base_url);
+        auth_repo
+            .import_session(test_session("old-access", "rt-1"))
+            .await
+            .unwrap();
+
+        let repo_for_refresh = Arc::clone(&auth_repo);
+        let refresh_task =
+            tokio::spawn(async move { repo_for_refresh.refresh_session("old-access").await });
+
+        refresh_started.notified().await;
+        // sign_out must complete immediately without waiting for the refresh HTTP call.
+        tokio::time::timeout(Duration::from_secs(2), auth_repo.sign_out())
+            .await
+            .expect("sign_out blocked on in-flight refresh")
+            .unwrap();
+
+        refresh_release.notify_one();
+        let refresh_res = refresh_task.await.unwrap();
+        assert!(refresh_res.is_err(), "stale refresh must fail after sign_out");
+        assert_eq!(auth_repo.state(), AuthState::Unauthenticated);
+        assert!(auth_repo.load_stored_session().await.unwrap().is_none());
+        assert!(client.access_token().await.is_none());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn switch_server_during_in_flight_refresh_never_resurrects_session() {
+        let (base_url, refresh_started, refresh_release, server) =
+            spawn_gated_refresh_server().await;
+        let (auth_repo, client, tmp) = make_test_auth_repo("switch", &base_url);
+        auth_repo
+            .import_session(test_session("old-access", "rt-1"))
+            .await
+            .unwrap();
+
+        let repo_for_refresh = Arc::clone(&auth_repo);
+        let refresh_task =
+            tokio::spawn(async move { repo_for_refresh.refresh_session("old-access").await });
+
+        refresh_started.notified().await;
+        let other = ServerConfiguration::custom_for_test("http://127.0.0.1:9", "anon-other");
+        tokio::time::timeout(Duration::from_secs(2), auth_repo.switch_server(Some(other)))
+            .await
+            .expect("switch_server blocked on in-flight refresh")
+            .unwrap();
+
+        refresh_release.notify_one();
+        let refresh_res = refresh_task.await.unwrap();
+        assert!(refresh_res.is_err(), "stale refresh must fail after switch_server");
+        assert_eq!(auth_repo.state(), AuthState::Unauthenticated);
+        assert!(auth_repo.load_stored_session().await.unwrap().is_none());
+        assert!(client.access_token().await.is_none());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stale_invalidation_after_epoch_bump_preserves_new_session() {
+        let (auth_repo, client, tmp) = make_test_auth_repo("stale-inval", "http://127.0.0.1:9");
+        auth_repo
+            .import_session(test_session("old-access", "rt-old"))
+            .await
+            .unwrap();
+        let stale_epoch = auth_repo.auth_epoch();
+
+        // Simulate a concurrent new sign-in / import bumping auth_epoch.
+        auth_repo
+            .import_session(test_session("new-access", "rt-new"))
+            .await
+            .unwrap();
+        assert_ne!(auth_repo.auth_epoch(), stale_epoch);
+
+        auth_repo
+            .clear_local_session_after_invalidation(stale_epoch, "stale 401".to_owned())
+            .await;
+
+        assert_eq!(
+            auth_repo.load_stored_session().await.unwrap().map(|s| s.access_token),
+            Some("new-access".to_owned())
+        );
+        assert_eq!(client.access_token().await.as_deref(), Some("new-access"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

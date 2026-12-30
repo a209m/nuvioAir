@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use nuvio_core::{AppError, redact_sensitive};
@@ -14,7 +15,7 @@ use crate::abi::{
     MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE,
     MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
     MPV_FORMAT_STRING, MpvEventEndFile, MpvEventLogMessage,
-    MpvEventProperty, MpvHandleRaw, set_c_numeric_locale,
+    MpvEventProperty, MpvHandleRaw, is_process_locale_initialized,
 };
 use crate::actions::{
     ActionLane, DeinterlaceMode, DispatchOutcome, NightMode, PlayerAction, ResizeMode,
@@ -229,6 +230,177 @@ struct RawCtxPtr(*mut MpvHandleRaw);
 unsafe impl Send for RawCtxPtr {}
 unsafe impl Sync for RawCtxPtr {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestroyPhase {
+    Running,
+    DeferredToEventLoop,
+    Destroyed,
+}
+
+#[derive(Debug)]
+struct DestroyState {
+    phase: DestroyPhase,
+    wid: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleDropAction {
+    DeferToEventLoop { wid: Option<i64> },
+    JoinAndDestroy,
+}
+
+struct DestroyCoordinator {
+    state: Mutex<DestroyState>,
+}
+
+impl DestroyCoordinator {
+    fn new(wid: Option<i64>) -> Self {
+        Self {
+            state: Mutex::new(DestroyState {
+                phase: DestroyPhase::Running,
+                wid,
+            }),
+        }
+    }
+
+    fn set_wid(&self, wid: Option<i64>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.wid = wid;
+    }
+
+    fn on_handle_drop(&self, is_event_thread: bool) -> HandleDropAction {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_event_thread {
+            g.phase = DestroyPhase::DeferredToEventLoop;
+            HandleDropAction::DeferToEventLoop { wid: g.wid }
+        } else {
+            HandleDropAction::JoinAndDestroy
+        }
+    }
+
+    fn take_deferred_destroy(&self) -> Option<Option<i64>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.phase == DestroyPhase::DeferredToEventLoop {
+            g.phase = DestroyPhase::Destroyed;
+            Some(g.wid)
+        } else {
+            None
+        }
+    }
+
+    fn take_external_destroy(&self) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.phase == DestroyPhase::Running {
+            g.phase = DestroyPhase::Destroyed;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct RetiringWidEntry {
+    count: usize,
+    threads: Vec<ThreadId>,
+}
+
+struct RetiringWidRegistry {
+    map: Mutex<HashMap<i64, RetiringWidEntry>>,
+    cvar: Condvar,
+}
+
+impl RetiringWidRegistry {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn register(&self, wid: i64, thread_id: ThreadId) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(wid).or_default();
+        entry.count += 1;
+        entry.threads.push(thread_id);
+    }
+
+    fn release(&self, wid: i64, thread_id: ThreadId) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&wid) {
+            entry.count = entry.count.saturating_sub(1);
+            if let Some(pos) = entry.threads.iter().position(|id| *id == thread_id) {
+                entry.threads.remove(pos);
+            }
+            if entry.count == 0 {
+                map.remove(&wid);
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn wait_until_clear(
+        &self,
+        wid: i64,
+        caller: ThreadId,
+        timeout: Duration,
+    ) -> Result<(), AppError> {
+        let deadline = Instant::now() + timeout;
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(entry) = map.get(&wid) else {
+                return Ok(());
+            };
+            if entry.threads.contains(&caller) {
+                return Err(AppError::Platform(
+                    "cannot create mpv handle on a window handle still retiring on this thread"
+                        .to_owned(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(AppError::Platform(
+                    "timed out waiting for previous mpv handle on window handle to finish shutdown"
+                        .to_owned(),
+                ));
+            }
+            let (next_map, wait_res) = self
+                .cvar
+                .wait_timeout(map, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            map = next_map;
+            if wait_res.timed_out() && map.contains_key(&wid) {
+                return Err(AppError::Platform(
+                    "timed out waiting for previous mpv handle on window handle to finish shutdown"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn retiring_wids() -> &'static RetiringWidRegistry {
+    static REGISTRY: OnceLock<RetiringWidRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(RetiringWidRegistry::new)
+}
+
+struct EventLoopDestroyGuard {
+    api: Arc<LibMpvApi>,
+    ctx: RawCtxPtr,
+    coord: Arc<DestroyCoordinator>,
+}
+
+impl Drop for EventLoopDestroyGuard {
+    fn drop(&mut self) {
+        if let Some(wid_opt) = self.coord.take_deferred_destroy() {
+            unsafe { (self.api.terminate_destroy)(self.ctx.0) };
+            if let Some(wid) = wid_opt {
+                retiring_wids().release(wid, thread::current().id());
+            }
+        }
+    }
+}
+
 pub type TelemetryCallback = Arc<dyn Fn(TelemetrySnapshot) + Send + Sync + 'static>;
 
 /// Async deadlock-free `libmpv` player handle.
@@ -242,13 +414,26 @@ pub struct MpvHandle {
     aspect_lock: Arc<PipAspectLock>,
     cmd_tx: SyncSender<MpvCommand>,
     shutting_down: Arc<AtomicBool>,
+    destroy_coord: Arc<DestroyCoordinator>,
     event_thread: Option<JoinHandle<()>>,
 }
 
 impl MpvHandle {
     pub fn create(cfg: MpvPlayerConfig, on_telemetry: TelemetryCallback) -> Result<Self, AppError> {
         let api = LibMpvApi::load_default()?;
-        set_c_numeric_locale();
+        if !is_process_locale_initialized() {
+            tracing::warn!(
+                target: "nuvio_mpv",
+                "init_process_locale_early() was not called before MpvHandle::create(); skipping lazy setlocale"
+            );
+        }
+        if let Some(wid) = cfg.wid {
+            retiring_wids().wait_until_clear(
+                wid,
+                thread::current().id(),
+                SHUTDOWN_DRAIN_DEADLINE + Duration::from_secs(2),
+            )?;
+        }
         let ctx_ptr = unsafe { (api.create)() };
         if ctx_ptr.is_null() {
             return Err(AppError::MpvUnavailable("mpv_create returned null".to_owned()));
@@ -350,6 +535,7 @@ impl MpvHandle {
 
         let aspect_lock = Arc::new(PipAspectLock::default());
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let destroy_coord = Arc::new(DestroyCoordinator::new(cfg.wid));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<MpvCommand>(COMMAND_QUEUE_CAPACITY);
 
         let api_t = Arc::clone(&api);
@@ -357,6 +543,7 @@ impl MpvHandle {
         let state_t = Arc::clone(&state);
         let aspect_t = Arc::clone(&aspect_lock);
         let shutdown_t = Arc::clone(&shutting_down);
+        let destroy_t = Arc::clone(&destroy_coord);
         let event_thread = match thread::Builder::new()
             .name("nuvio-mpv-events".to_owned())
             .spawn(move || {
@@ -367,6 +554,7 @@ impl MpvHandle {
                     aspect_t,
                     cmd_rx,
                     shutdown_t,
+                    destroy_t,
                     on_telemetry,
                 );
             }) {
@@ -386,6 +574,7 @@ impl MpvHandle {
             aspect_lock,
             cmd_tx,
             shutting_down,
+            destroy_coord,
             event_thread: Some(event_thread),
         })
     }
@@ -451,7 +640,7 @@ impl MpvHandle {
             return Err(AppError::InvalidArgument("nul byte in media path".to_owned()));
         }
         {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.telemetry.end_error = None;
             guard.telemetry.eof_reached = false;
             guard.last_log_error = None;
@@ -464,7 +653,7 @@ impl MpvHandle {
     }
 
     pub fn toggle_pause(&self) -> Result<bool, AppError> {
-        let next = !self.state.lock().unwrap().telemetry.paused;
+        let next = !self.state.lock().unwrap_or_else(|e| e.into_inner()).telemetry.paused;
         self.enqueue_result(MpvCommand::TogglePause, false)?;
         Ok(next)
     }
@@ -488,12 +677,12 @@ impl MpvHandle {
     }
 
     pub fn set_rtx_vsr(&self, enabled: bool) -> Result<(), AppError> {
-        self.state.lock().unwrap().telemetry.rtx_vsr = enabled;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).telemetry.rtx_vsr = enabled;
         self.enqueue_result(MpvCommand::SetRtxVsr(enabled), false)
     }
 
     pub fn set_rtx_hdr(&self, enabled: bool) -> Result<(), AppError> {
-        self.state.lock().unwrap().telemetry.rtx_hdr = enabled;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).telemetry.rtx_hdr = enabled;
         self.enqueue_result(MpvCommand::SetRtxHdr(enabled), false)
     }
 
@@ -506,12 +695,12 @@ impl MpvHandle {
     }
 
     pub fn set_active_cadence(&self, active: bool) {
-        self.state.lock().unwrap().active_mode = active;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active_mode = active;
     }
 
     /// Pauses or resumes periodic 4 Hz telemetry emission while keeping critical events immediate.
     pub fn set_overlay_idle(&self, idle: bool, skip_windows: Option<Vec<(f64, f64)>>) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(windows) = skip_windows {
             let sanitized: Vec<(f64, f64)> = windows
                 .into_iter()
@@ -545,30 +734,48 @@ impl MpvHandle {
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let g = self.state.lock().unwrap();
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut snap = g.telemetry.clone();
         snap.tracks = Some(g.tracks.clone());
         snap
     }
 
     pub fn stream_info(&self) -> PlayerStreamInfo {
-        self.state.lock().unwrap().stream_info.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stream_info.clone()
     }
 }
 
 impl Drop for MpvHandle {
     fn drop(&mut self) {
-        // Signal clean shutdown: send `quit` -> drain until MPV_EVENT_SHUTDOWN -> join -> terminate_destroy.
-        if !self.shutting_down.swap(true, Ordering::SeqCst) {
-            let _ = self.cmd_tx.try_send(MpvCommand::Quit);
-            unsafe { (self.api.wakeup)(self.ctx.0) };
-        }
-        if let Some(handle) = self.event_thread.take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
+        let event_thread = self.event_thread.take();
+        let is_event_thread = event_thread
+            .as_ref()
+            .is_some_and(|h| h.thread().id() == thread::current().id());
+
+        match self.destroy_coord.on_handle_drop(is_event_thread) {
+            HandleDropAction::DeferToEventLoop { wid } => {
+                if let Some(w) = wid {
+                    retiring_wids().register(w, thread::current().id());
+                }
+                if !self.shutting_down.swap(true, Ordering::SeqCst) {
+                    let _ = self.cmd_tx.try_send(MpvCommand::Quit);
+                    unsafe { (self.api.wakeup)(self.ctx.0) };
+                }
+                // Defer `terminate_destroy(ctx)` to `EventLoopDestroyGuard::drop` on event-loop exit.
+            }
+            HandleDropAction::JoinAndDestroy => {
+                if !self.shutting_down.swap(true, Ordering::SeqCst) {
+                    let _ = self.cmd_tx.try_send(MpvCommand::Quit);
+                    unsafe { (self.api.wakeup)(self.ctx.0) };
+                }
+                if let Some(handle) = event_thread {
+                    let _ = handle.join();
+                }
+                if self.destroy_coord.take_external_destroy() {
+                    unsafe { (self.api.terminate_destroy)(self.ctx.0) };
+                }
             }
         }
-        unsafe { (self.api.terminate_destroy)(self.ctx.0) };
     }
 }
 
@@ -627,6 +834,16 @@ fn action_to_mpv_cmd(action: PlayerAction) -> Option<MpvCommand> {
     })
 }
 
+fn set_opt_logged(api: &LibMpvApi, ctx: *mut MpvHandleRaw, name: &str, value: &str, sensitive: bool) {
+    if let Err(err) = api.set_opt(ctx, name, value) {
+        if sensitive {
+            tracing::warn!(target: "nuvio_mpv", option = name, error = %err, "failed to set mpv option");
+        } else {
+            tracing::warn!(target: "nuvio_mpv", option = name, value, error = %err, "failed to set mpv option");
+        }
+    }
+}
+
 fn configure_before_init(
     api: &LibMpvApi,
     ctx: *mut MpvHandleRaw,
@@ -639,11 +856,11 @@ fn configure_before_init(
     #[cfg(target_os = "windows")]
     if windows_use_fast_profile(is_uma, rtx_active) {
         // Apply fast profile BEFORE core options so explicit HDR/colorspace flags override it.
-        let _ = api.set_opt(ctx, "profile", "fast");
+        set_opt_logged(api, ctx, "profile", "fast", false);
     }
 
     for (k, v) in build_core_options(&cfg.options) {
-        let _ = api.set_opt(ctx, k, &v);
+        set_opt_logged(api, ctx, k, &v, false);
     }
 
     if let Some(wid) = cfg.wid {
@@ -659,19 +876,19 @@ fn configure_before_init(
         api.set_opt(ctx, "gpu-api", gpu_api)?;
         // Windows-only memory/swapchain tuning; NEVER port to macOS or Linux.
         if is_gpu_next {
-            let _ = api.set_opt(ctx, "fbo-format", "rgb10_a2");
+            set_opt_logged(api, ctx, "fbo-format", "rgb10_a2", false);
         }
         let hwdec = resolve_windows_hwdec(cfg.hw_decode.as_deref(), rtx_active);
         api.set_opt(ctx, "hwdec", &hwdec)?;
-        let _ = api.set_opt(ctx, "swapchain-depth", "2");
+        set_opt_logged(api, ctx, "swapchain-depth", "2", false);
         if rtx_active {
-            let _ = api.set_opt(ctx, "hwdec-extra-frames", "6");
+            set_opt_logged(api, ctx, "hwdec-extra-frames", "6", false);
         } else if is_uma {
-            let _ = api.set_opt(ctx, "hwdec-extra-frames", "3");
+            set_opt_logged(api, ctx, "hwdec-extra-frames", "3", false);
         }
         let ram_tier = nuvio_core::RamTier::from_total_bytes(nuvio_core::detect_total_ram_bytes());
         if let Some(threads) = resolve_vd_lavc_threads(ram_tier) {
-            let _ = api.set_opt(ctx, "vd-lavc-threads", threads);
+            set_opt_logged(api, ctx, "vd-lavc-threads", threads, false);
         }
     }
 
@@ -686,7 +903,7 @@ fn configure_before_init(
             crate::surface::macos::MacVideoBackend::from_env()
         };
         for (k, v) in crate::surface::macos::macos_video_options(backend) {
-            let _ = api.set_opt(ctx, k, v);
+            set_opt_logged(api, ctx, k, v, false);
         }
     }
 
@@ -698,9 +915,9 @@ fn configure_before_init(
         let probe = crate::surface::linux::collect_system_probe();
         let plan = crate::surface::linux::probe_linux_plan(&probe);
         let (vo, _) = resolve_vo_backend(cfg.renderer_backend.as_deref());
-        let _ = api.set_opt(ctx, "vo", vo);
-        let _ = api.set_opt(ctx, "gpu-context", &plan.gpu_context);
-        let _ = api.set_opt(ctx, "hwdec", &plan.hwdec);
+        api.set_opt(ctx, "vo", vo)?;
+        api.set_opt(ctx, "gpu-context", &plan.gpu_context)?;
+        api.set_opt(ctx, "hwdec", &plan.hwdec)?;
     }
 
     let split = if cfg.options.is_local_media {
@@ -712,18 +929,18 @@ fn configure_before_init(
         .user_agent
         .as_deref()
         .unwrap_or(crate::ua::CHROME_133_UA);
-    let _ = api.set_opt(ctx, "user-agent", ua);
+    set_opt_logged(api, ctx, "user-agent", ua, false);
     if let Some(ref_val) = split.referrer.as_deref() {
-        let _ = api.set_opt(ctx, "referrer", ref_val);
+        set_opt_logged(api, ctx, "referrer", ref_val, true);
     }
     for line in &split.extra_headers {
         // Use single-item append so commas inside Accept / Cookie / If-Modified-Since never split
         // and cannot inject extra headers.
-        let _ = api.set_opt(ctx, "http-header-fields-append", line);
+        set_opt_logged(api, ctx, "http-header-fields-append", line, true);
     }
     if let Some(ck) = cfg.clear_key.as_ref().and_then(|c| c.format_lavf_option()) {
         // NEVER log ClearKey value.
-        let _ = api.set_opt(ctx, "demuxer-lavf-o", &ck);
+        set_opt_logged(api, ctx, "demuxer-lavf-o", &ck, true);
     }
     Ok(())
 }
@@ -735,8 +952,17 @@ fn run_event_loop(
     aspect_lock: Arc<PipAspectLock>,
     cmd_rx: Receiver<MpvCommand>,
     shutting_down: Arc<AtomicBool>,
+    destroy_coord: Arc<DestroyCoordinator>,
     on_telemetry: TelemetryCallback,
 ) {
+    let _destroy_guard = EventLoopDestroyGuard {
+        api: Arc::clone(&api),
+        ctx: RawCtxPtr(ctx),
+        coord: Arc::clone(&destroy_coord),
+    };
+    // Move callback into a local declared after `_destroy_guard` so if it owns the last
+    // `Arc<MpvHandle>`, `MpvHandle::drop` runs (deferring destroy) before `_destroy_guard` drops.
+    let on_telemetry = on_telemetry;
     let mut quit_sent = false;
     let mut shutdown_deadline: Option<Instant> = None;
 
@@ -757,7 +983,9 @@ fn run_event_loop(
                         | MpvCommand::AddExternalSubtitle { .. }
                         | MpvCommand::ClearExternalSubtitles
                 );
-                execute_command(&api, ctx, &state, cmd);
+                if let Some(applied_wid) = execute_command(&api, ctx, &state, cmd) {
+                    destroy_coord.set_wid(applied_wid);
+                }
                 if needs_track_refresh {
                     let _ = refresh_track_list(&api, ctx, &state);
                 }
@@ -786,7 +1014,7 @@ fn run_event_loop(
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_START_FILE => {
-                state.lock().unwrap().last_log_error = None;
+                state.lock().unwrap_or_else(|e| e.into_inner()).last_log_error = None;
             }
             MPV_EVENT_LOG_MESSAGE => {
                 if !ev.data.is_null() {
@@ -796,7 +1024,7 @@ fn run_event_loop(
                     let scrubbed = redact_sensitive(text.trim());
                     if !scrubbed.is_empty()
                         && maybe_update_log_error(
-                            &mut state.lock().unwrap().last_log_error,
+                            &mut state.lock().unwrap_or_else(|e| e.into_inner()).last_log_error,
                             msg.log_level,
                             &prefix,
                             &scrubbed,
@@ -814,7 +1042,7 @@ fn run_event_loop(
                     aspect_lock.store(aspect as f32);
                 }
                 let (vsr, hdr, prev_vf) = {
-                    let mut g = state.lock().unwrap();
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                     g.telemetry.gamma = gamma.clone();
                     g.stream_info.gamma = gamma.clone();
                     g.stream_info.hdr = is_hdr_gamma(&gamma)
@@ -833,7 +1061,7 @@ fn run_event_loop(
                             let _ = api.set_prop_str(ctx, "hwdec", "d3d11va");
                         }
                         if api.set_prop_str(ctx, "vf", &vf).is_ok() {
-                            state.lock().unwrap().last_applied_vf = Some(vf);
+                            state.lock().unwrap_or_else(|e| e.into_inner()).last_applied_vf = Some(vf);
                         }
                     }
                 }
@@ -843,7 +1071,7 @@ fn run_event_loop(
             }
             MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
                 {
-                    let mut g = state.lock().unwrap();
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                     g.active_mode = false;
                     if ev.event_id == MPV_EVENT_FILE_LOADED {
                         g.skip_wake_fired = None;
@@ -858,7 +1086,7 @@ fn run_event_loop(
                     let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                     if end.reason == MPV_END_FILE_REASON_ERROR {
                         let base = api.err_str(end.error);
-                        let mut g = state.lock().unwrap();
+                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                         let detail = g
                             .last_log_error
                             .as_ref()
@@ -872,7 +1100,7 @@ fn run_event_loop(
                         });
                         force_emit = true;
                     } else if end.reason == MPV_END_FILE_REASON_EOF {
-                        state.lock().unwrap().telemetry.eof_reached = true;
+                        state.lock().unwrap_or_else(|e| e.into_inner()).telemetry.eof_reached = true;
                         force_emit = true;
                     }
                 }
@@ -886,7 +1114,7 @@ fn run_event_loop(
                             force_emit = true;
                         }
                     } else {
-                        let mut g = state.lock().unwrap();
+                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                         apply_property_change(&mut g, &aspect_lock, ev.reply_userdata, &name, prop);
                         if ev.reply_userdata == 1 {
                             if let Some(fired_idx) = g.skip_wake_fired {
@@ -927,7 +1155,7 @@ fn run_event_loop(
             continue;
         }
         let to_emit = {
-            let mut g = state.lock().unwrap();
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             if force_emit
                 && g.telemetry_paused
                 && (g.telemetry.paused
@@ -967,7 +1195,7 @@ fn execute_command(
     ctx: *mut MpvHandleRaw,
     state: &Arc<Mutex<SharedState>>,
     cmd: MpvCommand,
-) {
+) -> Option<Option<i64>> {
     match cmd {
         MpvCommand::LoadFile(target) => {
             let _ = api.run_command(ctx, &["loadfile", &target, "replace"]);
@@ -980,12 +1208,12 @@ fn execute_command(
             let _ = api.set_prop_flag(ctx, "pause", !cur);
         }
         MpvCommand::SeekTo(pos) => {
-            state.lock().unwrap().active_mode = true;
+            state.lock().unwrap_or_else(|e| e.into_inner()).active_mode = true;
             let args = seek_to_args(pos);
             let _ = api.run_command(ctx, &[&args[0], &args[1], &args[2]]);
         }
         MpvCommand::SeekBy(delta) => {
-            state.lock().unwrap().active_mode = true;
+            state.lock().unwrap_or_else(|e| e.into_inner()).active_mode = true;
             let args = seek_by_args(delta);
             let _ = api.run_command(ctx, &[&args[0], &args[1], &args[2]]);
         }
@@ -1000,7 +1228,7 @@ fn execute_command(
         MpvCommand::SetSpeed(speed) => apply_speed(api, ctx, speed),
         MpvCommand::HoldSpeed { active, speed } => {
             if active {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 if g.pre_hold_speed.is_none() {
                     g.pre_hold_speed = Some(api.get_prop_f64(ctx, "speed").unwrap_or(1.0));
                     g.pre_hold_paused = Some(api.get_prop_flag(ctx, "pause").unwrap_or(false));
@@ -1010,7 +1238,7 @@ fn execute_command(
                 let _ = api.set_prop_flag(ctx, "pause", false);
             } else {
                 let (prev_speed, prev_paused) = {
-                    let mut g = state.lock().unwrap();
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                     (g.pre_hold_speed.take(), g.pre_hold_paused.take())
                 };
                 if let Some(s) = prev_speed {
@@ -1022,7 +1250,7 @@ fn execute_command(
             }
         }
         MpvCommand::SetResizeMode(mode) => {
-            state.lock().unwrap().resize_mode = mode;
+            state.lock().unwrap_or_else(|e| e.into_inner()).resize_mode = mode;
             let (keepaspect, panscan, unscaled) = mode.mpv_properties();
             let _ = api.set_prop_str(ctx, "keepaspect", keepaspect);
             let _ = api.set_prop_str(ctx, "panscan", panscan);
@@ -1030,7 +1258,7 @@ fn execute_command(
         }
         MpvCommand::CycleResizeMode => {
             let next = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 let next = g.resize_mode.next();
                 g.resize_mode = next;
                 next
@@ -1049,7 +1277,7 @@ fn execute_command(
         }
         MpvCommand::SetAudioAmpDb(db) => {
             let af = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.audio_amp_db = clamp_audio_amp_db(db);
                 build_audio_filter_chain(g.audio_amp_db, g.night_mode, g.center_mix)
             };
@@ -1057,7 +1285,7 @@ fn execute_command(
         }
         MpvCommand::SetNightMode(mode) => {
             let af = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.night_mode = mode;
                 build_audio_filter_chain(g.audio_amp_db, g.night_mode, g.center_mix)
             };
@@ -1065,7 +1293,7 @@ fn execute_command(
         }
         MpvCommand::SetCenterMix(enabled) => {
             let af = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.center_mix = enabled;
                 build_audio_filter_chain(g.audio_amp_db, g.night_mode, g.center_mix)
             };
@@ -1097,7 +1325,7 @@ fn execute_command(
         }
         MpvCommand::SetRtxVsr(enabled) => {
             let (hdr, gamma) = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.telemetry.rtx_vsr = enabled;
                 (g.telemetry.rtx_hdr, g.telemetry.gamma.clone())
             };
@@ -1105,7 +1333,7 @@ fn execute_command(
         }
         MpvCommand::SetRtxHdr(enabled) => {
             let (vsr, gamma) = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.telemetry.rtx_hdr = enabled;
                 (g.telemetry.rtx_vsr, g.telemetry.gamma.clone())
             };
@@ -1166,14 +1394,14 @@ fn execute_command(
         }
         MpvCommand::SubtitleDelayDelta(delta_ms) => {
             let next_ms = {
-                let mut g = state.lock().unwrap();
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                 g.subtitle_delay_ms = g.subtitle_delay_ms.saturating_add(delta_ms).clamp(-60_000, 60_000);
                 g.subtitle_delay_ms
             };
             let _ = api.set_prop_f64(ctx, "sub-delay", clamp_subtitle_delay_secs(next_ms));
         }
         MpvCommand::SubtitleDelayReset => {
-            state.lock().unwrap().subtitle_delay_ms = 0;
+            state.lock().unwrap_or_else(|e| e.into_inner()).subtitle_delay_ms = 0;
             let _ = api.set_prop_f64(ctx, "sub-delay", 0.0);
         }
         MpvCommand::SetSubtitleStyle(style) => {
@@ -1182,10 +1410,13 @@ fn execute_command(
             }
         }
         MpvCommand::SetWid(wid) => {
-            let _ = api.set_prop_str(ctx, "wid", &wid.to_string());
+            if api.set_prop_str(ctx, "wid", &wid.to_string()).is_ok() {
+                return Some((wid != 0).then_some(wid));
+            }
         }
         MpvCommand::Quit => {}
     }
+    None
 }
 
 fn refresh_track_list(
@@ -1203,7 +1434,7 @@ fn refresh_track_list(
         sid.as_deref(),
         secondary_sid.as_deref(),
     );
-    let mut g = state.lock().unwrap();
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     if g.tracks != next {
         g.tracks = next;
         g.tracks_dirty = true;
@@ -1214,12 +1445,12 @@ fn refresh_track_list(
 }
 
 fn apply_af(api: &LibMpvApi, ctx: *mut MpvHandleRaw, state: &Arc<Mutex<SharedState>>, af: String) {
-    let unchanged = state.lock().unwrap().last_applied_af == af;
+    let unchanged = state.lock().unwrap_or_else(|e| e.into_inner()).last_applied_af == af;
     if unchanged {
         return;
     }
     if api.set_prop_str(ctx, "af", &af).is_ok() {
-        state.lock().unwrap().last_applied_af = af;
+        state.lock().unwrap_or_else(|e| e.into_inner()).last_applied_af = af;
     }
 }
 
@@ -1237,9 +1468,14 @@ fn apply_rtx_vf(
             let _ = api.set_prop_str(ctx, "hwdec", "d3d11va");
         }
         let vf = build_rtx_vf_chain(vsr, hdr, gamma);
-        let unchanged = state.lock().unwrap().last_applied_vf.as_deref() == Some(vf.as_str());
+        let unchanged = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_applied_vf
+            .as_deref()
+            == Some(vf.as_str());
         if !unchanged && api.set_prop_str(ctx, "vf", &vf).is_ok() {
-            state.lock().unwrap().last_applied_vf = Some(vf);
+            state.lock().unwrap_or_else(|e| e.into_inner()).last_applied_vf = Some(vf);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1765,5 +2001,56 @@ mod tests {
             "Skipping metadata for video_500mb.mkv",
         ));
         assert!(filename_warn_slot.is_none());
+    }
+
+    #[test]
+    fn destroy_coordinator_defers_event_thread_drop_and_serializes_retiring_wid() {
+        // External-thread drop destroys only after join, not on event-loop exit.
+        let ext = DestroyCoordinator::new(Some(10));
+        assert_eq!(ext.on_handle_drop(false), HandleDropAction::JoinAndDestroy);
+        assert_eq!(ext.take_deferred_destroy(), None);
+        assert!(ext.take_external_destroy());
+        assert!(!ext.take_external_destroy());
+
+        // Event-thread drop defers destruction until event-loop exit (exactly once).
+        let ev = DestroyCoordinator::new(Some(42));
+        ev.set_wid(Some(99));
+        assert_eq!(
+            ev.on_handle_drop(true),
+            HandleDropAction::DeferToEventLoop { wid: Some(99) }
+        );
+        assert!(!ev.take_external_destroy());
+        assert_eq!(ev.take_deferred_destroy(), Some(Some(99)));
+        assert_eq!(ev.take_deferred_destroy(), None);
+
+        // Retiring WID registry blocks another thread until released and rejects same-thread re-entry.
+        let reg = Arc::new(RetiringWidRegistry::new());
+        let caller = thread::current().id();
+        reg.register(77, caller);
+        assert!(reg.wait_until_clear(77, caller, Duration::from_millis(50)).is_err());
+
+        let reg_wait = Arc::clone(&reg);
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_bg = Arc::clone(&cleared);
+        let waiter = thread::spawn(move || {
+            reg_wait
+                .wait_until_clear(77, thread::current().id(), Duration::from_secs(2))
+                .expect("waiter must unblock once retiring handle releases wid");
+            cleared_bg.load(Ordering::Acquire)
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(!waiter.is_finished());
+
+        // Duplicate retirement on the same wid keeps it blocked until count hits zero.
+        reg.register(77, caller);
+        reg.release(77, caller);
+        thread::sleep(Duration::from_millis(20));
+        assert!(!waiter.is_finished());
+
+        cleared.store(true, Ordering::Release);
+        reg.release(77, caller);
+        assert!(waiter.join().unwrap());
+        reg.wait_until_clear(77, caller, Duration::from_millis(10))
+            .unwrap();
     }
 }

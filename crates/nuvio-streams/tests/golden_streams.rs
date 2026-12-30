@@ -1721,3 +1721,75 @@ async fn real_debrid_drop_guard_spawns_delete_when_cancelled_mid_resolve() {
     .await
     .expect("Drop guard MUST spawn DELETE /torrents/delete/rd-cancel-9 when cancelled mid-resolve");
 }
+
+#[tokio::test]
+async fn torbox_uses_bearer_auth_and_scrubs_token_from_errors() {
+    let secret = "TB_ULTRA_SECRET_KEY_889900";
+    let server = MockServer::start(move |req| {
+        if req.target == "/v1/api/user/me" {
+            return MockResponse::json(200, r#"{"success":true,"data":{}}"#);
+        }
+        if req.target.starts_with("/v1/api/torrents/requestdl") {
+            return MockResponse::json(
+                200,
+                format!(
+                    r#"{{"success":false,"detail":"https://api.torbox.app/v1/api/torrents/requestdl?token={secret}&torrent_id=42"}}"#
+                ),
+            );
+        }
+        MockResponse::json(404, "{}")
+    })
+    .await;
+
+    let tb = TorboxClient::with_base_url(plain_http(), &server.base_url);
+    assert!(tb.validate_api_key(secret).await.unwrap());
+    let me_req = server
+        .recorded()
+        .into_iter()
+        .find(|r| r.target == "/v1/api/user/me")
+        .unwrap();
+    assert_eq!(
+        me_req.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {secret}").as_str())
+    );
+    assert!(!me_req.target.contains("token="));
+
+    let item = CloudLibraryItem {
+        provider_id: "torbox".to_owned(),
+        provider_name: "Torbox".to_owned(),
+        id: "42".to_owned(),
+        item_type: CloudLibraryItemType::Torrent,
+        name: "Test".to_owned(),
+        status: None,
+        size_bytes: Some(100),
+        progress_fraction: None,
+        files: Vec::new(),
+    };
+    let file = CloudLibraryFile {
+        id: Some("1".to_owned()),
+        name: "movie.mkv".to_owned(),
+        size_bytes: Some(100),
+        mime_type: Some("video/x-matroska".to_owned()),
+        playable: true,
+        playback_url: None,
+    };
+
+    // Envelope detail URL with `token=` must be scrubbed before returning.
+    match tb.request_cloud_download_link(secret, &item, &file).await {
+        CloudLibraryPlaybackResult::Failed(Some(msg)) => {
+            assert!(!msg.contains(secret), "secret leaked in detail error: {msg}");
+            assert!(!msg.contains("token="), "raw token= leaked in detail error: {msg}");
+        }
+        other => panic!("expected scrubbed Failed(Some(_)), got {other:?}"),
+    }
+
+    // Network/reqwest error referencing requestdl URL must never expose raw secret token.
+    let dead_tb = TorboxClient::with_base_url(plain_http(), "http://127.0.0.1:1");
+    match dead_tb.request_cloud_download_link(secret, &item, &file).await {
+        CloudLibraryPlaybackResult::Failed(Some(msg)) => {
+            assert!(!msg.contains(secret), "secret leaked in network error: {msg}");
+            assert!(!msg.contains("token="), "raw token= leaked in network error: {msg}");
+        }
+        other => panic!("expected scrubbed network Failed(Some(_)), got {other:?}"),
+    }
+}

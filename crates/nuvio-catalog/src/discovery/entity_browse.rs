@@ -139,14 +139,17 @@ pub async fn fetch_entity_rail_page(
                 TmdbEntityMediaType::Tv => tmdb.discover_tv(&filters).await?,
             };
             let total_pages = resp.total_pages.unwrap_or(page.max(1));
-            let items: Vec<MetaPreview> = resp
-                .results
-                .into_iter()
-                .filter(|r| r.id > 0)
-                .filter_map(|r| map_discover_item(r, media_type))
-                .take(ENTITY_RAIL_MAX_ITEMS)
-                .collect();
-            let items = apply_top_rated_vote_floor(items, rail_type);
+            let items: Vec<MetaPreview> = apply_top_rated_vote_floor(
+                resp.results
+                    .into_iter()
+                    .filter(|r| r.id > 0)
+                    .filter_map(|r| map_discover_item(r, media_type))
+                    .collect(),
+                rail_type,
+            )
+            .into_iter()
+            .take(ENTITY_RAIL_MAX_ITEMS)
+            .collect();
             let has_more = page.max(1) < total_pages && !items.is_empty();
             Ok(TmdbEntityRailPageResult { items, has_more })
         }
@@ -197,7 +200,7 @@ pub async fn fetch_entity_browse(
             Ok(Some(TmdbEntityBrowseData {
                 header: TmdbEntityHeader {
                     id: *id,
-                    kind: TmdbEntityKind::Company,
+                    kind: TmdbEntityKind::Collection,
                     name: fetched_name
                         .or_else(|| name.clone())
                         .unwrap_or_else(|| "Collection".to_owned()),

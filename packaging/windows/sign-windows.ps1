@@ -7,7 +7,7 @@
   Reads signing credentials from parameters or environment variables:
     - WINDOWS_SIGN_PFX_PATH + WINDOWS_SIGN_PFX_PASSWORD (file cert)
     - WINDOWS_SIGN_CERT_THUMBPRINT (cert store / HSM)
-    - WINDOWS_SIGN_TIMESTAMP_URL (default: http://timestamp.digicert.com)
+    - WINDOWS_SIGN_TIMESTAMP_URL (default: https://timestamp.digicert.com)
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +17,7 @@ param(
     [string]$CertPath = $env:WINDOWS_SIGN_PFX_PATH,
     [string]$CertPassword = $env:WINDOWS_SIGN_PFX_PASSWORD,
     [string]$CertThumbprint = $env:WINDOWS_SIGN_CERT_THUMBPRINT,
-    [string]$TimestampUrl = $(if ($env:WINDOWS_SIGN_TIMESTAMP_URL) { $env:WINDOWS_SIGN_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }),
+    [string]$TimestampUrl = $(if ($env:WINDOWS_SIGN_TIMESTAMP_URL) { $env:WINDOWS_SIGN_TIMESTAMP_URL } else { "https://timestamp.digicert.com" }),
     [string]$ManifestOutDir = "",
     [switch]$VerifyOnly
 )
@@ -42,6 +42,10 @@ function Resolve-SignTool {
 function Invoke-AuthenticodeSign {
     param([string]$SignTool, [string]$Path)
 
+    if (-not $TimestampUrl.StartsWith("https://", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "TimestampUrl must use https:// (got '$TimestampUrl')"
+    }
+
     $signArgs = @(
         "sign",
         "/fd", "SHA256",
@@ -50,25 +54,40 @@ function Invoke-AuthenticodeSign {
         "/d", "NuvioAir"
     )
 
-    if (-not [string]::IsNullOrWhiteSpace($CertPath)) {
-        if (-not (Test-Path -LiteralPath $CertPath)) {
-            throw "Signing certificate PFX not found: $CertPath"
+    $importedThumbprint = $null
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($CertPath)) {
+            if (-not (Test-Path -LiteralPath $CertPath)) {
+                throw "Signing certificate PFX not found: $CertPath"
+            }
+            # Import PFX into CurrentUser\My so the password is never exposed on signtool argv (/p).
+            $importParams = @{
+                FilePath = $CertPath
+                CertStoreLocation = "Cert:\CurrentUser\My"
+                Exportable = $false
+            }
+            if (-not [string]::IsNullOrWhiteSpace($CertPassword)) {
+                $importParams["Password"] = ConvertTo-SecureString -String $CertPassword -AsPlainText -Force
+            }
+            $imported = Import-PfxCertificate @importParams
+            $importedThumbprint = $imported.Thumbprint
+            $signArgs += @("/sha1", $importedThumbprint)
+        } elseif (-not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
+            $signArgs += @("/sha1", $CertThumbprint, "/sm")
+        } else {
+            throw "Provide -CertPath (WINDOWS_SIGN_PFX_PATH) or -CertThumbprint (WINDOWS_SIGN_CERT_THUMBPRINT)."
         }
-        $signArgs += @("/f", $CertPath)
-        if (-not [string]::IsNullOrWhiteSpace($CertPassword)) {
-            $signArgs += @("/p", $CertPassword)
-        }
-    } elseif (-not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
-        $signArgs += @("/sha1", $CertThumbprint, "/sm")
-    } else {
-        throw "Provide -CertPath (WINDOWS_SIGN_PFX_PATH) or -CertThumbprint (WINDOWS_SIGN_CERT_THUMBPRINT)."
-    }
 
-    $signArgs += $Path
-    Write-Host "==> Signing $Path"
-    & $SignTool @signArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool.exe failed with exit code $LASTEXITCODE for $Path"
+        $signArgs += $Path
+        Write-Host "==> Signing $Path"
+        & $SignTool @signArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool.exe failed with exit code $LASTEXITCODE for $Path"
+        }
+    } finally {
+        if ($importedThumbprint) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$importedThumbprint" -DeleteKey -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -126,18 +145,33 @@ function Verify-MsiContents {
                 @{ Name = "Registry"; Sql = "SELECT ``Name`` FROM ``Registry`` WHERE ``Name`` LIKE 'RM_RF%'" }
             )
             foreach ($q in $queries) {
+                $tblView = $db.OpenView("SELECT ``Name`` FROM ``_Tables`` WHERE ``Name`` = '$($q.Name)'")
                 try {
-                    $view = $db.OpenView($q.Sql)
+                    $tblView.Execute()
+                    $tblRec = $tblView.Fetch()
+                    $tblExists = ($null -ne $tblRec)
+                    if ($null -ne $tblRec) {
+                        [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($tblRec) | Out-Null
+                    }
+                } finally {
+                    $tblView.Close()
+                    [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($tblView) | Out-Null
+                }
+                if (-not $tblExists) {
+                    continue
+                }
+                $view = $db.OpenView($q.Sql)
+                try {
                     $view.Execute()
                     $rec = $view.Fetch()
                     if ($null -ne $rec) {
                         $bad = $rec.StringData(1)
+                        [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($rec) | Out-Null
                         throw "P0-07 violation in MSI $($q.Name) table: forbidden entry '$bad'"
                     }
+                } finally {
                     $view.Close()
-                } catch [System.Runtime.InteropServices.COMException] {
-                    # Table may not exist in minimal MSIs; treat missing table as clean.
-                    if ($_.Exception.Message -notmatch 'OpenView') { throw }
+                    [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($view) | Out-Null
                 }
             }
             Write-Host "OK: MSI database passed P0-07 safety check (no RemoveFoldersEx / RM_RF*)."

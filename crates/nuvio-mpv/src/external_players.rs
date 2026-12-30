@@ -458,6 +458,45 @@ fn is_unrelated_windows_app(lower: &str) -> bool {
     .any(|bad| lower.contains(bad))
 }
 
+/// Parses the first program token from a Linux `.desktop` `Exec=` value following
+/// freedesktop.org Desktop Entry quoting and backslash-escaping rules.
+pub fn parse_desktop_exec_program(exec_value: &str) -> Option<String> {
+    let mut chars = exec_value.trim_start().chars().peekable();
+    let mut out = String::new();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            match ch {
+                '"' => in_quotes = false,
+                '\\' => {
+                    let next = chars.next()?;
+                    if matches!(next, '"' | '`' | '$' | '\\') {
+                        out.push(next);
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+                other => out.push(other),
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                '\\' => {
+                    let next = chars.next()?;
+                    out.push(next);
+                }
+                c if c.is_ascii_whitespace() => break,
+                other => out.push(other),
+            }
+        }
+    }
+    if in_quotes || out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(target_os = "linux")]
 fn discover_linux_desktop_players(path_dirs: &[PathBuf]) -> Vec<DiscoveredPlayer> {
     let mut dirs = vec![PathBuf::from("/usr/share/applications")];
@@ -490,7 +529,7 @@ fn discover_linux_desktop_players(path_dirs: &[PathBuf]) -> Vec<DiscoveredPlayer
                     }
                 } else if let Some(v) = line.strip_prefix("Exec=") {
                     if exec.is_none() {
-                        exec = v.split_whitespace().next().map(str::to_owned);
+                        exec = parse_desktop_exec_program(v);
                     }
                 } else if let Some(v) = line.strip_prefix("Categories=") {
                     is_player = v.split(';').any(|c| c.trim() == "Player");
@@ -695,25 +734,7 @@ pub fn build_launch_plan(
     let clean_subs: Vec<String> = req
         .subtitles
         .iter()
-        .filter_map(|s| {
-            if s.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n') {
-                return None;
-            }
-            let t = s.trim();
-            if t.is_empty() || t.starts_with('-') {
-                return None;
-            }
-            let lower = t.to_ascii_lowercase();
-            if lower.starts_with("lavfi:")
-                || lower.starts_with("edl:")
-                || lower.starts_with("fd:")
-                || lower.starts_with("mf:")
-                || lower.starts_with("file:")
-            {
-                return None;
-            }
-            Some(t.to_owned())
-        })
+        .filter_map(|s| validate_subtitle_target(s))
         .collect();
 
     let mut args = Vec::new();
@@ -845,6 +866,47 @@ pub fn build_launch_plan(
     })
 }
 
+fn validate_subtitle_target(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n') {
+        return None;
+    }
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with('-') {
+        return None;
+    }
+    if let Ok(parsed) = Url::parse(t) {
+        let scheme = parsed.scheme();
+        let is_windows_drive = cfg!(target_os = "windows")
+            && scheme.len() == 1
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes().get(1) == Some(&b':');
+        if !is_windows_drive {
+            return matches!(scheme, "http" | "https")
+                .then(|| parsed.host_str().map(|_| t.to_owned()))
+                .flatten();
+        }
+    }
+    let path = Path::new(t);
+    if !path.is_file() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let mut rendered = canonical.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    if let Some(stripped) = rendered.strip_prefix(r"\\?\")
+        && stripped.as_bytes().get(1) == Some(&b':')
+    {
+        rendered = stripped.to_owned();
+    }
+    if rendered.is_empty()
+        || rendered.starts_with('-')
+        || rendered.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n')
+    {
+        return None;
+    }
+    Some(rendered)
+}
+
 fn has_secret_header(headers: &BTreeMap<String, String>) -> bool {
     headers.keys().any(|k| {
         let lower = k.to_ascii_lowercase();
@@ -862,13 +924,27 @@ fn has_secret_header(headers: &BTreeMap<String, String>) -> bool {
 }
 
 fn reserve_ephemeral_loopback_port() -> Result<u16, AppError> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| AppError::Network(format!("failed binding ephemeral VLC port: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| AppError::Network(format!("failed reading ephemeral VLC port: {e}")))?
-        .port();
-    Ok(port)
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => match listener.local_addr() {
+                Ok(addr) if addr.port() != 0 => return Ok(addr.port()),
+                Ok(_) => {
+                    last_err = Some("OS returned port 0 for ephemeral VLC listener".to_owned());
+                }
+                Err(e) => {
+                    last_err = Some(format!("failed reading ephemeral VLC port: {e}"));
+                }
+            },
+            Err(e) => {
+                last_err = Some(format!("failed binding ephemeral VLC port: {e}"));
+            }
+        }
+    }
+    Err(AppError::Network(last_err.unwrap_or_else(|| {
+        "failed allocating ephemeral VLC port".to_owned()
+    })))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

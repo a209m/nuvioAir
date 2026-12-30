@@ -8,6 +8,7 @@ use rquickjs::{Ctx, Result as JsResult};
 use scraper::{ElementRef, Html, Selector};
 
 pub const MAX_CACHED_DOCUMENTS: usize = 3;
+pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn max_cached_documents_for_tier(tier: RamTier) -> usize {
     match tier {
@@ -131,7 +132,15 @@ pub fn register_dom_bridge_with_limit(
         let st = Rc::clone(&state);
         globals.set(
             "__cheerio_load",
-            Func::from(move |html: String| st.borrow_mut().load(&html)),
+            Func::from(move |ctx: Ctx<'_>, html: String| -> JsResult<String> {
+                if html.len() > MAX_HTML_BYTES {
+                    return Err(rquickjs::Exception::throw_range(
+                        &ctx,
+                        &format!("HTML document exceeds maximum size of {MAX_HTML_BYTES} bytes"),
+                    ));
+                }
+                Ok(st.borrow_mut().load(&html))
+            }),
         )?;
     }
 

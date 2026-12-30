@@ -52,7 +52,7 @@ pub use ram::{DemuxerBudget, NetworkBufferMode, RamTier, detect_total_ram_bytes}
 pub use redact::{is_loopback_host, is_loopback_url, redact_sensitive};
 pub use ssrf::{
     SafeDnsResolver, build_ssrf_http_client, is_blocked_ip, is_blocked_ipv4, is_blocked_ipv6,
-    shared_ssrf_http_client, validate_url_for_ssrf,
+    is_sensitive_redirect_header, shared_ssrf_http_client, validate_url_for_ssrf,
 };
 pub use vault::{KEYRING_SERVICE, MASTER_KEY_USER, MasterKeyProvider, OsKeyringProvider, SecretVault};
 pub use wire_compat::*;

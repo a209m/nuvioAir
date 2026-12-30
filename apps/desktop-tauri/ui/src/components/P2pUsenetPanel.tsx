@@ -265,6 +265,7 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
   let p2pStatsSubscribing = false;
   let p2pLoadSeq = 0;
   let usenetLoadSeq = 0;
+  let p2pPatchSeq = 0;
 
   onCleanup(() => {
     disposed = true;
@@ -317,14 +318,20 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
       mediaEnginesIpc.usenetGetStats(),
     ]);
     if (disposed || seq !== usenetLoadSeq) return;
+    const errors: string[] = [];
     if (usenetRes.status === "fulfilled") setUsenet(usenetRes.value);
-    else setUsenetError(normalizeError(usenetRes.reason));
+    else errors.push(`Status: ${normalizeError(usenetRes.reason)}`);
 
     if (srcRes.status === "fulfilled") setSources(srcRes.value);
-    else setUsenetError(normalizeError(srcRes.reason));
+    else errors.push(`Sources: ${normalizeError(srcRes.reason)}`);
 
     if (diagRes.status === "fulfilled") setDiagnostics(diagRes.value);
+    else errors.push(`Diagnostics: ${normalizeError(diagRes.reason)}`);
+
     if (statsRes.status === "fulfilled") setUsenetStats(statsRes.value);
+    else errors.push(`Stats: ${normalizeError(statsRes.reason)}`);
+
+    setUsenetError(errors.length > 0 ? errors.join(" · ") : null);
   };
 
   onMount(() => {
@@ -418,15 +425,20 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
   };
 
   const updateP2pSettings = async (patch: Partial<P2pSettingsDto>) => {
-    const nextSettings: P2pSettingsDto = { ...p2pSettings(), ...patch };
+    const prev = p2pSettings();
+    const nextSettings: P2pSettingsDto = { ...prev, ...patch };
+    const seq = ++p2pPatchSeq;
     setP2pSettings(nextSettings);
     if (!isTauriRuntime()) return;
     setP2pError(null);
     try {
       const updated = await mediaEnginesIpc.p2pSetSettings(nextSettings);
-      if (!disposed) applyP2pStatus(updated);
+      if (!disposed && seq === p2pPatchSeq) applyP2pStatus(updated);
     } catch (err) {
-      if (!disposed) setP2pError(normalizeError(err));
+      if (!disposed && seq === p2pPatchSeq) {
+        setP2pSettings(prev);
+        setP2pError(normalizeError(err));
+      }
     }
   };
 
@@ -755,8 +767,15 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
       <Show when={showP2p()}>
         <Show when={p2pError()}>
           {(msg) => (
-            <div class={panelStyles.errorBox} role="alert">
-              {msg()}
+            <div class={panelStyles.errorBox} role="alert" style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "12px" }}>
+              <span>{msg()}</span>
+              <button
+                type="button"
+                class={primitiveStyles.btnSecondary}
+                onClick={() => void loadP2pSection()}
+              >
+                Retry
+              </button>
             </div>
           )}
         </Show>
@@ -1020,8 +1039,15 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
       <Show when={showUsenet()}>
         <Show when={usenetError()}>
           {(msg) => (
-            <div class={panelStyles.errorBox} role="alert">
-              {msg()}
+            <div class={panelStyles.errorBox} role="alert" style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "12px" }}>
+              <span>{msg()}</span>
+              <button
+                type="button"
+                class={primitiveStyles.btnSecondary}
+                onClick={() => void loadUsenetSection()}
+              >
+                Retry
+              </button>
             </div>
           )}
         </Show>

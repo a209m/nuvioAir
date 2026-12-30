@@ -484,6 +484,7 @@ function ContinueWatchingShelf(props: {
   title: string;
   items: readonly ContinueWatchingItemDto[];
   cardStyle: ContinueWatchingCardStyle;
+  preferEpisodeThumbs?: boolean;
   spoilerBlur: boolean;
   dismissingIds: ReadonlySet<string>;
   onSelect: (item: ContinueWatchingItemDto) => void;
@@ -530,13 +531,14 @@ function ContinueWatchingShelf(props: {
                   `${computeProgressPercent(item.resume_position_ms, item.duration_ms)}% watched`;
                 const isUnwatchedEpisode = () => item.is_next_up || pct() < 95;
                 const rawImgUrl = () => {
+                  const preferThumbs = props.preferEpisodeThumbs ?? true;
                   if (props.cardStyle === "poster") {
-                    return item.poster ?? item.background ?? item.image_url ?? item.episode_thumbnail;
+                    return item.poster ?? item.background ?? item.image_url ?? (preferThumbs ? item.episode_thumbnail : null);
                   }
                   if (props.cardStyle === "wide") {
-                    return item.episode_thumbnail ?? item.poster ?? item.background ?? item.image_url;
+                    return (preferThumbs ? item.episode_thumbnail : null) ?? item.poster ?? item.background ?? item.image_url;
                   }
-                  return item.episode_thumbnail ?? item.background ?? item.poster ?? item.image_url;
+                  return (preferThumbs ? item.episode_thumbnail : null) ?? item.background ?? item.poster ?? item.image_url;
                 };
                 const imgUrl = () =>
                   resolveDiscoveryImageUrl(
@@ -802,7 +804,40 @@ export function HomeScreen(props: HomeScreenProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [watchedSet, setWatchedSet] = createSignal<Set<string>>(new Set());
   const [librarySet, setLibrarySet] = createSignal<Set<string>>(new Set());
-  const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(new Set());
+  const readBoolPref = (key: string, fallback: boolean): boolean => {
+    try {
+      if (typeof localStorage === "undefined") return fallback;
+      const raw = localStorage.getItem(key);
+      return raw === null ? fallback : raw === "true";
+    } catch {
+      return fallback;
+    }
+  };
+  const DISMISSED_CW_KEY = "nuvio_dismissed_cw_ids";
+  const loadDismissedCw = (): Set<string> => {
+    try {
+      if (typeof localStorage === "undefined") return new Set();
+      const raw = localStorage.getItem(DISMISSED_CW_KEY);
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? new Set(parsed.filter((v): v is string => typeof v === "string"))
+        : new Set();
+    } catch {
+      return new Set();
+    }
+  };
+  const saveDismissedCw = (next: Set<string>) => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(DISMISSED_CW_KEY, JSON.stringify([...next]));
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  };
+
+  const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(loadDismissedCw());
   const [dismissingCw, setDismissingCw] = createSignal<Set<string>>(new Set());
   const [cwContextMenu, setCwContextMenu] = createSignal<CwContextMenuState | null>(null);
   const [rowsScrollMargin, setRowsScrollMargin] = createSignal(0);
@@ -1385,11 +1420,15 @@ export function HomeScreen(props: HomeScreenProps) {
     });
   };
 
-  const dismissCwItem = (videoId: string) => {
+  const dismissCwItem = (videoId: string, persistLocal = false) => {
     setDismissingCw((prev) => new Set([...prev, videoId]));
     window.setTimeout(() => {
       if (!alive) return;
-      setDismissedCw((prev) => new Set([...prev, videoId]));
+      setDismissedCw((prev) => {
+        const next = new Set([...prev, videoId]);
+        if (persistLocal) saveDismissedCw(next);
+        return next;
+      });
       setDismissingCw((prev) => {
         const next = new Set(prev);
         next.delete(videoId);
@@ -1430,11 +1469,27 @@ export function HomeScreen(props: HomeScreenProps) {
     setCwContextMenu({ item, x, y });
   };
 
+  const cwVisiblePref = createMemo(() => {
+    void props.syncRevision;
+    return readBoolPref("nuvio_cw_visible", true);
+  });
+  const cwEpThumbsPref = createMemo(() => {
+    void props.syncRevision;
+    return readBoolPref("nuvio_cw_ep_thumbs", true);
+  });
+  const cwUnairedPref = createMemo(() => {
+    void props.syncRevision;
+    return readBoolPref("nuvio_cw_unaired", true);
+  });
   const cwItems = createMemo(() =>
-    (data()?.continue_watching ?? []).filter((i) => !dismissedCw().has(i.video_id)),
+    cwVisiblePref()
+      ? (data()?.continue_watching ?? []).filter((i) => !dismissedCw().has(i.video_id))
+      : [],
   );
   const upcomingItems = createMemo(() =>
-    (data()?.upcoming ?? []).filter((i) => !dismissedCw().has(i.video_id)),
+    cwVisiblePref() && cwUnairedPref()
+      ? (data()?.upcoming ?? []).filter((i) => !dismissedCw().has(i.video_id))
+      : [],
   );
 
   const isLandscapeCards = createMemo(() => Boolean(settings()?.landscape_cards));
@@ -2126,6 +2181,7 @@ export function HomeScreen(props: HomeScreenProps) {
             title="Continue Watching"
             items={cwItems()}
             cardStyle={cwStyle()}
+            preferEpisodeThumbs={cwEpThumbsPref()}
             spoilerBlur={spoilerBlur()}
             dismissingIds={dismissingCw()}
             onContextMenu={openCwContextMenu}
@@ -2148,6 +2204,7 @@ export function HomeScreen(props: HomeScreenProps) {
             title="Upcoming"
             items={upcomingItems()}
             cardStyle={cwStyle()}
+            preferEpisodeThumbs={cwEpThumbsPref()}
             spoilerBlur={spoilerBlur()}
             dismissingIds={dismissingCw()}
             onContextMenu={openCwContextMenu}
@@ -2320,7 +2377,8 @@ export function HomeScreen(props: HomeScreenProps) {
               onClick={() => {
                 const it = menu().item;
                 setCwContextMenu(null);
-                dismissCwItem(it.video_id);
+                dismissCwItem(it.video_id, true);
+                showToast(`Removed ${it.title} from Continue Watching`);
               }}
             >
               <IconTrash size={16} />

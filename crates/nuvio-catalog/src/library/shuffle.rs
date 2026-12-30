@@ -267,8 +267,6 @@ impl RandomEpisodePicker {
                 let candidate_ids: HashSet<&str> =
                     candidates.iter().map(|ep| ep.id.as_str()).collect();
                 self.shown_ids.retain(|id| !candidate_ids.contains(id.as_str()));
-            } else {
-                self.shown_ids.clear();
             }
             let without_last: Vec<MetaVideo> = candidates
                 .iter()
@@ -288,8 +286,8 @@ impl RandomEpisodePicker {
         let picked = pool[idx].clone();
         if consume_selection {
             self.shown_ids.insert(picked.id.clone());
+            self.last_picked_id = Some(picked.id.clone());
         }
-        self.last_picked_id = Some(picked.id.clone());
         Some(picked)
     }
 

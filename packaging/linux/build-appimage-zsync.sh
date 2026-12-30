@@ -88,7 +88,8 @@ if [[ -z "${OWNER}" || -z "${REPO_NAME}" || "${OWNER}" == "${REPO_NAME}" ]]; the
   exit 2
 fi
 
-UPDATE_INFO="gh-releases-zsync|${OWNER}|${REPO_NAME}|${CHANNEL}|${OUT_BASENAME}.zsync"
+ZSYNC_PATTERN="$(printf '%s' "${OUT_BASENAME}" | sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?\.AppImage$/-*.AppImage/')"
+UPDATE_INFO="gh-releases-zsync|${OWNER}|${REPO_NAME}|${CHANNEL}|${ZSYNC_PATTERN}.zsync"
 echo "==> Building AppImage with update info: ${UPDATE_INFO}"
 
 ARCH=x86_64 "${APPIMAGETOOL_CACHE}" --appimage-extract-and-run \

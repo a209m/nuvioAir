@@ -28,6 +28,7 @@ import {
 import { router, type TabName } from "../core/router";
 import type { NavBarStyle } from "../core/types";
 import type { ProfileEntry } from "./DesktopHoverSidebar";
+import { acquireOverlay, releaseOverlay } from "./Primitives";
 import styles from "./Shell.module.css";
 
 /* ---- Exact JellySpring.kt + JellyMotion.kt damped harmonic oscillators ---- */
@@ -377,6 +378,10 @@ function PopupInlinePinEntry(props: {
   const [pin, setPin] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [verifying, setVerifying] = createSignal(false);
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
 
   const pushDigit = async (digit: string) => {
     if (pin().length >= 4 || verifying()) return;
@@ -387,10 +392,11 @@ function PopupInlinePinEntry(props: {
     setVerifying(true);
     try {
       if (!isTauriRuntime()) {
-        props.onVerified();
+        if (!disposed) props.onVerified();
         return;
       }
       const res = await ipc.profileVerifyPin(props.profile.index, next);
+      if (disposed) return;
       if (res.unlocked) {
         props.onVerified();
       } else {
@@ -402,10 +408,12 @@ function PopupInlinePinEntry(props: {
         setPin("");
       }
     } catch {
-      setError("Incorrect PIN.");
-      setPin("");
+      if (!disposed) {
+        setError("Incorrect PIN.");
+        setPin("");
+      }
     } finally {
-      setVerifying(false);
+      if (!disposed) setVerifying(false);
     }
   };
 
@@ -664,6 +672,7 @@ export function JellyNavigationBar(props: JellyNavigationBarProps) {
       setDragHoverProfileIdx(null);
       return;
     }
+    acquireOverlay();
     const unregister = router.registerBackHandler(() => {
       if (pinProfile()) {
         setPinProfile(null);
@@ -682,6 +691,7 @@ export function JellyNavigationBar(props: JellyNavigationBarProps) {
       window.clearTimeout(tid);
       unregister();
       document.removeEventListener("pointerdown", onDocDown);
+      releaseOverlay();
     });
   });
 
@@ -1125,21 +1135,33 @@ export function DesktopTopBar(props: DesktopTopBarProps) {
     syncViewport();
     window.addEventListener("resize", syncViewport);
 
+    let disposed = false;
     let unlistenProfile: (() => void) | undefined;
     let unlistenProfiles: (() => void) | undefined;
     if (!props.profiles) {
       loadProfiles();
       if (isTauriRuntime()) {
-        void ipc.onProfileChanged((e) => setLocalActiveIdx(e.active_profile_index)).then((fn) => {
-          unlistenProfile = fn;
-        });
-        void ipc.onProfilesChanged(() => loadProfiles()).then((fn) => {
-          unlistenProfiles = fn;
-        });
+        void ipc
+          .onProfileChanged((e) => {
+            if (!disposed) setLocalActiveIdx(e.active_profile_index);
+          })
+          .then((fn) => {
+            if (disposed) fn();
+            else unlistenProfile = fn;
+          });
+        void ipc
+          .onProfilesChanged(() => {
+            if (!disposed) loadProfiles();
+          })
+          .then((fn) => {
+            if (disposed) fn();
+            else unlistenProfiles = fn;
+          });
       }
     }
 
     onCleanup(() => {
+      disposed = true;
       window.removeEventListener("resize", syncViewport);
       unlistenProfile?.();
       unlistenProfiles?.();

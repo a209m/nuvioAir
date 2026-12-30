@@ -59,29 +59,99 @@ pub struct OsKeyringProvider;
 
 impl MasterKeyProvider for OsKeyringProvider {
     fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
-            .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
-        match entry.get_password() {
-            Ok(hex_str) => decode_master_key_hex(&hex_str).map(Some),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(AppError::Platform(format!("keyring read failed: {e}"))),
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
+                .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
+            match entry.get_password() {
+                Ok(hex_str) => decode_master_key_hex(&hex_str).map(Some),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(AppError::Platform(format!("keyring read failed: {e}"))),
+            }
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            Err(AppError::Platform("OS keyring unavailable on this platform".to_owned()))
         }
     }
 
     fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
-            .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
-        entry
-            .set_password(&hex::encode(key))
-            .map_err(|e| AppError::Platform(format!("keyring write failed: {e}")))
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
+                .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
+            entry
+                .set_password(&hex::encode(key))
+                .map_err(|e| AppError::Platform(format!("keyring write failed: {e}")))
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            let _ = key;
+            Err(AppError::Platform("OS keyring unavailable on this platform".to_owned()))
+        }
     }
 
     fn delete_key(&self) -> Result<(), AppError> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
-            .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(AppError::Platform(format!("keyring delete failed: {e}"))),
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER)
+                .map_err(|e| AppError::Platform(format!("keyring init failed: {e}")))?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(AppError::Platform(format!("keyring delete failed: {e}"))),
+            }
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            Ok(())
         }
     }
 }
@@ -476,6 +546,13 @@ fn persist_vault(vault_path: &Path, state: &VaultState) -> Result<(), AppError> 
 }
 
 fn derive_fallback_key(vault_path: &Path, salt: &[u8; SALT_LEN]) -> Result<SecretKey, AppError> {
+    tracing::warn!(
+        vault = %vault_path.display(),
+        "SECURITY WARNING: secret vault using headless Argon2 fallback key derivation without OS keyring protection; rely on strict 0600 file permissions and enable a system keyring if available"
+    );
+    #[cfg(unix)]
+    enforce_vault_file_mode_0600(vault_path)?;
+
     let mut hasher = Sha256::new();
     hasher.update(b"nuvio-air-vault-fallback-v1\0");
     if let Some(mid) = read_machine_id() {
@@ -498,6 +575,25 @@ fn derive_fallback_key(vault_path: &Path, salt: &[u8; SALT_LEN]) -> Result<Secre
         .hash_password_into(&ikm, salt, &mut out)
         .map_err(|e| AppError::Crypto(format!("argon2id derivation failed: {e}")))?;
     Ok(SecretKey(out))
+}
+
+#[cfg(unix)]
+fn enforce_vault_file_mode_0600(vault_path: &Path) -> Result<(), AppError> {
+    use std::os::unix::fs::PermissionsExt;
+    if !vault_path.exists() {
+        return Ok(());
+    }
+    let meta = fs::metadata(vault_path)?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        tracing::warn!(
+            vault = %vault_path.display(),
+            mode = format_args!("{mode:o}"),
+            "vault.enc permissions too permissive; tightening to 0600"
+        );
+        fs::set_permissions(vault_path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn read_machine_id() -> Option<String> {
@@ -587,12 +683,32 @@ pub(crate) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), Ap
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{fname}.part.{}.{seq}", std::process::id()));
 
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+
     let write_res = (|| -> Result<(), AppError> {
-        let mut file = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -768,5 +884,16 @@ mod tests {
             reopened.get_secret("p1:debrid:torbox_api_key").unwrap().as_deref(),
             Some("tb_live_secret_abcd")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bytes_atomically_sets_0600_mode_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TestDir::new("unix_mode");
+        let path = tmp.0.join("vault.enc");
+        write_bytes_atomically(&path, b"secret-ciphertext").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600, got {mode:#o}");
     }
 }

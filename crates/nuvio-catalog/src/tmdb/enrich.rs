@@ -91,6 +91,7 @@ pub struct TmdbEpisodeEnrichment {
 pub enum TmdbEntityKind {
     Company,
     Network,
+    Collection,
 }
 
 impl TmdbEntityKind {
@@ -98,14 +99,15 @@ impl TmdbEntityKind {
         match self {
             Self::Company => "company",
             Self::Network => "network",
+            Self::Collection => "collection",
         }
     }
 
     pub fn from_route_value(value: &str) -> Self {
-        if value.trim().eq_ignore_ascii_case("network") {
-            Self::Network
-        } else {
-            Self::Company
+        match value.trim().to_ascii_lowercase().as_str() {
+            "network" => Self::Network,
+            "collection" => Self::Collection,
+            _ => Self::Company,
         }
     }
 }

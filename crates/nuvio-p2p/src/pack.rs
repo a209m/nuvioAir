@@ -17,6 +17,99 @@ pub const NUVIO_ENGINE_BACKEND_VERSION: &str = "2.0.12.0";
 
 pub const NUVIO_ENGINE_MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 pub const NUVIO_ENGINE_MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const PACK_VERIFYING_KEY_ENV: &str = "NUVIO_PACK_VERIFYING_KEY_HEX";
+pub const ENGINE_ED25519_SIG_ENV: &str = "NUVIO_ENGINE_ED25519_SIG_HEX";
+
+fn resolve_signing_value(pinned: Option<&str>, env_val: Option<&str>) -> Option<String> {
+    pinned
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            env_val
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn enforce_signature_fields_strict(
+    pack_name: &str,
+    version: &str,
+    sig: Option<&str>,
+    key: Option<&str>,
+    require_signature: bool,
+) -> Result<(), P2pError> {
+    let sig = sig.map(str::trim).filter(|s| !s.is_empty());
+    let key = key.map(str::trim).filter(|s| !s.is_empty());
+
+    match (sig, key) {
+        (Some(sig_hex), Some(key_hex)) => {
+            if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(P2pError::InvalidArgument(
+                    "expected_ed25519_sig_hex must be 128 hex characters".to_owned(),
+                ));
+            }
+            if key_hex.len() != 64 || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(P2pError::InvalidArgument(
+                    "verifying_key_hex must be 64 hex characters".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        (Some(_), None) => Err(P2pError::InvalidArgument(
+            "verifying_key_hex is required when expected_ed25519_sig_hex is set".to_owned(),
+        )),
+        (None, Some(_)) => Err(P2pError::InvalidArgument(
+            "expected_ed25519_sig_hex is required when verifying_key_hex is set".to_owned(),
+        )),
+        (None, None) if require_signature => Err(P2pError::InvalidArgument(format!(
+            "Ed25519 signature and verifying key are required for {pack_name} {version} in release builds (set {PACK_VERIFYING_KEY_ENV} and {ENGINE_ED25519_SIG_ENV})"
+        ))),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Validates Ed25519 signature pairing and, when `require_signature` is true, rejects unsigned specs.
+pub fn enforce_pack_signature_policy_strict(
+    spec: &PackArchiveSpec,
+    require_signature: bool,
+) -> Result<(), P2pError> {
+    enforce_signature_fields_strict(
+        &spec.pack_name,
+        &spec.version,
+        spec.expected_ed25519_sig_hex.as_deref(),
+        spec.verifying_key_hex.as_deref(),
+        require_signature,
+    )
+}
+
+/// Fail-closed Ed25519 signature policy enforced before installing `nuvio_engine` archives.
+/// Rejects missing signature or verifying key in release builds (`not(any(test, debug_assertions))`).
+pub fn enforce_pack_signature_policy(spec: &PackArchiveSpec) -> Result<(), P2pError> {
+    let require_signature = !cfg!(any(test, debug_assertions));
+    enforce_pack_signature_policy_strict(spec, require_signature)
+}
+
+/// Validates Ed25519 signature pairing on direct downloads and rejects unsigned specs when `require_signature` is true.
+pub fn enforce_download_signature_policy_strict(
+    spec: &PackDownloadSpec,
+    require_signature: bool,
+) -> Result<(), P2pError> {
+    enforce_signature_fields_strict(
+        &spec.pack_name,
+        &spec.version,
+        spec.expected_ed25519_sig_hex.as_deref(),
+        spec.verifying_key_hex.as_deref(),
+        require_signature,
+    )
+}
+
+/// Fail-closed Ed25519 signature policy enforced before installing direct `nuvio_engine` downloads.
+pub fn enforce_download_signature_policy(spec: &PackDownloadSpec) -> Result<(), P2pError> {
+    let require_signature = !cfg!(any(test, debug_assertions));
+    enforce_download_signature_policy_strict(spec, require_signature)
+}
 
 /// Single-arch artifact descriptor for lazy on-demand `nuvio_engine` v0.1.9 delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,16 +126,44 @@ pub struct NuvioEngineArtifact {
     pub archive_licenses_prefix: &'static str,
 }
 
+fn resolve_compile_time_engine_sig(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => option_env!("NUVIO_ENGINE_ED25519_SIG_WINDOWS_X86_64_HEX")
+            .or(option_env!("NUVIO_ENGINE_ED25519_SIG_HEX")),
+        ("macos", _) => option_env!("NUVIO_ENGINE_ED25519_SIG_MACOS_UNIVERSAL_HEX")
+            .or(option_env!("NUVIO_ENGINE_ED25519_SIG_HEX")),
+        ("linux", "x86_64") => option_env!("NUVIO_ENGINE_ED25519_SIG_LINUX_X86_64_HEX")
+            .or(option_env!("NUVIO_ENGINE_ED25519_SIG_HEX")),
+        _ => option_env!("NUVIO_ENGINE_ED25519_SIG_HEX"),
+    }
+}
+
 impl NuvioEngineArtifact {
     pub fn default_archive_spec(&self) -> PackArchiveSpec {
+        // Restrict runtime env var signing overrides to test/debug builds so release binaries
+        // cannot be redirected to accept an arbitrary attacker-supplied keypair and signature.
+        let (env_sig, env_key) = if cfg!(any(test, debug_assertions)) {
+            (
+                std::env::var(ENGINE_ED25519_SIG_ENV).ok(),
+                std::env::var(PACK_VERIFYING_KEY_ENV).ok(),
+            )
+        } else {
+            (None, None)
+        };
         PackArchiveSpec {
             pack_name: NUVIO_ENGINE_PACK_NAME.to_owned(),
             version: NUVIO_ENGINE_VERSION.to_owned(),
             filename: self.filename.to_owned(),
             download_url: self.download_url.to_owned(),
             expected_archive_sha256_hex: self.archive_sha256_hex.to_owned(),
-            expected_ed25519_sig_hex: None,
-            verifying_key_hex: None,
+            expected_ed25519_sig_hex: resolve_signing_value(
+                resolve_compile_time_engine_sig(self.os, self.arch),
+                env_sig.as_deref(),
+            ),
+            verifying_key_hex: resolve_signing_value(
+                option_env!("NUVIO_PACK_VERIFYING_KEY_HEX").or(option_env!("NUVIO_UPDATE_PUBKEY")),
+                env_key.as_deref(),
+            ),
             format: self.archive_format,
             binary_entry_path: self.archive_binary_path.to_owned(),
             licenses_entry_prefix: Some(self.archive_licenses_prefix.to_owned()),
@@ -304,6 +425,7 @@ impl NuvioEnginePackManager {
                 spec.pack_name
             )));
         }
+        enforce_download_signature_policy(spec)?;
         let installed = self.inner.ensure_installed(spec, on_progress).await?;
         Ok(NuvioEnginePackInfo::from(installed))
     }
@@ -322,6 +444,7 @@ impl NuvioEnginePackManager {
                 spec.pack_name
             )));
         }
+        enforce_pack_signature_policy(spec)?;
         let installed = self.inner.ensure_archive_installed(spec, on_progress).await?;
         Ok(NuvioEnginePackInfo::from(installed))
     }
@@ -366,5 +489,71 @@ mod tests {
             assert!(!spec.allow_private_network);
             assert!(spec.licenses_entry_prefix.is_some());
         }
+    }
+
+    #[test]
+    fn resolve_signing_value_prefers_pinned_key_over_env() {
+        assert_eq!(
+            resolve_signing_value(Some("  pinned  "), Some("env-override")),
+            Some("pinned".to_owned())
+        );
+        assert_eq!(
+            resolve_signing_value(Some("   "), Some("  env-val  ")),
+            Some("env-val".to_owned())
+        );
+        assert_eq!(resolve_signing_value(None, Some("   ")), None);
+        assert_eq!(resolve_signing_value(None, None), None);
+    }
+
+    #[test]
+    fn enforce_pack_signature_policy_strict_rejects_unsigned_and_accepts_signed() {
+        let mut spec = ENGINE_ARTIFACTS[0].default_archive_spec();
+        spec.expected_ed25519_sig_hex = None;
+        spec.verifying_key_hex = None;
+
+        // Release policy rejects unsigned specs; debug/test policy allows unsigned when both omitted.
+        assert!(enforce_pack_signature_policy_strict(&spec, true).is_err());
+        assert!(enforce_pack_signature_policy_strict(&spec, false).is_ok());
+
+        // Half-configured specs always fail.
+        spec.verifying_key_hex = Some("ab".repeat(32));
+        assert!(enforce_pack_signature_policy_strict(&spec, true).is_err());
+        assert!(enforce_pack_signature_policy_strict(&spec, false).is_err());
+
+        spec.verifying_key_hex = None;
+        spec.expected_ed25519_sig_hex = Some("cd".repeat(64));
+        assert!(enforce_pack_signature_policy_strict(&spec, true).is_err());
+        assert!(enforce_pack_signature_policy_strict(&spec, false).is_err());
+
+        // Invalid hex lengths fail even when both present.
+        spec.verifying_key_hex = Some("abcd".to_owned());
+        assert!(enforce_pack_signature_policy_strict(&spec, true).is_err());
+
+        // Valid paired hex signature and verifying key pass under strict policy.
+        spec.verifying_key_hex = Some("ab".repeat(32));
+        spec.expected_ed25519_sig_hex = Some("cd".repeat(64));
+        assert!(enforce_pack_signature_policy_strict(&spec, true).is_ok());
+        assert!(enforce_pack_signature_policy_strict(&spec, false).is_ok());
+    }
+
+    #[test]
+    fn enforce_download_signature_policy_strict_rejects_unsigned_and_accepts_signed() {
+        let mut spec = PackDownloadSpec {
+            pack_name: NUVIO_ENGINE_PACK_NAME.to_owned(),
+            version: NUVIO_ENGINE_VERSION.to_owned(),
+            filename: "nuvio_engine.dll".to_owned(),
+            download_url: "https://example.com/nuvio_engine.dll".to_owned(),
+            expected_sha256_hex: "aa".repeat(32),
+            expected_ed25519_sig_hex: None,
+            verifying_key_hex: None,
+            max_bytes: NUVIO_ENGINE_MAX_UNCOMPRESSED_BYTES,
+            allow_private_network: false,
+        };
+        assert!(enforce_download_signature_policy_strict(&spec, true).is_err());
+        assert!(enforce_download_signature_policy_strict(&spec, false).is_ok());
+
+        spec.verifying_key_hex = Some("ab".repeat(32));
+        spec.expected_ed25519_sig_hex = Some("cd".repeat(64));
+        assert!(enforce_download_signature_policy_strict(&spec, true).is_ok());
     }
 }

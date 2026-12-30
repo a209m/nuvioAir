@@ -176,7 +176,7 @@ fn scrub_url_userinfo_and_query(url: &str) -> String {
         (rest, "")
     };
 
-    let safe_path = if let Some(idx) = path.find("/proxy/") {
+    let safe_path = if let Some(idx) = path.to_ascii_lowercase().find("/proxy/") {
         format!("{}/proxy/{REDACTED}", &path[..idx])
     } else {
         path.to_owned()
@@ -320,8 +320,16 @@ fn consume_quoted(input: &str, start: usize, quote: u8) -> usize {
     let bytes = input.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
-        if bytes[i] == quote && bytes[i - 1] != b'\\' {
-            return i + 1;
+        if bytes[i] == quote {
+            let mut backslashes = 0usize;
+            let mut j = i;
+            while j > start + 1 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return i + 1;
+            }
         }
         i += 1;
     }

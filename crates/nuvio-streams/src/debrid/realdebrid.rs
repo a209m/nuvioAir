@@ -72,9 +72,12 @@ impl RealDebridClient {
             Err(_) => return DebridResolveResult::Error,
         };
         let add_status = add_resp.status().as_u16();
-        let Ok((add_raw, _)) = read_response_capped(add_resp, API_RESPONSE_MAX_BYTES).await else {
+        let Ok((add_raw, add_truncated)) = read_response_capped(add_resp, API_RESPONSE_MAX_BYTES).await else {
             return DebridResolveResult::Error;
         };
+        if add_truncated {
+            return DebridResolveResult::Error;
+        }
         let add_dto: Option<RealDebridAddTorrentDto> = serde_json::from_str(&add_raw).ok();
         let Some(torrent_id) = add_dto
             .filter(|_| (200..=299).contains(&add_status))
@@ -160,11 +163,36 @@ impl RealDebridClient {
             return DebridResolveResult::Stale;
         }
 
-        let info_after = match self.get_torrent_info(api_key, torrent_id).await {
+        let mut info_after = match self.get_torrent_info(api_key, torrent_id).await {
             Ok(Some(dto)) => dto,
             Ok(None) => return DebridResolveResult::Stale,
             Err(_) => return DebridResolveResult::Error,
         };
+        const MAX_SELECT_POLL_ATTEMPTS: usize = 5;
+        const SELECT_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+        for attempt in 0..MAX_SELECT_POLL_ATTEMPTS {
+            let status_lower = info_after
+                .status
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if status_lower == "downloaded" {
+                break;
+            }
+            if matches!(
+                status_lower.as_str(),
+                "magnet_error" | "error" | "virus" | "dead"
+            ) || attempt + 1 == MAX_SELECT_POLL_ATTEMPTS
+            {
+                return DebridResolveResult::Stale;
+            }
+            tokio::time::sleep(SELECT_POLL_DELAY).await;
+            info_after = match self.get_torrent_info(api_key, torrent_id).await {
+                Ok(Some(dto)) => dto,
+                Ok(None) => return DebridResolveResult::Stale,
+                Err(_) => return DebridResolveResult::Error,
+            };
+        }
         if !info_after
             .status
             .as_deref()
@@ -197,9 +225,12 @@ impl RealDebridClient {
         if !unrestrict_resp.status().is_success() {
             return DebridResolveResult::Stale;
         }
-        let Ok((unrestrict_raw, _)) = read_response_capped(unrestrict_resp, API_RESPONSE_MAX_BYTES).await else {
+        let Ok((unrestrict_raw, unrestrict_truncated)) = read_response_capped(unrestrict_resp, API_RESPONSE_MAX_BYTES).await else {
             return DebridResolveResult::Error;
         };
+        if unrestrict_truncated {
+            return DebridResolveResult::Error;
+        }
         let Ok(unrestrict) = serde_json::from_str::<RealDebridUnrestrictDto>(&unrestrict_raw) else {
             return DebridResolveResult::Stale;
         };
@@ -236,7 +267,12 @@ impl RealDebridClient {
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Real-Debrid torrent info response exceeded size limit".to_owned(),
+            ));
+        }
         Ok(serde_json::from_str(&raw).ok())
     }
 

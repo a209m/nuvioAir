@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nuvio_core::{AppStorage, detect_total_ram_bytes};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::P2pError;
 use crate::models::P2pCacheClearResult;
@@ -316,7 +317,7 @@ pub fn build_engine_config(
 }
 
 /// Flattens accidental `payload/payload/*` nesting created by older engine versions without
-/// overwriting current files in `payload/`.
+/// overwriting current files in `payload/` or deleting source data when migration fails.
 pub fn migrate_nested_payload_directory(cache_dir: &Path) -> Result<(), P2pError> {
     let payload_dir = cache_dir.join("payload");
     let nested_dir = payload_dir.join("payload");
@@ -326,16 +327,148 @@ pub fn migrate_nested_payload_directory(cache_dir: &Path) -> Result<(), P2pError
     for entry in entries.flatten() {
         let src = entry.path();
         let target = payload_dir.join(entry.file_name());
-        if target.exists() || fs::rename(&src, &target).is_err() {
-            if src.is_dir() {
-                let _ = fs::remove_dir_all(&src);
-            } else {
-                let _ = fs::remove_file(&src);
+        let _ = migrate_entry_with(&src, &target, |from, to| fs::rename(from, to));
+    }
+    // Remove only when empty so any skipped or unmigrated entries survive intact.
+    let _ = fs::remove_dir(&nested_dir);
+    Ok(())
+}
+
+fn migrate_entry_with<F>(src: &Path, target: &Path, rename_fn: F) -> Result<bool, P2pError>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if target.exists() {
+        warn!(
+            src = %src.display(),
+            target = %target.display(),
+            "Skipping nested payload migration entry because target already exists"
+        );
+        return Ok(false);
+    }
+
+    match rename_fn(src, target) {
+        Ok(()) => {
+            if !target.exists() {
+                warn!(
+                    src = %src.display(),
+                    target = %target.display(),
+                    "Rename reported success but target does not exist; preserving source"
+                );
+                return Ok(false);
             }
+            Ok(true)
+        }
+        Err(rename_err) => {
+            warn!(
+                src = %src.display(),
+                target = %target.display(),
+                error = %rename_err,
+                "Rename failed during nested payload migration; attempting verified copy fallback"
+            );
+            if let Err(copy_err) = copy_path_recursive(src, target) {
+                warn!(
+                    src = %src.display(),
+                    target = %target.display(),
+                    error = %copy_err,
+                    "Copy fallback failed; preserving source entry"
+                );
+                if copy_err.kind() != std::io::ErrorKind::AlreadyExists && target.exists() {
+                    if target.is_dir() {
+                        let _ = fs::remove_dir_all(target);
+                    } else {
+                        let _ = fs::remove_file(target);
+                    }
+                }
+                return Ok(false);
+            }
+            if !verify_copied_tree(src, target) {
+                warn!(
+                    src = %src.display(),
+                    target = %target.display(),
+                    "Copy fallback verification failed; preserving source entry"
+                );
+                if target.exists() {
+                    if target.is_dir() {
+                        let _ = fs::remove_dir_all(target);
+                    } else {
+                        let _ = fs::remove_file(target);
+                    }
+                }
+                return Ok(false);
+            }
+            if src.is_dir() {
+                let _ = fs::remove_dir_all(src);
+            } else {
+                let _ = fs::remove_file(src);
+            }
+            Ok(true)
         }
     }
-    let _ = fs::remove_dir_all(&nested_dir);
-    Ok(())
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "refusing to migrate symlink {}",
+            src.display()
+        )));
+    }
+    if meta.is_dir() {
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        let copied = fs::copy(src, dst)?;
+        let dst_len = fs::metadata(dst)?.len();
+        if copied != meta.len() || dst_len != meta.len() {
+            return Err(std::io::Error::other(format!(
+                "short copy migrating {} -> {}",
+                src.display(),
+                dst.display()
+            )));
+        }
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "unsupported entry type {}",
+            src.display()
+        )))
+    }
+}
+
+fn verify_copied_tree(src: &Path, dst: &Path) -> bool {
+    let Ok(src_meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    if src_meta.file_type().is_symlink() || dst_meta.file_type().is_symlink() {
+        return false;
+    }
+    if src_meta.is_file() {
+        return dst_meta.is_file() && dst_meta.len() == src_meta.len();
+    }
+    if src_meta.is_dir() && dst_meta.is_dir() {
+        let Ok(entries) = fs::read_dir(src) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            if !verify_copied_tree(&entry.path(), &dst.join(entry.file_name())) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Evicts oldest cached payload files under `cache_dir` until total remaining bytes are
@@ -404,5 +537,83 @@ fn prune_empty_dirs(root: &Path) {
             prune_empty_dirs(&path);
             let _ = fs::remove_dir(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio-p2p-config-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migrate_nested_payload_preserves_src_when_target_exists_or_rename_fails() {
+        let root = temp_dir("migrate-preserve");
+
+        // 1. Target already exists: neither target nor src is lost, nested dir remains.
+        let existing_target = root.join("payload").join("dup");
+        let existing_src = root.join("payload").join("payload").join("dup");
+        fs::create_dir_all(&existing_target).unwrap();
+        fs::create_dir_all(&existing_src).unwrap();
+        fs::write(existing_target.join("video.mkv"), b"target-data").unwrap();
+        fs::write(existing_src.join("video.mkv"), b"src-data").unwrap();
+        migrate_nested_payload_directory(&root).unwrap();
+        assert_eq!(
+            fs::read(existing_target.join("video.mkv")).unwrap(),
+            b"target-data"
+        );
+        assert_eq!(fs::read(existing_src.join("video.mkv")).unwrap(), b"src-data");
+        assert!(root.join("payload").join("payload").exists());
+
+        // 2. Rename fails AND copy fallback succeeds: verified copy lands in target, then src is removed.
+        let copy_src = root.join("copy-src");
+        let copy_dst = root.join("copy-dst");
+        fs::create_dir_all(copy_src.join("sub")).unwrap();
+        fs::write(copy_src.join("sub").join("chunk.bin"), b"payload-bytes").unwrap();
+        let migrated = migrate_entry_with(&copy_src, &copy_dst, |_, _| {
+            Err(std::io::Error::other("simulated EXDEV"))
+        })
+        .unwrap();
+        assert!(migrated);
+        assert_eq!(
+            fs::read(copy_dst.join("sub").join("chunk.bin")).unwrap(),
+            b"payload-bytes"
+        );
+        assert!(!copy_src.exists());
+
+        // 3. Rename fails AND copy fallback fails (target parent missing): src survives untouched.
+        let fail_src = root.join("fail-src");
+        let fail_dst = root.join("missing-parent").join("fail-dst");
+        fs::create_dir_all(&fail_src).unwrap();
+        fs::write(fail_src.join("keep.mkv"), b"precious").unwrap();
+        let migrated_fail = migrate_entry_with(&fail_src, &fail_dst, |_, _| {
+            Err(std::io::Error::other("simulated rename error"))
+        })
+        .unwrap();
+        assert!(!migrated_fail);
+        assert_eq!(fs::read(fail_src.join("keep.mkv")).unwrap(), b"precious");
+        assert!(!fail_dst.exists());
+
+        // 4. Rename reports Ok without creating target: src still survives.
+        let fake_src = root.join("fake-src.mkv");
+        let fake_dst = root.join("fake-dst.mkv");
+        fs::write(&fake_src, b"keep-me").unwrap();
+        let migrated_fake = migrate_entry_with(&fake_src, &fake_dst, |_, _| Ok(())).unwrap();
+        assert!(!migrated_fake);
+        assert_eq!(fs::read(&fake_src).unwrap(), b"keep-me");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

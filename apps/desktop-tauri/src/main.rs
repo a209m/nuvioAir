@@ -127,6 +127,8 @@ pub(crate) struct AppState {
     party_pending_seek: Arc<Mutex<Option<(u64, i64)>>>,
     window_destroyed: AtomicBool,
     quitting: Arc<AtomicBool>,
+    shutdown_started: AtomicBool,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
     tray_available: AtomicBool,
     webview_suspend_gen: AtomicU64,
     webview_hidden_to_tray: AtomicBool,
@@ -156,9 +158,11 @@ pub(crate) struct AppState {
     pip_state: Mutex<PipState>,
     pip_transition_lock: Mutex<()>,
     trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
+    trailer_session_gen: AtomicU64,
     trailer_reap_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     p2p_stats_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     downloads_progress_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    downloads_progress_sub_id: AtomicU64,
     media_controls_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     gamepad_channel: Arc<Mutex<Option<Channel<GamepadEvent>>>>,
     gamepad_poller: Mutex<Option<GamepadPoller>>,
@@ -193,7 +197,7 @@ enum PlayerCommand {
 async fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
     let ms = state.started_at.elapsed().as_secs_f64() * 1000.0;
     let startup_ms = {
-        let mut slot = state.startup_ms.lock().unwrap();
+        let mut slot = state.startup_ms.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(ms);
         }
@@ -229,7 +233,7 @@ async fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Bo
                 if let Some(snap) = state_exit
                     .player
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|p| p.snapshot())
                 {
@@ -260,7 +264,7 @@ async fn app_ready(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Bo
 fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
     RuntimeInfo::collect(
         state.video_host_mode.as_str().to_owned(),
-        *state.startup_ms.lock().unwrap(),
+        *state.startup_ms.lock().unwrap_or_else(|e| e.into_inner()),
         state.auto_play_path.clone(),
     )
 }
@@ -344,7 +348,7 @@ fn sync_gamepad_poller(app: &AppHandle, state: &Arc<AppState>, enabled: bool) {
                 {
                     trigger_idle_wake(&app_clone, &state_clone, "gamepad", None);
                 }
-                let mut guard = pad_channel.lock().unwrap();
+                let mut guard = pad_channel.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ch) = guard.as_ref() {
                     if ch.send(ev).is_err() {
                         *guard = None;
@@ -1662,7 +1666,10 @@ fn get_splash_data(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value,
 
 #[tauri::command]
 fn subscribe_gamepad(state: State<'_, Arc<AppState>>, on_event: Channel<GamepadEvent>) {
-    *state.gamepad_channel.lock().unwrap() = Some(on_event);
+    *state
+        .gamepad_channel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(on_event);
 }
 
 #[tauri::command]
@@ -2074,7 +2081,10 @@ fn player_open_blocking(
 
     let cleanup_owned_child = |owned: Option<isize>| {
         if let Some(hwnd) = owned {
-            let mut slot = state.child_video_hwnd.lock().unwrap();
+            let mut slot = state
+                .child_video_hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let owned_still_current = *slot == Some(hwnd);
             if owned_still_current {
                 *slot = None;
@@ -2157,7 +2167,7 @@ fn player_open_blocking(
 
     let initial = handle.snapshot();
     let (installed, stale_handle) = {
-        let mut slot = state.player.lock().unwrap();
+        let mut slot = state.player.lock().unwrap_or_else(|e| e.into_inner());
         if state.player_gen.load(Ordering::SeqCst) != my_gen
             || state.window_destroyed.load(Ordering::SeqCst)
         {
@@ -2249,7 +2259,7 @@ fn player_command(
         teardown_player(&app, &state);
         return Ok(());
     }
-    let guard = state.player.lock().unwrap();
+    let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
     let Some(player) = guard.as_ref() else {
         return Err("No active player session.".to_owned());
     };
@@ -2935,28 +2945,41 @@ async fn trailer_resolve(
     Ok(state.facade()?.trailer_resolve(&url_or_key, is_hover).await)
 }
 
+#[derive(serde::Serialize)]
+struct TrailerOpenResponse {
+    #[serde(flatten)]
+    result: TrailerStartResultDto,
+    session_gen: u64,
+}
+
 #[tauri::command]
 async fn trailer_open_embedded(
     state: State<'_, Arc<AppState>>,
     url_or_key: String,
     muted: bool,
     on_frame: Channel<Vec<u8>>,
-) -> Result<TrailerStartResultDto, String> {
+) -> Result<TrailerOpenResponse, String> {
+    let session_gen = state.trailer_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let facade = state.facade()?;
     facade.trailer_set_muted(muted);
     let resolved = facade.trailer_resolve(&url_or_key, false).await;
-    if resolved.mode == "mpv_frames" {
-        *state
-            .trailer_frame_channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(on_frame);
-    } else {
-        *state
-            .trailer_frame_channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+    if state.trailer_session_gen.load(Ordering::SeqCst) == session_gen {
+        if resolved.mode == "mpv_frames" {
+            *state
+                .trailer_frame_channel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(on_frame);
+        } else {
+            *state
+                .trailer_frame_channel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
-    Ok(resolved)
+    Ok(TrailerOpenResponse {
+        result: resolved,
+        session_gen,
+    })
 }
 
 #[tauri::command]
@@ -2972,7 +2995,15 @@ fn trailer_set_muted(
 }
 
 #[tauri::command]
-fn trailer_close(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+fn trailer_close(
+    state: State<'_, Arc<AppState>>,
+    session_gen: Option<u64>,
+) -> Result<(), String> {
+    if let Some(expected_gen) = session_gen {
+        if state.trailer_session_gen.load(Ordering::SeqCst) != expected_gen {
+            return Ok(());
+        }
+    }
     *state
         .trailer_frame_channel
         .lock()
@@ -3493,7 +3524,11 @@ fn downloads_set_concurrency(
 fn downloads_subscribe_progress(
     state: State<'_, Arc<AppState>>,
     on_progress: Channel<DownloadProgressEventDto>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    let sub_id = state
+        .downloads_progress_sub_id
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
     let mut rx = state.facade()?.subscribe_download_progress();
     let handle = tauri::async_runtime::spawn(async move {
         loop {
@@ -3515,6 +3550,24 @@ fn downloads_subscribe_progress(
         .replace(handle)
     {
         prev.abort();
+    }
+    Ok(sub_id)
+}
+
+#[tauri::command]
+fn downloads_unsubscribe_progress(
+    state: State<'_, Arc<AppState>>,
+    sub_id: u64,
+) -> Result<(), String> {
+    if state.downloads_progress_sub_id.load(Ordering::SeqCst) == sub_id {
+        if let Some(task) = state
+            .downloads_progress_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
     }
     Ok(())
 }
@@ -3583,7 +3636,10 @@ fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
     let is_maximized = window.is_maximized().unwrap_or(false);
     if is_maximized {
         // Preserve last known floating rect alongside `maximized: true`.
-        let mut pending = state.pending_bounds.lock().unwrap();
+        let mut pending = state
+            .pending_bounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = (*pending).or_else(|| state.facade().ok().and_then(|f| f.load_window_bounds()));
         let next = if let Some(mut b) = base {
             if b.maximized {
@@ -3610,7 +3666,10 @@ fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
         if let Some(b) = next {
             *pending = Some(b);
             drop(pending);
-            *state.last_bounds_save.lock().unwrap() = Instant::now();
+            *state
+                .last_bounds_save
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
             flush_pending_bounds(state);
         }
         return;
@@ -3633,7 +3692,10 @@ fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
     let mut y = pos.y;
     // On Linux Wayland, global coordinates are unavailable and often reported as (0, 0).
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && x == 0 && y == 0 {
-        let prev = (*state.pending_bounds.lock().unwrap())
+        let prev = (*state
+            .pending_bounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))
             .or_else(|| state.facade().ok().and_then(|f| f.load_window_bounds()));
         if let Some(p) = prev {
             if p.x != 0 || p.y != 0 {
@@ -3650,10 +3712,16 @@ fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
         height: h,
         maximized: false,
     };
-    *state.pending_bounds.lock().unwrap() = Some(bounds);
+    *state
+        .pending_bounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(bounds);
 
     let should_flush = {
-        let mut last = state.last_bounds_save.lock().unwrap();
+        let mut last = state
+            .last_bounds_save
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if last.elapsed() >= Duration::from_millis(500) {
             *last = Instant::now();
             true
@@ -3667,7 +3735,11 @@ fn record_floating_bounds(window: &tauri::Window, state: &AppState) {
 }
 
 fn flush_pending_bounds(state: &AppState) {
-    let Some(bounds) = *state.pending_bounds.lock().unwrap() else {
+    let Some(bounds) = *state
+        .pending_bounds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    else {
         return;
     };
     if let Ok(facade) = state.facade() {
@@ -4193,6 +4265,36 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
                 notify_party_local_playback(state, snap.paused, pos_ms as i64, None, true);
             }
         }
+        MediaControlCommand::SetRate(rate) => {
+            if !rate.is_finite() || rate <= 0.0 {
+                return;
+            }
+            let clamped = nuvio_mpv::clamp_speed(rate);
+            let party_target = {
+                let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(player) = guard.as_ref() {
+                    let snap = player.snapshot();
+                    let outcome =
+                        player.dispatch_action(PlayerAction::SetPlaybackSpeed { speed: clamped });
+                    matches!(
+                        outcome,
+                        nuvio_mpv::DispatchOutcome::QueuedMpv
+                            | nuvio_mpv::DispatchOutcome::CoalescedMpv
+                    )
+                    .then(|| {
+                        (
+                            snap.paused,
+                            (snap.time_pos.max(0.0) * 1000.0).round() as i64,
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((paused, pos_ms)) = party_target {
+                notify_party_local_playback(state, paused, pos_ms, Some(clamped as f32), false);
+            }
+        }
         MediaControlCommand::SetVolume(vol) => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
@@ -4321,13 +4423,85 @@ fn abort_subscription_tasks(state: &AppState) {
     }
 }
 
-fn shutdown_facade_blocking(state: &Arc<AppState>) {
+const FACADE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_shutdown_done(done_pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut done = done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, res) = done_pair
+            .1
+            .wait_timeout(done, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        done = next;
+        if res.timed_out() && !*done {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_shutdown_done(done_pair: &(Mutex<bool>, Condvar)) {
+    let mut done = done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    *done = true;
+    done_pair.1.notify_all();
+}
+
+struct NotifyShutdownDone(Arc<(Mutex<bool>, Condvar)>);
+impl Drop for NotifyShutdownDone {
+    fn drop(&mut self) {
+        mark_shutdown_done(&self.0);
+    }
+}
+
+fn shutdown_facade_blocking_once(state: &Arc<AppState>, timeout: Duration) -> bool {
+    if state.shutdown_started.swap(true, Ordering::AcqRel) {
+        if !wait_shutdown_done(&state.shutdown_done, timeout) {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "timed out waiting for in-flight facade shutdown"
+            );
+        }
+        return false;
+    }
     abort_subscription_tasks(state);
     if let Ok(facade) = state.facade() {
-        let _ = tauri::async_runtime::block_on(async move {
-            facade.shutdown().await;
-        });
+        let done_pair = Arc::clone(&state.shutdown_done);
+        match std::thread::Builder::new()
+            .name("nuvio-shutdown".to_owned())
+            .spawn(move || {
+                let _notify = NotifyShutdownDone(done_pair);
+                tauri::async_runtime::block_on(async move {
+                    facade.shutdown().await;
+                });
+            }) {
+            Ok(_handle) => {
+                if !wait_shutdown_done(&state.shutdown_done, timeout) {
+                    tracing::warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        "timed out waiting for facade shutdown during exit"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to spawn facade shutdown thread");
+                mark_shutdown_done(&state.shutdown_done);
+            }
+        }
+    } else {
+        mark_shutdown_done(&state.shutdown_done);
     }
+    true
+}
+
+fn shutdown_facade_blocking(state: &Arc<AppState>) {
+    let _ = shutdown_facade_blocking_once(state, FACADE_SHUTDOWN_TIMEOUT);
 }
 
 fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>, notify_party_closed: bool) {
@@ -4346,7 +4520,7 @@ fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>, notify_p
             });
         }
     }
-    let old = state.player.lock().unwrap().take();
+    let old = state.player.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Drop MpvHandle outside the mutex so event-loop shutdown cannot deadlock.
     drop(old);
     destroy_child_hwnd_on_main(app, state);
@@ -4365,13 +4539,18 @@ fn destroy_specific_child_hwnd_on_main(app: &AppHandle, hwnd: isize) {
 }
 
 fn destroy_child_hwnd_on_main(app: &AppHandle, state: &Arc<AppState>) {
-    if let Some(hwnd) = state.child_video_hwnd.lock().unwrap().take() {
+    let hwnd = state
+        .child_video_hwnd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hwnd) = hwnd {
         destroy_specific_child_hwnd_on_main(app, hwnd);
     }
 }
 
 fn ensure_surface_captured(window: &WebviewWindow, state: &Arc<AppState>) -> Result<(), String> {
-    if *state.surface_ready.0.lock().unwrap() {
+    if *state.surface_ready.0.lock().unwrap_or_else(|e| e.into_inner()) {
         return Ok(());
     }
     let _ = window;
@@ -4379,8 +4558,13 @@ fn ensure_surface_captured(window: &WebviewWindow, state: &Arc<AppState>) -> Res
     {
         configure_windows_webview2(window, Arc::clone(state));
         let (lock, cvar) = &state.surface_ready;
-        let guard = lock.lock().unwrap();
-        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |ready| !*ready);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, wait_res) = cvar
+            .wait_timeout_while(guard, Duration::from_millis(500), |ready| !*ready)
+            .unwrap_or_else(|e| e.into_inner());
+        if wait_res.timed_out() && !*guard {
+            return Err("Timed out waiting for video surface capture; please retry.".to_owned());
+        }
     }
     Ok(())
 }
@@ -4390,7 +4574,7 @@ fn resolve_player_wid(
     window: &WebviewWindow,
     state: &Arc<AppState>,
 ) -> Result<(Option<i64>, Option<isize>), String> {
-    let target = *state.surface_target.lock().unwrap();
+    let target = *state.surface_target.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(target_os = "windows")]
     {
         let parent_hwnd = match target {
@@ -4412,7 +4596,12 @@ fn resolve_player_wid(
             let child = rx
                 .recv_timeout(Duration::from_millis(1000))
                 .map_err(|_| "Timed out creating child video HWND on UI thread.".to_owned())??;
-            if let Some(prev) = state.child_video_hwnd.lock().unwrap().replace(child) {
+            let prev = state
+                .child_video_hwnd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(child);
+            if let Some(prev) = prev {
                 destroy_specific_child_hwnd_on_main(app, prev);
             }
             return Ok((Some(child as i64), Some(child)));
@@ -4943,7 +5132,10 @@ fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
             }
             let mut parent_hwnd = HWND::default();
             if controller.ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid() {
-                *state.surface_target.lock().unwrap() =
+                *state
+                    .surface_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
                     Some(VideoSurfaceTarget::Win32Hwnd(parent_hwnd.0 as isize));
                 if state
                     .idle_subclass_installed
@@ -5011,7 +5203,7 @@ fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
             }
         }
         let (lock, cvar) = &state.surface_ready;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
         cvar.notify_all();
     });
 }
@@ -5444,7 +5636,7 @@ fn main() {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
     // Set C numeric locale once before any threads (Tauri/Tokio/tracing) start (MT-Safety).
-    nuvio_mpv::init_process_locale();
+    nuvio_mpv::init_process_locale_early();
     nuvio_core::ensure_rustls_ring_provider();
     let _tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -5494,6 +5686,8 @@ fn main() {
         party_pending_seek: Arc::new(Mutex::new(None)),
         window_destroyed: AtomicBool::new(false),
         quitting: Arc::new(AtomicBool::new(false)),
+        shutdown_started: AtomicBool::new(false),
+        shutdown_done: Arc::new((Mutex::new(false), Condvar::new())),
         tray_available: AtomicBool::new(false),
         webview_suspend_gen: AtomicU64::new(0),
         webview_hidden_to_tray: AtomicBool::new(false),
@@ -5525,8 +5719,10 @@ fn main() {
         pip_transition_lock: Mutex::new(()),
         trailer_frame_channel: Arc::new(Mutex::new(None)),
         trailer_reap_task: Mutex::new(None),
+        trailer_session_gen: AtomicU64::new(0),
         p2p_stats_task: Mutex::new(None),
         downloads_progress_task: Mutex::new(None),
+        downloads_progress_sub_id: AtomicU64::new(0),
         media_controls_task: Mutex::new(None),
         gamepad_channel: Arc::new(Mutex::new(None)),
         gamepad_poller: Mutex::new(None),
@@ -5691,7 +5887,7 @@ fn main() {
                 on_quit,
             ) {
                 Ok(tray_icon) => {
-                    *setup_state._tray.lock().unwrap() = Some(tray_icon);
+                    *setup_state._tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray_icon);
                     setup_state.tray_available.store(true, Ordering::SeqCst);
                 }
                 Err(err) => {
@@ -5755,12 +5951,18 @@ fn main() {
         .on_window_event(move |window, event| match event {
             WindowEvent::Resized(size) => {
                 #[cfg(target_os = "windows")]
-                if let Some(child) = *event_state.child_video_hwnd.lock().unwrap() {
-                    nuvio_mpv::surface::windows::resize_child_hwnd(
-                        child,
-                        size.width as i32,
-                        size.height as i32,
-                    );
+                {
+                    let child_hwnd = *event_state
+                        .child_video_hwnd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(child) = child_hwnd {
+                        nuvio_mpv::surface::windows::resize_child_hwnd(
+                            child,
+                            size.width as i32,
+                            size.height as i32,
+                        );
+                    }
                 }
                 let (pip_active, pip_correction) = {
                     let mut pip = event_state
@@ -5834,7 +6036,12 @@ fn main() {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if let Some(poller) = event_state.gamepad_poller.lock().unwrap().as_ref() {
+                if let Some(poller) = event_state
+                    .gamepad_poller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
                     poller.set_window_focused(*focused);
                 }
                 if *focused {
@@ -6102,6 +6309,7 @@ fn main() {
             downloads_find_playable,
             downloads_set_concurrency,
             downloads_subscribe_progress,
+            downloads_unsubscribe_progress,
             // Phase 7: AutoSync V2 / AudioSync & Watch Party (17)
             autosync_get_settings,
             autosync_set_settings,
@@ -6384,5 +6592,118 @@ mod tests {
                 "prune_macos_wkwebview_caches must not reference {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn shutdown_facade_blocking_is_run_once_idempotent() {
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        use nuvio_mpv::pip::{PipAspectLock, PipState, current_pip_capability};
+        use nuvio_mpv::surface::windows::VideoHostMode;
+
+        use super::{AppState, shutdown_facade_blocking, shutdown_facade_blocking_once};
+
+        let state = Arc::new(AppState {
+            started_at: Instant::now(),
+            startup_ms: Mutex::new(None),
+            bench_startup: false,
+            auto_exit_ms: None,
+            bench_reported: AtomicBool::new(false),
+            auto_play_path: None,
+            video_host_mode: VideoHostMode::SameHwnd,
+            surface_target: Mutex::new(None),
+            surface_ready: (Mutex::new(false), Condvar::new()),
+            child_video_hwnd: Mutex::new(None),
+            player: Mutex::new(None),
+            player_gen: AtomicU64::new(0),
+            party_last_telemetry_ms: Arc::new(AtomicU64::new(0)),
+            party_telemetry_inflight: Arc::new(AtomicBool::new(false)),
+            party_seek_debounce_seq: Arc::new(AtomicU64::new(0)),
+            party_pending_seek: Arc::new(Mutex::new(None)),
+            window_destroyed: AtomicBool::new(false),
+            quitting: Arc::new(AtomicBool::new(false)),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_done: Arc::new((Mutex::new(false), Condvar::new())),
+            tray_available: AtomicBool::new(false),
+            webview_suspend_gen: AtomicU64::new(0),
+            webview_hidden_to_tray: AtomicBool::new(false),
+            webview_hidden_for_idle_playback: AtomicBool::new(false),
+            overlay_idle_requested: AtomicBool::new(false),
+            overlay_idle_skip_windows: Mutex::new(None),
+            webview_idle_hide_gen: AtomicU64::new(0),
+            idle_hide_started_at: Mutex::new(None),
+            idle_hide_cursor_packed: AtomicI64::new(0),
+            idle_subclass_installed: AtomicBool::new(false),
+            idle_top_subclass_installed: AtomicBool::new(false),
+            idle_wake_count: AtomicU64::new(0),
+            bench_telemetry_last_write: Mutex::new(None),
+            bench_telemetry_last_snap: Mutex::new(None),
+            bench_telemetry_path: None,
+            fullscreen_restore_maximized: Mutex::new(false),
+            fullscreen: AtomicBool::new(false),
+            maximized: AtomicBool::new(false),
+            pip_active: AtomicBool::new(false),
+            pending_bounds: Mutex::new(None),
+            last_bounds_save: Mutex::new(Instant::now()),
+            facade: OnceLock::new(),
+            pip_state: Mutex::new(PipState::new(
+                Arc::new(PipAspectLock::default()),
+                current_pip_capability(),
+            )),
+            pip_transition_lock: Mutex::new(()),
+            trailer_frame_channel: Arc::new(Mutex::new(None)),
+            trailer_session_gen: AtomicU64::new(0),
+            trailer_reap_task: Mutex::new(None),
+            p2p_stats_task: Mutex::new(None),
+            downloads_progress_task: Mutex::new(None),
+            downloads_progress_sub_id: AtomicU64::new(0),
+            media_controls_task: Mutex::new(None),
+            gamepad_channel: Arc::new(Mutex::new(None)),
+            gamepad_poller: Mutex::new(None),
+            _tray: Mutex::new(None),
+        });
+
+        assert!(!state.shutdown_started.load(Ordering::Acquire));
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let ran_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let st = Arc::clone(&state);
+            let bar = Arc::clone(&barrier);
+            let cnt = Arc::clone(&ran_count);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                if shutdown_facade_blocking_once(&st, Duration::from_millis(200)) {
+                    cnt.fetch_add(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("shutdown test thread panicked");
+        }
+        assert_eq!(ran_count.load(Ordering::Acquire), 1);
+        assert!(state.shutdown_started.load(Ordering::Acquire));
+        assert!(*state.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(!shutdown_facade_blocking_once(&state, Duration::from_millis(200)));
+        shutdown_facade_blocking(&state);
+        assert!(state.shutdown_started.load(Ordering::Acquire));
+
+        // Reset gate to verify a concurrent second caller blocks until shutdown_done signals.
+        state.shutdown_started.store(true, Ordering::Release);
+        *state.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let waiter_state = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let ran = shutdown_facade_blocking_once(&waiter_state, Duration::from_millis(500));
+            (ran, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        super::mark_shutdown_done(&state.shutdown_done);
+        let (waiter_ran, waited) = waiter.join().expect("waiter thread panicked");
+        assert!(!waiter_ran);
+        assert!(waited >= Duration::from_millis(45), "expected concurrent caller to wait, got {waited:?}");
     }
 }

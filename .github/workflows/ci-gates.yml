@@ -30,7 +30,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install cryptography and PyYAML
-        run: python3 -m pip install --quiet cryptography pyyaml
+        run: python3 -m pip install --quiet cryptography==48.0.1 pyyaml
 
       - name: Run release hygiene & self-tests
         run: |
@@ -49,7 +49,7 @@ jobs:
               yaml.safe_load(pathlib.Path(yf).read_text(encoding='utf-8'))
           print('OK: XML and YAML valid.')
           "
-          bash -n packaging/macos/verify-single-arch-dmg.sh packaging/linux/build-appimage-zsync.sh
+          bash -n packaging/macos/verify-single-arch-dmg.sh packaging/linux/build-appimage-zsync.sh scripts/libmpv/*.sh
 
   ui-checks:
     name: UI Typecheck, Build & Unit Tests

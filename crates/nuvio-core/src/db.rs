@@ -365,21 +365,43 @@ impl AppStorage {
             .conn
             .lock()
             .map_err(|_| AppError::Platform("database mutex poisoned".to_owned()))?;
-        self.vault.wipe_with(|wipe_vault| {
-            write_wipe_marker(&self.paths.wipe_marker_path())?;
-            wipe_vault()?;
-
-            // Release all Windows file handles on nuvio.db / -wal / -shm before deleting.
-            *guard = None;
-            remove_db_files(&self.paths.db_path())?;
-            trash_and_recreate_dir(&self.paths.cache_dir)?;
-            remove_if_exists(&self.paths.wipe_marker_path())?;
-
-            let fresh = init_db(&self.paths.db_path())?;
-            *guard = Some(fresh);
-            Ok(())
-        })
+        self.vault
+            .wipe_with(|wipe_vault| wipe_with_fn(&self.paths, &mut guard, wipe_vault))
     }
+}
+
+fn wipe_with_fn(
+    paths: &AppPaths,
+    guard: &mut Option<Connection>,
+    wipe_vault: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let marker = paths.wipe_marker_path();
+    write_wipe_marker(&marker)?;
+    if let Err(err) = wipe_vault() {
+        let _ = remove_if_exists(&marker);
+        return Err(err);
+    }
+
+    // Release all Windows file handles on nuvio.db / -wal / -shm before deleting.
+    *guard = None;
+    let res = (|| -> Result<(), AppError> {
+        remove_db_files(&paths.db_path())?;
+        trash_and_recreate_dir(&paths.cache_dir)?;
+        remove_if_exists(&marker)?;
+
+        let fresh = init_db(&paths.db_path())?;
+        *guard = Some(fresh);
+        Ok(())
+    })();
+    if let Err(err) = res {
+        if guard.is_none()
+            && let Ok(reopened) = init_db(&paths.db_path())
+        {
+            *guard = Some(reopened);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn replay_pending_wipe(paths: &AppPaths, provider: &dyn MasterKeyProvider) -> Result<(), AppError> {
@@ -396,6 +418,13 @@ fn init_db(db_path: &Path) -> Result<Connection, AppError> {
         fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    let existing_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if existing_version > SCHEMA_VERSION {
+        return Err(AppError::Platform(format!(
+            "unsupported database schema version {existing_version} (app supports up to {SCHEMA_VERSION})"
+        )));
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -404,8 +433,10 @@ fn init_db(db_path: &Path) -> Result<Connection, AppError> {
          PRAGMA cache_size = -512;
          PRAGMA temp_store = FILE;",
     )?;
-    conn.execute_batch(SCHEMA_V1_SQL)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if existing_version < SCHEMA_VERSION {
+        conn.execute_batch(SCHEMA_V1_SQL)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
 
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))?;
     if count == 0 {
@@ -424,10 +455,16 @@ fn init_db(db_path: &Path) -> Result<Connection, AppError> {
 }
 
 fn write_wipe_marker(path: &Path) -> Result<(), AppError> {
-    let mut file = File::create(path)?;
-    file.write_all(now_unix_ms().to_string().as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    let res = (|| -> Result<(), AppError> {
+        let mut file = File::create(path)?;
+        file.write_all(now_unix_ms().to_string().as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = remove_if_exists(path);
+    }
+    res
 }
 
 fn remove_db_files(db_path: &Path) -> Result<(), AppError> {
@@ -653,5 +690,96 @@ mod tests {
             reopened.get_kv("post_wipe_survives").unwrap().as_deref(),
             Some("\"OK\"")
         );
+    }
+
+    #[test]
+    fn wipe_clears_marker_on_vault_failure_and_reopens_after_post_drop_error() {
+        let tmp = TestDir::new("wipe_fail_recovery");
+        let paths = AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None);
+        let provider = Arc::new(MemoryKeyProvider::new());
+        let storage = AppStorage::open_with_key_provider(paths.clone(), provider.clone()).unwrap();
+        storage.set_kv("keep_me", "\"INTACT\"").unwrap();
+
+        // Simulate wipe_vault failure: `.wipe_pending` must be removed and DB untouched.
+        {
+            let mut guard = storage.conn.lock().unwrap();
+            let err = wipe_with_fn(&paths, &mut guard, || {
+                Err(AppError::Vault("simulated vault wipe failure".to_owned()))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("simulated vault wipe failure"));
+            assert!(guard.is_some());
+        }
+        assert!(!paths.wipe_marker_path().exists());
+        assert_eq!(storage.get_kv("keep_me").unwrap().as_deref(), Some("\"INTACT\""));
+
+        // Reopen must not replay a destructive wipe.
+        drop(storage);
+        let reopened = AppStorage::open_with_key_provider(paths.clone(), provider.clone()).unwrap();
+        assert_eq!(reopened.get_kv("keep_me").unwrap().as_deref(), Some("\"INTACT\""));
+
+        // Force an error after `*guard = None` (cache_dir parent is a regular file so recreate fails).
+        let blocker = tmp.0.join("not_a_dir");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let bad_cache_paths = AppPaths::from_roots(
+            tmp.0.join("data2"),
+            blocker.join("cache"),
+            None,
+        );
+        fs::create_dir_all(&bad_cache_paths.data_dir).unwrap();
+        let mut guard = Some(init_db(&bad_cache_paths.db_path()).unwrap());
+        let err = wipe_with_fn(&bad_cache_paths, &mut guard, || Ok(())).unwrap_err();
+        assert!(matches!(err, AppError::Io(_)) || !err.to_string().is_empty());
+        assert!(guard.is_some(), "connection must be reopened after failure past *guard = None");
+        // Verify reopened connection is usable.
+        let version: i32 = guard
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn init_db_rejects_newer_schema_user_version_without_modifying_db() {
+        let tmp = TestDir::new("newer_schema");
+        let paths = AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let future_version = SCHEMA_VERSION + 1;
+
+        {
+            let conn = Connection::open(paths.db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE future_table (val TEXT NOT NULL);
+                 INSERT INTO future_table (val) VALUES ('keep');",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", future_version)
+                .unwrap();
+        }
+
+        let err = AppStorage::open_with_key_provider(paths.clone(), Arc::new(MemoryKeyProvider::new()))
+            .err()
+            .expect("expected open to fail for newer user_version");
+        assert!(
+            err.to_string().contains(&future_version.to_string()),
+            "unexpected error: {err}"
+        );
+
+        let conn = Connection::open(paths.db_path()).unwrap();
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, future_version);
+        let val: String = conn
+            .query_row("SELECT val FROM future_table", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "keep");
+        let kv_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='kv_global'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kv_exists, 0);
     }
 }

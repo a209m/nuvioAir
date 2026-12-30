@@ -295,6 +295,16 @@ fn apply_transform(value: TemplateValue, op: &str) -> TemplateValue {
     }
 }
 
+fn is_unescaped_quote(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut pos = idx;
+    while pos > 0 && bytes[pos - 1] == b'\\' {
+        backslashes += 1;
+        pos -= 1;
+    }
+    backslashes % 2 == 0
+}
+
 fn find_placeholder_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
@@ -302,7 +312,7 @@ fn find_placeholder_end(text: &str, start: usize) -> Option<usize> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if let Some(q) = quote {
-            if b == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+            if b == q && is_unescaped_quote(bytes, idx) {
                 quote = None;
             }
         } else {
@@ -325,7 +335,7 @@ fn find_top_level_char(text: &str, target: u8) -> Option<usize> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if let Some(q) = quote {
-            if b == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+            if b == q && is_unescaped_quote(bytes, idx) {
                 quote = None;
             }
         } else {
@@ -353,7 +363,7 @@ fn split_ops(text: &str) -> Vec<String> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if let Some(q) = quote {
-            if b == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+            if b == q && is_unescaped_quote(bytes, idx) {
                 quote = None;
             }
             idx += 1;
@@ -390,7 +400,7 @@ fn parse_branches(text: &str) -> (String, String) {
     while idx < bytes.len() {
         let b = bytes[idx];
         if let Some(q) = quote {
-            if b == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+            if b == q && is_unescaped_quote(bytes, idx) {
                 quote = None;
             }
         } else {
@@ -429,7 +439,7 @@ fn parse_args(op: &str) -> Vec<String> {
     while idx < bytes.len() {
         let b = bytes[idx];
         if let Some(q) = quote {
-            if b == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+            if b == q && is_unescaped_quote(bytes, idx) {
                 quote = None;
             }
         } else {
@@ -511,6 +521,9 @@ fn title_case(input: &str) -> String {
 
 /// Binary 1024-step formatting matching `DebridStreamTemplateEngine.kt:formatBytes`.
 pub fn format_bytes(value: f64) -> String {
+    if !value.is_finite() {
+        return "0 B".to_owned();
+    }
     let bytes = value.abs();
     if bytes < 1024.0 {
         return format!("{} B", value as i64);
@@ -524,7 +537,7 @@ pub fn format_bytes(value: f64) -> String {
         unit_idx += 1;
     }
     let signed = if value < 0.0 { -current } else { current };
-    if signed >= 10.0 || signed.fract() == 0.0 {
+    if current >= 10.0 || current.fract() == 0.0 {
         format!("{} {}", signed as i64, UNITS[unit_idx])
     } else {
         let tenths = (signed * 10.0).round() as i64;

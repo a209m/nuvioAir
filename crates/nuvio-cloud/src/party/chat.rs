@@ -124,27 +124,22 @@ pub fn merge_party_chat(
         if confirmed.contains_key(&id) {
             continue;
         }
-        let matching_pending_idx = if msg.mine {
-            msg.client_id.as_deref().and_then(|cid| {
-                pending
-                    .iter()
-                    .position(|p| p.key == cid || p.client_id.as_deref() == Some(cid))
-            })
-        } else {
-            None
-        };
+        let matching_pending_idx = msg.client_id.as_deref().and_then(|cid| {
+            pending
+                .iter()
+                .position(|p| p.key == cid || p.client_id.as_deref() == Some(cid))
+        });
         if let Some(idx) = matching_pending_idx {
             let local = pending.remove(idx);
             let mut merged_msg = msg;
             merged_msg.key = local.key;
             confirmed.insert(id, merged_msg);
         } else {
-            let existing_confirmed_cid = msg.mine
-                && msg.client_id.as_deref().is_some_and(|cid| {
-                    confirmed
-                        .values()
-                        .any(|c| c.mine && c.client_id.as_deref() == Some(cid))
-                });
+            let existing_confirmed_cid = msg.client_id.as_deref().is_some_and(|cid| {
+                confirmed
+                    .values()
+                    .any(|c| c.client_id.as_deref() == Some(cid))
+            });
             if existing_confirmed_cid {
                 continue;
             }

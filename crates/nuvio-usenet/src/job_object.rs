@@ -131,6 +131,56 @@ mod imp {
 
 pub use imp::KillOnCloseJob;
 
+/// Configures parent-death termination on the child command before spawning.
+///
+/// - Linux: installs `PR_SET_PDEATHSIG(SIGTERM)` inside `pre_exec` with a `getppid()` race check.
+/// - macOS: relies on the open `stdin` pipe EOF watchdog held by `RunningSidecar` (plus `kill_on_drop`).
+/// - Windows: handled by [`attach_kill_on_close_tokio`] after spawn via Job Object.
+#[cfg(target_os = "linux")]
+pub fn configure_parent_death_signal(cmd: &mut tokio::process::Command) {
+    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+    const SIGTERM: std::ffi::c_int = 15;
+    unsafe extern "C" {
+        fn prctl(
+            option: std::ffi::c_int,
+            arg2: std::ffi::c_ulong,
+            arg3: std::ffi::c_ulong,
+            arg4: std::ffi::c_ulong,
+            arg5: std::ffi::c_ulong,
+        ) -> std::ffi::c_int;
+        fn getppid() -> i32;
+        fn raise(sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    let expected_parent = std::process::id() as i32;
+    // SAFETY: `pre_exec` executes only async-signal-safe libc calls (`prctl`, `getppid`, `raise`)
+    // between `fork` and `exec` without allocating or taking Rust locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM as std::ffi::c_ulong, 0, 0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if getppid() != expected_parent {
+                let _ = raise(SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn configure_parent_death_signal(_cmd: &mut tokio::process::Command) {
+    // macOS lacks PR_SET_PDEATHSIG; `RunningSidecar` keeps the child's stdin pipe open as a
+    // crash-tethered EOF watchdog (kernel closes write end immediately on parent exit/crash).
+    tracing::debug!(
+        target: "nuvio_usenet::job_object",
+        "macOS sidecar relies on stdin-EOF watchdog and kill_on_drop for parent-death cleanup"
+    );
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn configure_parent_death_signal(_cmd: &mut tokio::process::Command) {}
+
 /// Assigns a `std::process::Child` to a kill-on-close Job Object on Windows (no-op elsewhere).
 pub fn attach_kill_on_close(child: &Child) -> io::Result<KillOnCloseJob> {
     KillOnCloseJob::assign_child(child)

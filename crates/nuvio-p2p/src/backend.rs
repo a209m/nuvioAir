@@ -3,11 +3,12 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, oneshot};
-use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::abi::{
@@ -61,11 +62,16 @@ struct PendingCommand {
     tx: oneshot::Sender<Result<P2pEvent, P2pError>>,
 }
 
+struct EventPumpHandle {
+    stop: Arc<AtomicBool>,
+    thread: ThreadJoinHandle<()>,
+}
+
 struct BackendState {
     library: Option<Arc<NuvioEngineLibrary>>,
     engine: Option<Arc<NuvioEngineHandle>>,
     config_key: Option<P2pEngineConfigKey>,
-    event_pump: Option<JoinHandle<()>>,
+    event_pump: Option<EventPumpHandle>,
     active_playback_stream_id: Option<String>,
     download_stream_ids: HashSet<String>,
     streams: HashMap<String, StreamEntry>,
@@ -160,7 +166,16 @@ impl NuvioEngineBackend {
         fs::create_dir_all(&engine_cfg.cache_directory)?;
         migrate_nested_payload_directory(&engine_cfg.cache_directory)?;
 
-        let handle = Arc::new(library.create_engine(&engine_cfg)?);
+        let library_for_create = Arc::clone(&library);
+        let engine_cfg_for_create = engine_cfg.clone();
+        let handle = Arc::new(
+            tokio::task::spawn_blocking(move || library_for_create.create_engine(&engine_cfg_for_create))
+                .await
+                .map_err(|e| P2pError::Native {
+                    code: -1,
+                    message: format!("nuvio_engine create task failed: {e}"),
+                })??,
+        );
         info!(
             version = %library.engine_version(),
             backend = %library.backend_version(),
@@ -172,15 +187,29 @@ impl NuvioEngineBackend {
         let pending = self.state.lock().map_err(poison_err)?.pending_commands.clone();
         let state_ref = Arc::clone(&self.state);
         let pump_handle = Arc::clone(&handle);
-        let pump = tokio::spawn(async move {
-            run_event_pump(pump_handle, state_ref, pending).await;
-        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pump_thread = std::thread::Builder::new()
+            .name("nuvio-p2p-events".to_owned())
+            .spawn(move || {
+                run_event_pump(pump_handle, state_ref, pending, stop_bg);
+            })
+            .map_err(|e| {
+                handle.shutdown();
+                P2pError::Native {
+                    code: -1,
+                    message: format!("failed to spawn nuvio_engine event thread: {e}"),
+                }
+            })?;
 
         {
             let mut st = self.state.lock().map_err(poison_err)?;
             st.engine = Some(Arc::clone(&handle));
             st.config_key = Some(key);
-            st.event_pump = Some(pump);
+            st.event_pump = Some(EventPumpHandle {
+                stop,
+                thread: pump_thread,
+            });
         }
         Ok(handle)
     }
@@ -192,18 +221,24 @@ impl NuvioEngineBackend {
         invoke: F,
     ) -> Result<P2pEvent, P2pError>
     where
-        F: FnOnce() -> Result<u64, P2pError>,
+        F: FnOnce() -> Result<u64, P2pError> + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
         let pending = self.state.lock().map_err(poison_err)?.pending_commands.clone();
-        // Hold `pending` while submitting the native command so `run_event_pump` cannot
-        // observe and drop the completion event before `(request_id, tx)` is registered.
-        let request_id = {
-            let mut map = pending.lock().map_err(poison_err)?;
+        let pending_bg = Arc::clone(&pending);
+        // Run blocking C FFI on Tokio's blocking pool while keeping `(request_id, tx)` registration
+        // atomic with command submission so the dedicated event thread cannot drop an early event.
+        let request_id = tokio::task::spawn_blocking(move || {
+            let mut map = pending_bg.lock().map_err(poison_err)?;
             let req_id = invoke()?;
             map.insert(req_id, PendingCommand { expected, tx });
-            req_id
-        };
+            Ok::<u64, P2pError>(req_id)
+        })
+        .await
+        .map_err(|e| P2pError::Native {
+            code: -1,
+            message: format!("command dispatch task failed: {e}"),
+        })??;
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
@@ -217,6 +252,14 @@ impl NuvioEngineBackend {
                 }
                 Err(P2pError::MetadataTimeout)
             }
+        }
+    }
+
+    async fn remove_torrent_blocking(engine: &Arc<NuvioEngineHandle>, torrent_id: &str) {
+        let engine_rm = Arc::clone(engine);
+        let tid_rm = torrent_id.to_owned();
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || engine_rm.remove_torrent(&tid_rm)).await {
+            debug!(torrent_id, error = %err, "Failed removing torrent during cleanup");
         }
     }
 
@@ -243,22 +286,27 @@ impl NuvioEngineBackend {
             }
         }
 
-        let baseline = engine
-            .stats()
+        let engine_stats = Arc::clone(&engine);
+        let baseline = tokio::task::spawn_blocking(move || engine_stats.stats())
+            .await
+            .ok()
+            .and_then(Result::ok)
             .map(|s| s.total_payload_download_bytes)
             .unwrap_or(0);
 
         // Always wait for `TorrentMetadataReady` (`add_magnet` emits `TorrentAdded` first;
         // live/warm re-adds return `TorrentMetadataReady` immediately and merge fresh trackers).
+        let engine_add = Arc::clone(&engine);
+        let magnet_add = magnet_uri.clone();
         let ev = match self
-            .send_and_await_command(P2pEventType::TorrentMetadataReady, METADATA_TIMEOUT, || {
-                engine.add_magnet(&magnet_uri)
+            .send_and_await_command(P2pEventType::TorrentMetadataReady, METADATA_TIMEOUT, move || {
+                engine_add.add_magnet(&magnet_add)
             })
             .await
         {
             Ok(ev) => ev,
             Err(P2pError::MetadataTimeout) => {
-                let _ = engine.remove_torrent(&canonical_hash);
+                Self::remove_torrent_blocking(&engine, &canonical_hash).await;
                 return Err(P2pError::MetadataTimeout);
             }
             Err(err) => return Err(err),
@@ -269,27 +317,43 @@ impl NuvioEngineBackend {
             ev.torrent_id
         };
 
-        let prepared = self
-            .send_and_await_command(P2pEventType::StreamPrepared, METADATA_TIMEOUT, || {
-                engine.prepare_stream(
-                    &torrent_id,
-                    request.file_idx,
-                    request.filename.as_deref(),
+        let engine_prep = Arc::clone(&engine);
+        let tid_prep = torrent_id.clone();
+        let file_idx = request.file_idx;
+        let filename_prep = request.filename.clone();
+        let prepared = match self
+            .send_and_await_command(P2pEventType::StreamPrepared, METADATA_TIMEOUT, move || {
+                engine_prep.prepare_stream(
+                    &tid_prep,
+                    file_idx,
+                    filename_prep.as_deref(),
                     mode,
                 )
             })
-            .await?;
+            .await
+        {
+            Ok(ev) => ev,
+            Err(err) => {
+                Self::remove_torrent_blocking(&engine, &torrent_id).await;
+                return Err(err);
+            }
+        };
         let stream_id = prepared.stream_id;
         let stream_url = prepared.stream_url;
         if stream_id.is_empty() || stream_url.is_empty() {
+            if !stream_id.is_empty() {
+                let engine_stop = Arc::clone(&engine);
+                let sid_stop = stream_id.clone();
+                let _ = tokio::task::spawn_blocking(move || engine_stop.stop_stream(&sid_stop)).await;
+            }
+            Self::remove_torrent_blocking(&engine, &torrent_id).await;
             return Err(P2pError::Native {
                 code: -1,
                 message: "StreamPrepared event returned empty stream id or URL".to_owned(),
             });
         }
 
-        {
-            let mut st = self.state.lock().map_err(poison_err)?;
+        let insert_res = self.state.lock().map_err(poison_err).map(|mut st| {
             st.streams.insert(
                 stream_id.clone(),
                 StreamEntry {
@@ -308,6 +372,13 @@ impl NuvioEngineBackend {
                     st.download_stream_ids.insert(stream_id.clone());
                 }
             }
+        });
+        if let Err(err) = insert_res {
+            let engine_stop = Arc::clone(&engine);
+            let sid_stop = stream_id.clone();
+            let _ = tokio::task::spawn_blocking(move || engine_stop.stop_stream(&sid_stop)).await;
+            Self::remove_torrent_blocking(&engine, &torrent_id).await;
+            return Err(err);
         }
 
         Ok(P2pStreamHandle {
@@ -333,9 +404,11 @@ impl NuvioEngineBackend {
                 st.active_playback_stream_id = None;
             }
         }
+        let engine_stop = Arc::clone(engine);
+        let sid_stop = stream_id.to_owned();
         match self
-            .send_and_await_command(P2pEventType::StreamStopped, Duration::from_secs(5), || {
-                engine.stop_stream(stream_id)
+            .send_and_await_command(P2pEventType::StreamStopped, Duration::from_secs(5), move || {
+                engine_stop.stop_stream(&sid_stop)
             })
             .await
         {
@@ -359,9 +432,12 @@ impl NuvioEngineBackend {
             st.streams.clear();
             (st.event_pump.take(), st.engine.take(), st.pending_commands.clone())
         };
-        if let Some(task) = pump {
-            task.abort();
-            let _ = task.await;
+        if let Some(pump) = pump {
+            pump.stop.store(true, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = pump.thread.join();
+            })
+            .await;
         }
         if let Ok(mut map) = pending.lock() {
             for (_, entry) in map.drain() {
@@ -372,28 +448,33 @@ impl NuvioEngineBackend {
             }
         }
         if let Some(handle) = engine {
-            handle.shutdown();
+            let _ = tokio::task::spawn_blocking(move || handle.shutdown()).await;
         }
     }
 }
 
 impl Drop for NuvioEngineBackend {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.state.lock() {
-            if let Some(task) = st.event_pump.take() {
-                task.abort();
-            }
-            if let Ok(mut map) = st.pending_commands.lock() {
-                for (_, entry) in map.drain() {
-                    let _ = entry.tx.send(Err(P2pError::Native {
-                        code: -1,
-                        message: "engine dropped".to_owned(),
-                    }));
-                }
-            }
-            if let Some(handle) = st.engine.take() {
-                handle.shutdown();
-            }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pump = guard.event_pump.take();
+        let pending = guard.pending_commands.clone();
+        let handle = guard.engine.take();
+        drop(guard);
+
+        if let Some(pump) = pump {
+            pump.stop.store(true, Ordering::Release);
+            let _ = pump.thread.join();
+        }
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, entry) in map.drain() {
+            let _ = entry.tx.send(Err(P2pError::Native {
+                code: -1,
+                message: "engine dropped".to_owned(),
+            }));
+        }
+        drop(map);
+        if let Some(handle) = handle {
+            handle.shutdown();
         }
     }
 }
@@ -413,7 +494,13 @@ impl P2pBackend for NuvioEngineBackend {
             };
 
             let installed = candidate_path.is_some() || library.is_some();
-            let stats = engine.as_ref().and_then(|e| e.stats().ok());
+            let stats = match engine {
+                Some(e) => tokio::task::spawn_blocking(move || e.stats().ok())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
 
             Ok(P2pStatus {
                 installed,
@@ -465,8 +552,18 @@ impl P2pBackend for NuvioEngineBackend {
                 (engine, entry.payload_download_baseline, entry.state.clone())
             };
 
-            let agg = engine.stats()?;
-            let stream = engine.stream_stats(&stream_id)?;
+            let engine_bg = Arc::clone(&engine);
+            let sid_bg = stream_id.clone();
+            let (agg, stream) = tokio::task::spawn_blocking(move || {
+                let agg = engine_bg.stats()?;
+                let stream = engine_bg.stream_stats(&sid_bg)?;
+                Ok::<_, P2pError>((agg, stream))
+            })
+            .await
+            .map_err(|e| P2pError::Native {
+                code: -1,
+                message: format!("stats poll task failed: {e}"),
+            })??;
             Ok(P2pStatsSnapshot::from_engine_and_stream(
                 &agg, &stream, baseline, state,
             ))
@@ -514,16 +611,29 @@ impl P2pBackend for NuvioEngineBackend {
             }
 
             let engine = self.ensure_engine().await?;
-            let before = engine.stats()?;
+            let engine_before = Arc::clone(&engine);
+            let before = tokio::task::spawn_blocking(move || engine_before.stats())
+                .await
+                .map_err(|e| P2pError::Native {
+                    code: -1,
+                    message: format!("stats task failed: {e}"),
+                })??;
+            let engine_reclaim = Arc::clone(&engine);
             let _ = self
                 .send_and_await_command(
                     P2pEventType::DiskCacheReclaimed,
                     Duration::from_secs(15),
-                    || engine.reclaim_disk_cache(target_bytes),
+                    move || engine_reclaim.reclaim_disk_cache(target_bytes),
                 )
                 .await?;
             tokio::time::sleep(SAMPLE_LOG_INTERVAL + Duration::from_millis(100)).await;
-            let after = engine.stats()?;
+            let engine_after = Arc::clone(&engine);
+            let after = tokio::task::spawn_blocking(move || engine_after.stats())
+                .await
+                .map_err(|e| P2pError::Native {
+                    code: -1,
+                    message: format!("stats task failed: {e}"),
+                })??;
 
             Ok(P2pCacheClearResult {
                 reclaimed_bytes: after
@@ -590,12 +700,13 @@ fn dispatch_command_event(
     }
 }
 
-async fn run_event_pump(
+fn run_event_pump(
     engine: Arc<NuvioEngineHandle>,
     state: Arc<StdMutex<BackendState>>,
     pending: Arc<StdMutex<HashMap<u64, PendingCommand>>>,
+    stop: Arc<AtomicBool>,
 ) {
-    loop {
+    while !stop.load(Ordering::Acquire) {
         match engine.poll_event() {
             Ok(Some(event)) => {
                 debug!(
@@ -663,7 +774,7 @@ async fn run_event_pump(
                     }
                 }
             }
-            Ok(None) => tokio::time::sleep(EVENT_POLL_IDLE_SLEEP).await,
+            Ok(None) => std::thread::sleep(EVENT_POLL_IDLE_SLEEP),
             Err(err) => {
                 warn!(error = %err, "nuvio_engine poll_event stopped");
                 break;

@@ -19,7 +19,7 @@ use nuvio_mpv::{
     build_mn_alternate_urls, choose_trailer_mode, clamp_audio_amp_db, clamp_audio_delay_secs,
     clamp_pan, clamp_pip_bounds, clamp_speed, clamp_zoom, codec_display_name, default_pip_bounds,
     evaluate_linux_pip_capability, extract_youtube_video_id, monitor_mpv_ipc, monitor_vlc_telnet,
-    pip_hit_test,
+    parse_desktop_exec_program, pip_hit_test,
 };
 
 #[test]
@@ -328,6 +328,23 @@ fn pip_geometry_all_8_edges_clamp_lock_and_atomic_aspect() {
     let tl = aspect_locked_resize(PipResizeEdge::TopLeft, base, ratio, min);
     assert_eq!(tl.x + tl.width, base.x + base.width);
     assert_eq!(tl.y + tl.height, base.y + base.height);
+    // Left and Right share the same vertical anchor (top edge).
+    let left_r = aspect_locked_resize(PipResizeEdge::Left, base, ratio, min);
+    let right_r = aspect_locked_resize(PipResizeEdge::Right, base, ratio, min);
+    assert_eq!(left_r.y, base.y);
+    assert_eq!(right_r.y, base.y);
+    assert_eq!(left_r.x + left_r.width, base.x + base.width);
+    assert_eq!(right_r.x, base.x);
+    // Portrait aspect on short work area scales default bounds uniformly without distortion.
+    let short_work = WorkArea {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 400,
+    };
+    let portrait = default_pip_bounds(short_work, 0.5);
+    assert!(portrait.height <= short_work.height);
+    assert!(((portrait.width as f32 / portrait.height as f32) - 0.5).abs() < 0.05);
 
     let clamped = clamp_pip_bounds(
         PipBounds {
@@ -417,6 +434,8 @@ fn external_player_cli_hardening_rejects_smuggling_and_clearkey() {
     assert!(build_launch_plan(&mpv, &ck_req).is_err());
 
     // Valid mpv request keeps auth header & signed URL strictly off argv and inside IPC bootstrap commands.
+    let tmp_sub = std::env::temp_dir().join(format!("nuvio-mpv-sub-{}.srt", std::process::id()));
+    std::fs::write(&tmp_sub, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
     let mut headers = BTreeMap::new();
     headers.insert("Authorization".to_owned(), "Bearer TOP_SECRET_TOKEN".to_owned());
     let req = ExternalLaunchRequest {
@@ -424,11 +443,16 @@ fn external_player_cli_hardening_rejects_smuggling_and_clearkey() {
         title: Some("Dune\r\n--script=bad".to_owned()),
         start_position_ms: Some(42_500),
         headers,
-        subtitles: vec!["C:/subs/en.srt".to_owned()],
+        subtitles: vec![
+            tmp_sub.to_string_lossy().into_owned(),
+            "ftp://bad.example.com/en.srt".to_owned(),
+            "C:/definitely-does-not-exist/en.srt".to_owned(),
+        ],
         has_clear_key: false,
         ..Default::default()
     };
     let plan = build_launch_plan(&mpv, &req).unwrap();
+    let _ = std::fs::remove_file(&tmp_sub);
     let joined_argv = plan.args.join(" ");
     assert!(!joined_argv.contains("TOP_SECRET_TOKEN"));
     assert!(!joined_argv.contains("SIGNED_URL_SECRET"));
@@ -437,7 +461,23 @@ fn external_player_cli_hardening_rejects_smuggling_and_clearkey() {
     assert!(plan.ipc_endpoint.is_some());
     assert!(plan.ipc_bootstrap_commands.iter().any(|c| c.contains("TOP_SECRET_TOKEN")));
     assert!(plan.ipc_bootstrap_commands.iter().any(|c| c.contains("loadfile")));
-    assert!(plan.ipc_bootstrap_commands.iter().any(|c| c.contains("sub-add")));
+    let sub_cmds: Vec<_> = plan
+        .ipc_bootstrap_commands
+        .iter()
+        .filter(|c| c.contains("sub-add"))
+        .collect();
+    assert_eq!(sub_cmds.len(), 1);
+
+    // freedesktop .desktop Exec= quoting parser.
+    assert_eq!(
+        parse_desktop_exec_program("\"/opt/My Player/mpv\" --fs %U").as_deref(),
+        Some("/opt/My Player/mpv")
+    );
+    assert_eq!(
+        parse_desktop_exec_program("/usr/bin/my\\ player %f").as_deref(),
+        Some("/usr/bin/my player")
+    );
+    assert_eq!(parse_desktop_exec_program("\"unterminated"), None);
 
     // VLC inserts `--` before positional URL, binds strictly to 127.0.0.1, and refuses secret headers.
     let vlc_secret_req = ExternalLaunchRequest {

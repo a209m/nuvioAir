@@ -149,9 +149,41 @@ impl MacOsNowPlayingAdapter {
     fn sync_now_playing(&mut self) {
         let info = self.build_info();
         if self.should_publish(&info) {
+            #[cfg(target_os = "macos")]
+            native_bridge::publish_now_playing(&info);
             self.last_published = Some(info);
             self.publish_count += 1;
         }
+    }
+}
+
+/// macOS `MediaPlayer.framework` binding boundary (`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`).
+///
+/// Kept isolated under `#[cfg(target_os = "macos")]` so Windows and Linux builds never pull
+/// Objective-C runtime crates. Direct native Objective-C dispatch requires adding
+/// `objc2-media-player` and linking `MediaPlayer.framework` in `nuvio-os/Cargo.toml`.
+#[cfg(target_os = "macos")]
+pub mod native_bridge {
+    use super::MacOsNowPlayingInfo;
+
+    pub const FRAMEWORK_NAME: &str = "MediaPlayer";
+    pub const NOW_PLAYING_CENTER_CLASS: &str = "MPNowPlayingInfoCenter";
+    pub const REMOTE_COMMAND_CENTER_CLASS: &str = "MPRemoteCommandCenter";
+
+    pub fn publish_now_playing(info: &MacOsNowPlayingInfo) {
+        let dict = info.to_dictionary();
+        tracing::debug!(
+            target: "nuvio_os::macos_now_playing",
+            keys = dict.len(),
+            "macOS MediaPlayer native binding not linked (objc2-media-player absent); state cached only"
+        );
+    }
+
+    pub fn clear_now_playing() {
+        tracing::debug!(
+            target: "nuvio_os::macos_now_playing",
+            "macOS MediaPlayer native binding not linked (objc2-media-player absent); clear cached only"
+        );
     }
 }
 
@@ -173,6 +205,8 @@ impl OsMediaControlsBackend for MacOsNowPlayingAdapter {
     }
 
     fn clear(&mut self) -> Result<(), AppError> {
+        #[cfg(target_os = "macos")]
+        native_bridge::clear_now_playing();
         self.status = MediaPlaybackStatus::Stopped;
         self.metadata = MediaMetadata::default();
         self.last_published = None;

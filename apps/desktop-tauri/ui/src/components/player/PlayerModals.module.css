@@ -481,7 +481,7 @@
   border: 1px solid transparent;
   background: transparent;
   color: rgba(255, 255, 255, 0.92);
-  text-align: left;
+  text-align: start;
   transition:
     transform var(--motion-fast) var(--ease-out),
     background-color var(--motion-standard) ease,
@@ -1090,7 +1090,7 @@
   border-radius: 16px;
   border: 2px solid transparent;
   background: var(--theme-surface-card);
-  text-align: left;
+  text-align: start;
   width: 100%;
   transition:
     transform var(--motion-fast) var(--ease-out),
@@ -1187,7 +1187,7 @@
   border-radius: 12px;
   background: var(--theme-surface-card);
   color: var(--theme-text-primary);
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -1242,7 +1242,7 @@
   align-items: center;
   gap: 10px;
   margin-top: 8px;
-  padding-left: 40px;
+  padding-inline-start: 40px;
 }
 
 .chapterProgress {
@@ -1302,7 +1302,7 @@
 }
 
 .skipPromptLabel {
-  padding-left: 8px;
+  padding-inline-start: 8px;
   font-size: 14px;
   line-height: 1.2;
   white-space: nowrap;
@@ -1380,7 +1380,7 @@
 .nextCopy {
   min-width: 0;
   flex: 1 1 auto;
-  padding-left: 8px;
+  padding-inline-start: 8px;
 }
 
 .nextKicker {
@@ -1425,7 +1425,7 @@
   align-items: center;
   gap: 3px;
   flex: 0 0 auto;
-  margin-left: 4px;
+  margin-inline-start: 4px;
   padding: 5px 8px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.2);
@@ -1443,7 +1443,7 @@
 }
 
 .nextActionExit {
-  margin-left: 6px;
+  margin-inline-start: 6px;
   opacity: 0.72;
 }
 
@@ -1479,7 +1479,7 @@
   }
 
   .nextCopy {
-    padding-left: clamp(11px, 0.8vw, 14px);
+    padding-inline-start: clamp(11px, 0.8vw, 14px);
   }
 
   .nextKicker {
@@ -1498,7 +1498,7 @@
 
   .nextActionBtn {
     gap: 4px;
-    margin-left: 8px;
+    margin-inline-start: 8px;
     padding: 7px 11px;
     font-size: clamp(13px, 0.9vw, 15px);
   }
@@ -1532,7 +1532,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-left: 10px;
+  padding-inline-start: 10px;
 }
 
 .parentalRow {
@@ -1587,7 +1587,7 @@
 }
 
 .hudVal {
-  text-align: right;
+  text-align: end;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1619,7 +1619,7 @@
 
 .subtitleCountBadge {
   flex: 0 0 auto;
-  margin-left: 6px;
+  margin-inline-start: 6px;
   padding: 3px 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--theme-accent) 85%, transparent);
@@ -1659,7 +1659,7 @@
   border: 0;
   background: transparent;
   color: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -1842,7 +1842,7 @@
   font-size: 14px;
   line-height: 20px;
   font-weight: 500;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -1884,7 +1884,7 @@
   font-size: 13px;
   line-height: 18px;
   font-weight: 600;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: color var(--motion-standard) ease, background-color var(--motion-standard) ease;
 }
@@ -1998,8 +1998,8 @@
 
   .sidePanel .scrollList {
     gap: 10px;
-    padding-right: 10px;
-    padding-left: 10px;
+    padding-inline-end: 10px;
+    padding-inline-start: 10px;
   }
 
   .virtualItem {
@@ -2086,7 +2086,7 @@
   }
 
   .subtitleCountBadge {
-    margin-left: 10px;
+    margin-inline-start: 10px;
     padding: 4px 9px;
     font-size: 12px;
     line-height: 15px;

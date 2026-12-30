@@ -233,15 +233,53 @@ pub fn rewrite_desktop_icon_entry(contents: &str, icon_path: &Path) -> String {
 }
 
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension(format!(
-        "{}.tmp",
-        target.extension().and_then(|e| e.to_str()).unwrap_or("bin")
-    ));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, target)?;
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let pid = std::process::id();
+    let (mut file, tmp_path) = {
+        let mut created = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = target.with_extension(format!("{ext}.{pid}.{nanos}.{seq}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(AppError::Io(e)),
+            }
+        }
+        created.ok_or_else(|| {
+            AppError::Platform("failed to allocate unique temp file for atomic icon write".into())
+        })?
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
     Ok(())
 }
 

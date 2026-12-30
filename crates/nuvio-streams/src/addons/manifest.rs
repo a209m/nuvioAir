@@ -470,6 +470,7 @@ pub fn build_addon_resource_url(
     id: &str,
     extra_path_segment: Option<&str>,
 ) -> String {
+    let encoded_type = encode_addon_path_segment(media_type);
     let encoded_id = encode_addon_path_segment(id);
     let base = addon_transport_base_url(manifest_url);
     let query = match manifest_url.split_once('?') {
@@ -478,9 +479,9 @@ pub fn build_addon_resource_url(
     };
     let path = match extra_path_segment {
         Some(extra) if !extra.is_empty() => {
-            format!("{base}/{resource}/{media_type}/{encoded_id}/{extra}.json")
+            format!("{base}/{resource}/{encoded_type}/{encoded_id}/{extra}.json")
         }
-        _ => format!("{base}/{resource}/{media_type}/{encoded_id}.json"),
+        _ => format!("{base}/{resource}/{encoded_type}/{encoded_id}.json"),
     };
     encode_unsafe_http_url_chars(&format!("{path}{query}"))
 }

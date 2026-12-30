@@ -132,6 +132,14 @@ impl MprisState {
         self.rate()
     }
 
+    pub fn set_rate_command(&mut self, rate: f64) -> Option<MediaControlCommand> {
+        if !self.can_control || !rate.is_finite() {
+            return None;
+        }
+        let applied = self.set_rate(rate);
+        Some(MediaControlCommand::SetRate(applied))
+    }
+
     pub fn minimum_rate(&self) -> f64 {
         self.min_rate
     }
@@ -283,6 +291,9 @@ impl MprisState {
             return None;
         }
         let delta_ms = offset_us / 1_000;
+        if delta_ms == 0 {
+            return None;
+        }
         let current = self.metadata.position_ms as i128;
         let mut target = current.saturating_add(delta_ms as i128).max(0);
         if let Some(dur) = self.metadata.duration_ms {
@@ -483,7 +494,9 @@ pub mod dbus_service {
     impl SharedMpris {
         fn send(&self, cmd: Option<MediaControlCommand>) {
             if let Some(c) = cmd {
-                let _ = self.sender.send(c);
+                if let Err(err) = self.sender.send(c) {
+                    tracing::debug!("mpris command receiver dropped: {err}");
+                }
             }
         }
     }
@@ -618,10 +631,13 @@ pub mod dbus_service {
 
         #[zbus(property)]
         fn set_rate(&self, rate: f64) {
-            // Updates local MPRIS state only; forwarding a rate command requires adding a
-            // `MediaControlCommand::SetRate(f64)` variant (deferred to avoid breaking exhaustive
-            // matches outside `nuvio-os` in this track).
-            self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).set_rate(rate);
+            let cmd = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_rate_command(rate);
+            self.shared.send(cmd);
         }
 
         #[zbus(property)]
@@ -724,7 +740,8 @@ pub mod dbus_service {
         match primary.name(MPRIS_BUS_NAME) {
             Ok(b) => match b.build().await {
                 Ok(c) => Ok(c),
-                Err(_) => {
+                Err(primary_err) => {
+                    tracing::debug!("mpris primary bus name '{MPRIS_BUS_NAME}' unavailable: {primary_err}");
                     let fallback_name = format!("{MPRIS_BUS_NAME}.instance{}", std::process::id());
                     Builder::session()
                         .map_err(|e| AppError::Platform(format!("mpris session error: {e}")))?
@@ -852,22 +869,29 @@ pub mod dbus_service {
                 return;
             };
             handle.spawn(async move {
-                let Ok(iface_ref) = conn
+                let iface_ref = match conn
                     .object_server()
                     .interface::<_, MprisPlayerIface>(MPRIS_OBJECT_PATH)
                     .await
-                else {
-                    return;
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::debug!("mpris interface lookup failed for {prop}: {err}");
+                        return;
+                    }
                 };
                 let iface = iface_ref.get().await;
                 let emitter = iface_ref.signal_emitter();
-                let _ = match prop {
+                let res = match prop {
                     "Metadata" => iface.metadata_changed(emitter).await,
                     "PlaybackStatus" => iface.playback_status_changed(emitter).await,
                     "Volume" => iface.volume_changed(emitter).await,
                     "Rate" => iface.rate_changed(emitter).await,
                     _ => Ok(()),
                 };
+                if let Err(err) = res {
+                    tracing::warn!("mpris D-Bus signal emit failed for {prop}: {err}");
+                }
             });
         }
     }

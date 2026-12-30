@@ -1,7 +1,8 @@
-# NOTE: Draft Flatpak manifest — NOT yet wired into release.yml.
+# STATUS: DRAFT — NOT yet wired into release.yml or approved for Flathub submission.
 # Before enabling flatpak-builder in CI:
 # 1. Pin verified sha256 digests (from scripts/libmpv ccs-manifest.json) on all 5 remote archive sources.
 # 2. Replace the prebuilt nuvio-desktop-tauri binary copy below with a full reproducible source build.
+# 3. Verify runtime-version aligns with the codecs-extra / VAAPI extension branches.
 app-id: com.nuvio.media.desktop
 runtime: org.gnome.Platform
 runtime-version: "50"
@@ -140,7 +141,7 @@ modules:
         url: https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz
         # sha256: REQUIRED_BEFORE_FLATPAK_ENABLE (pin from scripts/libmpv ccs-manifest.json)
 
-  # Trimmed GPLv3 libmpv 0.41.0 (matches scripts/libmpv/common-ffmpeg-flags.sh)
+  # Trimmed GPLv3 libmpv 0.41.0 (see scripts/libmpv/common-ffmpeg-flags.sh for canonical flags)
   - name: libmpv
     buildsystem: meson
     config-opts:
@@ -173,6 +174,7 @@ modules:
   - name: nuvio-air
     buildsystem: simple
     build-commands:
+      # DRAFT: expects a prebuilt binary; replace with reproducible cargo source build before enabling in CI.
       - install -Dm755 nuvio-desktop-tauri /app/bin/nuvio-desktop-tauri
       - install -Dm644 packaging/linux/com.nuvio.media.desktop.desktop /app/share/applications/com.nuvio.media.desktop.desktop
       - install -Dm644 packaging/linux/com.nuvio.media.desktop.metainfo.xml /app/share/metainfo/com.nuvio.media.desktop.metainfo.xml

@@ -344,18 +344,32 @@ pub enum CompiledBadgeRegex {
     Fancy(fancy_regex::Regex),
 }
 
+const MAX_BADGE_PATTERN_CHARS: usize = 512;
+const MAX_BADGE_INPUT_CHARS: usize = 2048;
+
 impl CompiledBadgeRegex {
     pub fn compile(pattern: &str) -> Option<Self> {
+        if pattern.chars().count() > MAX_BADGE_PATTERN_CHARS {
+            return None;
+        }
         if let Ok(re) = regex::Regex::new(pattern) {
             return Some(Self::Standard(re));
         }
-        fancy_regex::Regex::new(pattern).ok().map(Self::Fancy)
+        fancy_regex::RegexBuilder::new(pattern)
+            .backtrack_limit(10_000)
+            .build()
+            .ok()
+            .map(Self::Fancy)
     }
 
     pub fn is_match(&self, input: &str) -> bool {
+        let bounded = match input.char_indices().nth(MAX_BADGE_INPUT_CHARS) {
+            Some((idx, _)) => &input[..idx],
+            None => input,
+        };
         match self {
-            Self::Standard(re) => re.is_match(input),
-            Self::Fancy(re) => re.is_match(input).unwrap_or(false),
+            Self::Standard(re) => re.is_match(bounded),
+            Self::Fancy(re) => re.is_match(bounded).unwrap_or(false),
         }
     }
 }
@@ -658,9 +672,8 @@ impl StreamBadgePresentation {
         }
         let candidates = StreamBadgeMatcher::badge_match_candidates(stream);
         let badges = StreamBadgeMatcher::matched_badges(&candidates, &filters);
-        if let Ok(mut guard) = self.state.lock()
-            && Arc::ptr_eq(&guard.filters, &filters)
-        {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&guard.filters, &filters) {
             guard.matched.put(key, badges.clone());
         }
         badges

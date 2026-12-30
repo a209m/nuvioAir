@@ -1630,6 +1630,7 @@ impl LibrarySync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let filtered: Vec<LibrarySyncItem> = items
             .iter()
             .filter(|i| !is_server_item_id(&i.content_id))
@@ -1651,17 +1652,17 @@ impl LibrarySync {
                 .await?;
         }
         let storage = self.storage.clone();
-        let keys: Vec<(String, String)> = filtered
+        let keys: Vec<(String, String, i64, Option<i64>)> = filtered
             .iter()
-            .map(|i| (i.content_id.clone(), i.content_type.clone()))
+            .map(|i| (i.content_id.clone(), i.content_type.clone(), i.added_at, i.status_updated_at))
             .collect();
         run_blocking("clear_lib_dirty", move || {
             storage.with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                for (cid, ctype) in keys {
+                for (cid, ctype, added_at, status_updated_at) in keys {
                     tx.execute(
-                        "UPDATE library_items SET dirty = 0 WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
-                        (profile_id as i64, cid.as_str(), ctype.as_str()),
+                        "UPDATE library_items SET dirty = 0 WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3 AND added_at = ?4 AND status_updated_at IS ?5",
+                        (profile_id as i64, cid.as_str(), ctype.as_str(), added_at, status_updated_at),
                     )?;
                 }
                 tx.commit()?;
@@ -1690,6 +1691,7 @@ impl LibrarySync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let filtered: Vec<LibrarySyncKey> = keys
             .iter()
             .filter(|k| !is_server_item_id(&k.content_id))
@@ -2222,13 +2224,15 @@ impl WatchProgressSync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let now = Instant::now();
         let dedup_window = Duration::from_millis(WATCH_PROGRESS_DEDUP_WINDOW_MS);
         let to_push: Vec<WatchProgressSyncEntry> = {
-            let writes = self
+            let mut writes = self
                 .recent_writes
                 .lock()
                 .map_err(|_| AppError::Platform("watch progress dedup mutex poisoned".to_owned()))?;
+            writes.retain(|_, (at, _, _, _)| now.duration_since(*at) < dedup_window);
             entries
                 .iter()
                 .filter(|e| !is_server_item_id(&e.content_id) && !is_server_item_id(&e.video_id))
@@ -2265,6 +2269,7 @@ impl WatchProgressSync {
 
         if let Ok(mut writes) = self.recent_writes.lock() {
             let stamp = Instant::now();
+            writes.retain(|_, (at, _, _, _)| stamp.duration_since(*at) < dedup_window);
             for item in &to_push {
                 writes.insert(
                     (profile_id, resolved_sync_entry_key(item)),
@@ -2290,6 +2295,7 @@ impl WatchProgressSync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let filtered: Vec<String> = keys
             .iter()
             .filter(|k| !is_server_item_id(k))
@@ -2579,12 +2585,14 @@ impl WatchedSync {
                                  WHERE profile_index = ?1 AND provider = 'local'
                                    AND content_id = ?2 AND season IS ?3 AND episode IS ?4",
                             )?;
-                            let candidates: Vec<(String, String, i64)> = stmt
-                                .query_map((profile_id as i64, ev.content_id.as_str(), ev.season, ev.episode), |r| {
-                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                                })?
-                                .filter_map(Result::ok)
-                                .collect();
+                            let mapped = stmt.query_map(
+                                (profile_id as i64, ev.content_id.as_str(), ev.season, ev.episode),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )?;
+                            let mut candidates: Vec<(String, String, i64)> = Vec::new();
+                            for row in mapped {
+                                candidates.push(row?);
+                            }
                             drop(stmt);
                             for (wk, ctype, dirty) in candidates {
                                 if dirty == 0 && aliases.contains(&ctype.trim().to_ascii_lowercase()) {
@@ -2653,6 +2661,7 @@ impl WatchedSync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let payload: Vec<WatchedSyncItem> = items
             .iter()
             .filter(|i| !is_server_item_id(&i.content_id))
@@ -2696,6 +2705,7 @@ impl WatchedSync {
         else {
             return Ok(0);
         };
+        let _lock = self.sync_mutex.lock().await;
         let payload: Vec<WatchedDeleteKey> = keys
             .iter()
             .filter(|k| !is_server_item_id(&k.content_id))
@@ -3361,11 +3371,9 @@ impl HomeCatalogSettingsSync {
             return Ok(false);
         };
 
-        let Ok(mut decoded) = serde_json::from_value::<SyncHomeCatalogPayload>(Value::Object(obj.clone()))
-        else {
-            self.mark_initial_pull_complete(token);
-            return Ok(false);
-        };
+        let mut decoded =
+            serde_json::from_value::<SyncHomeCatalogPayload>(Value::Object(obj.clone()))
+                .map_err(SupabaseError::Serialization)?;
         if !obj.contains_key("show_catalog_type") {
             decoded.show_catalog_type = local.show_catalog_type;
         }

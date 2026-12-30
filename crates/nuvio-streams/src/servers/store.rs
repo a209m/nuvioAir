@@ -242,6 +242,11 @@ impl ServerStore {
         access_token: &str,
         refresh_token: Option<&str>,
     ) -> Result<(), AppError> {
+        if access_token.trim().is_empty() {
+            return Err(AppError::InvalidArgument(
+                "access_token cannot be blank".to_owned(),
+            ));
+        }
         let token_key = server_token_vault_key(profile_index, connection_id)?;
         let refresh_key = server_refresh_token_vault_key(profile_index, connection_id)?;
         self.storage.vault().set_secret(&token_key, access_token)?;

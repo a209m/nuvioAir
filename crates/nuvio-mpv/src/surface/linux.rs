@@ -235,20 +235,36 @@ pub fn collect_system_probe() -> LinuxSessionProbe {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub fn apply_boot_env(plan: &LinuxBootPlan) {
-    // Only set env vars before gtk_init()/WebKitGTK process spawn, without overwriting user overrides.
+/// Returns the recommended environment variables for `plan` so callers can pass them
+/// when spawning child processes instead of mutating process-wide env at runtime.
+pub fn required_boot_env(plan: &LinuxBootPlan) -> Vec<(&'static str, &'static str)> {
+    let mut vars = Vec::new();
     if plan.set_nv_disable_explicit_sync && std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none()
     {
-        unsafe { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1") };
+        vars.push(("__NV_DISABLE_EXPLICIT_SYNC", "1"));
     }
     if plan.force_x11_backend && std::env::var_os("GDK_BACKEND").is_none() {
-        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+        vars.push(("GDK_BACKEND", "x11"));
     }
     if plan.allow_disable_compositing
         && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none()
     {
-        unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
+        vars.push(("WEBKIT_DISABLE_COMPOSITING_MODE", "1"));
+    }
+    vars
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_boot_env(plan: &LinuxBootPlan) {
+    // Never mutate process environment via `std::env::set_var` at runtime (UB in multi-threaded
+    // Rust 2024). Callers should supply `required_boot_env(plan)` via launcher env / Command::env.
+    let missing = required_boot_env(plan);
+    if !missing.is_empty() {
+        tracing::warn!(
+            target: "nuvio_mpv",
+            missing = ?missing,
+            "Linux boot environment overrides not set prior to launch; skipping runtime set_var"
+        );
     }
 }
 

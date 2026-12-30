@@ -330,6 +330,23 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   let partyCopiedTimer: number | undefined;
   let partyConfirmAcceptBtn: HTMLButtonElement | undefined;
   let partyEnabledReqSeq = 0;
+  let partyStateReqSeq = 0;
+  let resumeReqSeq = 0;
+
+  const mergePartyChat = (
+    prev: readonly PartyChatMessageDto[],
+    incoming: readonly PartyChatMessageDto[],
+  ): PartyChatMessageDto[] => {
+    const byId = new Map<string, PartyChatMessageDto>();
+    const order: string[] = [];
+    for (const msg of [...prev, ...incoming]) {
+      if (!byId.has(msg.client_id)) {
+        order.push(msg.client_id);
+      }
+      byId.set(msg.client_id, msg);
+    }
+    return order.map((id) => byId.get(id)!).slice(-PARTY_CHAT_HISTORY_CAP);
+  };
 
   // Skip / Parental / Next / P2P Consent state
   const [skipIntervals, setSkipIntervals] = createSignal<SkipInterval[]>([]);
@@ -778,9 +795,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   });
 
   // Reset per-media transient overlays whenever active media path switches
+  let prevMediaPath = props.mediaPath;
   createEffect(() => {
-    void props.mediaPath;
+    const nextPath = props.mediaPath;
+    if (nextPath === prevMediaPath) return;
+    prevMediaPath = nextPath;
     if (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) return;
+    setMediaTitle(props.title);
+    setEpisodeTextOverride(undefined);
     setSkipIntervals([]);
     setDismissedSkipKey(null);
     setSkipAutoHiddenKey(null);
@@ -793,7 +815,50 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     setActiveAudioId(null);
     setActiveSubId(null);
     setSecondarySubId(null);
+    setSubsVisible(true);
     setSubtitleDelayMs(0);
+    setAudioDelayMs(0);
+    setAudioAmpDb(0);
+    setNightMode("off");
+    setCenterMix(false);
+    setDeinterlace("off");
+    setZoom(0);
+    setPanX(0);
+    setPanY(0);
+    setBufferedSecs(props.bufferedPositionSecs ?? 0);
+    setDragging(false);
+    setScrubFraction(0);
+    setHoverFraction(null);
+    setCmdError(null);
+  });
+
+  // Check saved resume position whenever media identity changes
+  createEffect(() => {
+    const cid = props.imdbId || props.metaId;
+    const contentType = props.mediaType || "movie";
+    const season = props.season ?? null;
+    const episode = props.episode ?? null;
+    setResumePrompt(null);
+    if (
+      !cid ||
+      !isTauriRuntime() ||
+      (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive)
+    ) {
+      return;
+    }
+    const seq = ++resumeReqSeq;
+    void watchingCheckResume({
+      contentId: cid,
+      contentType,
+      season,
+      episode,
+    })
+      .then((rp) => {
+        if (!disposed && seq === resumeReqSeq && rp && rp.position_ms > 5000) {
+          setResumePrompt(rp);
+        }
+      })
+      .catch((err) => console.debug("watchingCheckResume failed:", normalizeError(err)));
   });
 
   // Sync default selected audio/subtitle track IDs from props
@@ -1234,9 +1299,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     holdKeyOrigin = null;
     if (wasBoosting) {
       stopHoldSpeed();
-    } else if (origin === " " && !activeModal()) {
+      return;
+    }
+    if (pipLocked() || activeModal() || partyDrawerOpen()) return;
+    if (origin === " ") {
       void dispatchAction({ type: "keyboardToggle" });
-    } else if (origin === "ArrowRight" && !activeModal()) {
+    } else if (origin === "ArrowRight") {
       void dispatchAction({ type: "seekForward" });
     }
   };
@@ -1306,11 +1374,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         attachParty(
           onPartyState((st) => {
             if (disposed) return;
+            partyStateReqSeq += 1;
             const wasActive = partyState()?.active === true;
             setPartyState(st);
             if (st.active) {
               if (st.messages.length) {
-                setPartyMessages(st.messages.slice(-PARTY_CHAT_HISTORY_CAP));
+                setPartyMessages((prev) => mergePartyChat(prev, st.messages));
               }
               setPartyConfirm((cur) => {
                 if (!cur) return null;
@@ -1340,13 +1409,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         attachParty(
           onPartyChat((msg) => {
             if (disposed) return;
-            setPartyMessages((prev) => {
-              const exists = prev.some((m) => m.client_id === msg.client_id);
-              const next = exists
-                ? prev.map((m) => (m.client_id === msg.client_id ? msg : m))
-                : [...prev, msg];
-              return next.slice(-PARTY_CHAT_HISTORY_CAP);
-            });
+            setPartyMessages((prev) => mergePartyChat(prev, [msg]));
             if (
               !isOwnPartyChatMessage(msg, partyState()?.self_member_id) &&
               !(partyDrawerOpen() && partyTab() === "chat")
@@ -1362,49 +1425,40 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         ),
       ]).then(() => {
         if (disposed) return;
+        const seq = ++partyStateReqSeq;
         void partyGetState()
           .then((st) => {
-            if (disposed) return;
+            if (disposed || seq !== partyStateReqSeq) return;
             setPartyState(st);
             if (st.active && st.messages.length) {
-              const sliced = st.messages.slice(-PARTY_CHAT_HISTORY_CAP);
-              setPartyMessages(sliced);
+              const merged = mergePartyChat(partyMessages(), st.messages);
+              setPartyMessages(merged);
               if (!(partyDrawerOpen() && partyTab() === "chat")) {
                 setPartyUnreadCount(
-                  sliced.filter((m) => !isOwnPartyChatMessage(m, st.self_member_id)).length,
+                  merged.filter((m) => !isOwnPartyChatMessage(m, st.self_member_id)).length,
                 );
               }
             }
           })
           .catch((err) => console.debug("partyGetState failed:", normalizeError(err)));
       });
-
-      // Check saved resume position when catalog metadata is known
-      const cid = props.imdbId || props.metaId;
-      if (cid) {
-        void watchingCheckResume({
-          contentId: cid,
-          contentType: props.mediaType || "movie",
-          season: props.season ?? null,
-          episode: props.episode ?? null,
-        })
-          .then((rp) => {
-            if (!disposed && rp && rp.position_ms > 5000) setResumePrompt(rp);
-          })
-          .catch((err) => console.debug("watchingCheckResume failed:", normalizeError(err)));
-      }
     }
 
     let unlistenWake: UnlistenFn | null = null;
     if (isTauriRuntime()) {
       void listen<{ reason?: string; vk?: number }>("player://overlay-wake", (event) => {
         if (disposed) return;
+        const vk = event.payload?.vk;
+        if (vk === 0x1b) {
+          dispatchOverlayKey("Escape", { syntheticWake: true });
+          return;
+        }
+        if (pipLocked() || activeModal() || partyDrawerOpen()) return;
         resetHideTimer();
         rootRef?.focus({ preventScroll: true });
         if (event.payload?.reason === "dblclick") {
           requestToggleFullscreen(false);
         }
-        const vk = event.payload?.vk;
         if (typeof vk === "number") {
           const mappedKey = WAKE_VK_TO_KEY[vk];
           if (mappedKey !== undefined) {
@@ -1422,6 +1476,31 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
         .catch((err) => {
           console.debug("overlay-wake listen failed:", normalizeError(err));
         });
+
+      void attachParty(
+        ipc.onPlayerHostAction((payload) => {
+          if (disposed) return;
+          if (payload?.type === "playNextEpisode") {
+            void dispatchAction({ type: "playNextEpisode" });
+            props.onNextEpisode?.();
+          }
+        }),
+      );
+
+      void attachParty(
+        listen<{ type?: string; resize_edge?: string }>("player:chrome", (event) => {
+          if (disposed) return;
+          const t = event.payload?.type;
+          if (t === "keepChromeVisible") {
+            resetHideTimer();
+          } else if (t === "hideChrome") {
+            setChromeVisible(false);
+          } else if (t === "toggleChrome") {
+            if (chromeVisible()) setChromeVisible(false);
+            else resetHideTimer();
+          }
+        }),
+      );
     }
 
     if (typeof ResizeObserver !== "undefined" && rootRef) {
@@ -1602,7 +1681,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           setRemotePartyEnabled(enabled);
         }
       })
-      .catch((err) => console.debug("partyCheckEnabled failed:", normalizeError(err)));
+      .catch((err) => {
+        if (!disposed && seq === partyEnabledReqSeq) {
+          setRemotePartyEnabled(false);
+        }
+        console.debug("partyCheckEnabled failed:", normalizeError(err));
+      });
   });
 
   createEffect(() => {

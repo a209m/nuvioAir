@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   SHADER_COMPILER: ${{ inputs.shader_compiler || 'glslang' }}
@@ -36,6 +37,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      libmpv_run_id: ${{ steps.libmpv_run.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +53,20 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
+      - name: Resolve libmpv artifact run ID
+        id: libmpv_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.libmpv_run_id }}
+        run: |
+          if [ -n "${INPUT_RUN_ID}" ]; then
+            echo "run_id=${INPUT_RUN_ID}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/libmpv-build.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id // ""' 2>/dev/null || true)"
+          echo "run_id=${RUN_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved latest successful libmpv-build.yml run_id='${RUN_ID}'."
+
       - name: Verify release hygiene
         run: |
           python3 scripts/ci/verify-release-hygiene.py
@@ -61,6 +77,8 @@ jobs:
     name: Windows x64 (MSI + NSIS, Signed)
     needs: precheck
     runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.sign_win.outputs.signed }}
     env:
       WINDOWS_SIGN_PFX_PATH: ${{ secrets.WINDOWS_SIGN_PFX_PATH }}
       WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
@@ -112,26 +130,35 @@ jobs:
           key: libmpv-win-x64-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download libmpv artifact from libmpv-build.yml run
-        if: inputs.libmpv_run_id != ''
+        if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
         uses: actions/download-artifact@v4
         with:
           name: libmpv-windows-x86_64-${{ env.SHADER_COMPILER }}
           path: dist/libmpv/windows-x86_64-${{ env.SHADER_COMPILER }}
-          run-id: ${{ inputs.libmpv_run_id }}
+          run-id: ${{ needs.precheck.outputs.libmpv_run_id }}
           github-token: ${{ github.token }}
 
-      - name: Resolve & stage libmpv-2.dll payload
+      - name: Resolve & stage libmpv-2.dll + transitive MSYS2 DLLs
         shell: pwsh
         run: |
-          $cachedDll = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER/libmpv-2.dll"
-          $stagedDll = "apps/desktop-tauri/libmpv-2.dll"
+          $cachedDir = "dist/libmpv/windows-x86_64-$env:SHADER_COMPILER"
+          $cachedDll = Join-Path $cachedDir "libmpv-2.dll"
+          $stagedDir = "apps/desktop-tauri/libmpv-runtime"
+          $stagedDll = Join-Path $stagedDir "libmpv-2.dll"
           $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
           if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
             $sevenZip = "C:\Program Files\7-Zip\7z.exe"
           }
 
+          if (Test-Path -LiteralPath $stagedDir) {
+            Remove-Item -LiteralPath $stagedDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
+
           if (Test-Path -LiteralPath $cachedDll) {
-            Copy-Item -LiteralPath $cachedDll -Destination $stagedDll -Force
+            Get-ChildItem -LiteralPath $cachedDir -Filter "*.dll" -File | ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination $stagedDir -Force
+            }
             $libmpvSource = "trimmed"
           } else {
             Write-Warning "Trimmed libmpv-2.dll not cached/downloaded; falling back to pinned upstream shinchiro mpv-dev x86_64 release."
@@ -161,7 +188,9 @@ jobs:
             if (-not $found) {
               throw "libmpv-2.dll not found inside $archive."
             }
-            Copy-Item -LiteralPath $found.FullName -Destination $stagedDll -Force
+            Get-ChildItem -LiteralPath $found.DirectoryName -Filter "*.dll" -File | ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination $stagedDir -Force
+            }
             $libmpvSource = "shinchiro"
           }
 
@@ -183,8 +212,47 @@ jobs:
             throw "Staged libmpv-2.dll is not a valid PE binary (missing MZ header)."
           }
 
+          $stagedDlls = Get-ChildItem -LiteralPath $stagedDir -Filter "*.dll" -File | Sort-Object Name
           Add-Content -Path $env:GITHUB_ENV -Value "LIBMPV_SOURCE=$libmpvSource"
-          Write-Host "Staged $stagedDll ($dllSize bytes, source=$libmpvSource)."
+          Write-Host "Staged $($stagedDlls.Count) DLL(s) into $stagedDir (libmpv-2.dll=$dllSize bytes, source=$libmpvSource): $($stagedDlls.Name -join ', ')."
+
+      - name: Build & stage nuvio-daemon sidecar (Windows)
+        shell: pwsh
+        run: |
+          cargo build --release -p nuvio-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hostMatch = rustc -vV | Select-String '^host:\s*(\S+)$'
+          $hostTriple = if ($hostMatch) { $hostMatch.Matches[0].Groups[1].Value } else { "" }
+          if (-not $hostTriple) { throw "Failed to determine Rust host target triple." }
+          $daemonSrc = "target/release/nuvio-daemon.exe"
+          if (-not (Test-Path -LiteralPath $daemonSrc)) { throw "Built nuvio-daemon binary missing at $daemonSrc." }
+          $binDir = "apps/desktop-tauri/binaries"
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+          $daemonDst = Join-Path $binDir "nuvio-daemon-$hostTriple.exe"
+          Copy-Item -LiteralPath $daemonSrc -Destination $daemonDst -Force
+          Write-Host "Staged sidecar $daemonDst."
+
+      - name: Sign staged Windows sidecar & unsigned DLLs (Authenticode)
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_PATH) -and [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_THUMBPRINT)) {
+            Write-Host "Windows signing secrets unset; skipping pre-bundle sidecar/DLL signing."
+            exit 0
+          }
+          $toSign = @()
+          $sidecars = Get-ChildItem -LiteralPath "apps/desktop-tauri/binaries" -Filter "nuvio-daemon-*.exe" -File -ErrorAction SilentlyContinue
+          if ($sidecars) {
+            $toSign += $sidecars.FullName
+          }
+          $dlls = Get-ChildItem -LiteralPath "apps/desktop-tauri/libmpv-runtime" -Filter "*.dll" -File -ErrorAction SilentlyContinue |
+            Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne 'Valid' }
+          if ($dlls) {
+            $toSign += $dlls.FullName
+          }
+          if ($toSign.Count -gt 0) {
+            Write-Host "Signing $($toSign.Count) staged Windows binary/DLL file(s) before packaging."
+            & packaging/windows/sign-windows.ps1 -Artifacts $toSign
+          }
 
       - name: Install Tauri CLI
         uses: taiki-e/install-action@v2
@@ -207,6 +275,8 @@ jobs:
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
           NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_PACK_VERIFYING_KEY_HEX: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_ENGINE_ED25519_SIG_WINDOWS_X86_64_HEX: ${{ secrets.NUVIO_ENGINE_ED25519_SIG_WINDOWS_X86_64_HEX }}
           NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
@@ -214,7 +284,20 @@ jobs:
           Push-Location apps/desktop-tauri
           try {
             $cfgPath = Join-Path (Get-Location).Path "tauri.release-win.conf.json"
-            [System.IO.File]::WriteAllText($cfgPath, '{"bundle":{"resources":{"libmpv-2.dll":"libmpv-2.dll"}}}')
+            $resources = @{}
+            foreach ($dll in (Get-ChildItem -LiteralPath "libmpv-runtime" -Filter "*.dll" -File | Sort-Object Name)) {
+              $resources["libmpv-runtime/$($dll.Name)"] = $dll.Name
+            }
+            if (-not $resources.ContainsKey("libmpv-runtime/libmpv-2.dll")) {
+              throw "libmpv-2.dll missing from apps/desktop-tauri/libmpv-runtime."
+            }
+            $overlay = @{
+              bundle = @{
+                resources = $resources
+                externalBin = @("binaries/nuvio-daemon")
+              }
+            } | ConvertTo-Json -Depth 5
+            [System.IO.File]::WriteAllText($cfgPath, $overlay)
             cargo tauri build --bundles msi,nsis --config tauri.release-win.conf.json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
@@ -223,15 +306,29 @@ jobs:
           }
 
       - name: Sign & verify Windows installers (Authenticode + RFC-3161 + msiexec /a)
+        id: sign_win
         shell: pwsh
+        env:
+          PUBLISH_REQUESTED: ${{ inputs.publish == true }}
         run: |
           $installers = Get-ChildItem -Path "target/release/bundle" -Include *.msi,*.exe -Recurse | Select-Object -ExpandProperty FullName
           if (-not $installers) { throw "No Windows installers produced." }
           if ((-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_PATH)) -or (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_THUMBPRINT))) {
             & packaging/windows/sign-windows.ps1 -Artifacts $installers -ManifestOutDir "dist/release/manifests"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "signed=true"
           } else {
-            Write-Warning "Windows signing secrets unset; publishing unsigned installers."
+            if (($env:GITHUB_REF -like "refs/tags/v*") -or ($env:PUBLISH_REQUESTED -eq "true")) {
+              throw "Windows signing secrets (WINDOWS_SIGN_PFX_PATH or WINDOWS_SIGN_CERT_THUMBPRINT) are required on release tags / publish runs."
+            }
+            Write-Warning "Windows signing secrets unset; continuing unsigned for non-release workflow_dispatch dry run."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "signed=false"
           }
+
+          $expectedSiblings = @("nuvio-daemon.exe") + @(
+            Get-ChildItem -LiteralPath "apps/desktop-tauri/libmpv-runtime" -Filter "*.dll" -File |
+              Sort-Object Name |
+              Select-Object -ExpandProperty Name
+          )
 
           $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
           if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
@@ -252,11 +349,17 @@ jobs:
                 if (-not $exe) {
                   throw "Main executable not found inside MSI $f."
                 }
-                $siblingDll = Join-Path $exe.DirectoryName "libmpv-2.dll"
-                if (-not (Test-Path -LiteralPath $siblingDll) -or (Get-Item -LiteralPath $siblingDll).Length -le 1048576) {
-                  throw "Bundled libmpv-2.dll missing or too small next to $($exe.FullName) in MSI $f."
+                foreach ($sibName in $expectedSiblings) {
+                  $sibPath = Join-Path $exe.DirectoryName $sibName
+                  if (-not (Test-Path -LiteralPath $sibPath)) {
+                    throw "Bundled $sibName missing next to $($exe.FullName) in MSI $f."
+                  }
                 }
-                Write-Host "Verified libmpv-2.dll sibling inside MSI $(Split-Path -Leaf $f)."
+                $siblingDll = Join-Path $exe.DirectoryName "libmpv-2.dll"
+                if ((Get-Item -LiteralPath $siblingDll).Length -le 1048576) {
+                  throw "Bundled libmpv-2.dll too small next to $($exe.FullName) in MSI $f."
+                }
+                Write-Host "Verified $($expectedSiblings.Count) sibling payload file(s) inside MSI $(Split-Path -Leaf $f)."
               } finally {
                 Remove-Item -LiteralPath $msiDir -Recurse -Force -ErrorAction SilentlyContinue
               }
@@ -277,14 +380,20 @@ jobs:
                 if ($line -match '^Path = (.+)$') { $Matches[1] }
               }
               $exePath = $paths | Where-Object { [System.IO.Path]::GetFileName($_) -in @("nuvio-desktop-tauri.exe", "nuvioAir.exe") } | Select-Object -First 1
-              $dllPath = $paths | Where-Object { [System.IO.Path]::GetFileName($_) -ieq "libmpv-2.dll" } | Select-Object -First 1
-              if (-not $exePath -or -not $dllPath) {
-                throw "Missing executable ($exePath) or libmpv-2.dll ($dllPath) inside NSIS installer $f."
+              if (-not $exePath) {
+                throw "Missing executable inside NSIS installer $f."
               }
-              if ([System.IO.Path]::GetDirectoryName($dllPath) -ine [System.IO.Path]::GetDirectoryName($exePath)) {
-                throw "libmpv-2.dll ($dllPath) is not beside executable ($exePath) inside NSIS installer $f."
+              $exeDir = [System.IO.Path]::GetDirectoryName($exePath)
+              foreach ($sibName in $expectedSiblings) {
+                $sibMatch = $paths | Where-Object {
+                  [System.IO.Path]::GetFileName($_) -ieq $sibName -and
+                  [System.IO.Path]::GetDirectoryName($_) -ieq $exeDir
+                } | Select-Object -First 1
+                if (-not $sibMatch) {
+                  throw "Bundled $sibName missing beside executable ($exePath) inside NSIS installer $f."
+                }
               }
-              Write-Host "Verified libmpv-2.dll sibling inside NSIS $(Split-Path -Leaf $f)."
+              Write-Host "Verified $($expectedSiblings.Count) sibling payload file(s) inside NSIS $(Split-Path -Leaf $f)."
             }
 
             Copy-Item -LiteralPath $f -Destination "dist/release/windows/" -Force
@@ -313,7 +422,7 @@ jobs:
 
   build-macos:
     name: macOS (${{ matrix.arch }}, Single-Arch Signed & Notarized DMG)
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.include_macos) }}
     needs: precheck
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -376,6 +485,7 @@ jobs:
           echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Restore cached libmpv artifact
+        id: libmpv-cache
         if: inputs.libmpv_run_id == ''
         uses: actions/cache/restore@v4
         with:
@@ -383,13 +493,44 @@ jobs:
           key: libmpv-mac-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download libmpv artifact from libmpv-build.yml run
-        if: inputs.libmpv_run_id != ''
+        if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
         uses: actions/download-artifact@v4
         with:
           name: libmpv-macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
           path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
-          run-id: ${{ inputs.libmpv_run_id }}
+          run-id: ${{ needs.precheck.outputs.libmpv_run_id }}
           github-token: ${{ github.token }}
+
+      - name: Stage macOS libmpv dylib closure
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          LIBMPV_SRC="dist/libmpv/macos-${MATRIX_ARCH}-${SHADER_COMPILER}"
+          STAGED_DIR="apps/desktop-tauri/libmpv-runtime"
+          rm -rf "${STAGED_DIR}"
+          mkdir -p "${STAGED_DIR}"
+          if [ ! -f "${LIBMPV_SRC}/libmpv.2.dylib" ]; then
+            echo "ERROR: libmpv.2.dylib not found in ${LIBMPV_SRC}; run libmpv-build.yml and pass libmpv_run_id." >&2
+            exit 1
+          fi
+          while IFS= read -r dylib; do
+            cp -f "${dylib}" "${STAGED_DIR}/$(basename "${dylib}")"
+          done < <(find "${LIBMPV_SRC}" -maxdepth 1 -type f -name '*.dylib' | sort)
+          echo "Staged macOS libmpv dylibs into ${STAGED_DIR}:"
+          ls -lh "${STAGED_DIR}"
+
+      - name: Build & stage nuvio-daemon sidecar (macOS)
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --target "${RUST_TARGET}" -p nuvio-daemon
+          mkdir -p apps/desktop-tauri/binaries
+          DAEMON_SRC="target/${RUST_TARGET}/release/nuvio-daemon"
+          test -f "${DAEMON_SRC}"
+          DAEMON_DST="apps/desktop-tauri/binaries/nuvio-daemon-${RUST_TARGET}"
+          cp -f "${DAEMON_SRC}" "${DAEMON_DST}"
+          chmod +x "${DAEMON_DST}"
+          echo "Staged sidecar ${DAEMON_DST}."
 
       - name: Import Developer ID certificate & Notary key
         run: |
@@ -400,7 +541,17 @@ jobs:
           security set-keychain-settings -lut 21600 "${KEYCHAIN}"
           security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN}"
           security import "${RUNNER_TEMP}/cert.p12" -P "${MACOS_CERT_P12_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN}"
-          security list-keychains -d user -s "${KEYCHAIN}" $(security list-keychains -d user | tr -d '"')
+          keychains=("${KEYCHAIN}")
+          while IFS= read -r kc || [ -n "${kc}" ]; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%"${kc##*[![:space:]]}"}"
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            if [ -n "${kc}" ] && [ "${kc}" != "${KEYCHAIN}" ]; then
+              keychains+=("${kc}")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
           security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${KEYCHAIN}"
           echo "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
 
@@ -409,7 +560,7 @@ jobs:
         with:
           tool: tauri-cli
 
-      - name: Build UI & single-arch macOS app + DMG
+      - name: Build UI & single-arch macOS app
         env:
           RUST_TARGET: ${{ matrix.target }}
           NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
@@ -425,26 +576,63 @@ jobs:
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
           NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_PACK_VERIFYING_KEY_HEX: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_ENGINE_ED25519_SIG_MACOS_UNIVERSAL_HEX: ${{ secrets.NUVIO_ENGINE_ED25519_SIG_MACOS_UNIVERSAL_HEX }}
           NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
-          (cd apps/desktop-tauri && cargo tauri build --target "${RUST_TARGET}" --bundles dmg)
+          python3 - <<'PY'
+          import json, pathlib
+          runtime_dir = pathlib.Path("apps/desktop-tauri/libmpv-runtime")
+          resources = {
+              f"libmpv-runtime/{p.name}": p.name
+              for p in sorted(runtime_dir.iterdir())
+              if p.is_file() and not p.is_symlink() and p.suffix == ".dylib"
+          }
+          if "libmpv-runtime/libmpv.2.dylib" not in resources:
+              raise SystemExit("ERROR: libmpv.2.dylib missing from apps/desktop-tauri/libmpv-runtime")
+          cfg = {
+              "bundle": {
+                  "resources": resources,
+                  "externalBin": ["binaries/nuvio-daemon"],
+              }
+          }
+          pathlib.Path("apps/desktop-tauri/tauri.release-macos.conf.json").write_text(
+              json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          trap 'rm -f apps/desktop-tauri/tauri.release-macos.conf.json' EXIT
+          (cd apps/desktop-tauri && cargo tauri build --target "${RUST_TARGET}" --bundles app --config tauri.release-macos.conf.json)
 
-      - name: Sign bundled dylibs/so + app with Hardened Runtime, notarize & staple DMG
+      - name: Sign bundled dylibs/so + app with Hardened Runtime, build/sign/notarize & staple DMG
         env:
           RUST_TARGET: ${{ matrix.target }}
           MATRIX_ARCH: ${{ matrix.arch }}
           BUDGET_PLATFORM: ${{ matrix.budget_platform }}
+          RELEASE_VERSION: ${{ needs.precheck.outputs.version }}
         run: |
           APP="$(find "target/${RUST_TARGET}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
-          DMG="$(find "target/${RUST_TARGET}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
           test -d "${APP}"
+
+          # Sign every bundled dylib/so and sidecar binary first with same Team ID & runtime flag so Library Validation stays enabled.
+          find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" {} +
+          test -f "${APP}/Contents/MacOS/nuvio-daemon"
+          codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" "${APP}/Contents/MacOS/nuvio-daemon"
+          codesign --force --timestamp --options runtime --entitlements packaging/macos/entitlements.plist --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          DMG_STAGE="${RUNNER_TEMP}/dmg-stage-${MATRIX_ARCH}"
+          DMG_DIR="target/${RUST_TARGET}/release/bundle/dmg"
+          DMG="${DMG_DIR}/nuvioAir_${RELEASE_VERSION}_${MATRIX_ARCH}.dmg"
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${DMG_STAGE}" "${DMG_DIR}"
+          ditto "${APP}" "${DMG_STAGE}/$(basename "${APP}")"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "nuvioAir" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG}"
+          rm -rf "${DMG_STAGE}"
           test -f "${DMG}"
 
-          # Sign every bundled dylib/so first with same Team ID & runtime flag so Library Validation stays enabled.
-          find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" {} +
-          codesign --force --timestamp --options runtime --entitlements packaging/macos/entitlements.plist --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
           codesign --force --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${DMG}"
 
           xcrun notarytool submit "${DMG}" \
@@ -526,6 +714,7 @@ jobs:
           echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Restore cached bundled libmpv artifact
+        id: libmpv-cache
         if: inputs.libmpv_run_id == ''
         uses: actions/cache/restore@v4
         with:
@@ -533,13 +722,50 @@ jobs:
           key: libmpv-linux-x86_64-bundle-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download bundled libmpv artifact from libmpv-build.yml run
-        if: inputs.libmpv_run_id != ''
+        if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
         uses: actions/download-artifact@v4
         with:
           name: libmpv-linux-x86_64-bundle
           path: dist/libmpv/linux-x86_64-bundle
-          run-id: ${{ inputs.libmpv_run_id }}
+          run-id: ${{ needs.precheck.outputs.libmpv_run_id }}
           github-token: ${{ github.token }}
+
+      - name: Stage Linux bundled libmpv for AppImage
+        run: |
+          LIBMPV_SRC="dist/libmpv/linux-x86_64-bundle"
+          STAGED_DIR="apps/desktop-tauri/libmpv-runtime"
+          rm -rf "${STAGED_DIR}"
+          mkdir -p "${STAGED_DIR}"
+          if [ ! -e "${LIBMPV_SRC}/libmpv.so.2" ]; then
+            echo "ERROR: libmpv.so.2 not found in ${LIBMPV_SRC}; run libmpv-build.yml and pass libmpv_run_id." >&2
+            exit 1
+          fi
+          cp -fL "${LIBMPV_SRC}/libmpv.so.2" "${STAGED_DIR}/libmpv.so.2"
+          while IFS= read -r so; do
+            base="$(basename "${so}")"
+            case "${base}" in
+              libmpv.so*) continue ;;
+            esac
+            cp -fL "${so}" "${STAGED_DIR}/${base}"
+          done < <(find "${LIBMPV_SRC}" -maxdepth 1 -name '*.so*' \( -type f -o -type l \) | sort)
+          echo "Staged Linux AppImage libmpv payload into ${STAGED_DIR}:"
+          ls -lh "${STAGED_DIR}"
+
+      - name: Build & stage nuvio-daemon sidecar (Linux)
+        run: |
+          cargo build --release -p nuvio-daemon
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          if [ -z "${HOST_TRIPLE}" ]; then
+            echo "ERROR: Failed to determine Rust host target triple." >&2
+            exit 1
+          fi
+          DAEMON_SRC="target/release/nuvio-daemon"
+          test -f "${DAEMON_SRC}"
+          mkdir -p apps/desktop-tauri/binaries
+          DAEMON_DST="apps/desktop-tauri/binaries/nuvio-daemon-${HOST_TRIPLE}"
+          cp -f "${DAEMON_SRC}" "${DAEMON_DST}"
+          chmod +x "${DAEMON_DST}"
+          echo "Staged sidecar ${DAEMON_DST}."
 
       - name: Validate Linux desktop & AppStream metadata
         run: |
@@ -567,11 +793,39 @@ jobs:
           NUVIO_SIMKL_REDIRECT_URI: ${{ secrets.NUVIO_SIMKL_REDIRECT_URI }}
           NUVIO_SIMKL_APP_NAME: ${{ secrets.NUVIO_SIMKL_APP_NAME }}
           NUVIO_UPDATE_PUBKEY: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_PACK_VERIFYING_KEY_HEX: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
+          NUVIO_ENGINE_ED25519_SIG_LINUX_X86_64_HEX: ${{ secrets.NUVIO_ENGINE_ED25519_SIG_LINUX_X86_64_HEX }}
           NUVIO_UPDATE_MANIFEST_URL: "https://github.com/${{ github.repository }}/releases/latest/download/SHA256SUMS.txt"
         run: |
           pnpm --dir apps/desktop-tauri/ui install --frozen-lockfile
           pnpm --dir apps/desktop-tauri/ui run build
-          (cd apps/desktop-tauri && cargo tauri build --bundles deb,rpm,appimage)
+          # Keep DEB/RPM on system libmpv2 (<=20 MB budget); ship bundled libmpv.so.2 inside AppImage /usr/lib.
+          python3 - <<'PY'
+          import json, pathlib
+          runtime_dir = pathlib.Path("apps/desktop-tauri/libmpv-runtime")
+          appimage_files = {
+              f"/usr/lib/{p.name}": f"libmpv-runtime/{p.name}"
+              for p in sorted(runtime_dir.iterdir())
+              if p.is_file() and not p.is_symlink() and ".so" in p.name
+          }
+          if "/usr/lib/libmpv.so.2" not in appimage_files:
+              raise SystemExit("ERROR: libmpv.so.2 missing from apps/desktop-tauri/libmpv-runtime")
+          cfg = {
+              "bundle": {
+                  "externalBin": ["binaries/nuvio-daemon"],
+                  "linux": {
+                      "appimage": {
+                          "files": appimage_files,
+                      }
+                  },
+              }
+          }
+          pathlib.Path("apps/desktop-tauri/tauri.release-linux.conf.json").write_text(
+              json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          trap 'rm -f apps/desktop-tauri/tauri.release-linux.conf.json' EXIT
+          (cd apps/desktop-tauri && cargo tauri build --bundles deb,rpm,appimage --config tauri.release-linux.conf.json)
 
       - name: Package zsync AppImage & enforce size budgets
         env:
@@ -643,7 +897,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install cryptography
-        run: python3 -m pip install --quiet cryptography
+        run: python3 -m pip install --quiet cryptography==48.0.1
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -745,7 +999,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
         uses: softprops/action-gh-release@v2
         with:
-          draft: ${{ steps.sign_manifests.outputs.signed != 'true' }}
+          draft: ${{ steps.sign_manifests.outputs.signed != 'true' || needs.build-windows.outputs.signed != 'true' }}
           files: dist/publish/*
           generate_release_notes: true
           fail_on_unmatched_files: true

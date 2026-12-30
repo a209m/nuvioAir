@@ -3,6 +3,7 @@
 //! (`NonEmptyEpisodes`), and `pro`/`vip` Rewatch Mode (`48h` gap, `[3s, 10s, 25s]` settle,
 //! `SEMI_AUTOMATIC` `10s` prompt state).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -368,6 +369,7 @@ struct RewatchRuntime {
     account_type: Option<String>,
     watched_threshold_percent: i32,
     consent: SimklRewatchConsentState,
+    running_sessions: HashSet<(i64, String)>,
 }
 
 pub struct SimklClient {
@@ -496,7 +498,17 @@ impl SimklClient {
         profile_id: i64,
         user_code: &str,
     ) -> Result<SimklPinPollResult, TrackerError> {
-        let path = format!("/oauth/pin/{user_code}");
+        let encoded_code: String = user_code
+            .bytes()
+            .flat_map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    vec![b as char]
+                } else {
+                    format!("%{b:02X}").chars().collect()
+                }
+            })
+            .collect();
+        let path = format!("/oauth/pin/{encoded_code}");
         let (_, bytes) = self
             .execute_raw(SimklReq {
                 method: Method::GET,
@@ -858,12 +870,19 @@ impl SimklClient {
         let min_progress = (threshold as i32)
             .clamp(SIMKL_MIN_PROGRESS_MIN_PERCENT, SIMKL_MIN_PROGRESS_MAX_PERCENT)
             .to_string();
+        let session_key = (profile_id, event.item.content_id.clone());
+        let has_running_session = self
+            .rewatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running_sessions
+            .contains(&session_key);
         let allow_rewatch = self.should_send_allow_rewatch(
             action,
             event.progress_percent,
             threshold,
             &event.item.content_id,
-            false,
+            has_running_session,
         );
         let mut query = vec![("min_progress", min_progress.as_str())];
         if allow_rewatch {
@@ -883,6 +902,18 @@ impl SimklClient {
                 conflict_is_soft_success: action == ScrobbleAction::Stop,
             })
             .await?;
+        {
+            let mut guard = self.rewatch.lock().unwrap_or_else(|e| e.into_inner());
+            match action {
+                ScrobbleAction::Start => {
+                    guard.running_sessions.insert(session_key);
+                }
+                ScrobbleAction::Stop => {
+                    guard.running_sessions.remove(&session_key);
+                }
+                ScrobbleAction::Pause => {}
+            }
+        }
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         let server_action = parsed
             .as_ref()

@@ -11,7 +11,7 @@
 # Env knobs:
 #   ARCH=arm64|x86_64                (default: uname -m)
 #   SHADER_COMPILER=glslang|shaderc  (default: glslang)
-#   STRICT_SHA256=0|1                (default: 0 locally; set 1 in release CI with pinned *_SHA256 digests)
+#   STRICT_SHA256=0|1                (default: 1; set 0 for local dev only until pinned *_SHA256 digests are populated)
 #   MACOSX_DEPLOYMENT_TARGET=12.0    (pinned floor)
 #   BUILD_ROOT=<dir>
 #   OUT_DIR=<dir>
@@ -105,7 +105,11 @@ fi
 
 echo "==> Building macOS libmpv (arch=${ARCH}, min=${MACOSX_DEPLOYMENT_TARGET}, shader=${SHADER_COMPILER}, OpenSSL=${OPENSSL_VERSION} hidden)"
 
-# 1. Fetch pinned upstream sources
+# 1. Fetch pinned upstream release tag tarballs (all 7 below + glad/fast_float in step 6 flow through fetch_tarball).
+#    No commit SHAs are fabricated here; *_SHA256 digests in common-ffmpeg-flags.sh must be populated from verified CI fetches.
+#    Pinned versions: openssl=${OPENSSL_VERSION}, dav1d=${LIBDAV1D_VERSION}, libass=${LIBASS_VERSION},
+#    MoltenVK=v${MOLTENVK_VERSION}, libplacebo=v${LIBPLACEBO_VERSION}, ffmpeg=${FFMPEG_VERSION}, mpv=v${MPV_VERSION},
+#    glad=v${GLAD_VERSION}, fast_float=v${FAST_FLOAT_VERSION}.
 OPENSSL_TAR="$(fetch_tarball openssl "${OPENSSL_URL}" "${OPENSSL_SHA256}" "${SRC_CACHE}")"
 DAV1D_TAR="$(fetch_tarball dav1d "${LIBDAV1D_URL}" "${LIBDAV1D_SHA256}" "${SRC_CACHE}")"
 LIBASS_TAR="$(fetch_tarball libass "${LIBASS_URL}" "${LIBASS_SHA256}" "${SRC_CACHE}")"
@@ -150,6 +154,8 @@ meson setup "${BUILD_ROOT}/libass" "${SRC_DIR}/libass" ${MESON_CROSS_ARGS[@]+"${
 ninja -C "${BUILD_ROOT}/libass" -j"${JOBS}" install
 
 # 5. Build MoltenVK (single-arch dylib shipped alongside libmpv.2.dylib via @rpath)
+#    Supply-chain note: ./fetchDependencies clones external repos pinned by MoltenVK v${MOLTENVK_VERSION}'s
+#    ExternalRevisions/*_repo_revision files without local fetch_tarball SHA-256 verification.
 (
   cd "${SRC_DIR}/MoltenVK"
   ./fetchDependencies --macos

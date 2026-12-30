@@ -139,6 +139,7 @@ impl PlaybackEventQueue {
 /// Active media server playback state machine (`10s` periodic progress, `5s` seek throttle,
 /// `DROP_OLDEST` bounded progress queue, `DIRECT_PLAY` -> transcode fallback, burn-in subtitles).
 pub struct ActivePlaybackTracker {
+    generation: u64,
     pub session: ServerPlaybackSession,
     pub queue: PlaybackEventQueue,
     started: bool,
@@ -151,6 +152,7 @@ pub struct ActivePlaybackTracker {
 impl ActivePlaybackTracker {
     pub fn new(session: ServerPlaybackSession) -> Self {
         Self {
+            generation: 0,
             session,
             queue: PlaybackEventQueue::default(),
             started: false,
@@ -240,6 +242,7 @@ impl ActivePlaybackTracker {
 #[derive(Default)]
 pub struct ServerPlayback {
     active: Mutex<HashMap<String, ActivePlaybackTracker>>,
+    next_generation: std::sync::atomic::AtomicU64,
 }
 
 impl ServerPlayback {
@@ -249,8 +252,12 @@ impl ServerPlayback {
 
     pub fn register(&self, session: ServerPlaybackSession) {
         let url = session.url.clone();
+        let mut tracker = ActivePlaybackTracker::new(session);
+        tracker.generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(url, ActivePlaybackTracker::new(session));
+        guard.insert(url, tracker);
     }
 
     pub fn session(&self, url: &str) -> Option<ServerPlaybackSession> {
@@ -326,13 +333,23 @@ impl ServerPlayback {
             if tracker.session.play_method != ServerPlayMethod::DirectPlay {
                 return Ok(None);
             }
-            tracker.session.clone()
+            (tracker.generation, tracker.session.clone())
         };
         // `false` forces transcoding fallback (disables direct play).
-        let next = restart(current, false).await?;
+        let next = restart(current.1, false).await?;
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(url)
+            .is_none_or(|t| t.generation != current.0)
+        {
+            return Ok(None);
+        }
         guard.remove(url);
-        guard.insert(next.url.clone(), ActivePlaybackTracker::new(next.clone()));
+        let mut next_tracker = ActivePlaybackTracker::new(next.clone());
+        next_tracker.generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(next.url.clone(), next_tracker);
         Ok(Some(next))
     }
 
@@ -355,17 +372,28 @@ impl ServerPlayback {
             if tracker.session.play_method == ServerPlayMethod::DirectPlay {
                 return Ok(None);
             }
-            tracker.session.clone()
+            (tracker.generation, tracker.session.clone())
         };
         let audio_idx = current
+            .1
             .audio_tracks
             .iter()
             .find(|t| t.selected)
             .map(|t| t.index);
-        let next = restart(current, audio_idx, subtitle_stream_index).await?;
+        let next = restart(current.1, audio_idx, subtitle_stream_index).await?;
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(url)
+            .is_none_or(|t| t.generation != current.0)
+        {
+            return Ok(None);
+        }
         guard.remove(url);
-        guard.insert(next.url.clone(), ActivePlaybackTracker::new(next.clone()));
+        let mut next_tracker = ActivePlaybackTracker::new(next.clone());
+        next_tracker.generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        guard.insert(next.url.clone(), next_tracker);
         Ok(Some(next))
     }
 

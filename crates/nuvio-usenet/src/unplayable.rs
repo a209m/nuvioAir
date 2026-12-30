@@ -100,6 +100,7 @@ impl UnplayableStore for SqliteUnplayableStore {
 struct State {
     entries: BTreeMap<String, UnplayableEntry>,
     loaded: bool,
+    corrupt: bool,
     revision: u64,
     last_servers: Option<Vec<String>>,
     last_providers_key: String,
@@ -135,6 +136,7 @@ impl UnplayableReleases {
             state: Mutex::new(State {
                 entries: BTreeMap::new(),
                 loaded: false,
+                corrupt: false,
                 revision: 0,
                 last_servers: None,
                 last_providers_key: String::new(),
@@ -319,9 +321,12 @@ impl UnplayableReleases {
             let (Some(req_posted), Some(entry_posted)) = (posted, entry.posted) else {
                 return Ok(None);
             };
-            let window = (episode - stored_ep).unsigned_abs() as i64 * EPISODE_INTERVAL_MS
-                + POSTING_SLACK_MS;
-            if (req_posted - entry_posted).unsigned_abs() > window as u64 {
+            let ep_diff = (i128::from(episode) - i128::from(stored_ep)).unsigned_abs();
+            let window = ep_diff
+                .saturating_mul(EPISODE_INTERVAL_MS as u128)
+                .saturating_add(POSTING_SLACK_MS as u128);
+            let posted_diff = (i128::from(req_posted) - i128::from(entry_posted)).unsigned_abs();
+            if posted_diff > window {
                 return Ok(None);
             }
             let age = now.saturating_sub(entry.at);
@@ -401,9 +406,17 @@ impl UnplayableReleases {
                 state.entries.remove(&oldest_key);
             }
             state.revision = state.revision.saturating_add(1);
-            serde_json::to_string(&state.entries).map_err(AppError::from)
+            if state.corrupt {
+                tracing::warn!("skipping save to corrupt unplayable store to preserve original data");
+                return Ok(None);
+            }
+            serde_json::to_string(&state.entries)
+                .map(Some)
+                .map_err(AppError::from)
         })?;
-        self.store.save(&serialized)?;
+        if let Some(json) = serialized {
+            self.store.save(&json)?;
+        }
         Ok(true)
     }
 
@@ -421,9 +434,19 @@ impl UnplayableReleases {
             return Ok(());
         }
         if let Some(raw) = self.store.load()?
-            && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, UnplayableEntry>>(&raw)
+            && !raw.trim().is_empty()
         {
-            state.entries = parsed;
+            match serde_json::from_str::<BTreeMap<String, UnplayableEntry>>(&raw) {
+                Ok(parsed) => {
+                    state.entries = parsed;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "unplayable release store contains corrupt JSON; preserving stored payload: {err}"
+                    );
+                    state.corrupt = true;
+                }
+            }
         }
         state.loaded = true;
         Ok(())
@@ -441,7 +464,11 @@ fn find_entry<'a>(
     let megabytes: Vec<Option<i64>> = match size.filter(|&s| s > 0) {
         Some(s) => {
             let mb = s / MB_BYTES;
-            vec![Some(mb - 1), Some(mb), Some(mb + 1)]
+            vec![
+                Some(mb.saturating_sub(1)),
+                Some(mb),
+                Some(mb.saturating_add(1)),
+            ]
         }
         None => vec![None],
     };
@@ -450,7 +477,9 @@ fn find_entry<'a>(
         .filter_map(|k| entries.get(&k))
         .filter(|e| e.providers == providers || e.kind == BLANK_KIND)
         .filter(|e| match (posted, e.posted) {
-            (Some(a), Some(b)) => (a - b).unsigned_abs() <= POSTING_SLACK_MS as u64,
+            (Some(a), Some(b)) => {
+                (i128::from(a) - i128::from(b)).unsigned_abs() <= POSTING_SLACK_MS as u128
+            }
             _ => true,
         })
         .max_by_key(|e| e.at)

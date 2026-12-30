@@ -21,6 +21,7 @@ use crate::debrid::{
     read_response_capped,
 };
 use crate::models::StreamItem;
+use crate::servers::models::scrub_url_tokens;
 
 pub const TORBOX_DEFAULT_BASE_URL: &str = "https://api.torbox.app";
 pub const CLOUD_LIST_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -75,12 +76,21 @@ impl TorboxClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status().as_u16();
-        let (raw, _) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        let (raw, truncated) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Torbox device auth response exceeded size limit".to_owned(),
+            ));
+        }
         let env: TorboxEnvelope<TorboxDeviceAuthDto> = serde_json::from_str(&raw)?;
         if !(200..=299).contains(&status) || env.success == Some(false) {
             return Err(AppError::Http {
                 status,
-                message: env.detail.or(env.error).unwrap_or_else(|| "torbox device auth failed".to_owned()),
+                message: scrub_url_tokens(
+                    &env.detail
+                        .or(env.error)
+                        .unwrap_or_else(|| "torbox device auth failed".to_owned()),
+                ),
             });
         }
         let d = env
@@ -121,7 +131,12 @@ impl TorboxClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status().as_u16();
-        let (raw, _) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        let (raw, truncated) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Torbox device token response exceeded size limit".to_owned(),
+            ));
+        }
         let env: Option<TorboxEnvelope<TorboxDeviceTokenDto>> = serde_json::from_str(&raw).ok();
         if let Some(ref e) = env
             && (200..=299).contains(&status)
@@ -132,26 +147,38 @@ impl TorboxClient {
                 access_token: token.to_owned(),
             });
         }
-        let msg = format!(
-            "{} {} {}",
-            env.as_ref().and_then(|e| e.error.as_deref()).unwrap_or(""),
-            env.as_ref().and_then(|e| e.detail.as_deref()).unwrap_or(""),
-            raw
-        )
-        .to_ascii_lowercase();
-        if msg.contains("pending")
-            || msg.contains("not authorized")
-            || msg.contains("not been used")
-            || msg.contains("not used yet")
-            || msg.contains("scan the code")
+        let err_code = env
+            .as_ref()
+            .and_then(|e| e.error.as_deref())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        let detail_lower = env
+            .as_ref()
+            .and_then(|e| e.detail.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            err_code.as_str(),
+            "AUTH_PENDING" | "PENDING" | "DEVICE_CODE_PENDING" | "AUTHORIZATION_PENDING" | "NOT_AUTHORIZED"
+        ) || detail_lower.contains("pending")
+            || detail_lower.contains("not authorized")
+            || detail_lower.contains("not been used")
+            || detail_lower.contains("not used yet")
+            || detail_lower.contains("scan the code")
             || matches!(status, 404 | 409 | 425)
         {
             Ok(DebridDeviceTokenResult::Pending)
-        } else if msg.contains("expired") || status == 410 {
+        } else if matches!(
+            err_code.as_str(),
+            "EXPIRED" | "TOKEN_EXPIRED" | "DEVICE_CODE_EXPIRED" | "EXPIRED_TOKEN"
+        ) || detail_lower.contains("expired")
+            || status == 410
+        {
             Ok(DebridDeviceTokenResult::Expired)
         } else {
             Ok(DebridDeviceTokenResult::Failed(
-                env.and_then(|e| e.detail.or(e.error)),
+                env.and_then(|e| e.detail.or(e.error))
+                    .map(|s| scrub_url_tokens(&s)),
             ))
         }
     }
@@ -172,7 +199,12 @@ impl TorboxClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status();
-        let (raw, _) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        let (raw, truncated) = read_response_capped(resp, self.max_cloud_response_bytes).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Torbox checkcached response exceeded size limit".to_owned(),
+            ));
+        }
         let env: Option<TorboxEnvelope<HashMap<String, TorboxCachedItemDto>>> =
             serde_json::from_str(&raw).ok();
         if !status.is_success() || env.as_ref().is_some_and(|e| e.success == Some(false)) {
@@ -261,9 +293,12 @@ impl TorboxClient {
             Err(_) => return DebridResolveResult::Error,
         };
         let create_status = create_resp.status().as_u16();
-        let Ok((create_raw, _)) = read_response_capped(create_resp, self.max_cloud_response_bytes).await else {
+        let Ok((create_raw, create_truncated)) = read_response_capped(create_resp, self.max_cloud_response_bytes).await else {
             return DebridResolveResult::Error;
         };
+        if create_truncated {
+            return DebridResolveResult::Error;
+        }
         let create_env: Option<TorboxEnvelope<TorboxCreateTorrentDataDto>> =
             serde_json::from_str(&create_raw).ok();
         let Some(torrent_id) = create_env
@@ -295,9 +330,12 @@ impl TorboxClient {
         if !info_resp.status().is_success() {
             return DebridResolveResult::Stale;
         }
-        let Ok((info_raw, _)) = read_response_capped(info_resp, self.max_cloud_response_bytes).await else {
+        let Ok((info_raw, info_truncated)) = read_response_capped(info_resp, self.max_cloud_response_bytes).await else {
             return DebridResolveResult::Error;
         };
+        if info_truncated {
+            return DebridResolveResult::Error;
+        }
         let Ok(info_env) = serde_json::from_str::<TorboxEnvelope<TorboxTorrentDataDto>>(&info_raw) else {
             return DebridResolveResult::Stale;
         };
@@ -324,6 +362,8 @@ impl TorboxClient {
             return DebridResolveResult::Stale;
         };
 
+        // TorBox's `requestdl` endpoint requires `?token=` (does not accept Bearer alone);
+        // keep Bearer alongside and scrub all error/log URLs.
         let dl_url = format!(
             "{}/v1/api/torrents/requestdl?token={}&torrent_id={torrent_id}&file_id={file_id}&zip_link=false&redirect=false&append_name=false",
             self.base_url,
@@ -343,9 +383,12 @@ impl TorboxClient {
         if !dl_resp.status().is_success() {
             return DebridResolveResult::Stale;
         }
-        let Ok((dl_raw, _)) = read_response_capped(dl_resp, self.max_cloud_response_bytes).await else {
+        let Ok((dl_raw, dl_truncated)) = read_response_capped(dl_resp, self.max_cloud_response_bytes).await else {
             return DebridResolveResult::Error;
         };
+        if dl_truncated {
+            return DebridResolveResult::Error;
+        }
         let Ok(dl_env) = serde_json::from_str::<TorboxEnvelope<String>>(&dl_raw) else {
             return DebridResolveResult::Stale;
         };
@@ -422,6 +465,7 @@ impl TorboxClient {
                 return Err(AppError::Network(
                     env.detail
                         .or(env.error)
+                        .map(|s| scrub_url_tokens(&s))
                         .unwrap_or_else(|| format!("Torbox {kind} returned success=false")),
                 ));
             }
@@ -455,6 +499,8 @@ impl TorboxClient {
             CloudLibraryItemType::WebDownload => ("webdl", "web_id"),
             CloudLibraryItemType::File => return CloudLibraryPlaybackResult::Failed(None),
         };
+        // TorBox's `requestdl` endpoint requires `?token=` (does not accept Bearer alone);
+        // keep Bearer alongside and scrub all error/log URLs.
         let mut url = format!(
             "{}/v1/api/{kind}/requestdl?token={}&{id_param}={}",
             self.base_url,
@@ -475,19 +521,28 @@ impl TorboxClient {
             .await
         {
             Ok(r) => r,
-            Err(e) => return CloudLibraryPlaybackResult::Failed(Some(redact_sensitive(&e.to_string()))),
+            Err(e) => {
+                return CloudLibraryPlaybackResult::Failed(Some(scrub_url_tokens(&e.to_string())));
+            }
         };
         if !resp.status().is_success() {
             return CloudLibraryPlaybackResult::Failed(Some(format!("HTTP {}", resp.status())));
         }
-        let Ok((raw, _)) = read_response_capped(resp, self.max_cloud_response_bytes).await else {
+        let Ok((raw, truncated)) = read_response_capped(resp, self.max_cloud_response_bytes).await else {
             return CloudLibraryPlaybackResult::Failed(None);
         };
+        if truncated {
+            return CloudLibraryPlaybackResult::Failed(Some(
+                "Torbox response exceeded size limit".to_owned(),
+            ));
+        }
         let Ok(env) = serde_json::from_str::<TorboxEnvelope<String>>(&raw) else {
             return CloudLibraryPlaybackResult::Failed(None);
         };
         if env.success == Some(false) {
-            return CloudLibraryPlaybackResult::Failed(env.detail.or(env.error));
+            return CloudLibraryPlaybackResult::Failed(
+                env.detail.or(env.error).map(|s| scrub_url_tokens(&s)),
+            );
         }
         match env.data.filter(|s| !s.trim().is_empty()) {
             Some(link) => CloudLibraryPlaybackResult::Success {

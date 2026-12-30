@@ -576,7 +576,8 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
     }
   };
 
-  const totalDelayMs = () => (autoSyncResult()?.offset_ms ?? 0) + props.subtitleDelayMs;
+  const totalDelayMs = () => props.subtitleDelayMs;
+  const loadedFontUrls = new Set<string>();
   const asrPct = () => {
     const ev = asrProgress();
     if (!ev) return 0;
@@ -591,17 +592,25 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
     const match = fonts().find((f) => f.family_name === family);
     if (!match?.url) return;
     const resolvedUrl = resolveSubtitleFontUrl(match.url);
-    if (!resolvedUrl) return;
+    if (!resolvedUrl || loadedFontUrls.has(resolvedUrl)) return;
+    let cancelled = false;
+    loadedFontUrls.add(resolvedUrl);
     const safeUrl = resolvedUrl.replace(/["\\\n\r]/g, encodeURIComponent);
     const face = new FontFace(match.family_name, `url("${safeUrl}")`);
     void face
       .load()
       .then((loaded) => {
-        if (!disposed) document.fonts.add(loaded);
+        if (!disposed && !cancelled) {
+          document.fonts.add(loaded);
+        }
       })
       .catch((err) => {
-        if (!disposed) setFontError(describePlayerError(err));
+        loadedFontUrls.delete(resolvedUrl);
+        if (!disposed && !cancelled) setFontError(describePlayerError(err));
       });
+    onCleanup(() => {
+      cancelled = true;
+    });
   });
 
   const commitStyle = (patch: Partial<SubtitleStyle>) => {

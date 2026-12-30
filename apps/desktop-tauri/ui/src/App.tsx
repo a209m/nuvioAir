@@ -928,6 +928,7 @@ export function App() {
       videoSizeBytes?: number;
       headers?: Record<string, string>;
       isServerTarget?: boolean;
+      hasClearKey?: boolean;
     },
   ) => {
     const trimmed = targetPath.trim();
@@ -995,6 +996,7 @@ export function App() {
           filename: opts?.filename ?? null,
           videoSizeBytes: opts?.videoSizeBytes ?? null,
           isServerTarget: opts?.isServerTarget ?? false,
+          hasClearKey: opts?.hasClearKey,
         },
       );
       if (seq === openSeq && !receivedLive) {
@@ -1081,6 +1083,26 @@ export function App() {
             }
           : undefined,
     });
+  };
+
+  const resetSessionState = () => {
+    const hadActivePlayback = playerActive() || activeP2pStreamId !== null;
+    openSeq++;
+    if (hadActivePlayback && isTauriRuntime()) {
+      void ipc.playerCommand({ cmd: "stop" }).catch(() => {
+        // Ignore if session already stopped.
+      });
+    }
+    activeP2pStreamId = null;
+    setP2pStats(null);
+    setPipActive(false);
+    setMediaPath("");
+    setPlayerError(null);
+    setTelemetry(EMPTY_TELEMETRY);
+    deferredDeepLinks.length = 0;
+    deferredFileDrop = null;
+    lastFullSyncKey = null;
+    setSyncStatus(null);
   };
 
   const exitPlayer = async () => {
@@ -1501,11 +1523,13 @@ export function App() {
       if (authRes.status === "fulfilled") {
         setAuth(authRes.value);
         if (authRes.value.status === "unauthenticated") {
+          resetSessionState();
           router.resetForProfileSwitch();
           setGate("auth");
         }
       } else {
         setAuth({ status: "unauthenticated", signed_out_notice: false, error: null });
+        resetSessionState();
         router.resetForProfileSwitch();
         setGate("auth");
       }
@@ -1714,6 +1738,7 @@ export function App() {
         res.auth?.status === "unauthenticated" ||
         res.startup_routing?.kind === "require_auth"
       ) {
+        resetSessionState();
         setStartupUnlockProfileIndex(null);
         setStartupLockedProfileIndex(null);
         setGateFromMain(false);
@@ -1918,6 +1943,7 @@ export function App() {
                 setSignedOutNotice(true);
               }
               if (isTauriRuntime()) {
+                resetSessionState();
                 setStartupUnlockProfileIndex(null);
                 setStartupLockedProfileIndex(null);
                 setGateFromMain(false);
@@ -1959,6 +1985,44 @@ export function App() {
           listen<boolean>("window:pip-changed", (event) => {
             if (typeof event.payload === "boolean") {
               setPipActive(event.payload);
+            }
+          }),
+        ),
+        attach(
+          ipc.onThemeChanged((payload) => {
+            if (!payload || !payload.theme) return;
+            setTheme(payload.theme);
+            setAmoled(Boolean(payload.amoled));
+            applyCustomThemeVars(
+              resolveCustomGradientForTier(customGradient(), hasEntitlement(memberAccess(), "custom_theme")),
+              payload.theme === "custom",
+              Boolean(payload.amoled),
+            );
+          }),
+        ),
+        attach(
+          ipc.onPlayerStateChanged((payload) => {
+            if (payload && payload.active === false && playerActive()) {
+              void exitPlayer();
+            }
+          }),
+        ),
+        attach(
+          ipc.onAppError((payload) => {
+            if (payload?.message) {
+              setHomeError(payload.message);
+              showToast(payload.message);
+            }
+          }),
+        ),
+        attach(
+          ipc.onWindowAction((payload) => {
+            if (payload?.action === "toggle_fullscreen") {
+              void toggleFullscreen();
+            } else if (payload?.action === "pip" && playerActive()) {
+              void invoke("player_toggle_pip").catch((err) => {
+                console.debug("window:action pip failed:", normalizeError(err));
+              });
             }
           }),
         ),
@@ -2154,6 +2218,7 @@ export function App() {
       if (next.status === "unauthenticated" && isTauriRuntime()) {
         authTransitionSeq += 1;
         lastAuthTransitionUser = null;
+        resetSessionState();
         setStartupUnlockProfileIndex(null);
         setStartupLockedProfileIndex(null);
         setGateFromMain(false);
@@ -2735,6 +2800,7 @@ export function App() {
                     filename: stream.filename ?? undefined,
                     videoSizeBytes: stream.video_size ?? undefined,
                     headers: directHeaders,
+                    hasClearKey: Boolean((stream as { has_clear_keys?: boolean }).has_clear_keys),
                   });
                 }}
                 onToggleFullscreen={() => void toggleFullscreen()}

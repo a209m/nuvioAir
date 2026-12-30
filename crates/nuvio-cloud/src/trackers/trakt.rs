@@ -3,6 +3,7 @@
 //! anime episode mapping, and scrobbling (`8s`/`1.5%` dedup, never suppresses `stop`, `409` soft
 //! success, `STOP_AND_RESTART` seek, `95%` optimistic next-up seed).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -287,6 +288,7 @@ pub struct TraktClient {
     http: Client,
     storage: Arc<AppStorage>,
     permits: Arc<Semaphore>,
+    refresh_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     scrobble_state: Mutex<ScrobbleState>,
     clock: TrackerClock,
     stop_retry_base_ms: u64,
@@ -304,6 +306,7 @@ impl TraktClient {
             http,
             storage,
             permits: Arc::new(Semaphore::new(TRAKT_MAX_CONCURRENT_REQUESTS)),
+            refresh_locks: Mutex::new(HashMap::new()),
             scrobble_state: Mutex::new(ScrobbleState::default()),
             clock: system_clock(),
             stop_retry_base_ms: 1_500,
@@ -398,10 +401,21 @@ impl TraktClient {
     }
 
     pub async fn refresh_token(&self, profile_id: i64) -> Result<TraktAuthTokens, TrackerError> {
+        let initial = self.load_tokens(profile_id).await?;
+        let profile_lock = {
+            let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(locks.entry(profile_id).or_default())
+        };
+        let _refresh_guard = profile_lock.lock().await;
         let current = self
             .load_tokens(profile_id)
             .await?
             .ok_or(TrackerError::NotAuthenticated)?;
+        if let Some(prev) = initial.as_ref()
+            && current.refresh_token != prev.refresh_token
+        {
+            return Ok(current);
+        }
         let url = format!("{}/oauth/token", self.config.base_url);
         let resp = self
             .http
@@ -638,17 +652,30 @@ impl TraktClient {
         sort_how: Option<&str>,
     ) -> Result<Vec<Value>, TrackerError> {
         let token = self.require_access_token(profile_id).await?;
-        let mut url = format!(
-            "{}/lists/{list_id}/items/{item_type}?extended=full,images&page={page}&limit={limit}",
-            self.config.base_url
-        );
-        if let Some(sb) = sort_by {
-            url.push_str(&format!("&sort_by={sb}"));
+        let mut parsed = url::Url::parse(&self.config.base_url)
+            .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| TrackerError::InvalidInput("invalid Trakt base URL".to_owned()))?;
+            segs.push("lists");
+            segs.push(list_id);
+            segs.push("items");
+            segs.push(item_type);
         }
-        if let Some(sh) = sort_how {
-            url.push_str(&format!("&sort_how={sh}"));
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("extended", "full,images");
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(sb) = sort_by {
+                pairs.append_pair("sort_by", sb);
+            }
+            if let Some(sh) = sort_how {
+                pairs.append_pair("sort_how", sh);
+            }
         }
-        let (_, bytes) = self.get_with_permit(&url, &token).await?;
+        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -658,11 +685,20 @@ impl TraktClient {
         id: &str,
     ) -> Result<Vec<TraktSeason>, TrackerError> {
         let token = self.require_access_token(profile_id).await?;
-        let url = format!(
-            "{}/shows/{id}/seasons?extended=full,episodes",
-            self.config.base_url
-        );
-        let (_, bytes) = self.get_with_permit(&url, &token).await?;
+        let mut parsed = url::Url::parse(&self.config.base_url)
+            .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| TrackerError::InvalidInput("invalid Trakt base URL".to_owned()))?;
+            segs.push("shows");
+            segs.push(id);
+            segs.push("seasons");
+        }
+        parsed
+            .query_pairs_mut()
+            .append_pair("extended", "full,episodes");
+        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -887,6 +923,9 @@ impl TraktClient {
             guard.last_completed_playback_id = Some(event.playback_id);
         }
         if is_trakt_next_up_seed(progress) {
+            guard
+                .optimistic_next_up
+                .retain(|s| now.saturating_sub(s.created_at_ms) < TRAKT_OPTIMISTIC_NEXT_UP_WINDOW_MS);
             guard.optimistic_next_up.push(OptimisticNextUpSeed {
                 item_key,
                 created_at_ms: now,

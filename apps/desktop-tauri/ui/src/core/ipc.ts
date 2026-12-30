@@ -389,6 +389,7 @@ export const ipc = {
     options?: {
       rtxVsr?: boolean;
       rtxHdr?: boolean;
+      hasClearKey?: boolean;
       title?: string;
       p2pStreamId?: string | null;
       headers?: Record<string, string>;
@@ -410,6 +411,7 @@ export const ipc = {
       p2pStreamId: options?.p2pStreamId ?? null,
       rtxVsr: options?.rtxVsr ?? false,
       rtxHdr: options?.rtxHdr ?? false,
+      hasClearKey: options?.hasClearKey,
       headers: options?.headers ?? null,
       metaId: options?.metaId ?? null,
       metaType: options?.metaType ?? null,
@@ -452,6 +454,30 @@ export const ipc = {
     listen<NetworkConditionDto | { condition?: NetworkConditionDto; network_condition?: NetworkConditionDto }>(
       "app:network",
       (event) => cb(event.payload),
+    ),
+  onThemeChanged: (
+    cb: (payload: { theme: ThemeId; amoled: boolean }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ theme: ThemeId; amoled: boolean }>("app:theme", (event) => cb(event.payload)),
+  onPlayerStateChanged: (
+    cb: (payload: { active: boolean }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ active: boolean }>("player:state", (event) => cb(event.payload)),
+  onPlayerHostAction: (
+    cb: (payload: { type?: string } & Record<string, unknown>) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ type?: string } & Record<string, unknown>>("player:host-action", (event) =>
+      cb(event.payload),
+    ),
+  onAppError: (
+    cb: (payload: { message: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ message: string }>("app:error", (event) => cb(event.payload)),
+  onWindowAction: (
+    cb: (payload: { action: "toggle_fullscreen" | "pip" | "icon" }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ action: "toggle_fullscreen" | "pip" | "icon" }>("window:action", (event) =>
+      cb(event.payload),
     ),
   onFileDrop: (cb: (path: string) => void): Promise<UnlistenFn> =>
     listen<string>("nuvio://file-drop", (event) => cb(event.payload)),

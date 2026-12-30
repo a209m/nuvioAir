@@ -224,16 +224,16 @@ impl StreamReleaseParser {
             .and_then(|m| m.as_str().parse::<u32>().ok())
             .unwrap_or_else(|| if UHD_RE.is_match(&text) { 2160 } else { 0 });
 
-        let quality = if CAM_RE.is_match(&text) {
-            StreamReleaseQuality::Cam
-        } else if REMUX_RE.is_match(&text) {
+        let quality = if REMUX_RE.is_match(&text) {
             StreamReleaseQuality::Remux
         } else if BLURAY_RE.is_match(&text) {
             StreamReleaseQuality::BluRay
-        } else if WEBRIP_RE.is_match(&text) {
-            StreamReleaseQuality::WebRip
         } else if WEB_DL_RE.is_match(&text) {
             StreamReleaseQuality::WebDl
+        } else if WEBRIP_RE.is_match(&text) {
+            StreamReleaseQuality::WebRip
+        } else if CAM_RE.is_match(&text) {
+            StreamReleaseQuality::Cam
         } else if HDTV_RE.is_match(&text) {
             StreamReleaseQuality::Hdtv
         } else if DVD_RE.is_match(&text) {

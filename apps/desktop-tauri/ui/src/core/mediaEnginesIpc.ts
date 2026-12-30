@@ -603,10 +603,23 @@ export const downloadsFindPlayable = (
   });
 export const downloadsSetConcurrency = (limit: number) =>
   invoke<number>("downloads_set_concurrency", { limit });
-export const downloadsSubscribeProgress = (onProgress: (ev: DownloadProgressEventDto) => void) => {
+export const downloadsSubscribeProgress = async (
+  onProgress: (ev: DownloadProgressEventDto) => void,
+): Promise<() => void> => {
   const channel = new Channel<DownloadProgressEventDto>();
-  channel.onmessage = onProgress;
-  return invoke<void>("downloads_subscribe_progress", { onProgress: channel });
+  let unsubscribed = false;
+  channel.onmessage = (ev) => {
+    if (!unsubscribed) onProgress(ev);
+  };
+  const subId = await invoke<number>("downloads_subscribe_progress", { onProgress: channel });
+  return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    channel.onmessage = () => {};
+    void invoke<void>("downloads_unsubscribe_progress", { subId }).catch(() => {
+      // Ignore unsubscribe errors during teardown.
+    });
+  };
 };
 
 export const onPackProgress = (cb: (ev: PackProgressEvent) => void): Promise<UnlistenFn> =>

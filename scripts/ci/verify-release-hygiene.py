@@ -421,12 +421,20 @@ def check_binary(
     # 1. Reject universal fat Mach-O binaries
     errors.extend(SIZE_BUDGET.check_macho(binary_path))
 
-    # 2. Windows PE import audit (when objdump is available)
+    # 2. Windows PE import audit (fail closed when objdump is missing or fails)
     if check_pe_imports and binary_path.is_file() and binary_path.suffix.lower() in (".exe", ".dll"):
         objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
-        if objdump:
+        if not objdump:
+            errors.append(
+                f"Required PE import audit tool (llvm-objdump/objdump) not found for {binary_path}"
+            )
+        else:
             proc = subprocess.run([objdump, "-p", str(binary_path)], capture_output=True, text=True, check=False)
-            if proc.returncode == 0:
+            if proc.returncode != 0:
+                errors.append(
+                    f"PE import audit ({Path(objdump).name}) failed ({proc.returncode}) for {binary_path}"
+                )
+            else:
                 for line in proc.stdout.splitlines():
                     if "DLL Name:" not in line:
                         continue
@@ -594,6 +602,16 @@ def run_self_test() -> int:
         tiny_ok.write_bytes(b"ok-core")
         expect(not check_binary(tiny_ok, check_pe_imports=False), "tiny clean binary passes")
 
+        # 8b. Missing objdump must fail closed for PE files
+        pe_dummy = base / "dummy.dll"
+        pe_dummy.write_bytes(b"MZ")
+        orig_which = shutil.which
+        try:
+            shutil.which = lambda _name: None
+            expect(bool(check_binary(pe_dummy, check_pe_imports=True)), "missing objdump fails PE audit")
+        finally:
+            shutil.which = orig_which
+
         # 9. License files
         lic_md = base / "THIRD_PARTY_LICENSES.md"
         notice = base / "NOTICE"
@@ -645,7 +663,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     errors.extend(check_windows_packaging(root / "packaging" / "windows"))
 
-    ws_manifests = [root / "Cargo.toml", *sorted((root / "crates").glob("*/Cargo.toml"))]
+    ws_manifests = [
+        root / "Cargo.toml",
+        *sorted((root / "crates").glob("*/Cargo.toml")),
+        *sorted((root / "apps").glob("*/Cargo.toml")),
+    ]
     lock_errs, lock_warns = check_cargo_lock_banned(
         root / "Cargo.lock",
         ws_manifests,

@@ -173,6 +173,8 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   let didLoadSyncStatus = false;
   let disposed = false;
   let metadataLoadSeq = 0;
+  let tmdbPatchSeq = 0;
+  let mdbPatchSeq = 0;
 
   const accountDeletionEnabled = createMemo(() =>
     extractPolicyBool(props.policy, "account_deletion_enabled", false),
@@ -247,11 +249,29 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
       });
   });
 
+  const loadMetadataSettings = (sec: AccountSyncSection) => {
+    const wantTmdb = sec === "all" || sec === "tmdb";
+    const wantMdb = sec === "all" || sec === "mdblist";
+    if (!isTauriRuntime() || (!wantTmdb && !wantMdb)) return;
+    const seq = ++metadataLoadSeq;
+    void Promise.allSettled([
+      wantTmdb ? ipc.metadataGetTmdbSettings() : Promise.resolve(null),
+      wantMdb ? ipc.metadataGetMdbListSettings() : Promise.resolve(null),
+    ]).then(([tmdbRes, mdbRes]) => {
+      if (disposed || seq !== metadataLoadSeq) return;
+      const errors: string[] = [];
+      if (tmdbRes.status === "fulfilled" && tmdbRes.value) setTmdb(tmdbRes.value);
+      else if (tmdbRes.status === "rejected") errors.push(`TMDB: ${normalizeError(tmdbRes.reason)}`);
+      if (mdbRes.status === "fulfilled" && mdbRes.value) setMdbList(mdbRes.value);
+      else if (mdbRes.status === "rejected") errors.push(`MDBList: ${normalizeError(mdbRes.reason)}`);
+      if (errors.length > 0) setPanelError(errors.join(" · "));
+      else setPanelError(null);
+    });
+  };
+
   // Reload profile-scoped TMDB/MDBList settings across auth, profile, sync, and section transitions.
   createEffect(() => {
     const sec = activeSection();
-    const wantTmdb = sec === "all" || sec === "tmdb";
-    const wantMdb = sec === "all" || sec === "mdblist";
     const _authKey =
       props.auth.status === "authenticated"
         ? `auth:${props.auth.user_id}:${props.auth.is_anonymous}`
@@ -261,16 +281,7 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
     void _authKey;
     void _profileIdx;
     void _lastSynced;
-    if (!isTauriRuntime() || (!wantTmdb && !wantMdb)) return;
-    const seq = ++metadataLoadSeq;
-    void Promise.allSettled([
-      wantTmdb ? ipc.metadataGetTmdbSettings() : Promise.resolve(null),
-      wantMdb ? ipc.metadataGetMdbListSettings() : Promise.resolve(null),
-    ]).then(([tmdbRes, mdbRes]) => {
-      if (disposed || seq !== metadataLoadSeq) return;
-      if (tmdbRes.status === "fulfilled" && tmdbRes.value) setTmdb(tmdbRes.value);
-      if (mdbRes.status === "fulfilled" && mdbRes.value) setMdbList(mdbRes.value);
-    });
+    loadMetadataSettings(sec);
   });
 
   onCleanup(() => {
@@ -334,13 +345,18 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   };
 
   const patchTmdb = async (patch: TmdbSettingsPatch) => {
-    setTmdb((prev) => ({ ...prev, ...patch }));
+    const prev = tmdb();
+    const seq = ++tmdbPatchSeq;
+    setTmdb({ ...prev, ...patch });
     if (!isTauriRuntime()) return;
     try {
       const next = await ipc.metadataSetTmdbSettings(patch);
-      if (!disposed) setTmdb(next);
+      if (!disposed && seq === tmdbPatchSeq) setTmdb(next);
     } catch (err) {
-      if (!disposed) setPanelError(normalizeError(err));
+      if (!disposed && seq === tmdbPatchSeq) {
+        setTmdb(prev);
+        setPanelError(normalizeError(err));
+      }
     }
   };
 
@@ -378,13 +394,18 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
   };
 
   const patchMdbList = async (patch: MdbListSettingsPatch) => {
-    setMdbList((prev) => ({ ...prev, ...patch }));
+    const prev = mdblist();
+    const seq = ++mdbPatchSeq;
+    setMdbList({ ...prev, ...patch });
     if (!isTauriRuntime()) return;
     try {
       const next = await ipc.metadataSetMdbListSettings(patch);
-      if (!disposed) setMdbList(next);
+      if (!disposed && seq === mdbPatchSeq) setMdbList(next);
     } catch (err) {
-      if (!disposed) setPanelError(normalizeError(err));
+      if (!disposed && seq === mdbPatchSeq) {
+        setMdbList(prev);
+        setPanelError(normalizeError(err));
+      }
     }
   };
 
@@ -512,9 +533,16 @@ export function AccountSyncPanel(props: AccountSyncPanelProps) {
     <div class={panelStyles.panelStack} data-focus-group="account-sync">
       <Show when={panelError()}>
         {(msg) => (
-          <p class={panelStyles.errorBox} role="alert" style={{ margin: 0 }}>
-            {msg()}
-          </p>
+          <div class={panelStyles.errorBox} role="alert" style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "12px" }}>
+            <span style={{ margin: 0 }}>{msg()}</span>
+            <button
+              type="button"
+              class={primitiveStyles.btnSecondary}
+              onClick={() => loadMetadataSettings(activeSection())}
+            >
+              Retry
+            </button>
+          </div>
         )}
       </Show>
 

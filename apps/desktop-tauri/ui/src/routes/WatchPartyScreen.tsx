@@ -237,6 +237,7 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
 
   onMount(() => {
     const unlisteners: Array<() => void> = [];
+    let partyStateSeq = 0;
 
     const attach = async (p: Promise<() => void>) => {
       const fn = await p;
@@ -247,7 +248,10 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
     void Promise.allSettled([
       attach(
         onPartyState((next) => {
-          if (!disposed) applyPartyState(next);
+          if (!disposed) {
+            partyStateSeq += 1;
+            applyPartyState(next);
+          }
         }),
       ),
       attach(
@@ -264,26 +268,27 @@ export function WatchPartyScreen(props: WatchPartyScreenProps) {
       ),
     ]).then(() => {
       if (disposed) return;
+      const seq = ++partyStateSeq;
       void partyGetState()
         .then(async (state) => {
-          if (disposed) return;
+          if (disposed || seq !== partyStateSeq) return;
           applyPartyState(state);
           if (state.active) {
             try {
               const history = await partyFetchChat();
-              if (!disposed && Array.isArray(history)) {
+              if (!disposed && seq === partyStateSeq && Array.isArray(history)) {
                 setMessages((prev) => mergeChatHistory(prev, history));
               }
             } catch (err) {
-              if (!disposed) setError(normalizeError(err));
+              if (!disposed && seq === partyStateSeq) setError(normalizeError(err));
             }
           }
         })
         .catch((err) => {
-          if (!disposed) setError(normalizeError(err));
+          if (!disposed && seq === partyStateSeq) setError(normalizeError(err));
         })
         .finally(() => {
-          if (!disposed) setLoading(false);
+          if (!disposed && seq === partyStateSeq) setLoading(false);
         });
     });
 

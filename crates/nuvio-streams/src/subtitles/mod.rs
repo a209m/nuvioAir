@@ -15,7 +15,8 @@ pub use font_parser::{MAX_SUBTITLE_FONT_BYTES, parse_opentype_family_name};
 pub use opensubtitles::{
     OPENSUBTITLES_HASH_CHUNK_SIZE, OPENSUBTITLES_HASH_TIMEOUT, OPENSUBTITLES_MIN_FILE_SIZE,
     SubtitleLookupExtras, compute_opensubtitles_hash_from_slices, compute_opensubtitles_hash_http,
-    fetch_online_subtitles,
+    compute_opensubtitles_hash_http_with_policy, fetch_online_subtitles,
+    fetch_online_subtitles_with_policy,
 };
 pub use styling::{
     ASS_DEFAULT_MPV_FONT_SIZE, ASS_SCALE_EPSILON, AssOverrideMode, MpvSubtitleProperties,

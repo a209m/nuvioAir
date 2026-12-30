@@ -49,9 +49,6 @@ const CLOUD_TYPES: readonly { value: CloudLibraryItemTypeDto; label: string }[] 
 ];
 
 const PREF_CLOUD_LIBRARY_KEY = "nuvio_debrid_cloud_library_enabled";
-const PREF_RESOLVE_LINKS_KEY = "nuvio_debrid_resolve_playable_links";
-const PREF_NAME_TEMPLATE_KEY = "nuvio_debrid_name_template";
-const PREF_DESC_TEMPLATE_KEY = "nuvio_debrid_description_template";
 
 function readBoolPref(key: string, fallback: boolean): boolean {
   try {
@@ -59,16 +56,6 @@ function readBoolPref(key: string, fallback: boolean): boolean {
     const raw = localStorage.getItem(key);
     if (raw === null) return fallback;
     return raw === "true";
-  } catch {
-    return fallback;
-  }
-}
-
-function readStrPref(key: string, fallback: string): string {
-  try {
-    if (typeof localStorage === "undefined") return fallback;
-    const raw = localStorage.getItem(key);
-    return raw === null ? fallback : raw;
   } catch {
     return fallback;
   }
@@ -84,18 +71,9 @@ function writePref(key: string, value: string): void {
   }
 }
 
-// Module-level reactive signals shared between Settings (`mode="accounts"`) and Library (`mode="cloud"`).
+// Module-level reactive signal shared between Settings (`mode="accounts"`) and Library (`mode="cloud"`).
 const [debridCloudLibraryEnabled, setDebridCloudLibraryEnabledRaw] = createSignal(
   readBoolPref(PREF_CLOUD_LIBRARY_KEY, true),
-);
-const [debridResolvePlayableLinks, setDebridResolvePlayableLinksRaw] = createSignal(
-  readBoolPref(PREF_RESOLVE_LINKS_KEY, false),
-);
-const [debridNameTemplate, setDebridNameTemplateRaw] = createSignal(
-  readStrPref(PREF_NAME_TEMPLATE_KEY, ""),
-);
-const [debridDescriptionTemplate, setDebridDescriptionTemplateRaw] = createSignal(
-  readStrPref(PREF_DESC_TEMPLATE_KEY, ""),
 );
 
 function setDebridCloudLibraryEnabled(next: boolean): void {
@@ -103,27 +81,9 @@ function setDebridCloudLibraryEnabled(next: boolean): void {
   writePref(PREF_CLOUD_LIBRARY_KEY, String(next));
 }
 
-function setDebridResolvePlayableLinks(next: boolean): void {
-  setDebridResolvePlayableLinksRaw(next);
-  writePref(PREF_RESOLVE_LINKS_KEY, String(next));
-}
-
-function setDebridNameTemplate(next: string): void {
-  setDebridNameTemplateRaw(next);
-  writePref(PREF_NAME_TEMPLATE_KEY, next);
-}
-
-function setDebridDescriptionTemplate(next: string): void {
-  setDebridDescriptionTemplateRaw(next);
-  writePref(PREF_DESC_TEMPLATE_KEY, next);
-}
-
-type TemplateEditorKind = "name" | "description";
-
 export function DebridPanel(props: DebridPanelProps) {
   const uid = createUniqueId();
   const cloudLibLabelId = `${uid}-cloud-lib-label`;
-  const resolveLinksLabelId = `${uid}-resolve-links-label`;
   const effectiveMode = () => props.mode ?? "all";
   const [activeTab, setActiveTab] = createSignal<"accounts" | "cloud">(
     props.initialTab ?? (effectiveMode() === "cloud" ? "cloud" : "accounts"),
@@ -139,8 +99,6 @@ export function DebridPanel(props: DebridPanelProps) {
   const [dialogKeyDraft, setDialogKeyDraft] = createSignal("");
   const [dialogKeyVisible, setDialogKeyVisible] = createSignal(false);
   const [deviceAuth, setDeviceAuth] = createSignal<DebridDeviceAuthDto | null>(null);
-  const [templateEditor, setTemplateEditor] = createSignal<TemplateEditorKind | null>(null);
-  const [templateDraft, setTemplateDraft] = createSignal("");
 
   // Cloud browser state
   const [cloudProviderId, setCloudProviderId] = createSignal<string>("torbox");
@@ -160,7 +118,6 @@ export function DebridPanel(props: DebridPanelProps) {
   let searchDebounce: number | undefined;
   let lastCloudProviderId = "";
   let lastProviderTriggerEl: HTMLElement | null = null;
-  let lastTemplateTriggerEl: HTMLElement | null = null;
   let mounted = true;
 
   const stopPolling = () => {
@@ -224,38 +181,6 @@ export function DebridPanel(props: DebridPanelProps) {
       setActiveProviderId(null);
     });
     trigger?.focus();
-  };
-
-  const openTemplateDialog = (kind: TemplateEditorKind, triggerEl?: HTMLElement | null) => {
-    lastTemplateTriggerEl = triggerEl ?? null;
-    batch(() => {
-      setTemplateDraft(kind === "name" ? debridNameTemplate() : debridDescriptionTemplate());
-      setTemplateEditor(kind);
-    });
-  };
-
-  const closeTemplateDialog = () => {
-    const trigger = lastTemplateTriggerEl;
-    lastTemplateTriggerEl = null;
-    batch(() => {
-      setTemplateEditor(null);
-      setTemplateDraft("");
-    });
-    trigger?.focus();
-  };
-
-  const saveTemplateDialog = (e: Event) => {
-    e.preventDefault();
-    const kind = templateEditor();
-    if (!kind) return;
-    const value = templateDraft().trim();
-    if (kind === "name") {
-      setDebridNameTemplate(value);
-    } else {
-      setDebridDescriptionTemplate(value);
-    }
-    showToast("Template saved");
-    closeTemplateDialog();
   };
 
   const refreshProviders = async (silent = false) => {
@@ -657,30 +582,6 @@ export function DebridPanel(props: DebridPanelProps) {
                   </div>
                 </div>
 
-                <div
-                  class={`${panelStyles.row} ${panelStyles.switchRow} ${
-                    !hasAnyConnected() ? styles.rowDisabled : ""
-                  }`}
-                >
-                  <div class={panelStyles.rowInfo}>
-                    <span id={resolveLinksLabelId} class={panelStyles.rowLabel}>
-                      Resolve playable links
-                    </span>
-                    <span class={panelStyles.rowDesc}>
-                      Ask a connected service for playable links when a result needs it. This may add the item to that service.
-                    </span>
-                  </div>
-                  <div class={panelStyles.rowControl}>
-                    <Switch
-                      checked={hasAnyConnected() && debridResolvePlayableLinks()}
-                      disabled={!hasAnyConnected()}
-                      ariaLabelledBy={resolveLinksLabelId}
-                      focusId="debrid-resolve-links-toggle"
-                      onChange={setDebridResolvePlayableLinks}
-                    />
-                  </div>
-                </div>
-
                 <Show when={!hasAnyConnected()}>
                   <div class={`${panelStyles.row} ${styles.noticeRow}`}>
                     Connect an account first.
@@ -720,50 +621,6 @@ export function DebridPanel(props: DebridPanelProps) {
                     </button>
                   )}
                 </For>
-              </section>
-            </div>
-
-            {/* Section 3: FORMATTING */}
-            <div class={panelStyles.sectionBlock}>
-              <span class={panelStyles.sectionLabel}>FORMATTING</span>
-              <section class={panelStyles.cardGrouped}>
-                <button
-                  type="button"
-                  class={`${panelStyles.row} ${styles.actionRowBtn}`}
-                  data-focus-id="debrid-name-template"
-                  onClick={(e) => openTemplateDialog("name", e.currentTarget)}
-                >
-                  <div class={panelStyles.rowInfo}>
-                    <span class={panelStyles.rowLabel}>Name template</span>
-                    <span class={panelStyles.rowDesc}>
-                      Controls how result names appear. Leave blank to use the original result name.
-                    </span>
-                  </div>
-                  <div class={panelStyles.rowControl}>
-                    <span class={styles.rowValueText}>
-                      {debridNameTemplate().trim() ? "Custom format" : "Default format"}
-                    </span>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  class={`${panelStyles.row} ${styles.actionRowBtn}`}
-                  data-focus-id="debrid-desc-template"
-                  onClick={(e) => openTemplateDialog("description", e.currentTarget)}
-                >
-                  <div class={panelStyles.rowInfo}>
-                    <span class={panelStyles.rowLabel}>Description template</span>
-                    <span class={panelStyles.rowDesc}>
-                      Controls the metadata shown under each result. Leave blank to use the original result details.
-                    </span>
-                  </div>
-                  <div class={panelStyles.rowControl}>
-                    <span class={styles.rowValueText}>
-                      {debridDescriptionTemplate().trim() ? "Custom format" : "Original format"}
-                    </span>
-                  </div>
-                </button>
               </section>
             </div>
           </div>
@@ -1140,56 +997,6 @@ export function DebridPanel(props: DebridPanelProps) {
             );
           }}
         </Show>
-      </NuvioDialog>
-
-      {/* Template Edit Dialog */}
-      <NuvioDialog
-        open={templateEditor() !== null}
-        title={templateEditor() === "description" ? "Description template" : "Name template"}
-        onClose={closeTemplateDialog}
-      >
-        <form class={styles.dialogStack} onSubmit={saveTemplateDialog}>
-          <p class={styles.dialogHelper}>
-            {templateEditor() === "description"
-              ? "Controls the metadata shown under each result. Leave blank to use the original result details."
-              : "Controls how result names appear. Leave blank to use the original result name."}
-          </p>
-          <textarea
-            class={`${styles.input} ${styles.templateTextarea}`}
-            rows={4}
-            autocomplete="off"
-            spellcheck={false}
-            aria-label={templateEditor() === "description" ? "Description template" : "Name template"}
-            placeholder={
-              templateEditor() === "description"
-                ? "Leave blank for original format"
-                : "Leave blank for default format"
-            }
-            value={templateDraft()}
-            onInput={(e) => setTemplateDraft(e.currentTarget.value)}
-          />
-          <div class={styles.dialogActionsRow}>
-            <button
-              type="button"
-              class={primitiveStyles.btnSecondary}
-              onClick={() => setTemplateDraft("")}
-            >
-              Reset
-            </button>
-            <div class={styles.actionRow}>
-              <button
-                type="button"
-                class={primitiveStyles.btnSecondary}
-                onClick={closeTemplateDialog}
-              >
-                Cancel
-              </button>
-              <button type="submit" class={primitiveStyles.btnPrimary}>
-                Save
-              </button>
-            </div>
-          </div>
-        </form>
       </NuvioDialog>
 
       <NuvioDialog

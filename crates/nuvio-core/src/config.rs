@@ -236,10 +236,7 @@ pub fn parse_key_value_file(raw: &str) -> HashMap<String, String> {
             continue;
         }
         let mut val = raw_val.trim();
-        if val.len() >= 2
-            && ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-        {
+        if is_single_quoted_literal(val) {
             val = &val[1..val.len() - 1];
         }
         let val = val.trim();
@@ -248,6 +245,47 @@ pub fn parse_key_value_file(raw: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+fn is_single_quoted_literal(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let quote = bytes[0];
+    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() - 1 {
+        if bytes[i] == quote {
+            if quote == b'\'' {
+                return false;
+            }
+            let mut backslashes = 0usize;
+            let mut j = i;
+            while j > 1 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    if quote == b'"' {
+        let mut backslashes = 0usize;
+        let mut j = bytes.len() - 1;
+        while j > 1 && bytes[j - 1] == b'\\' {
+            backslashes += 1;
+            j -= 1;
+        }
+        if backslashes % 2 == 1 {
+            return false;
+        }
+    }
+    true
 }
 
 fn resolve_var(

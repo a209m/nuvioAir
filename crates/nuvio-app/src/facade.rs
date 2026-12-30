@@ -159,6 +159,34 @@ pub(crate) fn insert_with_ttl_cap<K, V, O>(
     map.insert(key, value);
 }
 
+pub(crate) struct CancelMapGuard<K: Eq + std::hash::Hash> {
+    map: Arc<Mutex<HashMap<K, CancellationToken>>>,
+    key: K,
+    token: CancellationToken,
+}
+
+impl<K: Eq + std::hash::Hash> CancelMapGuard<K> {
+    pub(crate) fn new(
+        map: Arc<Mutex<HashMap<K, CancellationToken>>>,
+        key: K,
+        token: CancellationToken,
+    ) -> Self {
+        Self { map, key, token }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Drop for CancelMapGuard<K> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|cur| cur.is_cancelled() == self.token.is_cancelled())
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteImageFetchRequest {
     pub url: String,
@@ -682,7 +710,7 @@ pub struct AppFacade {
     pub(crate) mdblist_tracker_client: Arc<MdbListClient>,
     pub(crate) pending_trakt_auth: Mutex<Option<TraktDeviceCode>>,
     pub(crate) pending_simkl_auth: Mutex<Option<SimklPinCode>>,
-    pub(crate) tracker_last_synced: Mutex<(Option<i64>, Option<i64>, Option<i64>)>,
+    pub(crate) tracker_last_synced: Mutex<HashMap<(i64, String), i64>>,
     pub(crate) media_controls: Arc<OsMediaControls>,
     pub(crate) keep_awake: KeepAwakeManager,
     pub(crate) keep_awake_guard: Mutex<Option<KeepAwakeGuard>>,
@@ -1234,7 +1262,7 @@ impl AppFacade {
             mdblist_tracker_client,
             pending_trakt_auth: Mutex::new(None),
             pending_simkl_auth: Mutex::new(None),
-            tracker_last_synced: Mutex::new((None, None, None)),
+            tracker_last_synced: Mutex::new(HashMap::new()),
             media_controls,
             keep_awake,
             keep_awake_guard: Mutex::new(None),

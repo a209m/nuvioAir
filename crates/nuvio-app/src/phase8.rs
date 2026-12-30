@@ -845,7 +845,13 @@ impl AppFacade {
         let (trakt_ts, simkl_ts, mdblist_ts) = self
             .tracker_last_synced
             .lock()
-            .map(|g| *g)
+            .map(|g| {
+                (
+                    g.get(&(profile, "trakt".to_owned())).copied(),
+                    g.get(&(profile, "simkl".to_owned())).copied(),
+                    g.get(&(profile, "mdblist".to_owned())).copied(),
+                )
+            })
             .unwrap_or((None, None, None));
 
         let trakt_tokens = self.trakt_client.load_tokens(profile).await.ok().flatten();
@@ -1029,7 +1035,7 @@ impl AppFacade {
             *slot = None;
         }
         if let Ok(mut ts) = self.tracker_last_synced.lock() {
-            ts.0 = None;
+            ts.remove(&(profile, "trakt".to_owned()));
         }
         Ok(self.trackers_get_status().await)
     }
@@ -1122,7 +1128,7 @@ impl AppFacade {
             *slot = None;
         }
         if let Ok(mut ts) = self.tracker_last_synced.lock() {
-            ts.1 = None;
+            ts.remove(&(profile, "simkl".to_owned()));
         }
         Ok(self.trackers_get_status().await)
     }
@@ -1148,7 +1154,7 @@ impl AppFacade {
                     .await
                     .map_err(|e| AppError::Platform(e.to_string()))?;
                 if let Ok(mut ts) = self.tracker_last_synced.lock() {
-                    ts.0 = Some(now_ms);
+                    ts.insert((profile, "trakt".to_owned()), now_ms);
                 }
             }
         }
@@ -1160,7 +1166,7 @@ impl AppFacade {
                     .await
                     .map_err(|e| AppError::Platform(e.to_string()))?;
                 if let Ok(mut ts) = self.tracker_last_synced.lock() {
-                    ts.1 = Some(now_ms);
+                    ts.insert((profile, "simkl".to_owned()), now_ms);
                 }
             }
         }
@@ -1179,7 +1185,7 @@ impl AppFacade {
                     .await
                     .map_err(|e| AppError::Platform(e.to_string()))?;
                 if let Ok(mut ts) = self.tracker_last_synced.lock() {
-                    ts.2 = Some(now_ms);
+                    ts.insert((profile, "mdblist".to_owned()), now_ms);
                 }
             }
         }

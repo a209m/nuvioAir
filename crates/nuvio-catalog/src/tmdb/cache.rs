@@ -3,7 +3,7 @@
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use nuvio_core::{AppError, AppStorage};
@@ -30,14 +30,21 @@ pub const TTL_12H: Duration = Duration::from_secs(12 * 60 * 60);
 pub const TTL_24H: Duration = Duration::from_secs(24 * 60 * 60);
 pub const TTL_7D: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+#[derive(Clone, Copy)]
+enum CacheDeadline {
+    Mono(Instant),
+    WallMs(i64),
+}
+
 struct CacheEntry<V> {
     value: V,
-    expires_at_ms: i64,
+    expires_at: CacheDeadline,
 }
 
 /// Thread-safe bounded LRU cache with per-entry TTL expiration.
 pub struct TtlLruCache<K, V> {
     inner: Mutex<LruCache<K, CacheEntry<V>>>,
+    ttl: Duration,
     ttl_ms: i64,
     cap: usize,
 }
@@ -49,6 +56,7 @@ impl<K: Eq + Hash, V: Clone> TtlLruCache<K, V> {
         let ttl_ms = ttl.as_millis().min(i64::MAX as u128) as i64;
         Self {
             inner: Mutex::new(LruCache::new(nz)),
+            ttl,
             ttl_ms,
             cap,
         }
@@ -67,13 +75,31 @@ impl<K: Eq + Hash, V: Clone> TtlLruCache<K, V> {
     }
 
     pub fn get(&self, key: &K) -> Option<V> {
-        self.get_at(key, now_unix_ms())
+        let now_mono = Instant::now();
+        let now_ms = now_unix_ms();
+        let mut guard = self.inner.lock().ok()?;
+        let expired = match guard.peek(key) {
+            Some(entry) => match entry.expires_at {
+                CacheDeadline::Mono(deadline) => deadline <= now_mono,
+                CacheDeadline::WallMs(deadline_ms) => deadline_ms <= now_ms,
+            },
+            None => return None,
+        };
+        if expired {
+            guard.pop(key);
+            return None;
+        }
+        guard.get(key).map(|entry| entry.value.clone())
     }
 
     pub fn get_at(&self, key: &K, now_ms: i64) -> Option<V> {
+        let now_mono = Instant::now();
         let mut guard = self.inner.lock().ok()?;
         let expired = match guard.peek(key) {
-            Some(entry) => entry.expires_at_ms <= now_ms,
+            Some(entry) => match entry.expires_at {
+                CacheDeadline::Mono(deadline) => deadline <= now_mono,
+                CacheDeadline::WallMs(deadline_ms) => deadline_ms <= now_ms,
+            },
             None => return None,
         };
         if expired {
@@ -84,14 +110,23 @@ impl<K: Eq + Hash, V: Clone> TtlLruCache<K, V> {
     }
 
     pub fn insert(&self, key: K, value: V) {
-        self.insert_at(key, value, now_unix_ms());
+        if let Ok(mut guard) = self.inner.lock() {
+            let entry = CacheEntry {
+                value,
+                expires_at: match Instant::now().checked_add(self.ttl) {
+                    Some(deadline) => CacheDeadline::Mono(deadline),
+                    None => CacheDeadline::WallMs(now_unix_ms().saturating_add(self.ttl_ms)),
+                },
+            };
+            guard.put(key, entry);
+        }
     }
 
     pub fn insert_at(&self, key: K, value: V, now_ms: i64) {
         if let Ok(mut guard) = self.inner.lock() {
             let entry = CacheEntry {
                 value,
-                expires_at_ms: now_ms.saturating_add(self.ttl_ms),
+                expires_at: CacheDeadline::WallMs(now_ms.saturating_add(self.ttl_ms)),
             };
             guard.put(key, entry);
         }
@@ -118,6 +153,7 @@ pub struct TmdbCaches {
     pub entity_browse_cache: TtlLruCache<String, TmdbEntityBrowseData>,
     pub entity_header_cache: TtlLruCache<String, TmdbEntityHeader>,
     pub entity_rail_cache: TtlLruCache<String, Vec<MetaPreview>>,
+    pub entity_rail_has_more_cache: TtlLruCache<String, bool>,
     pub backdrop_cache: TtlLruCache<String, Option<String>>,
     pub imdb_to_tmdb_cache: TtlLruCache<String, String>,
     pub tmdb_to_imdb_cache: TtlLruCache<String, String>,
@@ -142,6 +178,7 @@ impl TmdbCaches {
             entity_browse_cache: TtlLruCache::new(ENTITY_CACHE_CAP, TTL_12H),
             entity_header_cache: TtlLruCache::new(ENTITY_CACHE_CAP, TTL_12H),
             entity_rail_cache: TtlLruCache::new(ENTITY_CACHE_CAP, TTL_12H),
+            entity_rail_has_more_cache: TtlLruCache::new(ENTITY_CACHE_CAP, TTL_12H),
             backdrop_cache: TtlLruCache::new(BACKDROP_CACHE_CAP, TTL_24H),
             imdb_to_tmdb_cache: TtlLruCache::new(ID_MAP_CACHE_CAP, TTL_7D),
             tmdb_to_imdb_cache: TtlLruCache::new(ID_MAP_CACHE_CAP, TTL_7D),
@@ -159,6 +196,7 @@ impl TmdbCaches {
         self.entity_browse_cache.clear();
         self.entity_header_cache.clear();
         self.entity_rail_cache.clear();
+        self.entity_rail_has_more_cache.clear();
         self.backdrop_cache.clear();
         self.imdb_to_tmdb_cache.clear();
         self.tmdb_to_imdb_cache.clear();

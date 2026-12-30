@@ -166,8 +166,19 @@ export function DownloadsScreen(props: {
   onMount(() => {
     void loadDownloads();
     if (!isTauriRuntime()) return;
-    void mediaEnginesIpc.downloadsSubscribeProgress(applyProgress).catch((err) => {
-      if (!disposed) setError(normalizeError(err));
+    let unsubProgress: (() => void) | undefined;
+    void mediaEnginesIpc
+      .downloadsSubscribeProgress(applyProgress)
+      .then((unsub) => {
+        if (disposed) unsub();
+        else unsubProgress = unsub;
+      })
+      .catch((err) => {
+        if (!disposed) setError(normalizeError(err));
+      });
+    onCleanup(() => {
+      unsubProgress?.();
+      unsubProgress = undefined;
     });
   });
 

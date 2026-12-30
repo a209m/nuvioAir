@@ -3413,6 +3413,7 @@ dependencies = [
 name = "nuvio-daemon"
 version = "0.1.3"
 dependencies = [
+ "dispatch2",
  "gtk",
  "libc",
  "muda",

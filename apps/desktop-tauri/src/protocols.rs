@@ -63,19 +63,51 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn safe_build_response(
+    status: StatusCode,
+    content_type: &str,
+    allow_origin: &'static str,
+    csp: Option<&'static str>,
+    cache_control: Option<&'static str>,
+    body: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let build = |ct: &str, payload: Vec<u8>| {
+        let mut builder = Response::builder()
+            .status(status)
+            .header("Content-Type", ct)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Access-Control-Allow-Origin", allow_origin)
+            .header("Vary", "Origin");
+        if let Some(policy) = csp {
+            builder = builder.header("Content-Security-Policy", policy);
+        }
+        if let Some(cc) = cache_control {
+            builder = builder.header("Cache-Control", cc);
+        }
+        builder.body(payload)
+    };
+    build(content_type, body.clone())
+        .or_else(|_| build("application/octet-stream", body))
+        .unwrap_or_else(|_| {
+            let mut resp = Response::new(b"internal response build error".to_vec());
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            resp
+        })
+}
+
 fn plain_response(
     status: StatusCode,
     body: &'static str,
     allow_origin: &'static str,
 ) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Access-Control-Allow-Origin", allow_origin)
-        .header("Vary", "Origin")
-        .body(body.as_bytes().to_vec())
-        .expect("build error response")
+    safe_build_response(
+        status,
+        "text/plain; charset=utf-8",
+        allow_origin,
+        None,
+        None,
+        body.as_bytes().to_vec(),
+    )
 }
 
 fn asset_error_response(
@@ -83,15 +115,14 @@ fn asset_error_response(
     body: &'static str,
     allow_origin: &'static str,
 ) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", "default-src 'none'; sandbox")
-        .header("Access-Control-Allow-Origin", allow_origin)
-        .header("Vary", "Origin")
-        .body(body.as_bytes().to_vec())
-        .expect("build asset error response")
+    safe_build_response(
+        status,
+        "text/plain; charset=utf-8",
+        allow_origin,
+        Some("default-src 'none'; sandbox"),
+        None,
+        body.as_bytes().to_vec(),
+    )
 }
 
 pub fn handle_img_request(
@@ -136,16 +167,14 @@ pub fn handle_img_request(
                 }
             };
 
-            let resp = Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", mime)
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Content-Security-Policy", "default-src 'none'; sandbox")
-                .header("Access-Control-Allow-Origin", allow_origin)
-                .header("Vary", "Origin")
-                .header("Cache-Control", "public, max-age=31536000, immutable")
-                .body(bytes)
-                .expect("build image response");
+            let resp = safe_build_response(
+                StatusCode::OK,
+                mime,
+                allow_origin,
+                Some("default-src 'none'; sandbox"),
+                Some("public, max-age=31536000, immutable"),
+                bytes,
+            );
             responder.respond(resp);
         });
         return;
@@ -168,16 +197,14 @@ pub fn handle_img_request(
         tauri::async_runtime::spawn(async move {
             match facade.fetch_remote_image(&req.url, req.width, req.blur).await {
                 Ok((bytes, mime)) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::OK)
-                        .header("Content-Type", mime)
-                        .header("X-Content-Type-Options", "nosniff")
-                        .header("Content-Security-Policy", "default-src 'none'; sandbox")
-                        .header("Access-Control-Allow-Origin", allow_origin)
-                        .header("Vary", "Origin")
-                        .header("Cache-Control", "public, max-age=31536000, immutable")
-                        .body(bytes)
-                        .expect("build remote image response");
+                    let resp = safe_build_response(
+                        StatusCode::OK,
+                        &mime,
+                        allow_origin,
+                        Some("default-src 'none'; sandbox"),
+                        Some("public, max-age=31536000, immutable"),
+                        bytes,
+                    );
                     responder.respond(resp);
                 }
                 Err(RemoteImageError::BadRequest(_)) => {
@@ -268,14 +295,14 @@ pub fn handle_palette_request(
         };
 
         let body = serde_json::json!({ "rgb": rgb }).to_string().into_bytes();
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .header("X-Content-Type-Options", "nosniff")
-            .header("Access-Control-Allow-Origin", allow_origin)
-            .header("Vary", "Origin")
-            .body(body)
-            .expect("build palette response");
+        let resp = safe_build_response(
+            StatusCode::OK,
+            "application/json",
+            allow_origin,
+            None,
+            None,
+            body,
+        );
         responder.respond(resp);
     });
 }
@@ -305,16 +332,14 @@ pub fn handle_asset_request(
     tauri::async_runtime::spawn(async move {
         match facade.fetch_storage_asset(&target).await {
             Ok((bytes, mime)) => {
-                let resp = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", mime)
-                    .header("X-Content-Type-Options", "nosniff")
-                    .header("Content-Security-Policy", "default-src 'none'; sandbox")
-                    .header("Access-Control-Allow-Origin", allow_origin)
-                    .header("Vary", "Origin")
-                    .header("Cache-Control", cache_control)
-                    .body(bytes)
-                    .expect("build asset response");
+                let resp = safe_build_response(
+                    StatusCode::OK,
+                    &mime,
+                    allow_origin,
+                    Some("default-src 'none'; sandbox"),
+                    Some(cache_control),
+                    bytes,
+                );
                 responder.respond(resp);
             }
             Err(AssetError::NotFound) => {
@@ -425,16 +450,14 @@ pub fn handle_sub_request(
             }
         };
 
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", mime)
-            .header("X-Content-Type-Options", "nosniff")
-            .header("Content-Security-Policy", "default-src 'none'; sandbox")
-            .header("Access-Control-Allow-Origin", allow_origin)
-            .header("Vary", "Origin")
-            .header("Cache-Control", "private, max-age=3600")
-            .body(bytes)
-            .expect("build sub response");
+        let resp = safe_build_response(
+            StatusCode::OK,
+            mime,
+            allow_origin,
+            Some("default-src 'none'; sandbox"),
+            Some("private, max-age=3600"),
+            bytes,
+        );
         responder.respond(resp);
     });
 }
@@ -612,13 +635,17 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse_sub_uri("http://nuvio-sub.localhost/fonts/MyFont.woff2"),
+            parse_sub_uri("http://nuvio-sub.localhost/fonts/MyFont.otf"),
             Some((
                 SubResourceTarget::Font {
-                    filename: "MyFont.woff2".to_owned(),
+                    filename: "MyFont.otf".to_owned(),
                 },
-                "font/woff2",
+                "font/otf",
             ))
+        );
+        assert_eq!(
+            parse_sub_uri("http://nuvio-sub.localhost/fonts/MyFont.woff2"),
+            None
         );
         assert_eq!(
             parse_sub_uri("nuvio-sub://localhost/downloads/0123456789abcdef0123456789abcdef/0.vtt"),

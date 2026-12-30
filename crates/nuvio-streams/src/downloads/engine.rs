@@ -145,6 +145,7 @@ struct ActiveTaskEntry {
     cancel: CancellationToken,
     done: Arc<Notify>,
     finished: Arc<AtomicBool>,
+    abort_handle: tokio::task::AbortHandle,
 }
 
 /// Resumable download engine with dynamic concurrency cap (`3` default, `1..=6`, `P1-20`),
@@ -156,6 +157,7 @@ pub struct DownloadEngine {
     config: DownloadEngineConfig,
     limiter: Arc<DynamicConcurrencyLimiter>,
     active_tasks: Mutex<HashMap<String, ActiveTaskEntry>>,
+    enqueue_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     torrent_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     speed_tracker: Mutex<DownloadSpeedTracker>,
     progress_tx: broadcast::Sender<DownloadProgressEvent>,
@@ -175,6 +177,7 @@ impl DownloadEngine {
             limiter: Arc::new(DynamicConcurrencyLimiter::new(config.concurrency)),
             config,
             active_tasks: Mutex::new(HashMap::new()),
+            enqueue_locks: Mutex::new(HashMap::new()),
             torrent_locks: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(DownloadSpeedTracker::new()),
             progress_tx,
@@ -267,6 +270,8 @@ impl DownloadEngine {
         });
         let ext = safe_media_extension(&source_url, req.stream.behavior_hints.filename.as_deref());
         let logical_key = build_logical_key(&req.parent_meta_id, req.season_number, req.episode_number);
+        let key_lock = self.enqueue_lock(&logical_key);
+        let _key_guard = key_lock.lock().await;
 
         let mut replaced = false;
         if let Some(existing) = self
@@ -481,11 +486,15 @@ impl DownloadEngine {
             let guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
             guard.get(id).map(|entry| {
                 entry.cancel.cancel();
-                (Arc::clone(&entry.done), Arc::clone(&entry.finished))
+                (
+                    Arc::clone(&entry.done),
+                    Arc::clone(&entry.finished),
+                    entry.abort_handle.clone(),
+                )
             })
         };
-        if let Some((done, finished)) = wait_info {
-            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+        if let Some((done, finished, abort_handle)) = wait_info {
+            let waited = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let notified = done.notified();
                     tokio::pin!(notified);
@@ -497,6 +506,18 @@ impl DownloadEngine {
                 }
             })
             .await;
+            if waited.is_err() {
+                abort_handle.abort();
+                finished.store(true, Ordering::Release);
+                done.notify_waiters();
+                let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(id)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.finished, &finished))
+                {
+                    guard.remove(id);
+                }
+            }
         }
     }
 
@@ -504,40 +525,45 @@ impl DownloadEngine {
         let cancel = CancellationToken::new();
         let done = Arc::new(Notify::new());
         let finished = Arc::new(AtomicBool::new(false));
-        {
-            let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = guard.remove(&item.id) {
-                prev.cancel.cancel();
-            }
-            guard.insert(
-                item.id.clone(),
-                ActiveTaskEntry {
-                    cancel: cancel.clone(),
-                    done: Arc::clone(&done),
-                    finished: Arc::clone(&finished),
-                },
-            );
+        let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.remove(&item.id) {
+            prev.cancel.cancel();
+            prev.abort_handle.abort();
         }
 
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        let worker_id = item.id.clone();
+        let task_id = worker_id.clone();
+        let task_cancel = cancel.clone();
+        let task_done = Arc::clone(&done);
+        let task_finished = Arc::clone(&finished);
+        let join_handle = tokio::spawn(async move {
             let _guard = WorkerFinishGuard {
                 engine: Arc::clone(&engine),
-                id: item.id.clone(),
-                done,
-                finished,
+                id: task_id,
+                done: task_done,
+                finished: task_finished,
             };
             let permit = tokio::select! {
-                _ = cancel.cancelled() => return,
+                _ = task_cancel.cancelled() => return,
                 p = engine.limiter.acquire() => p,
             };
-            if cancel.is_cancelled() {
+            if task_cancel.is_cancelled() {
                 drop(permit);
                 return;
             }
             let _permit = permit;
-            engine.run_download(item, cancel).await;
+            engine.run_download(item, task_cancel).await;
         });
+        guard.insert(
+            worker_id,
+            ActiveTaskEntry {
+                cancel,
+                done,
+                finished,
+                abort_handle: join_handle.abort_handle(),
+            },
+        );
     }
 
     async fn run_download(self: &Arc<Self>, item: DownloadItem, cancel: CancellationToken) {
@@ -808,7 +834,11 @@ impl DownloadEngine {
                 )));
             }
             *range_restarts_used += 1;
-            let _ = fs::remove_file(part_path);
+            if let Err(err) = fs::remove_file(part_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%err, path = %part_path.display(), "failed removing partial download before range restart");
+            }
             resume_from = 0;
             let (retry_resp, _) = self
                 .send_with_safe_redirects(initial_url, source_headers, allow_private, None, cancel)
@@ -877,7 +907,9 @@ impl DownloadEngine {
         loop {
             let chunk_opt = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = file.flush().await;
+                    if let Err(err) = file.flush().await {
+                        tracing::warn!(%err, id = %item.id, "failed flushing partial download on cancel");
+                    }
                     return Err(TransferError::Cancelled);
                 }
                 c = resp.chunk() => c.map_err(|e| TransferError::Retryable(e.to_string()))?
@@ -934,7 +966,6 @@ impl DownloadEngine {
         let mut current = validate_url_for_ssrf(initial_url, allow_private)
             .map_err(|e| TransferError::Fatal(e.to_string()))?;
         let origin_serialization = current.origin().ascii_serialization();
-        let pinned_host = current.host_str().map(|h| h.to_ascii_lowercase());
         let mut current_client_allow_private = allow_private;
         let mut client: Client = shared_ssrf_http_client(allow_private)
             .map_err(|e| TransferError::Fatal(e.to_string()))?;
@@ -975,7 +1006,7 @@ impl DownloadEngine {
                     .join(loc)
                     .map_err(|e| TransferError::Fatal(format!("invalid redirect URL: {e}")))?;
                 let hop_allow_private = allow_private
-                    && next_url.host_str().map(|h| h.to_ascii_lowercase()) == pinned_host;
+                    && next_url.origin().ascii_serialization() == origin_serialization;
                 let validated = validate_url_for_ssrf(next_url.as_str(), hop_allow_private)
                     .map_err(|e| TransferError::Fatal(e.to_string()))?;
                 if validated.origin().ascii_serialization() != origin_serialization {
@@ -1017,7 +1048,9 @@ impl DownloadEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .update(id, downloaded, current_unix_ms());
-        let _ = self.store.update_progress(id, status, downloaded, total, None);
+        if let Err(err) = self.store.update_progress(id, status, downloaded, total, None) {
+            tracing::warn!(%err, id, "failed updating download progress");
+        }
         let _ = self.progress_tx.send(DownloadProgressEvent {
             id: id.to_owned(),
             status,
@@ -1052,8 +1085,19 @@ impl DownloadEngine {
             .min(MAX_RETRY_DELAY)
     }
 
+    fn enqueue_lock(&self, logical_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.enqueue_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+        Arc::clone(
+            guard
+                .entry(logical_key.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     fn torrent_lock(&self, info_hash: &str) -> Arc<AsyncMutex<()>> {
         let mut guard = self.torrent_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
         Arc::clone(
             guard
                 .entry(info_hash.to_ascii_lowercase())
@@ -1099,12 +1143,18 @@ fn partial_len(path: &Path) -> u64 {
 }
 
 fn finalize_part_file(part_path: &PathBuf, dest_path: &PathBuf) -> Result<(), AppError> {
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
+    if dest_path.exists()
+        && let Err(err) = fs::remove_file(dest_path)
+    {
+        tracing::warn!(%err, path = %dest_path.display(), "failed removing existing destination file");
     }
     if fs::rename(part_path, dest_path).is_err() {
         fs::copy(part_path, dest_path)?;
-        let _ = fs::remove_file(part_path);
+        if let Err(err) = fs::remove_file(part_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%err, path = %part_path.display(), "failed removing partial file after copy");
+        }
     }
     Ok(())
 }
@@ -1123,8 +1173,9 @@ pub struct ContentRange {
 pub fn parse_content_range(header_value: Option<&str>) -> Option<ContentRange> {
     let raw = header_value?.trim();
     let rest = raw
-        .strip_prefix("bytes ")
-        .or_else(|| raw.strip_prefix("BYTES "))?;
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| raw.get(6..))?;
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.split_once('-')?;
     let start: u64 = start_s.trim().parse().ok()?;

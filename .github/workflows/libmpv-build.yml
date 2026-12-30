@@ -13,6 +13,14 @@ on:
       - "scripts/size-budget-check.py"
       - ".github/workflows/libmpv-build.yml"
   workflow_dispatch:
+    inputs:
+      bootstrap_sha256:
+        description: "Temporary bootstrap only: set STRICT_SHA256=0 to compute missing *_SHA256 digests"
+        type: boolean
+        default: false
+
+env:
+  STRICT_SHA256: ${{ inputs.bootstrap_sha256 == true && '0' || '1' }}
 
 permissions:
   contents: read

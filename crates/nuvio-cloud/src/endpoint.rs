@@ -534,27 +534,25 @@ fn normalized_host(url: &Url) -> Option<String> {
 
 pub fn is_public_server_host(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url.trim()) else {
-        return true;
+        return false;
     };
     let Some(host) = normalized_host(&parsed) else {
-        return true;
+        return false;
     };
-    if host == "localhost" || host.ends_with(".local") || host == "::1" {
-        return false;
-    }
-    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.") {
-        return false;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() == 4
-        && let (Ok(first), Ok(second)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>())
+    if host.contains('%')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+        || host == "internal"
+        || host.ends_with(".internal")
+        || host == "ip6-localhost"
+        || host == "ip6-loopback"
     {
-        if first == 172 && (16..=31).contains(&second) {
-            return false;
-        }
-        if first == 169 && second == 254 {
-            return false;
-        }
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !nuvio_core::ssrf::is_blocked_ip(ip);
     }
     true
 }

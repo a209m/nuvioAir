@@ -42,7 +42,7 @@ use nuvio_catalog::models::{
     CatalogPage, MetaPreview, MoreLikeThisSource, PersonDetail, PosterShape,
 };
 use nuvio_catalog::seriesgraph::ExternalEpisodeRating;
-use nuvio_catalog::tmdb::{TmdbEntityMediaType, TmdbEntityRailType};
+use nuvio_catalog::tmdb::{TmdbEntityKind, TmdbEntityMediaType, TmdbEntityRailType};
 use nuvio_core::{AppError, AppPaths, AppStorage, MasterKeyProvider};
 use tokio::sync::mpsc;
 
@@ -1127,4 +1127,9 @@ fn tmdb_entity_browse_enforces_vote_count_200_floor() {
     let kept_pop = apply_top_rated_vote_floor(vec![low, exact, high], TmdbEntityRailType::Popular);
     assert_eq!(kept_pop.len(), 3);
     assert_eq!(PosterShape::Poster, kept_pop[0].poster_shape);
+    assert_eq!(TmdbEntityKind::Collection.route_value(), "collection");
+    assert_eq!(
+        TmdbEntityKind::from_route_value("collection"),
+        TmdbEntityKind::Collection
+    );
 }

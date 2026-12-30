@@ -2,7 +2,7 @@
 //! `MediaServerMirrorHook` wiring local SQLite (`watch_progress` / `watched_items`) to trackers
 //! while respecting `WatchingPolicies` and per-session `remote_scrobbled_watched`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::sync::watched_item_key;
 use crate::trackers::policies::{
     EXTERNAL_PERSIST_INTERVAL_MS, INTERNAL_PERSIST_INTERVAL_MS, PlaybackSessionState,
-    TRACKER_COMPLETION_PERCENT, WRITE_DEDUP_MS, in_progress_beats_completed,
-    is_local_progress_complete, progress_percent, should_scrobble_start, should_store_progress,
+    WRITE_DEDUP_MS, in_progress_beats_completed, is_local_progress_complete, progress_percent,
+    should_scrobble_start, should_store_progress,
 };
 use crate::trackers::types::{
     ScrobbleAction, ScrobbleEvent, ScrobbleOutcome, SeekScrobblePolicy, TrackerClock,
-    TrackerError, TrackerMediaItem, TrackerScrobbler, system_clock,
+    TrackerError, TrackerMediaItem, TrackerScrobbler, TrackingProviderId, system_clock,
 };
 
 pub const RESUME_PROMPT_KV_KEY: &str = "resume_prompt_state";
@@ -85,6 +85,7 @@ pub struct WatchActionReport {
 #[derive(Default)]
 struct EngineRuntime {
     sessions: HashMap<u64, PlaybackSessionState>,
+    completed_trackers: HashMap<u64, HashSet<TrackingProviderId>>,
     last_write_ms: HashMap<(i64, String), i64>,
 }
 
@@ -275,6 +276,11 @@ impl WatchProgressEngine {
             ctx.outro_start_ms,
         );
         session.last_position_ms = position_ms;
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .insert(ctx.playback_id, session);
         let mut report = WatchActionReport::default();
 
         if should_scrobble_start(ctx.duration_ms) {
@@ -290,13 +296,16 @@ impl WatchProgressEngine {
                 .await;
             report.remote_scrobble_sent = outcomes.iter().any(|o| o.sent);
             report.tracker_outcomes = outcomes;
-            session.start_scrobble_sent = report.remote_scrobble_sent;
+            if let Some(sess) = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get_mut(&ctx.playback_id)
+            {
+                sess.start_scrobble_sent = report.remote_scrobble_sent;
+            }
         }
-        self.runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .insert(ctx.playback_id, session);
         Ok(report)
     }
 
@@ -314,8 +323,9 @@ impl WatchProgressEngine {
         };
         let mut report = WatchActionReport::default();
 
-        let (should_persist, should_remote_scrobble, should_local_watch) = {
-            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let (should_persist, due_trackers, should_local_watch) = {
+            let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = &mut *rt_guard;
             let session = rt.sessions.entry(ctx.playback_id).or_insert_with(|| {
                 PlaybackSessionState::new(
                     ctx.playback_id,
@@ -332,22 +342,33 @@ impl WatchProgressEngine {
             let persist = should_store_progress(position_ms, ctx.duration_ms)
                 && (session.last_persisted_ms == 0
                     || now_ms.saturating_sub(session.last_persisted_ms) >= persist_interval);
-            let remote_scrobble =
-                session.should_scrobble_completion(position_ms, false, TRACKER_COMPLETION_PERCENT);
             let local_watch = session.should_mark_local_watched(position_ms, false);
+            let already_all = session.remote_scrobbled_watched;
+            let pct_ok_for = |t: &Arc<dyn TrackerScrobbler>| {
+                let threshold = t.completion_threshold_percent(ctx.duration_ms, ctx.outro_start_ms);
+                session.should_scrobble_completion(position_ms, false, threshold)
+            };
+            let mut due = Vec::new();
+            if !already_all && !self.trackers.is_empty() {
+                let completed = rt.completed_trackers.entry(ctx.playback_id).or_default();
+                for tracker in &self.trackers {
+                    let pid = tracker.provider_id();
+                    if !completed.contains(&pid) && pct_ok_for(tracker) {
+                        completed.insert(pid);
+                        due.push(Arc::clone(tracker));
+                    }
+                }
+            }
             if persist {
                 session.last_persisted_ms = now_ms;
-            }
-            if remote_scrobble {
-                session.remote_scrobbled_watched = true;
             }
             if local_watch {
                 session.local_marked_watched = true;
             }
-            (persist, remote_scrobble, local_watch)
+            (persist, due, local_watch)
         };
 
-        if should_remote_scrobble {
+        if !due_trackers.is_empty() {
             let event = ScrobbleEvent {
                 playback_id: ctx.playback_id,
                 item: ctx.item.clone(),
@@ -355,11 +376,49 @@ impl WatchProgressEngine {
                 duration_ms: ctx.duration_ms,
                 outro_start_ms: ctx.outro_start_ms,
             };
-            let outcomes = self
-                .dispatch_scrobble(ctx.profile_index, ScrobbleAction::Stop, &event)
-                .await;
+            let mut outcomes = Vec::with_capacity(due_trackers.len());
+            let mut failed_ids = Vec::new();
+            for tracker in &due_trackers {
+                match tracker
+                    .scrobble(ctx.profile_index, ScrobbleAction::Stop, &event)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if !outcome.sent {
+                            failed_ids.push(tracker.provider_id());
+                        }
+                        outcomes.push(outcome);
+                    }
+                    Err(_) => failed_ids.push(tracker.provider_id()),
+                }
+            }
             report.remote_scrobble_sent = outcomes.iter().any(|o| o.sent);
-            if !self.trackers.is_empty() && !report.remote_scrobble_sent {
+            {
+                let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                if !failed_ids.is_empty()
+                    && let Some(completed) = rt.completed_trackers.get_mut(&ctx.playback_id)
+                {
+                    for pid in failed_ids {
+                        completed.remove(&pid);
+                    }
+                }
+                let all_done = !self.trackers.is_empty()
+                    && rt
+                        .completed_trackers
+                        .get(&ctx.playback_id)
+                        .is_some_and(|c| self.trackers.iter().all(|t| c.contains(&t.provider_id())));
+                if let Some(sess) = rt.sessions.get_mut(&ctx.playback_id) {
+                    sess.remote_scrobbled_watched = all_done;
+                }
+            }
+            report.tracker_outcomes = outcomes;
+        }
+
+        if should_local_watch {
+            if let Err(err) = self
+                .upsert_watched_local(ctx.profile_index, ctx.item, now_ms)
+                .await
+            {
                 if let Some(sess) = self
                     .runtime
                     .lock()
@@ -367,17 +426,25 @@ impl WatchProgressEngine {
                     .sessions
                     .get_mut(&ctx.playback_id)
                 {
-                    sess.remote_scrobbled_watched = false;
+                    sess.local_marked_watched = false;
                 }
+                return Err(err);
             }
-            report.tracker_outcomes = outcomes;
-        }
-
-        if should_local_watch {
-            self.upsert_watched_local(ctx.profile_index, ctx.item, now_ms)
-                .await?;
-            self.clear_progress(ctx.profile_index, &ctx.item.progress_key())
-                .await?;
+            if let Err(err) = self
+                .clear_progress(ctx.profile_index, &ctx.item.progress_key())
+                .await
+            {
+                if let Some(sess) = self
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get_mut(&ctx.playback_id)
+                {
+                    sess.local_marked_watched = false;
+                }
+                return Err(err);
+            }
             report.local_marked_watched = true;
             report.mirror_called = self
                 .mirror(
@@ -468,12 +535,14 @@ impl WatchProgressEngine {
         let now_ms = (self.clock)();
         let mut report = WatchActionReport::default();
 
-        let (already_remote_scrobbled, already_local_watched) = {
+        let (already_remote_scrobbled, already_local_watched, already_completed_trackers) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let prev = rt.sessions.remove(&ctx.playback_id);
+            let done = rt.completed_trackers.remove(&ctx.playback_id).unwrap_or_default();
             (
                 prev.as_ref().is_some_and(|s| s.remote_scrobbled_watched),
                 prev.as_ref().is_some_and(|s| s.local_marked_watched),
+                done,
             )
         };
 
@@ -490,9 +559,18 @@ impl WatchProgressEngine {
                 duration_ms: ctx.duration_ms,
                 outro_start_ms: ctx.outro_start_ms,
             };
-            let outcomes = self
-                .dispatch_scrobble(ctx.profile_index, ScrobbleAction::Stop, &event)
-                .await;
+            let mut outcomes = Vec::with_capacity(self.trackers.len());
+            for tracker in &self.trackers {
+                if already_completed_trackers.contains(&tracker.provider_id()) {
+                    continue;
+                }
+                if let Ok(outcome) = tracker
+                    .scrobble(ctx.profile_index, ScrobbleAction::Stop, &event)
+                    .await
+                {
+                    outcomes.push(outcome);
+                }
+            }
             report.remote_scrobble_sent = outcomes.iter().any(|o| o.sent);
             report.tracker_outcomes = outcomes;
         }
@@ -588,21 +666,17 @@ impl WatchProgressEngine {
         force: bool,
     ) -> Result<bool, TrackerError> {
         let key = item.progress_key();
-        if !force {
-            let dedup_key = (profile_index, key.clone());
+        let dedup_key = (profile_index, key.clone());
+        {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&prev_ms) = rt.last_write_ms.get(&dedup_key)
+            rt.last_write_ms
+                .retain(|_, &mut ts| now_ms.saturating_sub(ts) < WRITE_DEDUP_MS);
+            if !force
+                && let Some(&prev_ms) = rt.last_write_ms.get(&dedup_key)
                 && now_ms.saturating_sub(prev_ms) < WRITE_DEDUP_MS
             {
                 return Ok(false);
             }
-            rt.last_write_ms.insert(dedup_key, now_ms);
-        } else {
-            self.runtime
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_write_ms
-                .insert((profile_index, key.clone()), now_ms);
         }
 
         // Respect CONFLICT_TOLERANCE_MS: do not overwrite fresher watched record.
@@ -658,6 +732,13 @@ impl WatchProgressEngine {
         })
         .await
         .map_err(|e| TrackerError::Storage(e.to_string()))??;
+        if saved {
+            self.runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_write_ms
+                .insert(dedup_key, now_ms);
+        }
         Ok(saved)
     }
 

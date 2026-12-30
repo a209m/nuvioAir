@@ -79,14 +79,22 @@ impl OsMediaControlsBackend for WindowsSmtcBackend {
         let smtc: SystemMediaTransportControls = unsafe { interop.GetForWindow(win_hwnd) }
             .map_err(|e| AppError::Platform(format!("SMTC GetForWindow failed: {e}")))?;
 
-        let _ = smtc.SetIsEnabled(true);
-        let _ = smtc.SetIsPlayEnabled(true);
-        let _ = smtc.SetIsPauseEnabled(true);
-        let _ = smtc.SetIsStopEnabled(true);
-        let _ = smtc.SetIsNextEnabled(true);
-        let _ = smtc.SetIsPreviousEnabled(true);
-        let _ = smtc.SetIsFastForwardEnabled(true);
-        let _ = smtc.SetIsRewindEnabled(true);
+        if let Err(err) = smtc.SetIsEnabled(true) {
+            tracing::warn!("SMTC SetIsEnabled(true) failed: {err}");
+        }
+        for (label, res) in [
+            ("SetIsPlayEnabled", smtc.SetIsPlayEnabled(true)),
+            ("SetIsPauseEnabled", smtc.SetIsPauseEnabled(true)),
+            ("SetIsStopEnabled", smtc.SetIsStopEnabled(true)),
+            ("SetIsNextEnabled", smtc.SetIsNextEnabled(true)),
+            ("SetIsPreviousEnabled", smtc.SetIsPreviousEnabled(true)),
+            ("SetIsFastForwardEnabled", smtc.SetIsFastForwardEnabled(true)),
+            ("SetIsRewindEnabled", smtc.SetIsRewindEnabled(true)),
+        ] {
+            if let Err(err) = res {
+                tracing::warn!("SMTC {label} failed: {err}");
+            }
+        }
 
         let btn_tx = self.sender.clone();
         let button_handler = TypedEventHandler::<
@@ -160,52 +168,95 @@ impl OsMediaControlsBackend for WindowsSmtcBackend {
             .DisplayUpdater()
             .map_err(|e| AppError::Platform(format!("SMTC DisplayUpdater failed: {e}")))?;
 
+        // Clear previous display fields and artwork so stale thumbnails/metadata never linger.
+        if let Err(err) = updater.ClearAll() {
+            tracing::warn!("SMTC DisplayUpdater::ClearAll failed: {err}");
+        }
+
         let use_music = metadata.artist.is_some() && metadata.subtitle.is_none();
         if use_music {
-            let _ = updater.SetType(MediaPlaybackType::Music);
-            if let Ok(music) = updater.MusicProperties() {
-                let _ = music.SetTitle(&HSTRING::from(metadata.title.as_str()));
-                if let Some(artist) = metadata.artist.as_deref() {
-                    let _ = music.SetArtist(&HSTRING::from(artist));
+            if let Err(err) = updater.SetType(MediaPlaybackType::Music) {
+                tracing::warn!("SMTC SetType(Music) failed: {err}");
+            }
+            match updater.MusicProperties() {
+                Ok(music) => {
+                    if let Err(err) = music.SetTitle(&HSTRING::from(metadata.title.as_str())) {
+                        tracing::warn!("SMTC Music SetTitle failed: {err}");
+                    }
+                    if let Some(artist) = metadata.artist.as_deref()
+                        && let Err(err) = music.SetArtist(&HSTRING::from(artist))
+                    {
+                        tracing::warn!("SMTC Music SetArtist failed: {err}");
+                    }
+                    if let Some(album) = metadata.album.as_deref()
+                        && let Err(err) = music.SetAlbumTitle(&HSTRING::from(album))
+                    {
+                        tracing::warn!("SMTC Music SetAlbumTitle failed: {err}");
+                    }
                 }
-                if let Some(album) = metadata.album.as_deref() {
-                    let _ = music.SetAlbumTitle(&HSTRING::from(album));
-                }
+                Err(err) => tracing::warn!("SMTC MusicProperties failed: {err}"),
             }
         } else {
-            let _ = updater.SetType(MediaPlaybackType::Video);
-            if let Ok(video) = updater.VideoProperties() {
-                let _ = video.SetTitle(&HSTRING::from(metadata.title.as_str()));
-                if let Some(sub) = metadata
-                    .subtitle
-                    .as_deref()
-                    .or(metadata.artist.as_deref())
-                {
-                    let _ = video.SetSubtitle(&HSTRING::from(sub));
+            if let Err(err) = updater.SetType(MediaPlaybackType::Video) {
+                tracing::warn!("SMTC SetType(Video) failed: {err}");
+            }
+            match updater.VideoProperties() {
+                Ok(video) => {
+                    if let Err(err) = video.SetTitle(&HSTRING::from(metadata.title.as_str())) {
+                        tracing::warn!("SMTC Video SetTitle failed: {err}");
+                    }
+                    if let Some(sub) = metadata
+                        .subtitle
+                        .as_deref()
+                        .or(metadata.artist.as_deref())
+                        && let Err(err) = video.SetSubtitle(&HSTRING::from(sub))
+                    {
+                        tracing::warn!("SMTC Video SetSubtitle failed: {err}");
+                    }
                 }
+                Err(err) => tracing::warn!("SMTC VideoProperties failed: {err}"),
             }
         }
 
         if let Some(url) = metadata.artwork_url.as_deref()
             && (url.starts_with("https://") || url.starts_with("http://"))
-            && let Ok(uri) = Uri::CreateUri(&HSTRING::from(url))
-            && let Ok(stream_ref) = RandomAccessStreamReference::CreateFromUri(&uri)
         {
-            let _ = updater.SetThumbnail(&stream_ref);
+            match Uri::CreateUri(&HSTRING::from(url)) {
+                Ok(uri) => match RandomAccessStreamReference::CreateFromUri(&uri) {
+                    Ok(stream_ref) => {
+                        if let Err(err) = updater.SetThumbnail(&stream_ref) {
+                            tracing::warn!("SMTC SetThumbnail failed: {err}");
+                        }
+                    }
+                    Err(err) => tracing::warn!("SMTC CreateFromUri failed: {err}"),
+                },
+                Err(err) => tracing::warn!("SMTC Uri::CreateUri failed: {err}"),
+            }
         }
 
         updater
             .Update()
             .map_err(|e| AppError::Platform(format!("SMTC DisplayUpdater::Update failed: {e}")))?;
 
-        if let Ok(timeline) = SystemMediaTransportControlsTimelineProperties::new() {
-            let _ = timeline.SetStartTime(ms_to_timespan(0));
-            let _ = timeline.SetMinSeekTime(ms_to_timespan(0));
-            let end_ms = metadata.duration_ms.unwrap_or(metadata.position_ms);
-            let _ = timeline.SetEndTime(ms_to_timespan(end_ms));
-            let _ = timeline.SetMaxSeekTime(ms_to_timespan(end_ms));
-            let _ = timeline.SetPosition(ms_to_timespan(metadata.position_ms));
-            let _ = smtc.UpdateTimelineProperties(&timeline);
+        match SystemMediaTransportControlsTimelineProperties::new() {
+            Ok(timeline) => {
+                let end_ms = metadata.duration_ms.unwrap_or(metadata.position_ms);
+                for (label, res) in [
+                    ("SetStartTime", timeline.SetStartTime(ms_to_timespan(0))),
+                    ("SetMinSeekTime", timeline.SetMinSeekTime(ms_to_timespan(0))),
+                    ("SetEndTime", timeline.SetEndTime(ms_to_timespan(end_ms))),
+                    ("SetMaxSeekTime", timeline.SetMaxSeekTime(ms_to_timespan(end_ms))),
+                    ("SetPosition", timeline.SetPosition(ms_to_timespan(metadata.position_ms))),
+                ] {
+                    if let Err(err) = res {
+                        tracing::warn!("SMTC timeline {label} failed: {err}");
+                    }
+                }
+                if let Err(err) = smtc.UpdateTimelineProperties(&timeline) {
+                    tracing::warn!("SMTC UpdateTimelineProperties failed: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("SMTC TimelineProperties::new failed: {err}"),
         }
         Ok(())
     }
@@ -227,24 +278,41 @@ impl OsMediaControlsBackend for WindowsSmtcBackend {
         let Some(smtc) = self.smtc.as_ref() else {
             return Ok(());
         };
-        let _ = smtc.SetPlaybackStatus(WinPlaybackStatus::Closed);
-        if let Ok(updater) = smtc.DisplayUpdater() {
-            let _ = updater.ClearAll();
-            let _ = updater.Update();
+        if let Err(err) = smtc.SetPlaybackStatus(WinPlaybackStatus::Closed) {
+            tracing::warn!("SMTC clear SetPlaybackStatus(Closed) failed: {err}");
+        }
+        match smtc.DisplayUpdater() {
+            Ok(updater) => {
+                if let Err(err) = updater.ClearAll() {
+                    tracing::warn!("SMTC clear ClearAll failed: {err}");
+                }
+                if let Err(err) = updater.Update() {
+                    tracing::warn!("SMTC clear Update failed: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("SMTC clear DisplayUpdater failed: {err}"),
         }
         Ok(())
     }
 
     fn shutdown(&mut self) {
         if let Some(smtc) = self.smtc.take() {
-            if let Some(token) = self.button_token.take() {
-                let _ = smtc.RemoveButtonPressed(token);
+            if let Some(token) = self.button_token.take()
+                && let Err(err) = smtc.RemoveButtonPressed(token)
+            {
+                tracing::warn!("SMTC RemoveButtonPressed failed: {err}");
             }
-            if let Some(token) = self.position_token.take() {
-                let _ = smtc.RemovePlaybackPositionChangeRequested(token);
+            if let Some(token) = self.position_token.take()
+                && let Err(err) = smtc.RemovePlaybackPositionChangeRequested(token)
+            {
+                tracing::warn!("SMTC RemovePlaybackPositionChangeRequested failed: {err}");
             }
-            let _ = smtc.SetPlaybackStatus(WinPlaybackStatus::Closed);
-            let _ = smtc.SetIsEnabled(false);
+            if let Err(err) = smtc.SetPlaybackStatus(WinPlaybackStatus::Closed) {
+                tracing::warn!("SMTC shutdown SetPlaybackStatus(Closed) failed: {err}");
+            }
+            if let Err(err) = smtc.SetIsEnabled(false) {
+                tracing::warn!("SMTC shutdown SetIsEnabled(false) failed: {err}");
+            }
         }
         self.button_token = None;
         self.position_token = None;

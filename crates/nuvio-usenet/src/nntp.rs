@@ -61,6 +61,13 @@ pub struct NntpTestReport {
 /// Checks whether dialing `ip` is permitted under SSRF rules.
 /// Always blocks unspecified (`0.0.0.0`/`::`), multicast, and link-local addresses.
 pub fn is_nntp_ip_allowed(ip: IpAddr, allow_private_network: bool) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
     let always_blocked = match ip {
         IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_link_local(),
         IpAddr::V6(v6) => {
@@ -679,7 +686,9 @@ impl TunePlan {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_reply_code;
+    use std::net::IpAddr;
+
+    use super::{is_nntp_ip_allowed, parse_reply_code};
 
     #[test]
     fn parse_reply_code_handles_multibyte_utf8_without_panic() {
@@ -688,5 +697,27 @@ mod tests {
         }
         assert_eq!(parse_reply_code(Some("200 ready".to_owned())), Some(200));
         assert_eq!(parse_reply_code(Some("382 TLS 🎉".to_owned())), Some(382));
+    }
+
+    #[test]
+    fn is_nntp_ip_allowed_unwraps_ipv4_mapped_ipv6() {
+        let loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(!is_nntp_ip_allowed(loopback, false));
+        assert!(is_nntp_ip_allowed(loopback, true));
+
+        let metadata: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(!is_nntp_ip_allowed(metadata, false));
+        assert!(!is_nntp_ip_allowed(metadata, true));
+
+        let private_10: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(!is_nntp_ip_allowed(private_10, false));
+        assert!(is_nntp_ip_allowed(private_10, true));
+
+        let unspecified: IpAddr = "::ffff:0.0.0.0".parse().unwrap();
+        assert!(!is_nntp_ip_allowed(unspecified, false));
+        assert!(!is_nntp_ip_allowed(unspecified, true));
+
+        let public_v4_mapped: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        assert!(is_nntp_ip_allowed(public_v4_mapped, false));
     }
 }

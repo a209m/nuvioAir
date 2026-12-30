@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nuvio_core::AppError;
 use nuvio_mpv::{
@@ -35,7 +35,7 @@ pub const KV_EXTERNAL_PLAYER_CUSTOM: &str = "desktop_external_player_custom";
 pub const SUBTITLE_FONTS_DIR_NAME: &str = "subtitle-font-active";
 pub const SUB_PROTOCOL_ALLOWED_HOSTS: &[&str] = &["", "localhost", "nuvio-sub.localhost"];
 
-const ALLOWED_FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "woff2"];
+const ALLOWED_FONT_EXTENSIONS: &[&str] = &["ttf", "otf"];
 const ALLOWED_SUB_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "json"];
 const INTRODB_API_KEY_DEFAULT_KEY: &str = "introdb:api_key";
 
@@ -684,30 +684,8 @@ fn load_custom_player_path(facade: &AppFacade) -> Option<PathBuf> {
 
 // ---- `AppFacade` Phase 5 methods ----
 
-fn is_loopback_or_unspecified_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    match parsed.host() {
-        Some(url::Host::Domain(d)) => {
-            let lower = d.to_ascii_lowercase();
-            lower == "localhost" || lower.ends_with(".localhost")
-        }
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
-        Some(url::Host::Ipv6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        }
-        None => false,
-    }
-}
-
 fn is_remote_http_url(raw: &str) -> bool {
-    url::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
-        && !is_loopback_or_unspecified_url(raw)
+    nuvio_core::validate_url_for_ssrf(raw, false).is_ok()
 }
 
 impl AppFacade {
@@ -1138,14 +1116,14 @@ impl AppFacade {
             video_size: req.video_size_bytes,
             filename: req.filename.clone(),
         };
+        // Use pooled SSRF-guarded client (`SafeDnsResolver(false)` + `Policy::none()`) so automatic
+        // redirects cannot bypass `is_remote_http_url`; `compute_opensubtitles_hash_http` manually
+        // follows up to 5 SSRF-validated redirects and applies `OPENSUBTITLES_HASH_TIMEOUT` per request.
         if let Some(url) = req.video_url.as_deref().filter(|u| is_remote_http_url(u))
+            && let Ok(hash_http) = nuvio_core::shared_ssrf_http_client(false)
             && let Ok(Some((hash, size))) =
-                nuvio_streams::subtitles::compute_opensubtitles_hash_http(
-                    self.addon_client.http_client(),
-                    url,
-                    &[],
-                )
-                .await
+                nuvio_streams::subtitles::compute_opensubtitles_hash_http(&hash_http, url, &[])
+                    .await
         {
             base_extras.video_hash = Some(hash);
             if base_extras.video_size.is_none() {
@@ -1314,7 +1292,9 @@ impl AppFacade {
         fs::create_dir_all(&dir)?;
         ensure_not_symlink_or_reparse(&dir)?;
         let dest = dir.join(&safe_filename);
-        let tmp = dir.join(format!("{safe_filename}.{}.tmp", std::process::id()));
+        static FONT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nonce = FONT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{safe_filename}.{}.{nonce}.tmp", std::process::id()));
         fs::write(&tmp, &bytes)?;
         if let Err(err) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
@@ -1764,29 +1744,104 @@ mod tests {
 
     #[test]
     fn loopback_or_unspecified_url_skips_p2p_range_hash() {
-        for local in [
+        for loopback in [
             "http://127.0.0.1:56293/stream/abc",
             "http://127.0.0.2:8080/video.mkv",
             "http://localhost:9000/video.mkv",
             "http://sub.localhost/video.mkv",
-            "http://[::1]:56293/stream/abc",
-            "http://[::ffff:127.0.0.1]:56293/stream/abc",
-            "http://[::ffff:0.0.0.0]:8080/stream/abc",
+            "http://app.local/video.mkv",
+            "http://svc.internal/video.mkv",
+            "http://ip6-localhost/video.mkv",
             "http://0.0.0.0:8080/stream/abc",
             "http://[::]:8080/stream/abc",
             "HTTP://127.0.0.1:8080/stream/abc",
         ] {
-            assert!(is_loopback_or_unspecified_url(local), "expected local: {local}");
-            assert!(!is_remote_http_url(local), "expected skip hash: {local}");
+            assert!(!is_remote_http_url(loopback), "expected skip loopback: {loopback}");
         }
-        for remote in [
-            "https://cdn.example.com/movie.mkv",
-            "HTTPS://1.1.1.1/movie.mkv",
+        for private_v4 in [
+            "http://10.0.0.5/video.mkv",
+            "http://172.16.0.10/video.mkv",
+            "http://192.168.1.20/video.mkv",
+            "http://100.64.0.1/video.mkv",
         ] {
-            assert!(!is_loopback_or_unspecified_url(remote), "expected remote: {remote}");
-            assert!(is_remote_http_url(remote), "expected allow hash: {remote}");
+            assert!(!is_remote_http_url(private_v4), "expected skip private IPv4: {private_v4}");
         }
-        assert!(!is_loopback_or_unspecified_url("not-a-url"));
-        assert!(!is_remote_http_url("not-a-url"));
+        assert!(
+            !is_remote_http_url("http://169.254.169.254/latest/meta-data/"),
+            "expected skip cloud metadata IP"
+        );
+        for blocked_v6 in [
+            "http://[::1]:56293/stream/abc",
+            "http://[::ffff:127.0.0.1]:56293/stream/abc",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0.0.0.0]:8080/stream/abc",
+            "http://[fc00::1]/video.mkv",
+            "http://[fd12:3456::1]/video.mkv",
+            "http://[fe80::1]/video.mkv",
+            "http://[64:ff9b::127.0.0.1]/video.mkv",
+        ] {
+            assert!(!is_remote_http_url(blocked_v6), "expected skip IPv6: {blocked_v6}");
+        }
+        for bad_scheme_or_auth in [
+            "https://user:pass@cdn.example.com/movie.mkv",
+            "file:///etc/passwd",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_remote_http_url(bad_scheme_or_auth),
+                "expected skip invalid/userinfo: {bad_scheme_or_auth}"
+            );
+        }
+        assert!(is_remote_http_url("https://cdn.example.com/movie.mkv"));
+        assert!(is_remote_http_url("HTTPS://1.1.1.1/movie.mkv"));
+    }
+
+    #[tokio::test]
+    async fn subtitle_hash_client_does_not_follow_redirect_to_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_srv = Arc::clone(&target_hit);
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target.accept().await {
+                target_hit_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirector_addr = redirector.local_addr().unwrap();
+        let redirector_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirector.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let hash_http = nuvio_core::shared_ssrf_http_client(false).unwrap();
+        let res = nuvio_streams::subtitles::compute_opensubtitles_hash_http(
+            &hash_http,
+            &format!("http://{redirector_addr}/video.mkv"),
+            &[],
+        )
+        .await;
+        assert_eq!(res.unwrap(), None);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!target_hit.load(Ordering::Acquire), "redirect target must not be requested");
+
+        redirector_srv.abort();
+        target_srv.abort();
     }
 }

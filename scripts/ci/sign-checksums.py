@@ -48,6 +48,7 @@ def sha256_file(path: Path) -> str:
 
 def parse_sha256sums(text: str) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -62,6 +63,9 @@ def parse_sha256sums(text: str) -> list[tuple[str, str]]:
         if fname.startswith("*"):
             fname = fname[1:]
         fname = validate_basename(fname)
+        if fname in seen:
+            raise ValueError(f"Duplicate artifact basename in SHA256SUMS: {fname}")
+        seen.add(fname)
         entries.append((fname, digest))
     return entries
 
@@ -90,12 +94,25 @@ def _load_ed25519():
             Ed25519PrivateKey,
             Ed25519PublicKey,
         )
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+            PublicFormat,
+        )
     except ImportError as exc:
         raise RuntimeError(
             "The 'cryptography' package is required for Ed25519 sign/verify operations."
         ) from exc
-    return Ed25519PrivateKey, Ed25519PublicKey, Encoding, PublicFormat, InvalidSignature
+    return (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+        Encoding,
+        PrivateFormat,
+        NoEncryption,
+        PublicFormat,
+        InvalidSignature,
+    )
 
 
 def _read_hex_key(raw: str, label: str) -> bytes:
@@ -106,15 +123,15 @@ def _read_hex_key(raw: str, label: str) -> bytes:
 
 
 def generate_keypair() -> tuple[str, str]:
-    Ed25519PrivateKey, _Pub, Encoding, PublicFormat, _Inv = _load_ed25519()
+    Ed25519PrivateKey, _Pub, Encoding, PrivateFormat, NoEncryption, PublicFormat, _Inv = _load_ed25519()
     priv = Ed25519PrivateKey.generate()
-    seed_hex = priv.private_bytes_raw().hex()
+    seed_hex = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex()
     pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     return seed_hex, pub_hex
 
 
 def sign_file(input_path: Path, sig_out: Path, private_key_hex: str) -> str:
-    Ed25519PrivateKey, _Ed25519PublicKey, Encoding, PublicFormat, _Invalid = _load_ed25519()
+    Ed25519PrivateKey, _Ed25519PublicKey, Encoding, _PrivFmt, _NoEnc, PublicFormat, _Invalid = _load_ed25519()
     seed = _read_hex_key(private_key_hex, "Ed25519 private key seed")
     priv = Ed25519PrivateKey.from_private_bytes(seed)
     payload = input_path.read_bytes()
@@ -126,7 +143,7 @@ def sign_file(input_path: Path, sig_out: Path, private_key_hex: str) -> str:
 
 
 def verify_signature(input_path: Path, sig_path: Path, public_key_hex: str) -> None:
-    _Priv, Ed25519PublicKey, _Enc, _Fmt, InvalidSignature = _load_ed25519()
+    _Priv, Ed25519PublicKey, _Enc, _PrivFmt, _NoEnc, _Fmt, InvalidSignature = _load_ed25519()
     raw_keys = [part.strip() for part in public_key_hex.split(",") if part.strip()]
     if not raw_keys:
         raise ValueError("Ed25519 public key list is empty")
@@ -204,7 +221,7 @@ def build_packs_manifest(
 
 
 def run_self_test() -> int:
-    Ed25519PrivateKey, _Pub, Encoding, PublicFormat, _Inv = _load_ed25519()
+    _load_ed25519()
     passed = 0
 
     def expect(cond: bool, msg: str) -> None:
@@ -272,6 +289,15 @@ def run_self_test() -> int:
         except ValueError:
             failed_trav = True
         expect(failed_trav, "path traversal entry rejected")
+
+        # Duplicate basenames in SHA256SUMS must fail
+        dup_sums = f"{'a' * 64}  NuvioAir.AppImage\n{'b' * 64}  NuvioAir.AppImage\n"
+        failed_dup = False
+        try:
+            parse_sha256sums(dup_sums)
+        except ValueError:
+            failed_dup = True
+        expect(failed_dup, "duplicate basename entry rejected")
 
         # Packs manifest + signature round-trip
         packs_out = base / "packs-manifest.json"

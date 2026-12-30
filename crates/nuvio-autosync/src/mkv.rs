@@ -127,7 +127,7 @@ pub struct EbmlElement {
 
 impl EbmlElement {
     pub fn header_size(self) -> usize {
-        self.data_start - self.header_start
+        self.data_start.saturating_sub(self.header_start)
     }
 
     pub fn end_within(self, limit: usize) -> Option<usize> {
@@ -151,35 +151,35 @@ pub fn read_ebml_element(bytes: &[u8], offset: usize, limit: usize) -> Option<Eb
     if offset >= limit || limit > bytes.len() {
         return None;
     }
-    let id_len = vint_length(bytes[offset])?;
+    let id_len = vint_length(*bytes.get(offset)?)?;
     if id_len > 4 || offset.checked_add(id_len)? >= limit {
         return None;
     }
     let mut id = 0u64;
-    for &b in &bytes[offset..offset + id_len] {
+    for &b in bytes.get(offset..offset.checked_add(id_len)?)? {
         id = (id << 8) | u64::from(b);
     }
 
-    let size_off = offset + id_len;
-    let size_len = vint_length(bytes[size_off])?;
-    if size_len > 8 || size_off.checked_add(size_len)? > limit {
+    let size_off = offset.checked_add(id_len)?;
+    let size_len = vint_length(*bytes.get(size_off)?)?;
+    let size_end = size_off.checked_add(size_len)?;
+    if size_len > 8 || size_end > limit {
         return None;
     }
     let marker_mask = 1u8.checked_shl((8 - size_len) as u32).unwrap_or(0);
     let first_data_mask = if size_len == 8 { 0u8 } else { marker_mask - 1 };
-    let mut value = u64::from(bytes[size_off] & first_data_mask);
-    for &b in &bytes[size_off + 1..size_off + size_len] {
+    let mut value = u64::from(*bytes.get(size_off)? & first_data_mask);
+    for &b in bytes.get(size_off.checked_add(1)?..size_end)? {
         value = (value << 8) | u64::from(b);
     }
     // 7 * 8 = 56 < 64, so this shift never overflows u64.
     let unknown_sentinel = (1u64 << (7 * size_len)) - 1;
     let size = (value != unknown_sentinel).then_some(value);
-    let data_start = size_off + size_len;
     Some(EbmlElement {
         id,
         size,
         header_start: offset,
-        data_start,
+        data_start: size_end,
     })
 }
 
@@ -374,7 +374,11 @@ pub async fn load_mkv_index_from_probe<S: RangeSource>(
         if cues.len() < MIN_INDEXED_CUES {
             continue;
         }
-        let span = cues.last().unwrap().start_ms - cues.first().unwrap().start_ms;
+        let span = cues
+            .last()
+            .unwrap()
+            .start_ms
+            .saturating_sub(cues.first().unwrap().start_ms);
         if span < MIN_INDEXED_SPAN_MS {
             continue;
         }
@@ -450,13 +454,15 @@ pub fn extract_subtitle_blocks_from_cluster(
                 }
             }
             ID_SIMPLE_BLOCK => {
-                if let Some(block) = decode_block(
-                    &cluster_bytes[child.data_start..child_end],
-                    cluster_ts_ticks,
-                    None,
-                    timestamp_scale_ns,
-                    &track_map,
-                )? {
+                if let Some(raw_block) = cluster_bytes.get(child.data_start..child_end)
+                    && let Some(block) = decode_block(
+                        raw_block,
+                        cluster_ts_ticks,
+                        None,
+                        timestamp_scale_ns,
+                        &track_map,
+                    )?
+                {
                     blocks.push(block);
                 }
             }
@@ -472,7 +478,7 @@ pub fn extract_subtitle_blocks_from_cluster(
                         break;
                     };
                     match gchild.id {
-                        ID_BLOCK => block_slice = Some(&cluster_bytes[gchild.data_start..gend]),
+                        ID_BLOCK => block_slice = cluster_bytes.get(gchild.data_start..gend),
                         ID_BLOCK_DURATION => block_dur_ticks = read_unsigned(cluster_bytes, gchild),
                         _ => {}
                     }
@@ -511,11 +517,11 @@ fn decode_block(
     timestamp_scale_ns: u64,
     tracks: &HashMap<u64, &MkvSubtitleTrack>,
 ) -> Result<Option<MkvSubtitleBlock>, AutoSyncError> {
-    if raw.len() < 4 {
+    let Some(&first) = raw.first() else {
         return Ok(None);
-    }
-    let track_vint_len = match vint_length(raw[0]) {
-        Some(l) if l <= 8 && l + 3 <= raw.len() => l,
+    };
+    let track_vint_len = match vint_length(first) {
+        Some(l) if l <= 8 && l.checked_add(3).is_some_and(|n| n <= raw.len()) => l,
         _ => return Ok(None),
     };
     let mask = if track_vint_len == 8 {
@@ -523,22 +529,38 @@ fn decode_block(
     } else {
         (1u8 << (8 - track_vint_len)) - 1
     };
-    let mut track_num = u64::from(raw[0] & mask);
-    for &b in &raw[1..track_vint_len] {
+    let mut track_num = u64::from(first & mask);
+    let Some(track_tail) = raw.get(1..track_vint_len) else {
+        return Ok(None);
+    };
+    for &b in track_tail {
         track_num = (track_num << 8) | u64::from(b);
     }
     let Some(&track) = tracks.get(&track_num) else {
         return Ok(None);
     };
-    let rel_ticks = i16::from_be_bytes([raw[track_vint_len], raw[track_vint_len + 1]]) as i64;
-    let payload = &raw[track_vint_len + 3..];
+    let Some(rel_bytes) = raw.get(track_vint_len..track_vint_len.checked_add(2).unwrap_or(raw.len()))
+    else {
+        return Ok(None);
+    };
+    if rel_bytes.len() != 2 {
+        return Ok(None);
+    }
+    let rel_ticks = i16::from_be_bytes([rel_bytes[0], rel_bytes[1]]) as i64;
+    let Some(payload) = raw.get(track_vint_len.saturating_add(3)..) else {
+        return Ok(None);
+    };
     let decompressed = decompress_subtitle_payload(payload, track.compression.as_ref())?;
-    let abs_ticks = (cluster_ts_ticks as i64).saturating_add(rel_ticks).max(0) as u64;
-    let start_ms = ticks_to_ms(abs_ticks, timestamp_scale_ns).unwrap_or(0) as i64;
+    let abs_ticks = (i128::from(cluster_ts_ticks) + i128::from(rel_ticks))
+        .clamp(0, i128::from(u64::MAX)) as u64;
+    let start_ms = ticks_to_ms(abs_ticks, timestamp_scale_ns)
+        .unwrap_or(0)
+        .min(i64::MAX as u64) as i64;
     let dur_ms = duration_ticks
         .and_then(|d| ticks_to_ms(d, timestamp_scale_ns))
         .unwrap_or(LAST_MKV_CUE_ESTIMATED_MS as u64)
-        .max(1) as i64;
+        .max(1)
+        .min(i64::MAX as u64) as i64;
     let text = SubtitleCharsetDetector::decode(&decompressed, track.language.as_deref());
     Ok(Some(MkvSubtitleBlock {
         track_number: track_num,
@@ -657,8 +679,10 @@ fn parse_content_encodings(bytes: &[u8], start: usize, end: usize) -> Option<Mkv
                     for_each_child(bytes, child.data_start, cend, |c| match c.id {
                         ID_CONTENT_COMP_ALGO => comp_algo = read_unsigned(bytes, c),
                         ID_CONTENT_COMP_SETTINGS => {
-                            if let Some(send) = c.end_within(cend) {
-                                comp_settings = bytes[c.data_start..send].to_vec();
+                            if let Some(send) = c.end_within(cend)
+                                && let Some(slice) = bytes.get(c.data_start..send)
+                            {
+                                comp_settings = slice.to_vec();
                             }
                         }
                         _ => {}
@@ -763,7 +787,8 @@ pub fn parse_subtitle_cue_timelines(
         for_each_child(cues_bytes, cp.data_start, cp_end, |child| match child.id {
             ID_CUE_TIME => {
                 if let Some(ticks) = read_unsigned(cues_bytes, child) {
-                    cue_time_ms = ticks_to_ms(ticks, timestamp_scale_ns).map(|v| v as i64);
+                    cue_time_ms =
+                        ticks_to_ms(ticks, timestamp_scale_ns).map(|v| v.min(i64::MAX as u64) as i64);
                 }
             }
             ID_CUE_TRACK_POSITIONS => {
@@ -783,7 +808,9 @@ pub fn parse_subtitle_cue_timelines(
                         && track_meta.contains_key(&t)
                     {
                         let dur_ms = if dur_ticks > 0 {
-                            ticks_to_ms(dur_ticks, timestamp_scale_ns).unwrap_or(0) as i64
+                            ticks_to_ms(dur_ticks, timestamp_scale_ns)
+                                .unwrap_or(0)
+                                .min(i64::MAX as u64) as i64
                         } else {
                             0
                         };
@@ -829,7 +856,9 @@ fn build_default_timeline(pts: &[(i64, i64)]) -> (Vec<CueInterval>, HashSet<i64>
             if let Some(&(next_start, _)) = pts.get(i + 1)
                 && next_start > start_ms
             {
-                (next_start - start_ms).clamp(1, MAX_MKV_INTER_CUE_ESTIMATED_MS)
+                next_start
+                    .saturating_sub(start_ms)
+                    .clamp(1, MAX_MKV_INTER_CUE_ESTIMATED_MS)
             } else {
                 LAST_MKV_CUE_ESTIMATED_MS
             }
@@ -847,7 +876,7 @@ fn build_pgs_timeline(pts: &[(i64, i64)]) -> (Vec<CueInterval>, HashSet<i64>) {
         .iter()
         .filter(|&&(_, d)| d >= PGS_MIN_EXPLICIT_DIALOGUE_MS)
         .count();
-    if explicit_count * 4 >= pts.len() * 3 {
+    if explicit_count.saturating_mul(4) >= pts.len().saturating_mul(3) {
         return build_default_timeline(pts);
     }
     let mut cues = Vec::with_capacity(pts.len() / 2 + 4);
@@ -855,11 +884,14 @@ fn build_pgs_timeline(pts: &[(i64, i64)]) -> (Vec<CueInterval>, HashSet<i64>) {
     let mut run_start = 0usize;
     while run_start < pts.len() {
         let mut run_end = run_start;
-        while run_end + 1 < pts.len() && pts[run_end + 1].0 - pts[run_end].0 <= PGS_SILENCE_BOUNDARY_MS
+        while run_end + 1 < pts.len()
+            && pts[run_end + 1].0.saturating_sub(pts[run_end].0) <= PGS_SILENCE_BOUNDARY_MS
         {
             run_end += 1;
         }
-        emit_pgs_run(&pts[run_start..=run_end], &mut cues, &mut estimated);
+        if let Some(run) = pts.get(run_start..=run_end) {
+            emit_pgs_run(run, &mut cues, &mut estimated);
+        }
         run_start = run_end + 1;
     }
     (cues, estimated)
@@ -879,9 +911,9 @@ fn emit_pgs_run(run: &[(i64, i64)], out: &mut Vec<CueInterval>, estimated: &mut 
         return;
     }
     if len.is_multiple_of(2)
-        && run
-            .chunks_exact(2)
-            .all(|pair| (PGS_MIN_DISPLAY_MS..=PGS_MAX_DISPLAY_MS).contains(&(pair[1].0 - pair[0].0)))
+        && run.chunks_exact(2).all(|pair| {
+            (PGS_MIN_DISPLAY_MS..=PGS_MAX_DISPLAY_MS).contains(&pair[1].0.saturating_sub(pair[0].0))
+        })
     {
         for pair in run.chunks_exact(2) {
             let s = pair[0].0;
@@ -904,7 +936,7 @@ fn emit_pgs_run(run: &[(i64, i64)], out: &mut Vec<CueInterval>, estimated: &mut 
     let mut prev_on_replace = vec![false; len];
     cost_on[0] = 0.0;
     for k in 1..len {
-        let dt = run[k].0 - run[k - 1].0;
+        let dt = run[k].0.saturating_sub(run[k - 1].0);
         let penalty = pgs_duration_penalty(dt);
         if cost_on[k - 1].is_finite() && dt <= PGS_MAX_DISPLAY_MS {
             let c = cost_on[k - 1] + penalty;
@@ -914,8 +946,8 @@ fn emit_pgs_run(run: &[(i64, i64)], out: &mut Vec<CueInterval>, estimated: &mut 
             }
         }
         if k >= 2 && cost_on[k - 2].is_finite() {
-            let dt_update = run[k - 1].0 - run[k - 2].0;
-            let dt_total = run[k].0 - run[k - 2].0;
+            let dt_update = run[k - 1].0.saturating_sub(run[k - 2].0);
+            let dt_total = run[k].0.saturating_sub(run[k - 2].0);
             if dt_update < 300 && (PGS_MIN_DISPLAY_MS..=PGS_MAX_DISPLAY_MS).contains(&dt_total) {
                 let c = cost_on[k - 2] + 0.6 + pgs_duration_penalty(dt_total);
                 if c < cost_off[k] {
@@ -944,7 +976,9 @@ fn emit_pgs_run(run: &[(i64, i64)], out: &mut Vec<CueInterval>, estimated: &mut 
     if !cost_off[len - 1].is_finite() {
         for k in 0..len - 1 {
             let s = run[k].0;
-            let e = run[k + 1].0.min(s + MAX_MKV_INTER_CUE_ESTIMATED_MS);
+            let e = run[k + 1]
+                .0
+                .min(s.saturating_add(MAX_MKV_INTER_CUE_ESTIMATED_MS));
             if e > s {
                 out.push(CueInterval::new(s, e, ""));
             }
@@ -1050,7 +1084,7 @@ fn extract_from_initial(
     if end > initial.len() {
         return None;
     }
-    Some(initial[start..end].to_vec())
+    initial.get(start..end).map(|s| s.to_vec())
 }
 
 async fn fetch_element_at<S: RangeSource>(
@@ -1099,7 +1133,7 @@ async fn fetch_element_at<S: RangeSource>(
     }
     let total_usize = total_size as usize;
     if total_usize <= probe.bytes.len() {
-        return Ok(Some(probe.bytes[..total_usize].to_vec()));
+        return Ok(probe.bytes.get(..total_usize).map(|s| s.to_vec()));
     }
     let needed = (total_usize - probe.bytes.len()) as u64;
     if needed > source.remaining_bytes() {
@@ -1109,14 +1143,17 @@ async fn fetch_element_at<S: RangeSource>(
     combined.extend_from_slice(&probe.bytes);
     while combined.len() < total_usize {
         let want = total_usize - combined.len();
-        let chunk = source
-            .fetch_range(abs_pos + combined.len() as u64, want)
-            .await?;
+        let Some(next_pos) = abs_pos.checked_add(combined.len() as u64) else {
+            return Ok(None);
+        };
+        let chunk = source.fetch_range(next_pos, want).await?;
         if chunk.bytes.is_empty() {
             return Ok(None);
         }
         let take = chunk.bytes.len().min(want);
-        combined.extend_from_slice(&chunk.bytes[..take]);
+        if let Some(slice) = chunk.bytes.get(..take) {
+            combined.extend_from_slice(slice);
+        }
     }
     Ok(Some(combined))
 }
@@ -1141,7 +1178,7 @@ async fn find_cues_near_eof<S: RangeSource>(
     let tail = source.fetch_range(start, tail_len).await?;
     let cues_sig = [0x1Cu8, 0x53, 0xBB, 0x6B];
     for idx in (0..=tail.bytes.len().saturating_sub(cues_sig.len())).rev() {
-        if tail.bytes[idx..idx + 4] != cues_sig {
+        if tail.bytes.get(idx..idx + 4) != Some(cues_sig.as_slice()) {
             continue;
         }
         let Some(elem) = read_ebml_element(&tail.bytes, idx, tail.bytes.len()) else {
@@ -1150,7 +1187,9 @@ async fn find_cues_near_eof<S: RangeSource>(
         if elem.id != ID_CUES || elem.size.is_none() {
             continue;
         }
-        let abs = start + idx as u64;
+        let Some(abs) = start.checked_add(idx as u64) else {
+            continue;
+        };
         let bytes = match extract_from_initial(&tail.bytes, idx as u64, ID_CUES, MAX_CUES_BYTES) {
             Some(b) => Some(b),
             None => fetch_element_at(source, abs, ID_CUES, MAX_CUES_BYTES, total_length).await?,
@@ -1197,7 +1236,7 @@ fn read_unsigned(bytes: &[u8], elem: EbmlElement) -> Option<u64> {
         return None;
     }
     let mut val = 0u64;
-    for &b in &bytes[elem.data_start..end] {
+    for &b in bytes.get(elem.data_start..end)? {
         val = (val << 8) | u64::from(b);
     }
     Some(val)
@@ -1218,7 +1257,7 @@ fn read_utf8(bytes: &[u8], elem: EbmlElement) -> Option<String> {
     if end > bytes.len() {
         return None;
     }
-    let s = std::str::from_utf8(&bytes[elem.data_start..end]).ok()?;
+    let s = std::str::from_utf8(bytes.get(elem.data_start..end)?).ok()?;
     Some(s.trim_end_matches('\0').to_owned())
 }
 
@@ -1247,4 +1286,65 @@ fn fallback_track_label(track: &MkvSubtitleTrack) -> String {
         " [Full]"
     };
     format!("{lang}{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{
+        MkvSubtitleTrack, decode_block, parse_subtitle_cue_timelines, read_ebml_element,
+        ticks_to_ms,
+    };
+
+    #[test]
+    fn mkv_handles_u64_max_timecodes_and_truncated_slices() {
+        assert_eq!(ticks_to_ms(u64::MAX, u64::MAX), None);
+        assert_eq!(ticks_to_ms(u64::MAX, 1_000_000), Some(u64::MAX));
+        assert!(read_ebml_element(&[0x1A], 0, 1).is_none());
+        assert!(read_ebml_element(&[0x1A, 0x45], 0, 5).is_none());
+
+        let track = MkvSubtitleTrack {
+            number: 1,
+            name: None,
+            language: Some("eng".to_owned()),
+            language_ietf: None,
+            codec_id: None,
+            is_default: true,
+            forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            text_descriptions: false,
+            commentary: false,
+            compression: None,
+        };
+        let mut tracks = HashMap::new();
+        tracks.insert(1u64, &track);
+
+        // Track 1 (0x81), positive relative offset +10 ticks, flags 0x00, payload "hi".
+        let raw_block = [0x81u8, 0x00, 0x0A, 0x00, b'h', b'i'];
+        let blk = decode_block(&raw_block, u64::MAX, Some(u64::MAX), 1_000_000, &tracks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(blk.cue.start_ms, i64::MAX);
+        assert_eq!(blk.cue.end_ms, i64::MAX);
+
+        // Build Cues -> CuePoint -> CueTime(u64::MAX) + CueTrackPositions -> CueTrack(1).
+        let cue_time = [0xB3u8, 0x88, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let cue_track = [0xF7u8, 0x81, 0x01];
+        let mut cue_tp = vec![0xB7u8, 0x80 | cue_track.len() as u8];
+        cue_tp.extend_from_slice(&cue_track);
+        let mut cp_body = Vec::new();
+        cp_body.extend_from_slice(&cue_time);
+        cp_body.extend_from_slice(&cue_tp);
+        let mut cp = vec![0xBBu8, 0x80 | cp_body.len() as u8];
+        cp.extend_from_slice(&cp_body);
+        let mut cues = vec![0x1Cu8, 0x53, 0xBB, 0x6B, 0x80 | cp.len() as u8];
+        cues.extend_from_slice(&cp);
+
+        let parsed = parse_subtitle_cue_timelines(&cues, &[track], 1_000_000);
+        let (list, _) = parsed.get(&1).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].start_ms, i64::MAX);
+    }
 }

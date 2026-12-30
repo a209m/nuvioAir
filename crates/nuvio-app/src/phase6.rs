@@ -908,7 +908,11 @@ impl AppFacade {
         let _install_guard = self.p2p_install_lock.lock().await;
         let artifact = current_platform_artifact().map_err(|e| AppError::Platform(e.to_string()))?;
 
-        let env_url = std::env::var("NUVIO_P2P_PACK_URL").ok();
+        let env_url = if cfg!(any(test, debug_assertions)) {
+            std::env::var("NUVIO_P2P_PACK_URL").ok()
+        } else {
+            None
+        };
         let has_env_override = env_url.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         if has_env_override {
@@ -1745,7 +1749,7 @@ impl AppFacade {
             .addresses
             .iter()
             .any(|a| a.uri == trimmed_addr);
-        if !allowed_addr && !srv.addresses.is_empty() {
+        if !allowed_addr {
             return Err(AppError::InvalidArgument(
                 "selected Plex server address is not in authorized resource list".to_owned(),
             ));
@@ -2007,28 +2011,53 @@ impl AppFacade {
         })
     }
 
+    fn ensure_download_owned_by_active_profile(&self, id: &str) -> Result<(), AppError> {
+        let active = self.active_profile_index();
+        let found = self
+            .download_store
+            .list(active)?
+            .into_iter()
+            .any(|item| item.id == id);
+        if !found {
+            return Err(AppError::NotFound(format!(
+                "download '{id}' not found for active profile"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn downloads_pause(&self, id: &str) -> Result<Vec<DownloadItem>, AppError> {
-        self.download_engine.pause(id.trim()).await?;
+        let id = id.trim();
+        self.ensure_download_owned_by_active_profile(id)?;
+        self.download_engine.pause(id).await?;
         self.downloads_list()
     }
 
     pub async fn downloads_resume(&self, id: &str) -> Result<Vec<DownloadItem>, AppError> {
-        self.download_engine.resume(id.trim()).await?;
+        let id = id.trim();
+        self.ensure_download_owned_by_active_profile(id)?;
+        self.download_engine.resume(id).await?;
         self.downloads_list()
     }
 
     pub async fn downloads_retry(&self, id: &str) -> Result<Vec<DownloadItem>, AppError> {
-        self.download_engine.resume(id.trim()).await?;
+        let id = id.trim();
+        self.ensure_download_owned_by_active_profile(id)?;
+        self.download_engine.resume(id).await?;
         self.downloads_list()
     }
 
     pub async fn downloads_cancel(&self, id: &str) -> Result<Vec<DownloadItem>, AppError> {
-        self.download_engine.cancel(id.trim()).await?;
+        let id = id.trim();
+        self.ensure_download_owned_by_active_profile(id)?;
+        self.download_engine.cancel(id).await?;
         self.downloads_list()
     }
 
     pub async fn downloads_remove(&self, id: &str) -> Result<Vec<DownloadItem>, AppError> {
-        self.download_engine.remove(id.trim()).await?;
+        let id = id.trim();
+        self.ensure_download_owned_by_active_profile(id)?;
+        self.download_engine.remove(id).await?;
         self.downloads_list()
     }
 
@@ -2090,10 +2119,12 @@ impl AppFacade {
             eng.force_shutdown();
         }
         let engine = Arc::clone(&self.download_engine);
-        if let Ok(items) = self.download_store.list(self.active_profile_index()) {
-            for item in items {
-                if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Queued {
-                    let _ = engine.pause(&item.id).await;
+        for profile_index in 1..=6 {
+            if let Ok(items) = self.download_store.list(profile_index) {
+                for item in items {
+                    if item.status == DownloadStatus::Downloading || item.status == DownloadStatus::Queued {
+                        let _ = engine.pause(&item.id).await;
+                    }
                 }
             }
         }

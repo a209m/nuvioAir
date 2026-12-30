@@ -707,7 +707,8 @@ where
                 continue;
             };
             let dedup_key = format!(
-                "{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}",
+                show.content_id,
                 show.name.to_ascii_lowercase(),
                 episode.season,
                 episode.episode,

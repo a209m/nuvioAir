@@ -1317,3 +1317,61 @@ async fn cheerio_dispose_and_tier_doc_caps_work_in_quickjs() {
     assert_eq!(std_v["d3AfterDisposeAndLoad"], json!("3"));
     assert_eq!(std_v["d4AfterDisposeAndLoad"], json!("4"));
 }
+
+#[tokio::test]
+async fn cached_bytecode_executes_async_promises_without_uaf() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        function deferredLabel(tag, n) {
+            return Promise.resolve(tag).then(function(t) {
+                return __plugin_sleep(2).then(function() {
+                    var pad = [];
+                    for (var i = 0; i < 64; i++) {
+                        pad.push("chunk-" + t + "-" + i + "-" + n);
+                    }
+                    return t + ":" + pad.length + ":" + n;
+                });
+            });
+        }
+
+        module.exports.getStreams = async function(tmdbId, mediaType, season, episode) {
+            var a = await deferredLabel("alpha", tmdbId);
+            var b = await deferredLabel("beta", mediaType + "-" + season + "-" + episode);
+            var combined = await Promise.all([
+                deferredLabel("one", tmdbId),
+                deferredLabel("two", episode)
+            ]);
+            return [{
+                title: JSON.stringify({ a: a, b: b, combined: combined }),
+                url: "https://example.test/async-cached-" + tmdbId
+            }];
+        };
+    "#;
+
+    let opts = PluginExecutionOptions {
+        respect_search_pause: false,
+        ..Default::default()
+    };
+    for run in 0..5i64 {
+        let id = format!("{}", 600 + run);
+        let ep = run + 1;
+        let args = PluginCallArgs {
+            tmdb_id: &id,
+            media_type: "tv",
+            season: Some(1),
+            episode: Some(ep),
+        };
+        let res = rt
+            .execute_plugin("async-bytecode-uaf", code, "{}", args, opts.clone())
+            .await
+            .expect("cached bytecode async execution must succeed without UAF");
+        let v: Value = serde_json::from_str(&res[0].title).unwrap();
+        assert_eq!(v["a"], json!(format!("alpha:64:{id}")));
+        assert_eq!(v["b"], json!(format!("beta:64:tv-1-{ep}")));
+        assert_eq!(
+            v["combined"],
+            json!([format!("one:64:{id}"), format!("two:64:{ep}")])
+        );
+        assert_eq!(res[0].url, format!("https://example.test/async-cached-{id}"));
+    }
+}

@@ -620,6 +620,13 @@ fn mpris_state_os_media_controls_and_keep_awake_round_trip() {
     assert_eq!(mpris.set_volume(1.5), Some(MediaControlCommand::SetVolume(1.0)));
     assert_eq!(mpris.rate(), 1.25);
     assert_eq!(mpris.set_rate(10.0), mpris.maximum_rate());
+    assert_eq!(
+        mpris.set_rate_command(1.5),
+        Some(MediaControlCommand::SetRate(1.5))
+    );
+    assert_eq!(mpris.set_rate_command(f64::NAN), None);
+    assert_eq!(mpris.seek(500), None);
+    assert_eq!(mpris.seek(0), None);
     assert_eq!(mpris.seek(10_000_000), Some(MediaControlCommand::SeekRelativeMs(10_000)));
     assert_eq!(mpris.position_us(), 70_000_000);
     assert_eq!(

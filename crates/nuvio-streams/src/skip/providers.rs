@@ -330,8 +330,13 @@ impl SkipProviderClient {
         let Some(base) = self.introdb_base_url.as_deref().filter(|s| !s.is_empty()) else {
             return Ok(Vec::new());
         };
-        let url = format!("{base}/segments?imdb_id={imdb_id}&season={season}&episode={episode}");
-        let body = self.get_text(&url).await?;
+        let mut url = url::Url::parse(&format!("{base}/segments"))
+            .map_err(|e| AppError::InvalidArgument(format!("invalid introdb URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("imdb_id", imdb_id)
+            .append_pair("season", &season.to_string())
+            .append_pair("episode", &episode.to_string());
+        let body = self.get_text(url.as_str()).await?;
         let parsed: IntroDbSegmentsResponse = serde_json::from_str(&body)?;
         Ok(parsed.series_skip_intervals())
     }
@@ -424,11 +429,22 @@ impl SkipProviderClient {
         } else {
             0.0
         };
-        let url = format!(
-            "{}/skip-times/{mal_id}/{episode}?types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed&episodeLength={length}",
-            self.aniskip_base_url
-        );
-        let body = self.get_text(&url).await?;
+        let mut url = url::Url::parse(&format!(
+            "{}/skip-times",
+            self.aniskip_base_url.trim_end_matches('/')
+        ))
+        .map_err(|e| AppError::InvalidArgument(format!("invalid aniskip URL: {e}")))?;
+        if let Ok(mut segs) = url.path_segments_mut() {
+            segs.push(mal_id).push(&episode.to_string());
+        }
+        url.query_pairs_mut()
+            .append_pair("types", "op")
+            .append_pair("types", "ed")
+            .append_pair("types", "recap")
+            .append_pair("types", "mixed-op")
+            .append_pair("types", "mixed-ed")
+            .append_pair("episodeLength", &length.to_string());
+        let body = self.get_text(url.as_str()).await?;
         let parsed: AniSkipResponse = serde_json::from_str(&body)?;
         if !parsed.found {
             return Ok(Vec::new());
@@ -533,7 +549,13 @@ impl SkipProviderClient {
         client_id: &str,
         anilist_id: &str,
     ) -> Result<Vec<String>, AppError> {
-        if let Some(cached) = self.animeskip_show_id_cache.lock().unwrap().get(anilist_id).cloned() {
+        if let Some(cached) = self
+            .animeskip_show_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(anilist_id)
+            .cloned()
+        {
             return Ok(if cached == NO_ID_SENTINEL {
                 Vec::new()
             } else {
@@ -553,7 +575,10 @@ impl SkipProviderClient {
             .into_iter()
             .map(|s| s.id)
             .collect();
-        let mut cache = self.animeskip_show_id_cache.lock().unwrap();
+        let mut cache = self
+            .animeskip_show_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if show_ids.len() == 1 {
             cache.put(anilist_id.to_owned(), show_ids[0].clone());
         } else if show_ids.is_empty() {
@@ -576,16 +601,34 @@ impl SkipProviderClient {
             Some(hint) => format!("{source}:{id}:{hint}"),
             None => format!("{source}:{id}"),
         };
-        if let Some(cached) = self.simkl_ids_cache.lock().unwrap().get(&cache_key).cloned() {
+        if let Some(cached) = self
+            .simkl_ids_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
             return Ok(cached);
         }
 
-        let common = format!("client_id={client_id}&app-name=NuvioMobile&app-version=1.0");
-        let search_url = format!("{}/search/id?{source}={id}&{common}", self.simkl_base_url);
-        let search_text = self.get_text(&search_url).await?;
+        let mut search_url = url::Url::parse(&format!(
+            "{}/search/id",
+            self.simkl_base_url.trim_end_matches('/')
+        ))
+        .map_err(|e| AppError::InvalidArgument(format!("invalid simkl URL: {e}")))?;
+        search_url
+            .query_pairs_mut()
+            .append_pair(source, id)
+            .append_pair("client_id", client_id)
+            .append_pair("app-name", "NuvioMobile")
+            .append_pair("app-version", "1.0");
+        let search_text = self.get_text(search_url.as_str()).await?;
         let results: Vec<Value> = serde_json::from_str(&search_text)?;
         if results.is_empty() {
-            self.simkl_ids_cache.lock().unwrap().put(cache_key, None);
+            self.simkl_ids_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(cache_key, None);
             return Ok(None);
         }
 
@@ -595,7 +638,10 @@ impl SkipProviderClient {
             .and_then(|ids| ids.get("simkl"))
             .and_then(Value::as_i64)
         else {
-            self.simkl_ids_cache.lock().unwrap().put(cache_key, None);
+            self.simkl_ids_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(cache_key, None);
             return Ok(None);
         };
         let raw_type = matched
@@ -608,11 +654,11 @@ impl SkipProviderClient {
             _ => "anime",
         };
         let resolved = self
-            .fetch_simkl_details(simkl_id, media_type, &common)
+            .fetch_simkl_details(simkl_id, media_type, client_id)
             .await?;
         self.simkl_ids_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put(cache_key, resolved.clone());
         Ok(resolved)
     }
@@ -644,12 +690,13 @@ impl SkipProviderClient {
         let Some(client_id) = self.simkl_client_id.as_deref() else {
             return Ok(Some(base));
         };
-        let common = format!("client_id={client_id}&app-name=NuvioMobile&app-version=1.0");
         let season_simkl_id = self
-            .resolve_season_simkl_id(base.simkl_id, &base.media_type, tvdb_season, &common)
+            .resolve_season_simkl_id(base.simkl_id, &base.media_type, tvdb_season, client_id)
             .await?;
         if let Some(sid) = season_simkl_id.filter(|&s| s != base.simkl_id)
-            && let Some(sibling) = self.fetch_simkl_details(sid, &base.media_type, &common).await?
+            && let Some(sibling) = self
+                .fetch_simkl_details(sid, &base.media_type, client_id)
+                .await?
         {
             return Ok(Some(sibling));
         }
@@ -661,17 +708,28 @@ impl SkipProviderClient {
         simkl_id: i64,
         media_type: &str,
     ) -> Result<Vec<SimklEpisodeMapping>, AppError> {
-        if let Some(cached) = self.simkl_episode_cache.lock().unwrap().get(&simkl_id).cloned() {
+        if let Some(cached) = self
+            .simkl_episode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&simkl_id)
+            .cloned()
+        {
             return Ok(cached);
         }
         let Some(client_id) = self.simkl_client_id.as_deref() else {
             return Ok(Vec::new());
         };
-        let url = format!(
-            "{}/{media_type}/episodes/{simkl_id}?client_id={client_id}&app-name=NuvioMobile&app-version=1.0",
-            self.simkl_base_url
-        );
-        let text = self.get_text(&url).await?;
+        let mut url = url::Url::parse(self.simkl_base_url.trim_end_matches('/'))
+            .map_err(|e| AppError::InvalidArgument(format!("invalid simkl URL: {e}")))?;
+        if let Ok(mut segs) = url.path_segments_mut() {
+            segs.push(media_type).push("episodes").push(&simkl_id.to_string());
+        }
+        url.query_pairs_mut()
+            .append_pair("client_id", client_id)
+            .append_pair("app-name", "NuvioMobile")
+            .append_pair("app-version", "1.0");
+        let text = self.get_text(url.as_str()).await?;
         let episodes: Vec<Value> = serde_json::from_str(&text)?;
         let mapping: Vec<SimklEpisodeMapping> = episodes
             .iter()
@@ -691,7 +749,7 @@ impl SkipProviderClient {
             .collect();
         self.simkl_episode_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put(simkl_id, mapping.clone());
         Ok(mapping)
     }
@@ -701,12 +759,12 @@ impl SkipProviderClient {
         parent_simkl_id: i64,
         media_type: &str,
         tvdb_season: i32,
-        common: &str,
+        client_id: &str,
     ) -> Result<Option<i64>, AppError> {
         if let Some(cached) = self
             .simkl_season_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&parent_simkl_id)
             .cloned()
         {
@@ -715,11 +773,17 @@ impl SkipProviderClient {
                 .find(|s| s.tvdb_season == tvdb_season)
                 .map(|s| s.simkl_id));
         }
-        let url = format!(
-            "{}/{media_type}/{parent_simkl_id}?extended=full_anime_seasons&{common}",
-            self.simkl_base_url
-        );
-        let text = self.get_text(&url).await?;
+        let mut url = url::Url::parse(self.simkl_base_url.trim_end_matches('/'))
+            .map_err(|e| AppError::InvalidArgument(format!("invalid simkl URL: {e}")))?;
+        if let Ok(mut segs) = url.path_segments_mut() {
+            segs.push(media_type).push(&parent_simkl_id.to_string());
+        }
+        url.query_pairs_mut()
+            .append_pair("extended", "full_anime_seasons")
+            .append_pair("client_id", client_id)
+            .append_pair("app-name", "NuvioMobile")
+            .append_pair("app-version", "1.0");
+        let text = self.get_text(url.as_str()).await?;
         let details: Value = serde_json::from_str(&text)?;
         let Some(entries) = details
             .get("mapped_tvdb_seasons")
@@ -744,7 +808,7 @@ impl SkipProviderClient {
             .map(|s| s.simkl_id);
         self.simkl_season_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put(parent_simkl_id, seasons);
         Ok(found)
     }
@@ -753,13 +817,19 @@ impl SkipProviderClient {
         &self,
         simkl_id: i64,
         media_type: &str,
-        common: &str,
+        client_id: &str,
     ) -> Result<Option<ResolvedSimklIds>, AppError> {
-        let url = format!(
-            "{}/{media_type}/{simkl_id}?extended=full&{common}",
-            self.simkl_base_url
-        );
-        let text = self.get_text(&url).await?;
+        let mut url = url::Url::parse(self.simkl_base_url.trim_end_matches('/'))
+            .map_err(|e| AppError::InvalidArgument(format!("invalid simkl URL: {e}")))?;
+        if let Ok(mut segs) = url.path_segments_mut() {
+            segs.push(media_type).push(&simkl_id.to_string());
+        }
+        url.query_pairs_mut()
+            .append_pair("extended", "full")
+            .append_pair("client_id", client_id)
+            .append_pair("app-name", "NuvioMobile")
+            .append_pair("app-version", "1.0");
+        let text = self.get_text(url.as_str()).await?;
         let details: Value = serde_json::from_str(&text)?;
         let ids = details.get("ids").and_then(Value::as_object);
         let str_id = |key: &str| {
@@ -787,10 +857,22 @@ impl SkipProviderClient {
     }
 
     pub fn clear_cache(&self) {
-        self.animeskip_show_id_cache.lock().unwrap().clear();
-        self.simkl_ids_cache.lock().unwrap().clear();
-        self.simkl_episode_cache.lock().unwrap().clear();
-        self.simkl_season_cache.lock().unwrap().clear();
+        self.animeskip_show_id_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.simkl_ids_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.simkl_episode_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.simkl_season_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     async fn get_text(&self, url: &str) -> Result<String, AppError> {
@@ -818,7 +900,15 @@ impl SkipProviderClient {
 }
 
 pub fn introdb_movie_segments_url(base_url: &str, imdb_id: &str) -> String {
-    format!("{}/segments?imdb_id={imdb_id}&is_movie=true", base_url.trim_end_matches('/'))
+    let base = format!("{}/segments", base_url.trim_end_matches('/'));
+    if let Ok(mut url) = url::Url::parse(&base) {
+        url.query_pairs_mut()
+            .append_pair("imdb_id", imdb_id)
+            .append_pair("is_movie", "true");
+        url.to_string()
+    } else {
+        format!("{base}?imdb_id={}&is_movie=true", percent_encoding::utf8_percent_encode(imdb_id, percent_encoding::NON_ALPHANUMERIC))
+    }
 }
 
 fn segment_to_interval(seg: Option<&IntroDbSegment>, interval_type: &str) -> Option<SkipInterval> {

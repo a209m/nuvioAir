@@ -178,18 +178,23 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
     }
   };
 
+  let patchPolicySeq = 0;
+
   const patchPolicy = async (patch: TrackerSyncSettingsPatch) => {
     const cur = status();
     if (!cur) return;
-    setStatus({ ...cur, sync_settings: { ...cur.sync_settings, ...patch } });
+    const seq = ++patchPolicySeq;
+    const prevSettings = cur.sync_settings;
+    setStatus({ ...cur, sync_settings: { ...prevSettings, ...patch } });
     setError(null);
     try {
       const saved = await trackersSetSettings(patch);
-      if (!disposed) {
+      if (!disposed && seq === patchPolicySeq) {
         setStatus((prev) => (prev ? { ...prev, sync_settings: saved } : prev));
       }
     } catch (err) {
-      if (!disposed) {
+      if (!disposed && seq === patchPolicySeq) {
+        setStatus((prev) => (prev ? { ...prev, sync_settings: prevSettings } : prev));
         setError(normalizeError(err));
         await refresh();
       }
@@ -592,7 +597,21 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
                       step={1}
                       aria-label="Local completion threshold"
                       value={Math.max(90, st().sync_settings.local_completion_percent)}
-                      onInput={(e) =>
+                      onInput={(e) => {
+                        const val = Math.max(90, Number(e.currentTarget.value));
+                        setStatus((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                sync_settings: {
+                                  ...prev.sync_settings,
+                                  local_completion_percent: val,
+                                },
+                              }
+                            : prev,
+                        );
+                      }}
+                      onChange={(e) =>
                         void patchPolicy({
                           local_completion_percent: Math.max(90, Number(e.currentTarget.value)),
                         })
@@ -618,7 +637,21 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
                       step={1}
                       aria-label="Tracker completion threshold"
                       value={st().sync_settings.tracker_completion_percent}
-                      onInput={(e) =>
+                      onInput={(e) => {
+                        const val = Number(e.currentTarget.value);
+                        setStatus((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                sync_settings: {
+                                  ...prev.sync_settings,
+                                  tracker_completion_percent: val,
+                                },
+                              }
+                            : prev,
+                        );
+                      }}
+                      onChange={(e) =>
                         void patchPolicy({
                           tracker_completion_percent: Number(e.currentTarget.value),
                         })

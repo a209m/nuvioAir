@@ -9,7 +9,7 @@
 #
 # Env knobs:
 #   SHADER_COMPILER=glslang|shaderc  (default: glslang)
-#   STRICT_SHA256=0|1                (default: 0 locally; set 1 in release CI with pinned *_SHA256 digests)
+#   STRICT_SHA256=0|1                (default: 1; pass STRICT_SHA256=0 only during bootstrap digest discovery)
 
 set -euo pipefail
 

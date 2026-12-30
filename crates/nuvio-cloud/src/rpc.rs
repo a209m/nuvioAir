@@ -1267,6 +1267,17 @@ impl SupabaseClient {
         media: &PartyMedia,
         playback: Option<&PartyPlayback>,
     ) -> Result<PartySnapshot, SupabaseError> {
+        self.rpc_watch_party_create_with_limit(identity, media, playback, None)
+            .await
+    }
+
+    pub async fn rpc_watch_party_create_with_limit(
+        &self,
+        identity: &PartyIdentity,
+        media: &PartyMedia,
+        playback: Option<&PartyPlayback>,
+        max_members: Option<i32>,
+    ) -> Result<PartySnapshot, SupabaseError> {
         let mut obj = identity_map(identity);
         obj.insert("p_media".to_owned(), serde_json::to_value(media)?);
         obj.insert(
@@ -1276,6 +1287,9 @@ impl SupabaseClient {
                 None => Value::Null,
             },
         );
+        if let Some(limit) = max_members {
+            obj.insert("p_max_members".to_owned(), json!(limit));
+        }
         self.party_call_with_profile("watch_party_create", identity.profile_index, obj)
             .await
     }

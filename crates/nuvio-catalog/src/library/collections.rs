@@ -748,7 +748,7 @@ impl CollectionStore {
     pub fn load_collections(&self, profile_index: i64) -> Result<Vec<CollectionModel>, AppError> {
         let raw = self.load_raw_json(profile_index)?;
         let decoded: Vec<CollectionModel> =
-            serde_json::from_value(raw).unwrap_or_default();
+            serde_json::from_value(raw).map_err(AppError::Serialization)?;
         Ok(enforce_pinned_collections_at_top(&deduplicate_by_id(decoded)))
     }
 
@@ -781,7 +781,7 @@ impl CollectionStore {
     pub fn export_json(&self, profile_index: i64) -> Result<String, AppError> {
         let raw = self.load_raw_json(profile_index)?;
         let collections: Vec<CollectionModel> =
-            serde_json::from_value(raw.clone()).unwrap_or_default();
+            serde_json::from_value(raw.clone()).map_err(AppError::Serialization)?;
         Ok(export_collections_json(&raw, &collections))
     }
 

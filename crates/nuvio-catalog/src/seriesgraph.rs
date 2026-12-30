@@ -194,9 +194,9 @@ impl ImdbEpisodeRatingsRepository {
             return Ok(Vec::new());
         }
 
-        let cache_key = match normalized_imdb.as_deref() {
-            Some(imdb) => format!("imdb:{imdb}"),
-            None => format!("tmdb:{}", normalized_tmdb.expect("checked above")),
+        let cache_key = match normalized_tmdb {
+            Some(id) => format!("tmdb:{id}"),
+            None => format!("imdb:{}", normalized_imdb.as_deref().expect("checked above")),
         };
 
         if let Some(hit) = self.cache.get(&cache_key) {
@@ -271,6 +271,7 @@ impl ImdbEpisodeRatingsRepository {
 
                     let client = self.client.clone();
                     let cache = self.cache.clone();
+                    let negative_cache = self.negative_cache.clone();
                     let in_flight = self.in_flight.clone();
                     let key = cache_key.clone();
 
@@ -285,14 +286,30 @@ impl ImdbEpisodeRatingsRepository {
                         let result: FlightResult = match resolved_tmdb {
                             Some(tid) => match client.get_season_ratings(tid).await {
                                 Ok(payload) => Ok(to_external_ratings(payload)),
+                                Err(AppError::Http { status: 404, .. }) => {
+                                    negative_cache.insert(key.clone(), ());
+                                    if key != format!("tmdb:{tid}") {
+                                        negative_cache.insert(format!("tmdb:{tid}"), ());
+                                    }
+                                    Ok(Vec::new())
+                                }
                                 Err(err) => Err(err.to_string()),
                             },
                             None => Err("unable to resolve TMDB ID for SeriesGraph lookup".to_owned()),
                         };
 
                         if let Ok(ref episodes) = result {
-                            // Insert into 30m TTL cache BEFORE evicting key from in-flight map.
-                            cache.insert(key, episodes.clone());
+                            // Cache positive hits under canonical `tmdb:{id}` and request key
+                            // BEFORE evicting key from in-flight map.
+                            if !episodes.is_empty() {
+                                if let Some(tid) = resolved_tmdb {
+                                    let canonical = format!("tmdb:{tid}");
+                                    if key != canonical {
+                                        cache.insert(canonical, episodes.clone());
+                                    }
+                                }
+                                cache.insert(key, episodes.clone());
+                            }
                         }
                         guard.remove_now();
                         let _ = tx.send(Some(result));
@@ -435,13 +452,38 @@ pub fn align_episode_ratings(
     }
 
     let mut matches: Vec<(&DatedEpisode, &DatedEpisode)> = Vec::new();
-    for (day, same_day_addon) in addon_by_day {
-        let candidate = external_by_day
+    let mut addon_days: Vec<i64> = addon_by_day.keys().copied().collect();
+    addon_days.sort_unstable();
+    let mut used_external_days: HashSet<i64> = HashSet::new();
+    let mut matched_addon_days: HashSet<i64> = HashSet::new();
+    for &day in &addon_days {
+        let same_day_addon = &addon_by_day[&day];
+        if let Some(same_day_ext) = external_by_day
             .get(&day)
-            .or_else(|| external_by_day.get(&(day - 1)))
-            .or_else(|| external_by_day.get(&(day + 1)));
-        if let Some(same_day_ext) = candidate.filter(|ext| ext.len() == same_day_addon.len()) {
-            matches.extend(same_day_addon.into_iter().zip(same_day_ext.iter().copied()));
+            .filter(|ext| ext.len() == same_day_addon.len())
+        {
+            used_external_days.insert(day);
+            matched_addon_days.insert(day);
+            matches.extend(same_day_addon.iter().copied().zip(same_day_ext.iter().copied()));
+        }
+    }
+    for &day in &addon_days {
+        if matched_addon_days.contains(&day) {
+            continue;
+        }
+        let same_day_addon = &addon_by_day[&day];
+        for cand_day in [day - 1, day + 1] {
+            if used_external_days.contains(&cand_day) {
+                continue;
+            }
+            if let Some(same_day_ext) = external_by_day
+                .get(&cand_day)
+                .filter(|ext| ext.len() == same_day_addon.len())
+            {
+                used_external_days.insert(cand_day);
+                matches.extend(same_day_addon.iter().copied().zip(same_day_ext.iter().copied()));
+                break;
+            }
         }
     }
     build_aligned_ratings(&by_number, matches.into_iter())

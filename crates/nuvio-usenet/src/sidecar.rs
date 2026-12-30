@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use nuvio_core::{
@@ -15,13 +15,15 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::job_object::{KillOnCloseJob, attach_kill_on_close_tokio};
+use crate::job_object::{
+    KillOnCloseJob, attach_kill_on_close_tokio, configure_parent_death_signal,
+};
 use crate::models::{
     UsenetConfiguration, UsenetEngineUrls, UsenetFailureCode, UsenetFailureScope,
     UsenetMemoryProfile, UsenetPreparationError, UsenetStreamItem, UsenetSubtitle,
@@ -38,6 +40,7 @@ pub const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 pub const NZB_CACHE_DIR_NAME: &str = "usenet-nzb";
 
 /// Thin wrapper over `nuvio_core::LazyBinaryManager` for verified `nuvio-usenet` binary installs.
@@ -260,6 +263,76 @@ pub fn redact_sidecar_line(line: &str, token: &str, secrets: &[String]) -> Strin
     redact_sensitive(&cleaned)
 }
 
+fn append_unique_secrets(target: &Arc<StdRwLock<Vec<String>>>, secrets: Vec<String>) {
+    let mut guard = target.write().unwrap_or_else(|e| e.into_inner());
+    for secret in secrets {
+        if !secret.is_empty() && !guard.contains(&secret) {
+            guard.push(secret);
+        }
+    }
+}
+
+async fn read_bounded_ready_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, UsenetPreparationError> {
+    let mut buf = Vec::new();
+    let n = (&mut *reader)
+        .take(max_bytes as u64)
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|_| {
+            UsenetPreparationError::engine("Usenet engine exited or timed out before startup.")
+        })?;
+    if n == 0 {
+        return Err(UsenetPreparationError::engine(
+            "Usenet engine exited or timed out before startup.",
+        ));
+    }
+    if n == max_bytes && !buf.ends_with(b"\n") {
+        return Err(UsenetPreparationError::engine(
+            "Usenet engine sent oversized readiness record.",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        UsenetPreparationError::engine("Usenet engine sent invalid readiness record.")
+    })
+}
+
+async fn read_bounded_log_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = (&mut *reader)
+        .take(max_bytes as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n == max_bytes && !buf.ends_with(b"\n") {
+        loop {
+            buf.clear();
+            let extra = (&mut *reader)
+                .take(max_bytes as u64)
+                .read_until(b'\n', &mut buf)
+                .await?;
+            if extra == 0 || buf.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Ok(Some("[stderr line exceeded limit; dropped]".to_owned()));
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Authenticated loopback HTTP client (`127.0.0.1:<port>`, `.no_proxy()`, Bearer header only).
 #[derive(Clone)]
 pub struct SidecarHttpClient {
@@ -348,6 +421,11 @@ impl SidecarHttpClient {
         &self,
         session_id: &str,
     ) -> Result<ControlAnswer, UsenetPreparationError> {
+        if !is_valid_session_id(session_id) {
+            return Err(UsenetPreparationError::engine(
+                "Invalid Usenet session identifier.",
+            ));
+        }
         let resp = self
             .http
             .delete(format!("{}/sessions/{session_id}", self.endpoint))
@@ -363,6 +441,11 @@ impl SidecarHttpClient {
         &self,
         session_id: &str,
     ) -> Result<serde_json::Value, UsenetPreparationError> {
+        if !is_valid_session_id(session_id) {
+            return Err(UsenetPreparationError::engine(
+                "Invalid Usenet session identifier.",
+            ));
+        }
         let resp = self
             .http
             .get(format!("{}/sessions/{session_id}/diagnostics", self.endpoint))
@@ -382,6 +465,11 @@ impl SidecarHttpClient {
         original: &UsenetStreamItem,
         resp: &OpenSessionResponse,
     ) -> Result<UsenetStreamItem, UsenetPreparationError> {
+        if !is_valid_session_id(&resp.id) {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine returned invalid session identity.",
+            ));
+        }
         let stream_url = UsenetEngineUrls::stream_url(&self.endpoint, &resp.id, &resp.path);
         let mut subs = original.external_subtitles.clone();
         for sub in &resp.subtitles {
@@ -471,6 +559,7 @@ pub struct RunningSidecar {
     _job: Option<KillOnCloseJob>,
     stderr_task: Option<JoinHandle<()>>,
     stdout_task: Option<JoinHandle<()>>,
+    redact_secrets: Arc<StdRwLock<Vec<String>>>,
     pub ready: SidecarReadyRecord,
     pub token: String,
     pub client: SidecarHttpClient,
@@ -507,6 +596,7 @@ impl RunningSidecar {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        configure_parent_death_signal(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|_| UsenetPreparationError::engine("The Usenet engine could not start."))?;
@@ -521,69 +611,94 @@ impl RunningSidecar {
 
         let stderr = child.stderr.take();
         let token_for_stderr = token.clone();
-        let secrets_for_stderr = redact_secrets;
-        let stderr_task = stderr.map(|err_pipe| {
+        let shared_secrets = Arc::new(StdRwLock::new(Vec::new()));
+        append_unique_secrets(&shared_secrets, redact_secrets);
+        let secrets_for_stderr = Arc::clone(&shared_secrets);
+        let mut stderr_task = stderr.map(|err_pipe| {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(err_pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let safe = redact_sidecar_line(&line, &token_for_stderr, &secrets_for_stderr);
+                let mut reader = BufReader::new(err_pipe);
+                while let Ok(Some(line)) =
+                    read_bounded_log_line(&mut reader, MAX_READY_LINE_BYTES).await
+                {
+                    let safe = {
+                        let secrets = secrets_for_stderr
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        redact_sidecar_line(&line, &token_for_stderr, &secrets)
+                    };
                     debug!(target: "nuvio_usenet::sidecar", "{safe}");
                 }
             })
         });
 
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| UsenetPreparationError::engine("Usenet sidecar stdin unavailable."))?;
+        let Some(mut stdin) = child.stdin.take() else {
+            cleanup_failed_spawn(&mut child, None, stderr_task.take()).await;
+            return Err(UsenetPreparationError::engine("Usenet sidecar stdin unavailable."));
+        };
         let bootstrap = SidecarBootstrap::new(
             token.clone(),
             &proc_cfg.nzb_cache_dir,
             profile,
             providers,
         );
-        let bootstrap_line = format!(
-            "{}\n",
-            serde_json::to_string(&bootstrap).map_err(|_| {
-                UsenetPreparationError::engine("Failed to serialize bootstrap JSON.")
-            })?
-        );
-        stdin.write_all(bootstrap_line.as_bytes()).await.map_err(|_| {
-            UsenetPreparationError::engine("Failed to send bootstrap payload to Usenet engine.")
-        })?;
-        stdin.flush().await.map_err(|_| {
-            UsenetPreparationError::engine("Failed to flush bootstrap payload to Usenet engine.")
-        })?;
+        let bootstrap_json = match serde_json::to_string(&bootstrap) {
+            Ok(j) => j,
+            Err(_) => {
+                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+                return Err(UsenetPreparationError::engine(
+                    "Failed to serialize bootstrap JSON.",
+                ));
+            }
+        };
+        let bootstrap_line = format!("{bootstrap_json}\n");
+        if stdin.write_all(bootstrap_line.as_bytes()).await.is_err() {
+            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+            return Err(UsenetPreparationError::engine(
+                "Failed to send bootstrap payload to Usenet engine.",
+            ));
+        }
+        if stdin.flush().await.is_err() {
+            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+            return Err(UsenetPreparationError::engine(
+                "Failed to flush bootstrap payload to Usenet engine.",
+            ));
+        }
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| UsenetPreparationError::engine("Usenet sidecar stdout unavailable."))?;
+        let Some(stdout) = child.stdout.take() else {
+            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+            return Err(UsenetPreparationError::engine("Usenet sidecar stdout unavailable."));
+        };
         let mut reader = BufReader::new(stdout);
-        let mut ready_line = String::new();
         let read_res = tokio::time::timeout(
             proc_cfg.startup_timeout,
-            reader.read_line(&mut ready_line),
+            read_bounded_ready_line(&mut reader, MAX_READY_LINE_BYTES),
         )
         .await;
 
-        let ready_bytes = match read_res {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => {
-                drop(stdin);
-                let _ = child.kill().await;
+        let ready_line = match read_res {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
                 return Err(UsenetPreparationError::engine(
                     "Usenet engine exited or timed out before startup.",
                 ));
             }
         };
-        let _ = ready_bytes;
-        let ready: SidecarReadyRecord = serde_json::from_str(ready_line.trim()).map_err(|_| {
-            UsenetPreparationError::engine("Usenet engine sent invalid readiness record.")
-        })?;
+        let ready: SidecarReadyRecord = match serde_json::from_str(ready_line.trim()) {
+            Ok(r) => r,
+            Err(_) => {
+                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+                return Err(UsenetPreparationError::engine(
+                    "Usenet engine sent invalid readiness record.",
+                ));
+            }
+        };
         if ready.protocol != SIDECAR_PROTOCOL_VERSION || ready.port == 0 {
-            drop(stdin);
-            let _ = child.kill().await;
+            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
             return Err(UsenetPreparationError::engine(
                 "Usenet engine reported unsupported protocol or port.",
             ));
@@ -591,8 +706,12 @@ impl RunningSidecar {
 
         // Keep draining stdout post-ready so the child never blocks on a full stdout pipe.
         let stdout_task = Some(tokio::spawn(async move {
-            let mut sink = String::new();
-            while let Ok(n) = reader.read_line(&mut sink).await {
+            let mut sink = Vec::new();
+            while let Ok(n) = (&mut reader)
+                .take(MAX_READY_LINE_BYTES as u64)
+                .read_until(b'\n', &mut sink)
+                .await
+            {
                 if n == 0 {
                     break;
                 }
@@ -607,11 +726,16 @@ impl RunningSidecar {
             _job: job,
             stderr_task,
             stdout_task,
+            redact_secrets: shared_secrets,
             ready,
             token,
             client,
             profile,
         })
+    }
+
+    pub fn extend_redact_secrets(&self, secrets: Vec<String>) {
+        append_unique_secrets(&self.redact_secrets, secrets);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -631,12 +755,34 @@ impl RunningSidecar {
             let _ = self.child.wait().await;
         }
         if let Some(t) = self.stderr_task.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+            let mut task = t;
+            if tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
         if let Some(t) = self.stdout_task.take() {
             t.abort();
+            let _ = t.await;
         }
         drop(self._job.take());
+    }
+}
+
+async fn cleanup_failed_spawn(
+    child: &mut Child,
+    stdin: Option<ChildStdin>,
+    stderr_task: Option<JoinHandle<()>>,
+) {
+    drop(stdin);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Some(t) = stderr_task {
+        t.abort();
+        let _ = t.await;
     }
 }
 
@@ -759,6 +905,9 @@ impl UsenetSidecar {
         let cfg = (self.settings)().sanitized();
         let mut guard = self.state.lock().await;
         if guard.session_id.is_some() || guard.pending_leases > 0 {
+            if let Some(running) = guard.running.as_ref() {
+                running.extend_redact_secrets(redact_secrets);
+            }
             return Ok(());
         }
         self.ensure_started_locked(&mut guard, cfg.profile, providers, redact_secrets)
@@ -976,6 +1125,7 @@ impl UsenetSidecar {
             && running.is_running()
             && (running.profile == profile || guard.session_id.is_some() || guard.pending_leases > 0)
         {
+            running.extend_redact_secrets(redact_secrets);
             return Ok(());
         }
         if let Some(old) = guard.running.take() {
@@ -1023,4 +1173,84 @@ impl UsenetSidecar {
 
 pub fn check_failure_scope(code: UsenetFailureCode) -> UsenetFailureScope {
     code.scope()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use tokio::io::BufReader;
+
+    use super::{
+        MAX_READY_LINE_BYTES, SidecarHttpClient, append_unique_secrets, read_bounded_log_line,
+        read_bounded_ready_line, redact_sidecar_line,
+    };
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn dynamic_redact_secrets_updates_shared_list() {
+        let shared = Arc::new(RwLock::new(Vec::new()));
+        append_unique_secrets(&shared, vec!["first-secret".to_owned(), String::new()]);
+        append_unique_secrets(
+            &shared,
+            vec!["second-secret".to_owned(), "first-secret".to_owned()],
+        );
+        let guard = shared.read().unwrap();
+        assert_eq!(guard.len(), 2);
+        let line = redact_sidecar_line("err first-secret second-secret tok", "tok", &guard);
+        assert!(!line.contains("first-secret"));
+        assert!(!line.contains("second-secret"));
+        assert!(!line.contains("tok"));
+        assert!(line.contains("[REDACTED]"));
+        assert!(line.contains("[REDACTED_TOKEN]"));
+    }
+
+    #[tokio::test]
+    async fn invalid_session_id_is_rejected_before_http_call() {
+        let client = SidecarHttpClient::new(1, "secret-token").unwrap();
+        for bad in ["../health", "abc?x=1", "short", "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"] {
+            assert!(client.delete_session(bad).await.is_err(), "delete allowed {bad}");
+            assert!(
+                client.session_diagnostics(bad).await.is_err(),
+                "diagnostics allowed {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ready_line_rejects_oversized_line() {
+        let oversized = vec![b'a'; MAX_READY_LINE_BYTES + 16];
+        let mut reader = BufReader::new(Cursor::new(oversized));
+        let err = read_bounded_ready_line(&mut reader, MAX_READY_LINE_BYTES)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("oversized"), "unexpected err: {}", err.message);
+
+        // Exact boundary with newline succeeds.
+        let mut exact = vec![b' '; MAX_READY_LINE_BYTES - 1];
+        exact.push(b'\n');
+        let mut ok_reader = BufReader::new(Cursor::new(exact));
+        let line = read_bounded_ready_line(&mut ok_reader, MAX_READY_LINE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(line.len(), MAX_READY_LINE_BYTES);
+
+        // Oversized stderr line drains remainder cleanly and keeps following line intact.
+        let mut mixed = vec![b'x'; MAX_READY_LINE_BYTES + 5];
+        mixed.extend_from_slice(b"\nnext-line\n");
+        let mut log_reader = BufReader::new(Cursor::new(mixed));
+        assert_eq!(
+            read_bounded_log_line(&mut log_reader, MAX_READY_LINE_BYTES)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("[stderr line exceeded limit; dropped]")
+        );
+        assert_eq!(
+            read_bounded_log_line(&mut log_reader, MAX_READY_LINE_BYTES)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next-line")
+        );
+    }
 }

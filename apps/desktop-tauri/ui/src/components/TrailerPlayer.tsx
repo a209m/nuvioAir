@@ -1,4 +1,6 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { isTauriRuntime } from "../core/ipc";
 import {
   blitBgraToRgba,
   decodeTrailerFrameHeader,
@@ -50,6 +52,30 @@ export function TrailerPlayer(props: TrailerPlayerProps) {
   });
 
   createEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen<{ muted?: boolean }>("trailer:muted", (event) => {
+      if (disposed || !activeMpvSession) return;
+      if (typeof event.payload?.muted === "boolean" && event.payload.muted !== localMuted()) {
+        setLocalMuted(event.payload.muted);
+        props.onMutedChange?.(event.payload.muted);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Non-fatal in headless hosts.
+      });
+    onCleanup(() => {
+      disposed = true;
+      unlisten?.();
+    });
+  });
+
+  createEffect(() => {
     const key = props.youtubeKeyOrUrl.trim();
     const isHover = Boolean(props.isHover);
     setResolved(null);
@@ -65,6 +91,7 @@ export function TrailerPlayer(props: TrailerPlayerProps) {
 
     let disposed = false;
     let openedEmbedded = false;
+    let sessionGen: number | undefined;
     let lastSeq = -1;
     let cachedImageData: ImageData | null = null;
     let cachedCtx: CanvasRenderingContext2D | null = null;
@@ -116,27 +143,30 @@ export function TrailerPlayer(props: TrailerPlayerProps) {
         setResolved(res);
 
         if (mode === "mpv") {
-          openedEmbedded = true;
-          activeMpvSession = true;
           const openRes = await playerIpc.trailerOpenEmbedded(
             key,
             localMuted(),
             handleBinaryFrame,
           );
           if (disposed) {
-            void playerIpc.trailerClose().catch((err) => {
+            void playerIpc.trailerClose(openRes.session_gen).catch((err) => {
               console.debug("trailerClose after dispose:", describePlayerError(err));
             });
             return;
           }
+          openedEmbedded = true;
+          sessionGen = openRes.session_gen;
+          activeMpvSession = true;
           if (normalizeTrailerMode(openRes.mode) === "unavailable") {
+            openedEmbedded = false;
             activeMpvSession = false;
             setUnavailable(true);
             setResolved(null);
             if (openRes.reason) props.onError?.(openRes.reason);
-            void playerIpc.trailerClose().catch((err) => {
+            void playerIpc.trailerClose(sessionGen).catch((err) => {
               console.debug("trailerClose unavailable:", describePlayerError(err));
             });
+            sessionGen = undefined;
           } else if (openRes.reason) {
             setError(openRes.reason);
             props.onError?.(openRes.reason);
@@ -163,8 +193,11 @@ export function TrailerPlayer(props: TrailerPlayerProps) {
         videoRef.load();
       }
       if (openedEmbedded) {
+        openedEmbedded = false;
         activeMpvSession = false;
-        void playerIpc.trailerClose().catch((err) => {
+        const gen = sessionGen;
+        sessionGen = undefined;
+        void playerIpc.trailerClose(gen).catch((err) => {
           console.debug("trailerClose cleanup:", describePlayerError(err));
         });
       }

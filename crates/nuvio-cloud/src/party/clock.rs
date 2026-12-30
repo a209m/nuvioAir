@@ -112,7 +112,20 @@ impl PartyClock {
             self.accepted_samples += 1;
             return true;
         }
-        if rtt_ms > self.best_rtt_ms {
+        // Decay stale best RTT after 60s so routing changes can establish a fresh anchor.
+        let elapsed_secs = self
+            .anchor_instant
+            .map_or(0.0, |a| received_at.saturating_duration_since(a).as_secs_f64());
+        let effective_best_rtt = if elapsed_secs >= 60.0 {
+            let windows = elapsed_secs / 60.0;
+            let allowance = (self.best_rtt_ms as f64 * 0.1 * windows).max(10.0 * windows);
+            self.best_rtt_ms
+                .saturating_add(allowance as u64)
+                .min(MAX_VALID_RTT_MS)
+        } else {
+            self.best_rtt_ms
+        };
+        if rtt_ms > effective_best_rtt {
             self.rejected_samples += 1;
             return false;
         }

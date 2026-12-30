@@ -632,18 +632,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [cwUnaired, setCwUnaired] = createSignal(readBoolPref("nuvio_cw_unaired", true));
   const [posterWidthDp, setPosterWidthDp] = createSignal(readNumPref("nuvio_poster_width_dp", 126));
   const [hoverTrailers, setHoverTrailers] = createSignal(readBoolPref("nuvio_hover_trailers", false));
-  const [hoverStartSecs, setHoverStartSecs] = createSignal(readNumPref("nuvio_hover_start_s", 0));
   const [detailBgMode, setDetailBgMode] = createSignal<BackgroundModeId>(readStrPref("nuvio_detail_bg_mode", "dominant"));
   const [detailHeroTrailer, setDetailHeroTrailer] = createSignal(readBoolPref("nuvio_detail_hero_trailer", false));
   const [detailTabLayout, setDetailTabLayout] = createSignal(readBoolPref("nuvio_detail_tab_layout", false));
   const [detailOverallRatings, setDetailOverallRatings] = createSignal(readBoolPref("nuvio_detail_overall_ratings", true));
   const [detailEpRatings, setDetailEpRatings] = createSignal<EpisodeRatingsId>(readStrPref("nuvio_detail_ep_ratings", "show"));
-  const [detailShuffle, setDetailShuffle] = createSignal(readBoolPref("nuvio_detail_shuffle", false));
-  const [badgePosition, setBadgePosition] = createSignal<"Bottom" | "Top">(readStrPref("nuvio_stream_badge_pos", "Bottom"));
-  const [badgePosDialogOpen, setBadgePosDialogOpen] = createSignal(false);
-  const [badgeUrlsDialogOpen, setBadgeUrlsDialogOpen] = createSignal(false);
-  const [streamsAddonLogo, setStreamsAddonLogo] = createSignal(readBoolPref("nuvio_streams_addon_logo", false));
-  const [useOpenGlRenderer, setUseOpenGlRenderer] = createSignal(readBoolPref("nuvio_use_opengl_renderer", false));
 
   // Membership
   const [membership, setMembership] = createSignal<MembershipOverviewDto | null>(null);
@@ -695,6 +688,15 @@ export function SettingsScreen(props: SettingsScreenProps) {
   };
 
   let disposed = false;
+  let membershipReqSeq = 0;
+  let autoSyncLoadSeq = 0;
+  let homeLoadSeq = 0;
+  let homePatchSeq = 0;
+  let metaPatchSeq = 0;
+  let layoutPatchSeq = 0;
+  let playbackPatchSeq = 0;
+  let systemPatchSeq = 0;
+  let autoSyncPatchSeq = 0;
 
   const isWindows = createMemo(() => {
     const os = props.runtime?.os?.toLowerCase() ?? "";
@@ -1001,30 +1003,33 @@ export function SettingsScreen(props: SettingsScreenProps) {
   createEffect(() => {
     const page = activePage();
     if (page === "membership") {
+      const seq = ++membershipReqSeq;
       setMembershipLoading(true);
       void membershipGetOverview()
         .then((ov) => {
-          if (!disposed) setMembership(ov);
+          if (!disposed && seq === membershipReqSeq) setMembership(ov);
         })
         .catch((err) => {
-          if (!disposed) setSettingsError(normalizeError(err));
+          if (!disposed && seq === membershipReqSeq) setSettingsError(normalizeError(err));
         })
         .finally(() => {
-          if (!disposed) setMembershipLoading(false);
+          if (!disposed && seq === membershipReqSeq) setMembershipLoading(false);
         });
     } else if (page === "playback_subtitles" && !autoSync()) {
+      const seq = ++autoSyncLoadSeq;
       void autosyncGetSettings()
         .then((st) => {
-          if (!disposed) setAutoSync(st);
+          if (!disposed && seq === autoSyncLoadSeq) setAutoSync(st);
         })
         .catch((err) => {
-          if (!disposed) setSettingsError(normalizeError(err));
+          if (!disposed && seq === autoSyncLoadSeq) setSettingsError(normalizeError(err));
         });
     } else if (page === "homescreen" && Object.keys(homeCatalogTitles()).length === 0) {
+      const seq = ++homeLoadSeq;
       void discoveryIpc
         .homeLoad(false)
         .then((res) => {
-          if (disposed) return;
+          if (disposed || seq !== homeLoadSeq) return;
           const titles: Record<string, string> = {};
           for (const row of res.rows) titles[row.key] = row.title;
           setHomeCatalogTitles(titles);
@@ -1039,10 +1044,11 @@ export function SettingsScreen(props: SettingsScreenProps) {
   });
 
   const patchHome = async (patch: Partial<HomeSettingsDto>) => {
+    const seq = ++homePatchSeq;
     setSettingsError(null);
     try {
       const saved = await discoveryIpc.homeSettingsPatch(patch);
-      if (disposed || !saved) return;
+      if (disposed || seq !== homePatchSeq || !saved) return;
       setShowHeroSection(saved.hero_enabled);
       setHomeBgMode(toUiBgMode(saved.home_background_mode));
       setShowCatalogType(saved.show_catalog_type);
@@ -1053,20 +1059,22 @@ export function SettingsScreen(props: SettingsScreenProps) {
       }
       if (saved.preferences) setHomePrefs(saved.preferences);
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === homePatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
   const patchMeta = async (patch: Partial<MetaScreenSettingsDto>) => {
+    const seq = ++metaPatchSeq;
     setSettingsError(null);
     try {
       await discoveryIpc.detailsSettingsPatch(patch);
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === metaPatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
   const patchLayout = async (patch: Partial<LayoutSettingsDto>) => {
+    const seq = ++layoutPatchSeq;
     setSettingsError(null);
     setSettings((prev) => ({ ...prev, layout: { ...prev.layout, ...patch } }));
     if (patch.layout_mode || patch.nav_bar_style) {
@@ -1102,24 +1110,26 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     try {
       const saved = await settingsUpdateLayout(patch);
-      if (!disposed) setSettings((prev) => ({ ...prev, layout: saved }));
+      if (!disposed && seq === layoutPatchSeq) setSettings((prev) => ({ ...prev, layout: saved }));
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === layoutPatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
   const patchPlayback = async (patch: Partial<PlaybackSettingsDto>) => {
+    const seq = ++playbackPatchSeq;
     setSettingsError(null);
     setSettings((prev) => ({ ...prev, playback: { ...prev.playback, ...patch } }));
     try {
       const saved = await settingsUpdatePlayback(patch);
-      if (!disposed) setSettings((prev) => ({ ...prev, playback: saved }));
+      if (!disposed && seq === playbackPatchSeq) setSettings((prev) => ({ ...prev, playback: saved }));
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === playbackPatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
   const patchSystem = async (patch: Partial<SystemSettingsDto>) => {
+    const seq = ++systemPatchSeq;
     setSettingsError(null);
     setSettings((prev) => ({ ...prev, system: { ...prev.system, ...patch } }));
     if (
@@ -1139,20 +1149,21 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     try {
       const saved = await settingsUpdateSystem(patch);
-      if (!disposed) setSettings((prev) => ({ ...prev, system: saved }));
+      if (!disposed && seq === systemPatchSeq) setSettings((prev) => ({ ...prev, system: saved }));
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === systemPatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
   const patchAutoSync = async (patch: AutoSyncSettingsPatch) => {
+    const seq = ++autoSyncPatchSeq;
     setSettingsError(null);
     setAutoSync((prev) => (prev ? { ...prev, ...patch } : prev));
     try {
       const saved = await autosyncSetSettings(patch);
-      if (!disposed) setAutoSync(saved);
+      if (!disposed && seq === autoSyncPatchSeq) setAutoSync(saved);
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed && seq === autoSyncPatchSeq) setSettingsError(normalizeError(err));
     }
   };
 
@@ -2604,21 +2615,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       />
                     </div>
                     <div class={styles.groupDividerPlain} aria-hidden="true" />
-                    <SteppedBarSlider
-                      label="Trailer Start Time"
-                      description="Choose how far into the trailer the hover preview begins."
-                      valueLabel={`${hoverStartSecs()} s`}
-                      min={0}
-                      max={60}
-                      step={15}
-                      value={hoverStartSecs()}
-                      disabled={!settings().layout.hover_preview_enabled || !hoverTrailers()}
-                      onChange={(val) => {
-                        setHoverStartSecs(val);
-                        writePref("nuvio_hover_start_s", String(val));
-                      }}
-                    />
-                    <div class={styles.groupDividerPlain} aria-hidden="true" />
                     <div class={styles.displayCardRow}>
                       <ToggleRow
                         label="Home Banner Trailers"
@@ -2649,53 +2645,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                             streams_show_badges: !settings().layout.streams_show_badges,
                           })
                         }
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      class={`${styles.bareRowBtn} ${styles.bareRowBtnCompact}`}
-                      onClick={() => setBadgePosDialogOpen(true)}
-                    >
-                      <span class={panelStyles.rowInfo}>
-                        <span class={panelStyles.rowLabel}>Badge position</span>
-                        <span class={panelStyles.rowDesc}>{badgePosition()}</span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      class={`${styles.bareRowBtn} ${styles.bareRowBtnCompact}`}
-                      onClick={() => setBadgeUrlsDialogOpen(true)}
-                    >
-                      <span class={panelStyles.rowInfo}>
-                        <span class={panelStyles.rowLabel}>Fusion badge URLs</span>
-                        <span class={panelStyles.rowDesc}>No Fusion badge URLs imported.</span>
-                      </span>
-                    </button>
-                    <div class={styles.displayCardRow}>
-                      <ToggleRow
-                        label="Show in player"
-                        description="Show badges for the video and audio that is playing under the player title. Needs a badge pack that matches plain text, like 2160p or Atmos."
-                        checked={false}
-                        disabled
-                        onToggle={() => {}}
-                      />
-                    </div>
-                  </section>
-                </div>
-
-                <div class={panelStyles.sectionBlock}>
-                  <span class={panelStyles.sectionLabel}>DISPLAY</span>
-                  <section class={panelStyles.cardGrouped}>
-                    <div class={styles.displayCardRow}>
-                      <ToggleRow
-                        label="Addon logo"
-                        description="Show addon logo and name next to stream sources."
-                        checked={streamsAddonLogo()}
-                        onToggle={() => {
-                          const next = !streamsAddonLogo();
-                          setStreamsAddonLogo(next);
-                          writePref("nuvio_streams_addon_logo", String(next));
-                        }}
                       />
                     </div>
                   </section>
@@ -2846,19 +2795,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                           Hide Unwatched
                         </NuvioChip>
                       </div>
-                    </div>
-                    <div class={styles.groupDividerPlain} aria-hidden="true" />
-                    <div class={styles.displayCardRow}>
-                      <ToggleRow
-                        label="Shuffle"
-                        description="Shuffle episodes from any series. Turning this off pauses shuffle."
-                        checked={detailShuffle()}
-                        onToggle={() => {
-                          const next = !detailShuffle();
-                          setDetailShuffle(next);
-                          writePref("nuvio_detail_shuffle", String(next));
-                        }}
-                      />
                     </div>
                     <div class={styles.groupDividerPlain} aria-hidden="true" />
                     <div class={styles.displayCardRow}>
@@ -3606,25 +3542,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 </div>
 
                 <div class={panelStyles.sectionBlock}>
-                  <span class={panelStyles.sectionLabel}>WINDOWS GRAPHICS</span>
-                  <section class={panelStyles.cardGrouped}>
-                    <div class={styles.displayCardRow}>
-                      <ToggleRow
-                        label="Use OpenGL renderer"
-                        description="Preference saved locally. WebView2 currently chooses the Windows graphics renderer automatically; manual OpenGL switching is not yet active in the desktop backend."
-                        rowClass={styles.advancedWrapRow}
-                        checked={useOpenGlRenderer()}
-                        onToggle={() => {
-                          const next = !useOpenGlRenderer();
-                          setUseOpenGlRenderer(next);
-                          writePref("nuvio_use_opengl_renderer", String(next));
-                        }}
-                      />
-                    </div>
-                  </section>
-                </div>
-
-                <div class={panelStyles.sectionBlock}>
                   <span class={panelStyles.sectionLabel}>DIAGNOSTICS</span>
                   <section class={panelStyles.cardGrouped}>
                     <div class={styles.displayCardRow}>
@@ -3921,65 +3838,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
             }}
           </For>
         </div>
-      </NuvioDialog>
-
-      {/* Stream badge position dialog */}
-      <NuvioDialog
-        open={badgePosDialogOpen()}
-        title="Badge position"
-        onClose={() => setBadgePosDialogOpen(false)}
-        actions={
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            onClick={() => setBadgePosDialogOpen(false)}
-          >
-            Close
-          </button>
-        }
-      >
-        <div class={styles.langList} role="radiogroup" aria-label="Badge position">
-          <For each={["Bottom", "Top"] as const}>
-            {(pos) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={badgePosition() === pos}
-                class={`${styles.langOption} ${badgePosition() === pos ? styles.langOptionActive : ""}`}
-                onClick={() => {
-                  setBadgePosition(pos);
-                  writePref("nuvio_stream_badge_pos", pos);
-                  setBadgePosDialogOpen(false);
-                }}
-              >
-                <span>{pos}</span>
-                <Show when={badgePosition() === pos}>
-                  <IconCheck size={16} />
-                </Show>
-              </button>
-            )}
-          </For>
-        </div>
-      </NuvioDialog>
-
-      {/* Fusion badge URLs info dialog */}
-      <NuvioDialog
-        open={badgeUrlsDialogOpen()}
-        title="Fusion badge URLs"
-        onClose={() => setBadgeUrlsDialogOpen(false)}
-        actions={
-          <button
-            type="button"
-            class={primitiveStyles.btnSecondary}
-            onClick={() => setBadgeUrlsDialogOpen(false)}
-          >
-            Close
-          </button>
-        }
-      >
-        <p class={panelStyles.cardSubtitle}>
-          No Fusion badge URLs imported yet. Badge rule imports are coming in a future update.
-        </p>
       </NuvioDialog>
 
       {/* Custom theme editor sheet (CustomThemeEditor.kt / ThemeColorPicker.kt / CustomThemePreview.kt) */}

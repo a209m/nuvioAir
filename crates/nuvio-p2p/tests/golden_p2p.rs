@@ -193,11 +193,12 @@ fn memory_budget_clamping_disk_modes_profiles_and_cache_eviction() {
 
     migrate_nested_payload_directory(tmp.path()).unwrap();
     assert_eq!(fs::read(current.join("video.mkv")).unwrap(), b"current");
+    assert_eq!(fs::read(nested.join("video.mkv")).unwrap(), b"stale");
     assert_eq!(
         fs::read(tmp.path().join("payload").join("new-entry").join("moved.mkv")).unwrap(),
         b"moved"
     );
-    assert!(!tmp.path().join("payload").join("payload").exists());
+    assert!(tmp.path().join("payload").join("payload").exists());
 
     // reclaim_disk_cache(target_bytes) eviction (partial then 0).
     let evict_tmp = TempDirGuard::new("evict");

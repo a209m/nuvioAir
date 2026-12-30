@@ -55,6 +55,12 @@ const SECRET_FIELD_SUBSTRINGS: &[&str] = &[
     "passwd",
     "secret",
     "authorization",
+    "bearer",
+    "cookie",
+    "private_key",
+    "jwt",
+    "session_id",
+    "csrf",
     "client_id",
     "token",
 ];
@@ -346,7 +352,19 @@ fn import_store_entries(
     }
     for (idx, map) in per_profile {
         storage.ensure_profile_exists(idx)?;
-        storage.set_profile_setting(idx, target_ns, &Value::Object(map).to_string())?;
+        let merged = match storage
+            .get_profile_setting(idx, target_ns)?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(Value::Object(mut existing)) => {
+                for (k, v) in map {
+                    existing.insert(k, v);
+                }
+                existing
+            }
+            _ => map,
+        };
+        storage.set_profile_setting(idx, target_ns, &Value::Object(merged).to_string())?;
     }
     Ok(())
 }
@@ -455,6 +473,9 @@ fn vault_category(store_ns: &str) -> &'static str {
 
 fn looks_like_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    if lower == "token_type" || lower.ends_with("_token_type") {
+        return false;
+    }
     if lower.contains("client_id") {
         return lower.contains("animeskip") || lower.contains("anime_skip");
     }
@@ -950,8 +971,7 @@ fn read_windows_java_prefs() -> Vec<(String, String)> {
                         .take_while(|&w| w != 0)
                         .collect();
                     let raw_val = String::from_utf16_lossy(&words);
-                    let val = decode_java_prefs_name(&raw_val);
-                    out.push((format!("{decoded_path}\\{name}"), val));
+                    out.push((format!("{decoded_path}\\{name}"), raw_val));
                 }
             }
         }

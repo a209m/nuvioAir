@@ -225,6 +225,7 @@ function ActionCircleBtn(props: {
       class={`${styles.actionCircleBtn} ${props.active ? styles.actionCircleBtnActive : ""}`}
       onClick={props.onClick}
       onPointerEnter={() => {
+        if (tipTimer) window.clearTimeout(tipTimer);
         tipTimer = window.setTimeout(() => setShowTip(true), TOOLTIP_DELAY_MS);
       }}
       onPointerLeave={() => {
@@ -240,6 +241,38 @@ function ActionCircleBtn(props: {
       </Show>
     </button>
   );
+}
+
+const LOCAL_RATINGS_KEY = "nuvio_local_ratings";
+
+function readLocalRating(mediaType: string, id: string): number | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(LOCAL_RATINGS_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    const val = map[`${mediaType}:${id}`];
+    return typeof val === "number" && Number.isFinite(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalRating(mediaType: string, id: string, rating: number | null): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const raw = localStorage.getItem(LOCAL_RATINGS_KEY);
+    const map = (raw ? JSON.parse(raw) : {}) as Record<string, number>;
+    const key = `${mediaType}:${id}`;
+    if (rating === null) {
+      delete map[key];
+    } else {
+      map[key] = rating;
+    }
+    localStorage.setItem(LOCAL_RATINGS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors.
+  }
 }
 
 export function MetaDetailsScreen(props: {
@@ -355,7 +388,9 @@ export function MetaDetailsScreen(props: {
       setSettings(res.settings);
       setInLibrary(res.in_library);
       setIsWatched(res.is_watched);
-      setUserRating(res.user_rating);
+      setUserRating(
+        res.user_rating ?? readLocalRating(props.mediaType, props.id),
+      );
       const seeded = new Set(res.watched_episode_keys);
       for (const v of res.meta.videos) {
         if (v.watched) {
@@ -1597,7 +1632,10 @@ export function MetaDetailsScreen(props: {
                       focusId="details-rating-chip"
                       onRate={(val) => {
                         setUserRating(val);
-                        showToast(val != null ? `Rated ${val}/10` : "Rating cleared");
+                        writeLocalRating(props.mediaType, props.id, val);
+                        showToast(
+                          val != null ? `Rated ${val}/10 (saved locally)` : "Rating cleared",
+                        );
                       }}
                     />
                   </Show>

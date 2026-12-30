@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 aes-gcm = "0.10"
 argon2 = "0.5"
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, features = ["hazmat"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex.workspace = true
 httpdate.workspace = true
@@ -36,7 +36,7 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [build-dependencies]

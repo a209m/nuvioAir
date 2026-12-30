@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use nuvio_core::{AppError, build_http_client};
+use nuvio_core::{AppError, build_http_client, redact_sensitive};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -249,13 +249,8 @@ pub fn encode_server_id(connection_id: &str, item_id: &str) -> String {
 
 pub fn decode_server_id(id: &str) -> Option<ServerItemRef> {
     let body = id.strip_prefix(SERVER_ID_PREFIX)?;
-    let sep = body.find(':')?;
-    if sep == 0 || sep + 1 >= body.len() {
-        return None;
-    }
-    let connection_id = &body[..sep];
-    let raw_item = &body[sep + 1..];
-    if raw_item.contains(':') {
+    let (connection_id, raw_item) = body.split_once(':')?;
+    if connection_id.is_empty() || raw_item.is_empty() || raw_item.contains(':') {
         return None;
     }
     let item_id = unescape_server_segment(raw_item)?;
@@ -271,23 +266,30 @@ fn unescape_server_segment(raw: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[i + 1] as char).to_ascii_uppercase();
-            let lo = (bytes[i + 2] as char).to_ascii_uppercase();
-            match (hi, lo) {
-                ('3', 'A') => out.push(':'),
-                ('2', '5') => out.push('%'),
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            match (hi.to_ascii_uppercase(), lo.to_ascii_uppercase()) {
+                (b'3', b'A') => {
+                    out.push(':');
+                    i += 3;
+                }
+                (b'2', b'5') => {
+                    out.push('%');
+                    i += 3;
+                }
+                (h, l) if h.is_ascii() && l.is_ascii() => {
+                    out.push('%');
+                    out.push(hi as char);
+                    out.push(lo as char);
+                    i += 3;
+                }
                 _ => {
                     out.push('%');
-                    out.push(bytes[i + 1] as char);
-                    out.push(bytes[i + 2] as char);
+                    i += 1;
                 }
             }
-            i += 3;
         } else {
-            let ch = raw[i..].chars().next()?;
+            let ch = raw.get(i..)?.chars().next()?;
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -390,7 +392,10 @@ impl ExternalIds {
         let mut ids = Self::default();
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("tt") && lower.len() > 2 && lower[2..].bytes().all(|b| b.is_ascii_digit()) {
+        if lower
+            .strip_prefix("tt")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
             ids.imdb = Some(lower);
             return ids;
         }
@@ -780,11 +785,15 @@ pub fn normalize_server_address(input: &str, api_path: &str) -> Option<String> {
             path = stripped.trim_end_matches('/').to_owned();
         }
     }
-    if !api_path.is_empty() && path.len() >= api_path.len() {
-        let tail = &path[path.len() - api_path.len()..];
-        if tail.eq_ignore_ascii_case(api_path) {
-            path.truncate(path.len() - api_path.len());
-        }
+    if !api_path.is_empty()
+        && let Some(new_len) = path.len().checked_sub(api_path.len())
+        && path
+            .as_bytes()
+            .get(new_len..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(api_path.as_bytes()))
+        && path.is_char_boundary(new_len)
+    {
+        path.truncate(new_len);
     }
     url.set_path(&path);
     url.set_query(None);
@@ -832,4 +841,52 @@ pub fn query_param_ci(url: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Returns `true` only when both URLs parse to identical non-opaque origins (scheme, host, default port).
+pub fn is_same_origin(base_url: &str, target_url: &str) -> bool {
+    let (Ok(base), Ok(target)) = (Url::parse(base_url), Url::parse(target_url)) else {
+        return false;
+    };
+    let base_origin = base.origin();
+    base_origin.is_tuple() && base_origin == target.origin()
+}
+
+const SENSITIVE_URL_QUERY_KEYS: &[&str] = &[
+    "token",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "x-emby-token",
+    "x-mediabrowser-token",
+    "x-plex-token",
+];
+
+/// Strips sensitive authentication query parameters (`token`, `api_key`, etc.) from URLs
+/// before logging, caching, error reporting, or UI display.
+pub fn scrub_url_tokens(input: &str) -> String {
+    let Ok(mut parsed) = Url::parse(input) else {
+        return redact_sensitive(input);
+    };
+    let has_sensitive = parsed
+        .query_pairs()
+        .any(|(k, _)| SENSITIVE_URL_QUERY_KEYS.contains(&k.to_ascii_lowercase().as_str()));
+    if has_sensitive {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !SENSITIVE_URL_QUERY_KEYS.contains(&k.to_ascii_lowercase().as_str()))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+        }
+    }
+    redact_sensitive(parsed.as_str())
 }

@@ -29,8 +29,10 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const MAX_RANDOM_BYTES: usize = 64 * 1024;
-const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 250_000;
 const MAX_PBKDF2_KEY_BITS: usize = 8192;
+const MAX_PBKDF2_INPUT_BYTES: usize = 64 * 1024;
+const MAX_RSA_MODULUS_BITS: usize = 4096;
 
 pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
     let globals = ctx.globals();
@@ -86,6 +88,14 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
                     return Err(rquickjs::Exception::throw_range(
                         &ctx,
                         &format!("PBKDF2 key_bits invalid: {key_bits}"),
+                    ));
+                }
+                if pass_hex.len() > MAX_PBKDF2_INPUT_BYTES * 2
+                    || salt_hex.len() > MAX_PBKDF2_INPUT_BYTES * 2
+                {
+                    return Err(rquickjs::Exception::throw_range(
+                        &ctx,
+                        "PBKDF2 input exceeds maximum length",
                     ));
                 }
                 let pass = decode_hex_lenient(&pass_hex);
@@ -668,6 +678,12 @@ fn jwk_to_key_material(jwk_json: &str, _alg_name: &str) -> Result<(&'static str,
         "RSA" => {
             let n = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "n")?);
             let e = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "e")?);
+            if n.bits() == 0 || n.bits() > MAX_RSA_MODULUS_BITS {
+                return Err(format!(
+                    "RSA modulus size out of bounds: {} bits (max {MAX_RSA_MODULUS_BITS})",
+                    n.bits()
+                ));
+            }
             if jwk.get("d").is_some() {
                 let d = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "d")?);
                 let p = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "p")?);

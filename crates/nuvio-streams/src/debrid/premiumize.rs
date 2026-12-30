@@ -55,7 +55,12 @@ impl PremiumizeClient {
         if !resp.status().is_success() {
             return Ok(false);
         }
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize account info response exceeded size limit".to_owned(),
+            ));
+        }
         let dto: Option<PremiumizeAccountInfoDto> = serde_json::from_str(&raw).ok();
         Ok(dto
             .and_then(|d| d.status)
@@ -82,7 +87,12 @@ impl PremiumizeClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status();
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize device auth response exceeded size limit".to_owned(),
+            ));
+        }
         if !status.is_success() {
             return Err(AppError::Http {
                 status: status.as_u16(),
@@ -131,7 +141,12 @@ impl PremiumizeClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status().as_u16();
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize device token response exceeded size limit".to_owned(),
+            ));
+        }
         let dto: Option<PremiumizeDeviceTokenDto> = serde_json::from_str(&raw).ok();
         if (200..=299).contains(&status)
             && let Some(token) = dto
@@ -197,7 +212,12 @@ impl PremiumizeClient {
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize cache check response exceeded size limit".to_owned(),
+            ));
+        }
         let dto: PremiumizeCacheCheckDto = serde_json::from_str(&raw)?;
         if dto.status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("error")) {
             return Ok(None);
@@ -251,9 +271,12 @@ impl PremiumizeClient {
                 _ => DebridResolveResult::Stale,
             };
         }
-        let Ok((raw, _)) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await else {
+        let Ok((raw, truncated)) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await else {
             return DebridResolveResult::Error;
         };
+        if truncated {
+            return DebridResolveResult::Error;
+        }
         let Ok(dto) = serde_json::from_str::<PremiumizeDirectDownloadDto>(&raw) else {
             return DebridResolveResult::Stale;
         };
@@ -309,7 +332,12 @@ impl PremiumizeClient {
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
         let status = resp.status();
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize item/listall response exceeded size limit".to_owned(),
+            ));
+        }
         if !status.is_success() {
             return Err(AppError::Http {
                 status: status.as_u16(),
@@ -415,7 +443,12 @@ impl PremiumizeClient {
         if !resp.status().is_success() {
             return Ok(Vec::new());
         }
-        let (raw, _) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
+        if truncated {
+            return Err(AppError::Network(
+                "Premiumize folder/list response exceeded size limit".to_owned(),
+            ));
+        }
         let dto: PremiumizeFolderListDto = match serde_json::from_str(&raw) {
             Ok(d) => d,
             Err(_) => return Ok(Vec::new()),
@@ -466,9 +499,14 @@ impl PremiumizeClient {
         if !resp.status().is_success() {
             return CloudLibraryPlaybackResult::Failed(Some(format!("HTTP {}", resp.status())));
         }
-        let Ok((raw, _)) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await else {
+        let Ok((raw, truncated)) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await else {
             return CloudLibraryPlaybackResult::Failed(None);
         };
+        if truncated {
+            return CloudLibraryPlaybackResult::Failed(Some(
+                "Premiumize response exceeded size limit".to_owned(),
+            ));
+        }
         let Ok(dto) = serde_json::from_str::<PremiumizeItemDetailsDto>(&raw) else {
             return CloudLibraryPlaybackResult::Failed(None);
         };

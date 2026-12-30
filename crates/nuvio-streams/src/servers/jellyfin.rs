@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nuvio_core::{API_RESPONSE_MAX_BYTES, AppVersionPolicy, read_bounded_text};
+use nuvio_core::{API_RESPONSE_MAX_BYTES, AppVersionPolicy, read_bounded_text, redact_sensitive};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,7 +15,7 @@ use crate::servers::models::{
     ServerPlaybackTarget, ServerPlayerCapabilities, ServerSession, ServerSignIn, ServerTitle,
     ServerTitleQuery, ServerTrack, ServerUserState, TICKS_PER_MS, build_server_http_client,
     build_server_url, desktop_client_platform, encode_path_segment, encode_server_id,
-    normalize_server_address, query_param_ci, sanitize_header_value,
+    is_same_origin, normalize_server_address, query_param_ci, sanitize_header_value,
 };
 
 pub const JELLYFIN_ID: &str = "jellyfin";
@@ -728,7 +728,6 @@ impl MediaBrowserProvider {
                 ("static", "true"),
                 ("mediaSourceId", &source.id),
                 ("deviceId", &self.device_id),
-                ("api_key", &session.token),
             ];
             if let Some(ps) = info.play_session_id.as_deref() {
                 query.push(("playSessionId", ps));
@@ -745,7 +744,7 @@ impl MediaBrowserProvider {
             } else {
                 ServerPlayMethod::Transcode
             };
-            (append_api_key(&resolved, &session.token), method)
+            (resolved, method)
         } else {
             return Err(ServerError::from_failure(ServerFailure::Unsupported));
         };
@@ -760,11 +759,13 @@ impl MediaBrowserProvider {
             .filter_map(|s| {
                 let deliv = s.delivery_url.as_deref()?;
                 let resolved = resolve_server_url(session, self.flavor.api_path(), deliv);
+                let sub_headers = is_same_origin(&session.connection.address, &resolved)
+                    .then(|| self.authorization_headers(&session.token));
                 Some(StreamSubtitle {
-                    url: append_api_key(&resolved, &session.token),
+                    url: resolved,
                     language: s.language.clone().unwrap_or_else(|| "und".to_owned()),
                     name: s.display_title.clone(),
-                    headers: None,
+                    headers: sub_headers,
                 })
             })
             .collect();
@@ -802,11 +803,16 @@ impl MediaBrowserProvider {
             })
             .unwrap_or_default();
 
+        let headers = if is_same_origin(&session.connection.address, &url) {
+            self.authorization_headers(&session.token)
+        } else {
+            BTreeMap::new()
+        };
         Ok(ServerPlaybackSession {
             target: request.target.clone(),
             media_source_id: source.id.clone(),
             url,
-            headers: BTreeMap::new(),
+            headers,
             subtitles,
             play_session_id: info.play_session_id.clone(),
             play_method: method,
@@ -1028,7 +1034,7 @@ impl MediaBrowserProvider {
             .map(str::to_owned);
         let text = read_bounded_text(resp, API_RESPONSE_MAX_BYTES)
             .await
-            .map_err(|e| ServerError::new(ServerFailure::Unreachable, e.to_string()))?;
+            .map_err(|e| ServerError::new(ServerFailure::Unreachable, redact_sensitive(&e.to_string())))?;
         if allow_redirect && (300..=399).contains(&status) {
             return Ok(RawResponse {
                 status,
@@ -1118,22 +1124,25 @@ fn build_device_profile(capabilities: &ServerPlayerCapabilities) -> DeviceProfil
 }
 
 fn resolve_server_url(session: &ServerSession, api_path: &str, server_url: &str) -> String {
+    let bytes = server_url.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        return server_url.to_owned();
+    }
     if !api_path.is_empty()
-        && server_url.len() >= api_path.len()
-        && server_url[..api_path.len()].eq_ignore_ascii_case(api_path)
+        && bytes
+            .get(..api_path.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(api_path.as_bytes()))
     {
         format!("{}{server_url}", session.connection.address)
     } else {
         format!("{}{api_path}{server_url}", session.connection.address)
     }
-}
-
-fn append_api_key(url: &str, token: &str) -> String {
-    if query_param_ci(url, "api_key").is_some() || query_param_ci(url, "ApiKey").is_some() {
-        return url.to_owned();
-    }
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}api_key={}", encode_path_segment(token))
 }
 
 fn map_track(stream: &MediaStream, selected: Option<i32>) -> Option<ServerTrack> {
@@ -1526,4 +1535,53 @@ struct PlaybackReport {
     can_seek: bool,
     #[serde(rename = "EventName", skip_serializing_if = "Option::is_none")]
     event_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servers::models::ServerConnection;
+
+    fn test_session(address: &str) -> ServerSession {
+        ServerSession {
+            connection: ServerConnection {
+                id: "c1".to_owned(),
+                provider_id: EMBY_ID.to_owned(),
+                name: "Test".to_owned(),
+                address: address.to_owned(),
+                remote_server_id: "s1".to_owned(),
+                remote_user_id: "u1".to_owned(),
+                user_name: "user".to_owned(),
+                credential_ref: String::new(),
+                libraries: Vec::new(),
+                enabled: true,
+                use_catalog_metadata: false,
+                import_watch_state: false,
+            },
+            token: "SECRET_TOKEN".to_owned(),
+            refresh_token: None,
+        }
+    }
+
+    #[test]
+    fn resolve_server_url_handles_multibyte_utf8_without_panic() {
+        let session = test_session("https://media.example.com");
+        // "/emby" is 5 bytes; byte 5 lands inside a 2-byte Arabic char in all three inputs below.
+        assert_eq!(
+            resolve_server_url(&session, "/emby", "أأأ"),
+            "https://media.example.com/embyأأأ"
+        );
+        assert_eq!(
+            resolve_server_url(&session, "/emby", "/فيلم"),
+            "https://media.example.com/emby/فيلم"
+        );
+        assert_eq!(
+            resolve_server_url(&session, "/emby", "EMBY/فيلم"),
+            "https://media.example.com/embyEMBY/فيلم"
+        );
+        assert_eq!(
+            resolve_server_url(&session, "/emby", "/EMBY/Videos/1/master.m3u8"),
+            "https://media.example.com/EMBY/Videos/1/master.m3u8"
+        );
+    }
 }

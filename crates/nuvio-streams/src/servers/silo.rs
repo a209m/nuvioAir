@@ -18,7 +18,8 @@ use crate::servers::models::{
     ServerPlaybackEvent, ServerPlaybackEventType, ServerPlaybackRequest, ServerPlaybackSession,
     ServerPlaybackTarget, ServerSession, ServerSignIn, ServerTitle, ServerTrack, ServerUserState,
     build_server_http_client, build_server_url, desktop_client_platform, desktop_silo_platform,
-    encode_path_segment, encode_server_id, normalize_server_address, sanitize_ascii_header_value,
+    encode_path_segment, encode_server_id, is_same_origin, normalize_server_address,
+    sanitize_ascii_header_value,
 };
 use crate::servers::store::ServerStore;
 
@@ -380,8 +381,8 @@ impl SiloProvider {
             device_code: wire.device_code,
             user_code: wire.user_code,
             link: wire.verification_uri,
-            expires_at_ms: started_at + wire.expires_in.max(1) * 1_000,
-            poll_every_ms: wire.interval.max(1) * 1_000,
+            expires_at_ms: started_at.saturating_add(wire.expires_in.max(1).saturating_mul(1_000)),
+            poll_every_ms: wire.interval.max(1).saturating_mul(1_000),
         })
     }
 
@@ -429,7 +430,7 @@ impl SiloProvider {
 
     pub async fn cancel_device_code(&self, address: &str, device_code: &str) {
         let body = json!({ "device_code": device_code }).to_string();
-        let _ = self
+        if let Err(err) = self
             .client
             .execute(
                 Method::POST,
@@ -439,7 +440,10 @@ impl SiloProvider {
                 &[],
                 Some(body),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(%err, "failed cancelling Silo device code");
+        }
     }
 
     pub async fn password_sign_in(
@@ -626,7 +630,7 @@ impl SiloProvider {
             access: wire.access_token,
             refresh: String::new(),
             issued_at_ms: started_at,
-            access_expires_at_ms: started_at + wire.expires_in * 1_000,
+            access_expires_at_ms: started_at.saturating_add(wire.expires_in.saturating_mul(1_000)),
             profile_id: cred.profile_id,
             profile_token: cred.profile_token,
             sign_in_id: cred.sign_in_id,
@@ -799,8 +803,15 @@ impl SiloProvider {
                     }
                     let st = ServerUserState {
                         video_id: encode_server_id(&session.connection.id, &ep.content_id),
-                        position_ms: (ep.position_seconds.unwrap_or(0.0) * 1_000.0) as i64,
-                        duration_ms: ep.duration_seconds.unwrap_or(0) * 1_000,
+                        position_ms: {
+                            let pos = ep.position_seconds.unwrap_or(0.0);
+                            if pos.is_finite() {
+                                (pos * 1_000.0).clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                            } else {
+                                0
+                            }
+                        },
+                        duration_ms: ep.duration_seconds.unwrap_or(0).saturating_mul(1_000),
                         played: ep.watched,
                         last_played_epoch_ms: None,
                         season: Some(s.season_number),
@@ -1031,11 +1042,13 @@ impl SiloProvider {
             .filter_map(|s| {
                 let raw_url = s.url.as_deref()?;
                 let resolved = resolve_playback_url(&session.connection.address, raw_url)?;
+                let sub_headers = is_same_origin(&session.connection.address, &resolved)
+                    .then(|| auth_hdrs.clone());
                 Some(StreamSubtitle {
                     url: resolved,
                     language: s.language.clone().unwrap_or_else(|| "und".to_owned()),
                     name: s.label.clone().or_else(|| Some("Silo".to_owned())),
-                    headers: Some(auth_hdrs.clone()),
+                    headers: sub_headers,
                 })
             })
             .collect();
@@ -1068,6 +1081,11 @@ impl SiloProvider {
         }
         let url = resolve_playback_url(&session.connection.address, &plan.stream.url)
             .ok_or_else(|| ServerError::from_failure(ServerFailure::Failed))?;
+        let stream_headers = if is_same_origin(&session.connection.address, &url) {
+            auth_hdrs
+        } else {
+            BTreeMap::new()
+        };
         Ok(ServerPlaybackSession {
             target: ServerPlaybackTarget {
                 item: request.target.item.clone(),
@@ -1075,7 +1093,7 @@ impl SiloProvider {
             },
             media_source_id: effective_file,
             url,
-            headers: auth_hdrs,
+            headers: stream_headers,
             subtitles,
             play_session_id: Some(session_id),
             play_method: method,
@@ -1342,10 +1360,13 @@ impl SiloProvider {
     async fn logout(&self, address: &str, access: &str) {
         let mut h = BTreeMap::new();
         h.insert("Authorization".to_owned(), format!("Bearer {access}"));
-        let _ = self
+        if let Err(err) = self
             .client
             .execute(Method::POST, address, SILO_LOGOUT_PATH, &h, &[], None)
-            .await;
+            .await
+        {
+            tracing::warn!(%err, "failed logging out of Silo");
+        }
     }
 
     fn refresh_lock(&self, connection_id: &str) -> Arc<AsyncMutex<()>> {
@@ -1372,7 +1393,7 @@ impl SiloProvider {
             access: wire.access_token,
             refresh: wire.refresh_token,
             issued_at_ms: issued_at,
-            access_expires_at_ms: issued_at + wire.expires_in * 1_000,
+            access_expires_at_ms: issued_at.saturating_add(wire.expires_in.saturating_mul(1_000)),
             user_id: user.id,
             user_name: user.username,
             password_change_needed: user.password_change_required,

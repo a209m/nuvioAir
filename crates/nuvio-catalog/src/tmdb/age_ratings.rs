@@ -66,19 +66,20 @@ pub fn select_movie_age_rating(
     normalized_language: &str,
 ) -> Option<String> {
     for region in preferred_age_rating_regions(normalized_language) {
-        if let Some(country) = countries
-            .iter()
-            .rev()
-            .find(|c| c.iso_3166_1.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&region)))
-        {
-            if let Some(cert) = country
-                .release_dates
+        if let Some(cert) = countries.iter().rev().find_map(|c| {
+            if !c
+                .iso_3166_1
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&region))
+            {
+                return None;
+            }
+            c.release_dates
                 .iter()
                 .filter_map(|rd| rd.certification.as_deref().map(str::trim))
                 .find(|s| !s.is_empty())
-            {
-                return Some(cert.to_owned());
-            }
+        }) {
+            return Some(cert.to_owned());
         }
     }
     countries
@@ -94,13 +95,19 @@ pub fn select_tv_age_rating(
     normalized_language: &str,
 ) -> Option<String> {
     for region in preferred_age_rating_regions(normalized_language) {
-        if let Some(cert) = ratings
-            .iter()
-            .rev()
-            .find(|c| c.iso_3166_1.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&region)))
-            .and_then(|c| c.rating.as_deref().map(str::trim))
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(cert) = ratings.iter().rev().find_map(|c| {
+            if !c
+                .iso_3166_1
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(&region))
+            {
+                return None;
+            }
+            c.rating
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }) {
             return Some(cert.to_owned());
         }
     }

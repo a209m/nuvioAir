@@ -133,6 +133,9 @@ impl UiHost for TauriUiHost {
             }
             AppEvent::Error { message } => {
                 tracing::warn!(%message, "app facade emitted error");
+                let _ = self
+                    .app
+                    .emit("app:error", serde_json::json!({ "message": message }));
             }
         }
     }
@@ -164,12 +167,38 @@ impl UiHost for TauriUiHost {
                     }
                 }
             }
-            WindowAction::ToggleFullscreen | WindowAction::Pip | WindowAction::Icon => {}
+            WindowAction::ToggleFullscreen => {
+                let _ = self
+                    .app
+                    .emit("window:action", serde_json::json!({ "action": "toggle_fullscreen" }));
+            }
+            WindowAction::Pip => {
+                let _ = self
+                    .app
+                    .emit("window:action", serde_json::json!({ "action": "pip" }));
+            }
+            WindowAction::Icon => {
+                let _ = self
+                    .app
+                    .emit("window:action", serde_json::json!({ "action": "icon" }));
+            }
         }
     }
 
-    fn open_file_dialog(&self, _spec: FileDialogSpec) -> BoxFuture<'static, Option<PathBuf>> {
-        Box::pin(async { pick_media_file_native().map(PathBuf::from) })
+    fn open_file_dialog(&self, spec: FileDialogSpec) -> BoxFuture<'static, Option<PathBuf>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                if spec.extensions.is_empty() {
+                    pick_media_file_native().map(PathBuf::from)
+                } else {
+                    let filter_spec = build_win32_filter_spec(&spec.title, &spec.extensions);
+                    pick_file_with_filter_native(&filter_spec).map(PathBuf::from)
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        })
     }
 
     fn save_file_dialog(
@@ -177,7 +206,14 @@ impl UiHost for TauriUiHost {
         spec: FileDialogSpec,
         default_name: String,
     ) -> BoxFuture<'static, Option<PathBuf>> {
-        Box::pin(async move { save_file_native(&spec.extensions, &default_name).map(PathBuf::from) })
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                save_file_native(&spec.extensions, &default_name).map(PathBuf::from)
+            })
+            .await
+            .ok()
+            .flatten()
+        })
     }
 
     fn open_external_url(&self, url: String) -> Result<(), AppError> {
@@ -192,6 +228,53 @@ impl UiHost for TauriUiHost {
     fn locale_changed(&self, tag: String, is_rtl: bool) {
         tracing::debug!(%tag, is_rtl, "active locale updated");
     }
+}
+
+fn build_win32_filter_spec(label: &str, extensions: &[String]) -> String {
+    let safe_label = label.replace('\0', " ").trim().to_owned();
+    let display = if safe_label.is_empty() {
+        "Files"
+    } else {
+        &safe_label
+    };
+    let clean_exts: Vec<String> = extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').replace('\0', ""))
+        .filter(|e| !e.is_empty())
+        .collect();
+    let pattern = if clean_exts.is_empty() {
+        "*.*".to_owned()
+    } else {
+        clean_exts
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    format!("{display}\0{pattern}\0All Files\0*.*\0\0")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn parse_filter_extensions(filter_spec: &str) -> Vec<String> {
+    filter_spec
+        .split('\0')
+        .nth(1)
+        .unwrap_or("")
+        .split(';')
+        .filter_map(|p| p.trim().strip_prefix("*."))
+        .filter(|e| !e.is_empty() && *e != "*")
+        .map(|e| e.to_owned())
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_dialog_command(cmd: &str, args: &[String]) -> Option<String> {
+    let out = std::process::Command::new(cmd).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then_some(path)
 }
 
 pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
@@ -220,10 +303,47 @@ pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
         }
         None
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = filter_spec;
-        None
+        let exts = parse_filter_extensions(filter_spec);
+        let script = if exts.is_empty() {
+            "POSIX path of (choose file)".to_owned()
+        } else {
+            let list = exts
+                .iter()
+                .map(|e| format!("\"{}\"", e.replace('\\', "").replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("POSIX path of (choose file of type {{{list}}})")
+        };
+        run_dialog_command("osascript", &["-e".to_owned(), script])
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let exts = parse_filter_extensions(filter_spec);
+        let mut zenity_args = vec!["--file-selection".to_owned()];
+        if !exts.is_empty() {
+            let glob = exts
+                .iter()
+                .map(|e| format!("*.{e}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            zenity_args.push(format!("--file-filter=Files | {glob}"));
+        }
+        run_dialog_command("zenity", &zenity_args).or_else(|| {
+            let filter = if exts.is_empty() {
+                "*".to_owned()
+            } else {
+                exts.iter()
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            run_dialog_command(
+                "kdialog",
+                &["--getopenfilename".to_owned(), ".".to_owned(), filter],
+            )
+        })
     }
 }
 
@@ -280,10 +400,36 @@ pub fn save_file_native(extensions: &[String], default_name: &str) -> Option<Str
         }
         None
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (extensions, default_name);
-        None
+        let safe_name = default_name.replace('\\', "").replace('"', "");
+        let script = format!("POSIX path of (choose file name default name \"{safe_name}\")");
+        run_dialog_command("osascript", &["-e".to_owned(), script])
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = extensions;
+        let mut zenity_args = vec![
+            "--file-selection".to_owned(),
+            "--save".to_owned(),
+            "--confirm-overwrite".to_owned(),
+        ];
+        if !default_name.is_empty() {
+            zenity_args.push(format!("--filename={default_name}"));
+        }
+        run_dialog_command("zenity", &zenity_args).or_else(|| {
+            run_dialog_command(
+                "kdialog",
+                &[
+                    "--getsavefilename".to_owned(),
+                    if default_name.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        default_name.to_owned()
+                    },
+                ],
+            )
+        })
     }
 }
 

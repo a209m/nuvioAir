@@ -12,6 +12,7 @@ Python 3 stdlib only. Supports:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import ctypes.util
 import json
@@ -219,10 +220,46 @@ def find_init_range(data: bytes) -> tuple[int, int]:
     return (0, moov[1])
 
 
+def build_clearkey_pssh_b64(kid_hex: str) -> str:
+    """Build exact 52-byte ISO/IEC 23001-7 ClearKey v1 PSSH box with the given 16-byte KID."""
+    system_id = bytes.fromhex("1077efecc0b24d02ace33c1e52e2fb4b")
+    kid_bytes = bytes.fromhex(kid_hex)
+    if len(kid_bytes) != 16:
+        raise ValueError(f"Expected 16-byte KID hex, got {len(kid_bytes)} bytes")
+    body = (
+        b"pssh"
+        + struct.pack(">I", 0x01000000)
+        + system_id
+        + struct.pack(">I", 1)
+        + kid_bytes
+        + struct.pack(">I", 0)
+    )
+    box = struct.pack(">I", 4 + len(body)) + body
+    if len(box) != 52:
+        raise RuntimeError(f"Unexpected PSSH box length {len(box)} (expected 52)")
+    return base64.b64encode(box).decode("ascii")
+
+
+CLEARKEY_DECRYPT_ERROR_TOKENS = (
+    "decrypt",
+    "cenc",
+    "decryption_key",
+    "non-existing pps",
+    "non-existing sps",
+    "no frame!",
+    "error while decoding",
+    "invalid nal",
+    "nal unit",
+    "corrupt",
+    "truncated",
+)
+
+
 def write_clearkey_mpd(path: pathlib.Path, mp4_name: str, mp4_bytes: bytes, kid_hex: str) -> None:
     init_start, init_end = find_init_range(mp4_bytes)
     sidx = find_mp4_box_range(mp4_bytes, b"sidx")
     kid_uuid = hex_to_uuid(kid_hex)
+    pssh_b64 = build_clearkey_pssh_b64(kid_hex)
     seg_base_attrs = ""
     if sidx is not None:
         seg_base_attrs = f' indexRange="{sidx[0]}-{sidx[1]}"'
@@ -238,7 +275,7 @@ def write_clearkey_mpd(path: pathlib.Path, mp4_name: str, mp4_bytes: bytes, kid_
     <AdaptationSet id="1" mimeType="video/mp4" codecs="avc1.42c00d" segmentAlignment="true" subsegmentAlignment="true">
       <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{kid_uuid}"/>
       <ContentProtection schemeIdUri="urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b" value="ClearKey">
-        <cenc:pssh>AAAANHBzc2gBAAAAEHfv7MCyTQKs4zweUuL7SwAAAAEAIjNEVWZ3iJmqu8zd7v8AAAAA</cenc:pssh>
+        <cenc:pssh>{pssh_b64}</cenc:pssh>
       </ContentProtection>
       <Representation id="v1" bandwidth="150000" width="320" height="180" frameRate="24">
         <BaseURL>{mp4_name}</BaseURL>
@@ -629,6 +666,7 @@ class LibMpvHandle:
                 return {"ok": False, "error": f"loadfile failed: {self.err_str(rc)}", "option_errors": opt_errors}
 
             deadline = time.monotonic() + timeout_s
+            completed = False
             while time.monotonic() < deadline:
                 ev = self.lib.mpv_wait_event(ctx, 0.1).contents
                 if ev.event_id == MPV_EVENT_NONE:
@@ -656,6 +694,7 @@ class LibMpvHandle:
                     ef = ctypes.cast(ev.data, ctypes.POINTER(MpvEventEndFile)).contents
                     end_reason = ef.reason
                     end_error = ef.error
+                    completed = True
                     break
 
                 if file_loaded:
@@ -670,12 +709,15 @@ class LibMpvHandle:
                     if not wait_for_eof and max_time_pos >= 0.4 and end_reason is None:
                         # For keep-open=yes we'll hit EOF while staying open; grab stats & break once decoded.
                         track_count = self.get_int(ctx, "track-list/count")
+                        completed = True
                         break
 
+            timed_out = not completed
             if track_count is None:
                 track_count = self.get_int(ctx, "track-list/count")
             return {
-                "ok": file_loaded and end_reason != MPV_END_FILE_REASON_ERROR and not opt_errors,
+                "ok": file_loaded and end_reason != MPV_END_FILE_REASON_ERROR and not opt_errors and not timed_out,
+                "timed_out": timed_out,
                 "file_loaded": file_loaded,
                 "end_reason": end_reason,
                 "end_error": end_error,
@@ -842,20 +884,13 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
     ck_no_key = mpv.run_file(fixtures_dir / "clearkey_single.mp4", null_opts, log_level="error")
     has_decrypt_error_log = any(
         tok in " ".join(ck_no_key.get("logs_tail", [])).lower()
-        for tok in (
-            "error",
-            "corrupt",
-            "invalid",
-            "missing",
-            "decrypt",
-            "cenc",
-            "nal",
-            "non-existing pps",
-            "non-existing sps",
-            "truncated",
-        )
+        for tok in CLEARKEY_DECRYPT_ERROR_TOKENS
     )
-    negative_detected = (not ck_no_key["ok"]) or ((ck_no_key["width"] or 0) == 0) or has_decrypt_error_log
+    negative_detected = (
+        (not ck_no_key["ok"] and not ck_no_key.get("timed_out"))
+        or ((ck_no_key["width"] or 0) == 0 and not ck_no_key.get("timed_out"))
+        or has_decrypt_error_log
+    )
     record_check("clearkey_single_without_key_fails", negative_detected, {
         **ck_no_key,
         "has_decrypt_error_log": has_decrypt_error_log,
@@ -930,6 +965,20 @@ def run_self_test() -> int:
     expect(parse_byte_size(-1) is None, "parse_byte_size negative int rejected")
     expect(parse_byte_size("abc") is None, "parse_byte_size invalid text rejected")
     expect(parse_byte_size("²MiB") is None, "parse_byte_size non-ASCII digits rejected")
+
+    pssh_raw = base64.b64decode(build_clearkey_pssh_b64(SINGLE_KID))
+    expect(len(pssh_raw) == 52, "ClearKey PSSH box is exactly 52 bytes")
+    expect(struct.unpack_from(">I", pssh_raw, 0)[0] == 52, "ClearKey PSSH box size field is 52")
+    expect(pssh_raw[4:8] == b"pssh", "ClearKey PSSH box type is pssh")
+    expect(pssh_raw[8:12] == b"\x01\x00\x00\x00", "ClearKey PSSH version is 1")
+    expect(pssh_raw[12:28] == bytes.fromhex("1077efecc0b24d02ace33c1e52e2fb4b"), "ClearKey system ID exact")
+    expect(struct.unpack_from(">I", pssh_raw, 28)[0] == 1, "ClearKey KID count is 1")
+    expect(pssh_raw[32:48] == bytes.fromhex(SINGLE_KID), "ClearKey KID payload exact")
+    expect(struct.unpack_from(">I", pssh_raw, 48)[0] == 0, "ClearKey data size is 0")
+    expect(
+        not ({"error", "invalid", "missing"} & set(CLEARKEY_DECRYPT_ERROR_TOKENS)),
+        "ClearKey log tokens exclude broad generic words",
+    )
 
     print(f"SELF-TEST OK: {passed} assertions passed.")
     return 0

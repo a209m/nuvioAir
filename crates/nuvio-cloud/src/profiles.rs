@@ -1032,6 +1032,7 @@ impl ProfileRepository {
             return Ok(None);
         }
 
+        let _switch_guard = self.profile_switch_mutex.lock().await;
         let current_idx = self.active_profile_index();
         let active = profiles
             .iter()
@@ -1051,7 +1052,8 @@ impl ProfileRepository {
         }
 
         self.persist_profiles_sql(&profiles).await?;
-        self.persist_meta().await?;
+        self.persist_meta_inner().await?;
+        drop(_switch_guard);
         self.sync_pin_cache(&profiles).await;
         Ok(Some(profiles))
     }
@@ -1226,6 +1228,7 @@ impl ProfileRepository {
     }
 
     pub async fn delete_profile(&self, profile_index: i32) -> Result<(), SupabaseError> {
+        let _creation_guard = self.profile_creation_mutex.lock().await;
         if !self.auth_repo.state().is_anonymous() {
             let origin_id = self.client.origin_client_id().await?;
             self.client

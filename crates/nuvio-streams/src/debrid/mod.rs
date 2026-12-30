@@ -407,11 +407,10 @@ impl DebridResolveCache {
 }
 
 pub(crate) fn stable_fingerprint(input: &str) -> String {
-    let mut hash: u64 = 1_125_899_906_842_597;
-    for unit in input.encode_utf16() {
-        hash = hash.wrapping_mul(31).wrapping_add(unit as u64);
-    }
-    format!("{hash:x}")
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn encode_form_value(value: &str) -> String {

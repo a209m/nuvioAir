@@ -159,8 +159,10 @@ impl SubtitleSpeechTrack {
                     out[first] += (first as f64 + 1.0 - start) as f32;
                 }
                 let out_len = out.len();
-                for slot in &mut out[(first + 1).min(out_len)..last.min(out_len)] {
-                    *slot += 1.0;
+                if let Some(slice) = out.get_mut(first.saturating_add(1)..last.min(out_len)) {
+                    for slot in slice {
+                        *slot += 1.0;
+                    }
                 }
                 if last < out.len() {
                     out[last] += (end - last as f64) as f32;
@@ -244,32 +246,37 @@ impl DialogueSpotPlanner {
         spot_ms: i64,
         not_before_ms: i64,
     ) -> Vec<i64> {
+        const MAX_PLANNER_DURATION_MS: i64 = 24 * 60 * 60 * 1000;
+        let duration_ms = duration_ms.min(MAX_PLANNER_DURATION_MS);
         let from = SKIP_START_MS.max(not_before_ms);
-        let to = duration_ms - SKIP_END_MS - spot_ms;
+        let to = duration_ms.saturating_sub(SKIP_END_MS).saturating_sub(spot_ms);
         if count == 0 || spot_ms <= 0 || to <= from {
             return Vec::new();
         }
+        let span = to.saturating_sub(from);
+        let two_spot = spot_ms.saturating_mul(2).max(1);
         let sections = count
-            .min(((to - from) / (2 * spot_ms)).max(1) as usize)
+            .min((span / two_spot).max(1) as usize)
             .max(1);
-        let section_ms = (to - from) / sections as i64;
+        let section_ms = span / sections as i64;
         let usable: Vec<&SubtitleSpeechTrack> = tracks.iter().filter(|t| !t.is_empty()).collect();
 
         let mut spots = Vec::with_capacity(sections);
         for idx in 0..sections {
-            let sec_start = from + idx as i64 * section_ms;
-            let sec_end = sec_start + section_ms;
+            let sec_start = from.saturating_add((idx as i64).saturating_mul(section_ms));
+            let sec_end = sec_start.saturating_add(section_ms);
             if usable.is_empty() {
-                spots.push(sec_start + section_ms / 2);
+                spots.push(sec_start.saturating_add(section_ms / 2));
             } else {
-                let mut best = sec_start + section_ms / 2;
+                let mut best = sec_start.saturating_add(section_ms / 2);
                 let mut best_score = 0.0f64;
                 let mut start = sec_start;
                 while start <= sec_end {
                     let score: f64 = usable
                         .iter()
                         .map(|t| {
-                            score_spot(t, start, start + spot_ms) * (0.5 + opening_share(t, start))
+                            score_spot(t, start, start.saturating_add(spot_ms))
+                                * (0.5 + opening_share(t, start))
                         })
                         .sum::<f64>()
                         / usable.len() as f64;
@@ -277,7 +284,10 @@ impl DialogueSpotPlanner {
                         best_score = score;
                         best = start;
                     }
-                    start += STEP_MS;
+                    let Some(next) = start.checked_add(STEP_MS) else {
+                        break;
+                    };
+                    start = next;
                 }
                 spots.push(best);
             }
@@ -287,8 +297,8 @@ impl DialogueSpotPlanner {
 }
 
 fn score_spot(track: &SubtitleSpeechTrack, from_ms: i64, to_ms: i64) -> f64 {
-    let outer_from = from_ms - TIMING_SLACK_MS;
-    let outer_to = to_ms + TIMING_SLACK_MS;
+    let outer_from = from_ms.saturating_sub(TIMING_SLACK_MS);
+    let outer_to = to_ms.saturating_add(TIMING_SLACK_MS);
     let mut idx = track.starts_ms.partition_point(|&s| s < outer_from);
     while idx > 0 && track.ends_ms[idx - 1] > outer_from {
         idx -= 1;
@@ -305,7 +315,7 @@ fn score_spot(track: &SubtitleSpeechTrack, from_ms: i64, to_ms: i64) -> f64 {
         let outer = overlap_ms(a, b, outer_from, outer_to);
         covered += inner + 0.5 * (outer - inner);
         if let Some(prev) = prev_start {
-            let gap = (a - prev) as f64;
+            let gap = (i128::from(a) - i128::from(prev)) as f64;
             sum += gap;
             squares += gap * gap;
         }
@@ -326,8 +336,10 @@ fn score_spot(track: &SubtitleSpeechTrack, from_ms: i64, to_ms: i64) -> f64 {
 }
 
 fn opening_share(track: &SubtitleSpeechTrack, start_ms: i64) -> f64 {
-    let from = start_ms - OPENING_SLACK_MS;
-    let to = start_ms + OPENING_MS + OPENING_SLACK_MS;
+    let from = start_ms.saturating_sub(OPENING_SLACK_MS);
+    let to = start_ms
+        .saturating_add(OPENING_MS)
+        .saturating_add(OPENING_SLACK_MS);
     let mut idx = track.starts_ms.partition_point(|&s| s < from);
     while idx > 0 && track.ends_ms[idx - 1] > from {
         idx -= 1;
@@ -337,11 +349,12 @@ fn opening_share(track: &SubtitleSpeechTrack, start_ms: i64) -> f64 {
         covered += overlap_ms(track.starts_ms[idx], track.ends_ms[idx], from, to);
         idx += 1;
     }
-    (covered / (to - from) as f64).min(1.0)
+    let denom = (i128::from(to) - i128::from(from)).max(1) as f64;
+    (covered / denom).min(1.0)
 }
 
 fn overlap_ms(a: i64, b: i64, from: i64, to: i64) -> f64 {
-    (b.min(to) - a.max(from)).max(0) as f64
+    (i128::from(b.min(to)) - i128::from(a.max(from))).max(0) as f64
 }
 
 fn spread_order(spots: &[i64]) -> Vec<i64> {
@@ -355,7 +368,13 @@ fn spread_order(spots: &[i64]) -> Vec<i64> {
         let (idx, _) = remaining
             .iter()
             .enumerate()
-            .max_by_key(|&(_, &cand)| ordered.iter().map(|&o| (o - cand).abs()).min().unwrap_or(0))
+            .max_by_key(|&(_, &cand)| {
+                ordered
+                    .iter()
+                    .map(|&o| o.abs_diff(cand))
+                    .min()
+                    .unwrap_or(0)
+            })
             .unwrap();
         ordered.push(remaining.remove(idx));
     }
@@ -407,7 +426,10 @@ pub fn is_playlist_url(raw_url: &str) -> bool {
         .map(|(_, rest)| rest)
         .unwrap_or(raw_url);
     let path_with_query = match after_scheme.find('/') {
-        Some(idx) => &after_scheme[idx..],
+        Some(idx) => match after_scheme.get(idx..) {
+            Some(s) => s,
+            None => return false,
+        },
         None => return false,
     };
     let path = path_with_query
@@ -420,11 +442,10 @@ pub fn is_playlist_url(raw_url: &str) -> bool {
 
 /// Validates that headless seek landed within `MAX_SEEK_MISS_MS` (30 s) of target.
 pub fn validate_spot_seek(expected_ms: i64, actual_ms: i64) -> Result<(), AutoSyncError> {
-    if (actual_ms - expected_ms).abs() > MAX_SEEK_MISS_MS {
+    let miss_ms = actual_ms.abs_diff(expected_ms);
+    if miss_ms > MAX_SEEK_MISS_MS as u64 {
         return Err(AutoSyncError::UnseekableStream(format!(
-            "seek miss {}ms exceeded {}ms limit",
-            (actual_ms - expected_ms).abs(),
-            MAX_SEEK_MISS_MS
+            "seek miss {miss_ms}ms exceeded {MAX_SEEK_MISS_MS}ms limit"
         )));
     }
     Ok(())
@@ -471,7 +492,7 @@ impl HeadlessMpvPcmReader {
             format!("--audio-samplerate={SAMPLE_RATE}"),
             "--audio-channels=mono".to_owned(),
             format!("--start={:.3}", spot_ms as f64 / 1_000.0),
-            format!("--end={:.3}", (spot_ms + request.spot_ms) as f64 / 1_000.0),
+            format!("--end={:.3}", spot_ms.saturating_add(request.spot_ms) as f64 / 1_000.0),
         ];
         if let Some(lang) = request.audio_language.as_deref().filter(|s| !s.trim().is_empty()) {
             args.push(format!("--alang={lang}"));
@@ -498,6 +519,38 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn allocate_unique_pcm_temp(temp_dir: &std::path::Path, idx: usize) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SPOT_NONCE: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = SPOT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = temp_dir.join(format!("nuvio_spot_{pid}_{nanos}_{seq}_{idx}.pcm"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique PCM temp file",
+    ))
+}
+
 impl PcmSpotReader for HeadlessMpvPcmReader {
     async fn read_spots(
         &self,
@@ -517,10 +570,7 @@ impl PcmSpotReader for HeadlessMpvPcmReader {
             if total_bytes >= request.max_bytes {
                 break;
             }
-            let pcm_path = self.temp_dir.join(format!(
-                "nuvio_spot_{}_{idx}.pcm",
-                std::process::id()
-            ));
+            let pcm_path = allocate_unique_pcm_temp(&self.temp_dir, idx)?;
             let _guard = TempFileGuard(pcm_path.clone());
             let mut cmd = Command::new(&self.mpv_binary);
             cmd.args(self.build_mpv_args(request, spot_ms, &pcm_path))
@@ -546,12 +596,19 @@ impl PcmSpotReader for HeadlessMpvPcmReader {
                     failure: Some(format!("mpv exited with {status}")),
                 });
             }
+            let remaining = request.max_bytes.saturating_sub(total_bytes);
+            let meta = tokio::fs::metadata(&pcm_path).await?;
+            if meta.len() > remaining {
+                break;
+            }
             let raw = tokio::fs::read(&pcm_path).await?;
             let sample_count = raw.len() / 4;
             if sample_count == 0 {
                 continue;
             }
-            let decoded_ms = (sample_count as i64) * 1_000 / SAMPLE_RATE as i64;
+            let decoded_ms = ((sample_count as i128).saturating_mul(1_000)
+                / (SAMPLE_RATE as i128))
+            .min(i128::from(i64::MAX)) as i64;
             if decoded_ms < request.min_spot_ms {
                 continue;
             }
@@ -563,7 +620,7 @@ impl PcmSpotReader for HeadlessMpvPcmReader {
             chunks.push(PcmChunk {
                 samples,
                 sample_rate: SAMPLE_RATE as u32,
-                start_time_us: spot_ms * 1_000,
+                start_time_us: spot_ms.saturating_mul(1_000),
             });
             sampled += 1;
         }
@@ -593,7 +650,9 @@ pub fn analyze_pcm_into_timeline(
     let frame_step = crate::silero_vad::CHUNK_SAMPLES;
     for (idx, window) in chunk.samples.chunks_exact(frame_step).enumerate() {
         let prob = vad.process(window)?;
-        let time_us = chunk.start_time_us + (idx as i64) * FRAME_DURATION_US;
+        let time_us = chunk
+            .start_time_us
+            .saturating_add((idx as i64).saturating_mul(FRAME_DURATION_US));
         let frame = time_us.div_euclid(FRAME_DURATION_US);
         if frame >= 0 {
             timeline.record(frame as usize, prob);
@@ -680,7 +739,7 @@ impl SpeechTimeline {
         if g.known_frames == 0 {
             return Vec::new();
         }
-        let raw = &g.values[..g.known_end];
+        let raw = g.values.get(..g.known_end.min(g.values.len())).unwrap_or(&[]);
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut run_start: Option<usize> = None;
         let mut last_known = 0usize;
@@ -704,7 +763,9 @@ impl SpeechTimeline {
         }
         runs.into_iter()
             .map(|(s, e)| {
-                let probs: Vec<f32> = raw[s..=e]
+                let probs: Vec<f32> = raw
+                    .get(s..=e)
+                    .unwrap_or(&[])
                     .iter()
                     .map(|&v| {
                         if v == 0 {
@@ -776,7 +837,7 @@ impl SubtitleAudioAligner {
         if min_lag > max_lag {
             return None;
         }
-        let lag_count = (max_lag - min_lag + 1) as usize;
+        let lag_count = (i64::from(max_lag) - i64::from(min_lag) + 1).max(0) as usize;
 
         let mut total_known = 0usize;
         let mut total_sum = 0.0f64;
@@ -887,7 +948,7 @@ impl SubtitleAudioAligner {
                     .map(|seg| {
                         track.count_cues_in(
                             f64::from(seg.from_frame) * FRAME_DURATION_MS,
-                            f64::from(seg.from_frame + seg.probabilities.len() as i32)
+                            (f64::from(seg.from_frame) + seg.probabilities.len() as f64)
                                 * FRAME_DURATION_MS,
                             scale,
                             est.shift_ms,
@@ -1026,23 +1087,39 @@ impl SubtitleSyncModel {
         }
     }
 
-    pub fn segment_at(&self, position_ms: i64) -> &SubtitleSyncSegment {
+    pub fn segment_at(&self, position_ms: i64) -> Option<&SubtitleSyncSegment> {
         self.segments
             .iter()
             .rev()
             .find(|s| s.from_media_ms <= position_ms)
-            .unwrap_or(&self.segments[0])
+            .or_else(|| self.segments.first())
     }
 
     pub fn delay_us_at(&self, position_us: i64) -> i64 {
-        let seg = self.segment_at(position_us / 1_000);
+        let Some(seg) = self.segment_at(position_us / 1_000) else {
+            return 0;
+        };
+        if !seg.scale.is_finite() || seg.scale == 0.0 || !seg.shift_ms.is_finite() {
+            return 0;
+        }
         let sub_us = (position_us as f64 - seg.shift_ms * 1_000.0) / seg.scale;
-        (position_us as f64 - sub_us).round() as i64
+        let delay = position_us as f64 - sub_us;
+        if !delay.is_finite() {
+            return 0;
+        }
+        delay.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
     }
 
     pub fn media_time_us(&self, subtitle_us: i64) -> Option<i64> {
         for (idx, seg) in self.segments.iter().enumerate() {
-            let media_us = (subtitle_us as f64 * seg.scale + seg.shift_ms * 1_000.0).round() as i64;
+            if !seg.scale.is_finite() || !seg.shift_ms.is_finite() {
+                continue;
+            }
+            let raw = subtitle_us as f64 * seg.scale + seg.shift_ms * 1_000.0;
+            if !raw.is_finite() {
+                continue;
+            }
+            let media_us = raw.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64;
             let from_us = if idx == 0 {
                 i64::MIN
             } else {
@@ -1272,5 +1349,41 @@ impl AudioSyncTracker {
             return TrackerOutcome::Provisional(prov, candidate);
         }
         TrackerOutcome::Searching(Some(estimate))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DialogueSpotPlanner, SubtitleSyncModel, SubtitleTimeMapping, is_playlist_url,
+        validate_spot_seek,
+    };
+
+    #[test]
+    fn empty_segments_and_overflow_bounds_do_not_panic() {
+        let empty = SubtitleSyncModel {
+            segments: Vec::new(),
+        };
+        assert!(empty.segment_at(0).is_none());
+        assert_eq!(empty.delay_us_at(10_000), 0);
+        assert_eq!(empty.media_time_us(10_000), None);
+        assert_eq!(empty.map_start_ms(1_000), 0);
+        assert_eq!(empty.map_end_ms(1_000), 1);
+
+        assert!(validate_spot_seek(i64::MIN, i64::MAX).is_err());
+        assert!(validate_spot_seek(0, 1_000).is_ok());
+
+        assert!(is_playlist_url("https://host.test/é/stream.m3u8?x=1"));
+        assert!(!is_playlist_url("https://host.test/é"));
+
+        let spots = DialogueSpotPlanner::plan(&[], i64::MAX, 2, 30_000, 0);
+        assert_eq!(spots.len(), 2);
+
+        let track = super::SubtitleSpeechTrack {
+            starts_ms: vec![240_000, 600_000],
+            ends_ms: vec![270_000, 630_000],
+        };
+        let bounded_spots = DialogueSpotPlanner::plan(&[track], i64::MAX, 4, 20_000, 0);
+        assert_eq!(bounded_spots.len(), 4);
     }
 }

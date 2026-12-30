@@ -9,8 +9,8 @@ pub mod trailer;
 pub mod ua;
 
 pub use abi::{
-    LibMpvApi, LibMpvProbe, init_process_locale, probe_libmpv, probe_libmpv_fast,
-    set_c_numeric_locale,
+    LibMpvApi, LibMpvProbe, init_process_locale, init_process_locale_early, probe_libmpv,
+    probe_libmpv_fast, set_c_numeric_locale,
 };
 pub use actions::{
     ActionLane, DeinterlaceMode, DispatchOutcome, MAX_PARTY_CHAT_CHARS, NightMode, PlayerAction,
@@ -21,8 +21,8 @@ pub use external_players::{
     ExternalLaunchRequest, ExternalPlaybackTracker, ExternalPlaybackUpdate, ExternalPlayerKind,
     MpvIpcParser, VLC_DEFAULT_POLL_INTERVAL, VlcTelnetParser, build_launch_plan,
     discover_players, generate_mpv_ipc_endpoint, monitor_mpv_ipc, monitor_mpv_stream,
-    monitor_vlc_telnet, mpv_observe_commands, random_nonce_hex, strip_control_chars,
-    validate_external_media_url,
+    monitor_vlc_telnet, mpv_observe_commands, parse_desktop_exec_program, random_nonce_hex,
+    strip_control_chars, validate_external_media_url,
 };
 pub use options::{
     ClearKeyLavfOptions, EndFileErrorKind, MAX_HTTP_HEADER_LINE_BYTES, MAX_HTTP_HEADERS,

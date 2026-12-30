@@ -447,6 +447,7 @@ export interface TrailerStartResult {
   mime_type: string | null;
   reason: string | null;
   letterbox_ratio: number;
+  session_gen?: number;
 }
 
 export interface MpvChapter {
@@ -715,8 +716,8 @@ export const playerIpc = {
   trailerSetMuted: (muted: boolean) =>
     invoke<void>("trailer_set_muted", { muted }),
 
-  trailerClose: () =>
-    invoke<void>("trailer_close"),
+  trailerClose: (sessionGen?: number) =>
+    invoke<void>("trailer_close", { sessionGen: sessionGen ?? null }),
 
   skipFetchIntervals: (req: SkipIntervalsQuery): Promise<SkipInterval[]> => {
     if (!isTauriRuntime()) return Promise.resolve([]);

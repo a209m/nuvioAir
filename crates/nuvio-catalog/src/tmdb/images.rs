@@ -17,10 +17,14 @@ pub const SIZE_BACKDROP: &str = "w1280";
 
 pub fn build_image_url(path: Option<&str>, size: &str) -> Option<String> {
     let clean = path?.trim();
-    if clean.is_empty() {
+    if clean.is_empty() || clean.starts_with("//") {
         return None;
     }
-    Some(format!("{TMDB_IMAGE_BASE}{size}{clean}"))
+    if clean.starts_with('/') {
+        Some(format!("{TMDB_IMAGE_BASE}{size}{clean}"))
+    } else {
+        Some(format!("{TMDB_IMAGE_BASE}{size}/{clean}"))
+    }
 }
 
 pub fn poster_url(path: Option<&str>) -> Option<String> {

@@ -122,12 +122,15 @@ impl TmdbClient {
     }
 
     pub fn update_settings(&self, next: TmdbSettings) {
-        let prev_key = self.effective_api_key();
         let next_key = next.effective_api_key(&self.runtime_config);
-        if let Ok(mut guard) = self.settings.write() {
+        let changed = if let Ok(mut guard) = self.settings.write() {
+            let prev_key = guard.effective_api_key(&self.runtime_config);
             *guard = next;
-        }
-        if prev_key != next_key {
+            prev_key != next_key
+        } else {
+            false
+        };
+        if changed {
             self.caches.clear_all();
         }
     }
@@ -666,11 +669,6 @@ impl TmdbClient {
             return Ok(None);
         }
         let norm_lang = normalize_tmdb_language(Some(language));
-        let _permit = self
-            .backdrop_semaphore
-            .acquire()
-            .await
-            .map_err(|_| AppError::Platform("TMDB backdrop semaphore closed".to_owned()))?;
         let Some(tmdb_id) = self.ensure_tmdb_id(id, &mt, None).await? else {
             return Ok(None);
         };
@@ -682,6 +680,14 @@ impl TmdbClient {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
+        let _permit = self
+            .backdrop_semaphore
+            .acquire()
+            .await
+            .map_err(|_| AppError::Platform("TMDB backdrop semaphore closed".to_owned()))?;
+        if let Some(hit) = self.caches.backdrop_cache.get(&cache_key) {
+            return Ok(hit);
+        }
         let images = self.get_images(&mt, numeric_id, &norm_lang).await?;
         let path = select_best_localized_image_path(&images.backdrops, &norm_lang);
         let url = backdrop_url(path.as_deref());
@@ -827,8 +833,10 @@ impl TmdbClient {
                 (season, details)
             });
         }
+        let mut all_succeeded = true;
         while let Some(res) = join_set.join_next().await {
             let Ok((season, Some(details))) = res else {
+                all_succeeded = false;
                 continue;
             };
             let s_poster = season_poster_url(details.poster_path.as_deref());
@@ -849,7 +857,7 @@ impl TmdbClient {
                 );
             }
         }
-        if !merged.is_empty() {
+        if all_succeeded && !merged.is_empty() {
             self.caches.episode_cache.insert(cache_key, merged.clone());
         }
         Ok(merged)
@@ -1037,13 +1045,14 @@ impl TmdbClient {
         }
 
         let mut map = HashMap::new();
-        if let Ok(en_credits) = self
-            .fetch_json::<TmdbCreditsResponse>(
-                &format!("{media_type}/{tmdb_id}/credits"),
-                &[("language", "en-US")],
-            )
-            .await
-        {
+        let en_credits_res = if media_type == "tv" {
+            self.get_tv_aggregate_credits(tmdb_id, "en-US")
+                .await
+                .map(|c| c.into_standard())
+        } else {
+            self.get_movie_credits(tmdb_id, "en-US").await
+        };
+        if let Ok(en_credits) = en_credits_res {
             for m in en_credits.cast {
                 if let (Some(id), Some(name)) = (m.id, non_blank(m.name.as_deref())) {
                     map.insert(id, name.to_owned());
@@ -1164,6 +1173,27 @@ impl TmdbClient {
                 secondary_label: non_blank(b.headquarters.as_deref()).map(str::to_owned),
                 description: None,
             }),
+            TmdbEntityKind::Collection => self
+                .fetch_collection(entity_id, &lang)
+                .await
+                .ok()
+                .and_then(|(fetched_name, items)| {
+                    if items.is_empty() && fetched_name.is_none() {
+                        return None;
+                    }
+                    Some(TmdbEntityHeader {
+                        id: entity_id,
+                        kind: entity_kind,
+                        name: non_blank(fetched_name.as_deref())
+                            .or_else(|| non_blank(fallback_name))
+                            .unwrap_or("Collection")
+                            .to_owned(),
+                        logo: items.first().and_then(|i| i.poster.clone()),
+                        origin_country: None,
+                        secondary_label: Some("Collection".to_owned()),
+                        description: None,
+                    })
+                }),
         }
         .or_else(|| {
             non_blank(fallback_name).map(|name| TmdbEntityHeader {
@@ -1198,6 +1228,22 @@ impl TmdbClient {
                 has_more: false,
             });
         }
+        if entity_kind == TmdbEntityKind::Collection {
+            if media_type != TmdbEntityMediaType::Movie || rail_type != TmdbEntityRailType::Popular
+            {
+                return Ok(TmdbEntityRailPageResult {
+                    items: Vec::new(),
+                    has_more: false,
+                });
+            }
+            let lang = normalize_tmdb_language(Some(language));
+            let (_, mut items) = self.fetch_collection(entity_id, &lang).await?;
+            items.truncate(ENTITY_RAIL_MAX_ITEMS);
+            return Ok(TmdbEntityRailPageResult {
+                items,
+                has_more: false,
+            });
+        }
         let lang = normalize_tmdb_language(Some(language));
         let page = page.max(1);
         let cache_key = format!(
@@ -1206,9 +1252,14 @@ impl TmdbClient {
             media_type.value(),
             rail_type.value()
         );
-        if let Some(hit) = self.caches.entity_rail_cache.get(&cache_key) {
-            let has_more = !hit.is_empty();
-            return Ok(TmdbEntityRailPageResult { items: hit, has_more });
+        if let (Some(hit), Some(has_more)) = (
+            self.caches.entity_rail_cache.get(&cache_key),
+            self.caches.entity_rail_has_more_cache.get(&cache_key),
+        ) {
+            return Ok(TmdbEntityRailPageResult {
+                items: hit,
+                has_more,
+            });
         }
 
         let sort_by = match (media_type, rail_type) {
@@ -1226,11 +1277,19 @@ impl TmdbClient {
             ..Default::default()
         };
         match (media_type, entity_kind) {
-            (TmdbEntityMediaType::Movie, _) | (TmdbEntityMediaType::Tv, TmdbEntityKind::Company) => {
+            (TmdbEntityMediaType::Movie, TmdbEntityKind::Company)
+            | (TmdbEntityMediaType::Tv, TmdbEntityKind::Company) => {
                 filters.with_companies = Some(entity_id.to_string());
             }
             (TmdbEntityMediaType::Tv, TmdbEntityKind::Network) => {
                 filters.with_networks = Some(entity_id.to_string());
+            }
+            (TmdbEntityMediaType::Movie, TmdbEntityKind::Network)
+            | (_, TmdbEntityKind::Collection) => {
+                return Ok(TmdbEntityRailPageResult {
+                    items: Vec::new(),
+                    has_more: false,
+                });
             }
         }
 
@@ -1265,10 +1324,13 @@ impl TmdbClient {
             .take(ENTITY_RAIL_MAX_ITEMS)
             .collect();
 
+        let has_more = page < total_pages && !items.is_empty();
         if !items.is_empty() {
+            self.caches
+                .entity_rail_has_more_cache
+                .insert(cache_key.clone(), has_more);
             self.caches.entity_rail_cache.insert(cache_key, items.clone());
         }
-        let has_more = page < total_pages && !items.is_empty();
         Ok(TmdbEntityRailPageResult { items, has_more })
     }
 
@@ -1298,12 +1360,13 @@ impl TmdbClient {
             .await
             .ok()
             .flatten();
-        let media_order: Vec<TmdbEntityMediaType> = if entity_kind == TmdbEntityKind::Network {
-            vec![TmdbEntityMediaType::Tv]
-        } else if norm_src == "movie" {
-            vec![TmdbEntityMediaType::Movie, TmdbEntityMediaType::Tv]
-        } else {
-            vec![TmdbEntityMediaType::Tv, TmdbEntityMediaType::Movie]
+        let media_order: Vec<TmdbEntityMediaType> = match entity_kind {
+            TmdbEntityKind::Network => vec![TmdbEntityMediaType::Tv],
+            TmdbEntityKind::Collection => vec![TmdbEntityMediaType::Movie],
+            TmdbEntityKind::Company if norm_src == "movie" => {
+                vec![TmdbEntityMediaType::Movie, TmdbEntityMediaType::Tv]
+            }
+            TmdbEntityKind::Company => vec![TmdbEntityMediaType::Tv, TmdbEntityMediaType::Movie],
         };
 
         let mut rails = Vec::new();

@@ -343,6 +343,15 @@ impl LazyBinaryManager {
         })?;
         let mut license_guards = extracted.licenses;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin_guard.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let final_path = dir.join(&spec.filename);
+        replace_file_atomic(bin_guard.path(), &final_path)?;
+        bin_guard.disarm();
+
         if !license_guards.is_empty() {
             let licenses_dir = dir.join("licenses");
             ensure_private_dir(&licenses_dir)?;
@@ -352,15 +361,6 @@ impl LazyBinaryManager {
                 guard.disarm();
             }
         }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(bin_guard.path(), fs::Permissions::from_mode(0o700))?;
-        }
-        let final_path = dir.join(&spec.filename);
-        replace_file_atomic(bin_guard.path(), &final_path)?;
-        bin_guard.disarm();
 
         let meta = fs::metadata(&final_path)?;
         let actual_sha = sha256_file(&final_path)?;
@@ -422,6 +422,47 @@ pub fn verify_ed25519_bytes(
         .map_err(|e| AppError::InvalidArgument(format!("invalid Ed25519 public key: {e}")))?;
     let sig = Signature::from_bytes(&sig_arr);
     key.verify(payload, &sig)
+        .map_err(|_| AppError::InvalidArgument("Ed25519 signature verification failed".to_owned()))
+}
+
+/// Streams `path` in 64 KiB chunks to verify a raw Ed25519 detached signature without buffering
+/// the entire artifact into RAM.
+pub fn verify_ed25519_file(
+    path: &Path,
+    sig_hex: &str,
+    verifying_key_hex: &str,
+) -> Result<(), AppError> {
+    let sig_norm = normalize_hex_len(sig_hex, 128, "ed25519_sig_hex")?;
+    let pk_norm = normalize_hex_len(verifying_key_hex, 64, "verifying_key_hex")?;
+    let sig_bytes = hex::decode(sig_norm)
+        .map_err(|e| AppError::InvalidArgument(format!("invalid signature hex: {e}")))?;
+    let pk_bytes = hex::decode(pk_norm)
+        .map_err(|e| AppError::InvalidArgument(format!("invalid verifying key hex: {e}")))?;
+
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| AppError::InvalidArgument("Ed25519 signature must be 64 bytes".to_owned()))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| AppError::InvalidArgument("Ed25519 public key must be 32 bytes".to_owned()))?;
+
+    let key = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|e| AppError::InvalidArgument(format!("invalid Ed25519 public key: {e}")))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let mut verifier = key
+        .verify_stream(&sig)
+        .map_err(|_| AppError::InvalidArgument("Ed25519 signature verification failed".to_owned()))?;
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        verifier.update(&buf[..n]);
+    }
+    verifier
+        .finalize_and_verify()
         .map_err(|_| AppError::InvalidArgument("Ed25519 signature verification failed".to_owned()))
 }
 
@@ -559,7 +600,6 @@ where
     let tmp_guard = TempFileGuard::new(tmp_path);
     let mut file = fs::File::create(tmp_guard.path())?;
     let mut hasher = Sha256::new();
-    let mut raw_for_sig: Option<Vec<u8>> = expected_ed25519_sig_hex.as_ref().map(|_| Vec::new());
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now()
         .checked_sub(PACK_PROGRESS_THROTTLE)
@@ -578,9 +618,6 @@ where
         }
         file.write_all(&chunk)?;
         hasher.update(&chunk);
-        if let Some(buf) = raw_for_sig.as_mut() {
-            buf.extend_from_slice(&chunk);
-        }
         downloaded = next_total;
         if last_emit.elapsed() >= PACK_PROGRESS_THROTTLE {
             last_emit = Instant::now();
@@ -615,8 +652,7 @@ where
                 "verifying_key_hex required when expected_ed25519_sig_hex is set".to_owned(),
             )
         })?;
-        let bytes = raw_for_sig.as_deref().unwrap_or(&[]);
-        verify_ed25519_bytes(bytes, sig_hex, pk_hex)?;
+        verify_ed25519_file(tmp_guard.path(), sig_hex, pk_hex)?;
     }
 
     Ok((downloaded, actual_sha, tmp_guard))
@@ -1045,6 +1081,7 @@ fn parse_tar_cstr(field: &[u8]) -> String {
 
 fn parse_pax_path(data: &[u8]) -> Option<String> {
     let mut i = 0usize;
+    let mut last_path: Option<String> = None;
     while i < data.len() {
         let sp = data[i..].iter().position(|&b| b == b' ')?;
         let len_str = std::str::from_utf8(&data[i..i + sp]).ok()?;
@@ -1056,11 +1093,11 @@ fn parse_pax_path(data: &[u8]) -> Option<String> {
         let rec = &data[i + sp + 1..rec_end];
         if let Some(rest) = rec.strip_prefix(b"path=") {
             let trimmed = rest.strip_suffix(b"\n").unwrap_or(rest);
-            return std::str::from_utf8(trimmed).ok().map(str::to_owned);
+            last_path = Some(std::str::from_utf8(trimmed).ok()?.to_owned());
         }
         i = rec_end;
     }
-    None
+    last_path
 }
 
 fn extract_from_tar_gz(
@@ -1122,7 +1159,9 @@ fn extract_from_tar_gz(
         if typeflag == b'x' {
             let data = reader.read_exact_bounded(size, MAX_TAR_EXTENDED_PATH_BYTES)?;
             reader.skip_bytes(pad)?;
-            pax_path = parse_pax_path(&data);
+            if let Some(p) = parse_pax_path(&data) {
+                pax_path = Some(p);
+            }
             continue;
         }
         if typeflag == b'g' {
