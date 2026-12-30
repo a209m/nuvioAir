@@ -121,7 +121,6 @@ FFMPEG_COMMON_FLAGS=(
   --enable-stripping
   --disable-everything
   --disable-avdevice
-  --disable-postproc
   --disable-encoders
   --disable-muxers
   --disable-bsfs

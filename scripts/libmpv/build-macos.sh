@@ -59,7 +59,8 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 ARCH_FLAGS="-arch ${ARCH} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -isysroot ${SDKROOT}"
 COMMON_CFLAGS="-O2 ${ARCH_FLAGS} -fvisibility=hidden"
 COMMON_CXXFLAGS="-O2 ${ARCH_FLAGS} -stdlib=libc++ -fvisibility=hidden"
-COMMON_LDFLAGS="${ARCH_FLAGS} -stdlib=libc++ -Wl,-dead_strip"
+COMMON_LDFLAGS="${ARCH_FLAGS} -Wl,-dead_strip"
+COMMON_CXX_LDFLAGS="${ARCH_FLAGS} -stdlib=libc++ -Wl,-dead_strip"
 
 export CC CXX SDKROOT
 export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
@@ -80,6 +81,19 @@ Version: 2.9.13
 Description: macOS SDK libxml2
 Libs: -lxml2
 Cflags: -I${SDKROOT}/usr/include/libxml2
+EOF
+
+cat > "${PREFIX}/lib/pkgconfig/zlib.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+libdir=${SDKROOT}/usr/lib
+includedir=${SDKROOT}/usr/include
+
+Name: zlib
+Description: macOS SDK zlib
+Version: 1.2.12
+Libs: -lz
+Cflags:
 EOF
 
 if [[ "${ARCH}" == "arm64" ]]; then
@@ -191,7 +205,7 @@ ninja -C "${BUILD_ROOT}/fribidi" -j"${JOBS}" install
 meson setup "${BUILD_ROOT}/harfbuzz" "${SRC_DIR}/harfbuzz" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
   --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
   -Dc_args="${COMMON_CFLAGS}" -Dcpp_args="${COMMON_CXXFLAGS}" \
-  -Dc_link_args="${COMMON_LDFLAGS}" -Dcpp_link_args="${COMMON_LDFLAGS}" \
+  -Dc_link_args="${COMMON_LDFLAGS}" -Dcpp_link_args="${COMMON_CXX_LDFLAGS}" \
   -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dchafa=disabled \
   -Dicu=disabled -Dgraphite=disabled -Dgraphite2=disabled \
   -Dcoretext=enabled -Dfreetype=enabled \
@@ -286,7 +300,7 @@ meson setup "${BUILD_ROOT}/libplacebo" "${SRC_DIR}/libplacebo" ${MESON_CROSS_ARG
   --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
   -Dvulkan-sdk="${PREFIX}" -Dprefer_static=true \
   -Dc_args="${COMMON_CFLAGS} -I${PREFIX}/include" -Dcpp_args="${COMMON_CXXFLAGS} -I${PREFIX}/include" \
-  -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" -Dcpp_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
+  -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" -Dcpp_link_args="${COMMON_CXX_LDFLAGS} -L${PREFIX}/lib" \
   -Dvulkan=enabled -Dopengl=enabled -Dd3d11=disabled \
   -Dshaderc="${PLACEBO_SHADERC}" -Dglslang="${PLACEBO_GLSLANG}" \
   -Dlcms=disabled -Ddovi=enabled -Dlibdovi=disabled \
@@ -336,7 +350,7 @@ MPV_FLAGS=(
   -Dc_args="${COMMON_CFLAGS} -I${PREFIX}/include"
   -Dcpp_args="${COMMON_CXXFLAGS} -I${PREFIX}/include"
   -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib -Wl,-rpath,@loader_path"
-  -Dcpp_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib -Wl,-rpath,@loader_path"
+  -Dcpp_link_args="${COMMON_CXX_LDFLAGS} -L${PREFIX}/lib -Wl,-rpath,@loader_path"
   -Dlibmpv=true
   -Dcplayer=false
   -Dbuild-date=false
