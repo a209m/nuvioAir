@@ -206,7 +206,7 @@ pub fn run_tray_loop(
         }
     }));
 
-    let handle_action = |action: TrayAction| -> bool {
+    let handle_action = move |action: TrayAction| -> bool {
         match action {
             TrayAction::Open => {
                 if let Err(err) = spawn_ui(None, &pending_main_pid) {
@@ -257,31 +257,9 @@ pub fn run_tray_loop(
     #[cfg(target_os = "linux")]
     {
         let rx_cell = std::rc::Rc::new(action_rx);
-        let pending = Arc::clone(&pending_main_pid);
-        let _ = handle_action;
         gtk::glib::timeout_add_local(Duration::from_millis(100), move || {
             while let Ok(action) = rx_cell.try_recv() {
-                let done = match action {
-                    TrayAction::Open => match spawn_ui(None, &pending) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            tracing::error!(%err, "failed to launch nuvio-desktop-tauri");
-                            false
-                        }
-                    },
-                    TrayAction::DeepLink(url) => match spawn_ui(Some(&url), &pending) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            tracing::error!(
-                                %err,
-                                "failed to launch nuvio-desktop-tauri for deep link"
-                            );
-                            false
-                        }
-                    },
-                    TrayAction::Quit => true,
-                };
-                if done {
+                if handle_action(action) {
                     gtk::main_quit();
                     return gtk::glib::ControlFlow::Break;
                 }

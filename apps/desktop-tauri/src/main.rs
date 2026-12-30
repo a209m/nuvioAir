@@ -5337,7 +5337,7 @@ fn prune_macos_wkwebview_caches(window: &WebviewWindow, state: &Arc<AppState>) {
                 WKWebsiteDataTypeMemoryCache,
             ]);
             let since = NSDate::dateWithTimeIntervalSince1970(0.0);
-            let handler = block2::RcBlock::new(|| {});
+            let handler: block2::RcBlock<dyn Fn()> = block2::RcBlock::new(|| {});
             store.removeDataOfTypes_modifiedSince_completionHandler(&types, &since, &handler);
         }
     });

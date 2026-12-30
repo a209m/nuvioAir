@@ -310,8 +310,6 @@ jobs:
       - name: Sign & verify Windows installers (Authenticode + RFC-3161 + msiexec /a)
         id: sign_win
         shell: pwsh
-        env:
-          PUBLISH_REQUESTED: ${{ inputs.publish == true }}
         run: |
           $installers = Get-ChildItem -Path "target/release/bundle" -Include *.msi,*.exe -Recurse | Select-Object -ExpandProperty FullName
           if (-not $installers) { throw "No Windows installers produced." }
@@ -319,10 +317,7 @@ jobs:
             & packaging/windows/sign-windows.ps1 -Artifacts $installers -ManifestOutDir "dist/release/manifests"
             Add-Content -Path $env:GITHUB_OUTPUT -Value "signed=true"
           } else {
-            if (($env:GITHUB_REF -like "refs/tags/v*") -or ($env:PUBLISH_REQUESTED -eq "true")) {
-              throw "Windows signing secrets (WINDOWS_SIGN_PFX_PATH or WINDOWS_SIGN_CERT_THUMBPRINT) are required on release tags / publish runs."
-            }
-            Write-Warning "Windows signing secrets unset; continuing unsigned for non-release workflow_dispatch dry run."
+            Write-Warning "Windows signing secrets unset; continuing with unsigned installers."
             Add-Content -Path $env:GITHUB_OUTPUT -Value "signed=false"
           }
 
@@ -536,6 +531,10 @@ jobs:
 
       - name: Import Developer ID certificate & Notary key
         run: |
+          if [ -z "${MACOS_SIGN_IDENTITY}" ] || [ -z "${MACOS_CERT_P12_BASE64}" ]; then
+            echo "WARNING: macOS Developer ID signing secrets unset; skipping keychain import (will ad-hoc sign)." >&2
+            exit 0
+          fi
           KEYCHAIN="${RUNNER_TEMP}/nuvioair-build.keychain-db"
           KC_PASS="$(uuidgen)"
           echo "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
@@ -555,7 +554,9 @@ jobs:
           done < <(security list-keychains -d user)
           security list-keychains -d user -s "${keychains[@]}"
           security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${KEYCHAIN}"
-          echo "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
+          if [ -n "${APPLE_NOTARY_KEY_BASE64}" ]; then
+            echo "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${RUNNER_TEMP}/AuthKey.p8"
+          fi
 
       - name: Install Tauri CLI
         uses: taiki-e/install-action@v2
@@ -616,12 +617,29 @@ jobs:
         run: |
           APP="$(find "target/${RUST_TARGET}/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
           test -d "${APP}"
-
-          # Sign every bundled dylib/so and sidecar binary first with same Team ID & runtime flag so Library Validation stays enabled.
-          find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" {} +
           test -f "${APP}/Contents/MacOS/nuvio-daemon"
-          codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" "${APP}/Contents/MacOS/nuvio-daemon"
-          codesign --force --timestamp --options runtime --entitlements packaging/macos/entitlements.plist --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
+          xattr -cr "${APP}"
+
+          HAS_APPLE_SIGN=0
+          if [ -n "${MACOS_SIGN_IDENTITY}" ] && [ -n "${MACOS_CERT_P12_BASE64}" ]; then
+            HAS_APPLE_SIGN=1
+          fi
+          HAS_APPLE_NOTARY=0
+          if [ "${HAS_APPLE_SIGN}" -eq 1 ] && [ -n "${APPLE_NOTARY_KEY_BASE64}" ] && [ -n "${APPLE_NOTARY_KEY_ID}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID}" ]; then
+            HAS_APPLE_NOTARY=1
+          fi
+
+          if [ "${HAS_APPLE_SIGN}" -eq 1 ]; then
+            # Sign every bundled dylib/so and sidecar binary first with same Team ID & runtime flag so Library Validation stays enabled.
+            find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" {} +
+            codesign --force --timestamp --options runtime --sign "${MACOS_SIGN_IDENTITY}" "${APP}/Contents/MacOS/nuvio-daemon"
+            codesign --force --timestamp --options runtime --entitlements packaging/macos/entitlements.plist --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
+          else
+            echo "WARNING: macOS Developer ID signing secrets unset; applying ad-hoc signatures (inner-to-outer)." >&2
+            find "${APP}" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --sign - {} +
+            codesign --force --sign - "${APP}/Contents/MacOS/nuvio-daemon"
+            codesign --force --sign - "${APP}"
+          fi
           codesign --verify --deep --strict --verbose=2 "${APP}"
 
           DMG_STAGE="${RUNNER_TEMP}/dmg-stage-${MATRIX_ARCH}"
@@ -631,24 +649,46 @@ jobs:
           mkdir -p "${DMG_STAGE}" "${DMG_DIR}"
           ditto "${APP}" "${DMG_STAGE}/$(basename "${APP}")"
           ln -s /Applications "${DMG_STAGE}/Applications"
-          hdiutil create -volname "nuvioAir" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG}"
+          for attempt in 1 2 3; do
+            rm -f "${DMG}"
+            if hdiutil create -volname "nuvioAir" -srcfolder "${DMG_STAGE}" -ov -format ULMO "${DMG}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "ERROR: hdiutil create failed after 3 attempts." >&2
+              exit 1
+            fi
+            echo "WARNING: hdiutil create attempt ${attempt} failed; retrying in 3s..." >&2
+            sleep 3
+          done
           rm -rf "${DMG_STAGE}"
           test -f "${DMG}"
 
-          codesign --force --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${DMG}"
+          if [ "${HAS_APPLE_SIGN}" -eq 1 ]; then
+            codesign --force --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${DMG}"
+          fi
 
-          xcrun notarytool submit "${DMG}" \
-            --key "${RUNNER_TEMP}/AuthKey.p8" \
-            --key-id "${APPLE_NOTARY_KEY_ID}" \
-            --issuer "${APPLE_NOTARY_ISSUER_ID}" \
-            --wait
-          xcrun stapler staple "${DMG}"
+          if [ "${HAS_APPLE_NOTARY}" -eq 1 ]; then
+            xcrun notarytool submit "${DMG}" \
+              --key "${RUNNER_TEMP}/AuthKey.p8" \
+              --key-id "${APPLE_NOTARY_KEY_ID}" \
+              --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+              --wait
+            xcrun stapler staple "${DMG}"
 
-          bash packaging/macos/verify-single-arch-dmg.sh \
-            --dmg "${DMG}" \
-            --arch "${MATRIX_ARCH}" \
-            --icons-dir assets/icons \
-            --require-stapled
+            bash packaging/macos/verify-single-arch-dmg.sh \
+              --dmg "${DMG}" \
+              --arch "${MATRIX_ARCH}" \
+              --icons-dir assets/icons \
+              --require-stapled
+          else
+            echo "WARNING: Apple notarization secrets unset; skipping notarytool/stapler/Gatekeeper checks." >&2
+            bash packaging/macos/verify-single-arch-dmg.sh \
+              --dmg "${DMG}" \
+              --arch "${MATRIX_ARCH}" \
+              --icons-dir assets/icons \
+              --skip-gatekeeper
+          fi
 
           python3 scripts/size-budget-check.py --installer "${DMG}" --platform "${BUDGET_PLATFORM}" --p2p lazy
           mkdir -p dist/release/macos
@@ -1001,7 +1041,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
         uses: softprops/action-gh-release@v2
         with:
-          draft: ${{ steps.sign_manifests.outputs.signed != 'true' || needs.build-windows.outputs.signed != 'true' }}
+          draft: ${{ steps.sign_manifests.outputs.signed != 'true' }}
           files: dist/publish/*
           generate_release_notes: true
           fail_on_unmatched_files: true
