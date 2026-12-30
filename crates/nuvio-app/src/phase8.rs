@@ -956,8 +956,9 @@ impl AppFacade {
             .await
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let qr_svg = render_qr_svg(&code.verification_url).unwrap_or_default();
+        let init_profile = self.active_profile_index();
         if let Ok(mut slot) = self.pending_trakt_auth.lock() {
-            *slot = Some(code.clone());
+            *slot = Some((init_profile, code.clone()));
         }
         Ok(TrackerDeviceAuthDto {
             user_code: code.user_code,
@@ -969,18 +970,29 @@ impl AppFacade {
     }
 
     pub async fn trackers_trakt_auth_poll(&self) -> Result<TrackerAuthPollDto, AppError> {
-        let pending = self
-            .pending_trakt_auth
-            .lock()
-            .map_err(|_| AppError::Platform("trakt pending auth mutex poisoned".to_owned()))?
-            .clone();
+        let profile = self.active_profile_index();
+        let pending = {
+            let mut slot = self
+                .pending_trakt_auth
+                .lock()
+                .map_err(|_| AppError::Platform("trakt pending auth mutex poisoned".to_owned()))?;
+            match slot.clone() {
+                Some((init_profile, _code)) if init_profile != profile => {
+                    *slot = None;
+                    return Err(AppError::Auth(
+                        "Active profile changed during Trakt authentication.".to_owned(),
+                    ));
+                }
+                Some((_, code)) => Some(code),
+                None => None,
+            }
+        };
         let Some(code) = pending else {
             return Ok(TrackerAuthPollDto {
                 status: "expired".to_owned(),
                 username: None,
             });
         };
-        let profile = self.active_profile_index();
         match self
             .trakt_client
             .poll_device_token(profile, &code.device_code)
@@ -988,7 +1000,11 @@ impl AppFacade {
             .map_err(|e| AppError::Platform(e.to_string()))?
         {
             TraktDevicePollResult::Authorized(_) => {
-                if let Ok(mut slot) = self.pending_trakt_auth.lock() {
+                if let Ok(mut slot) = self.pending_trakt_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.device_code == code.device_code)
+                {
                     *slot = None;
                 }
                 self.record_log(LogLevel::Info, "nuvio_app::trackers", "Trakt account connected");
@@ -1004,7 +1020,11 @@ impl AppFacade {
                 })
             }
             TraktDevicePollResult::Expired => {
-                if let Ok(mut slot) = self.pending_trakt_auth.lock() {
+                if let Ok(mut slot) = self.pending_trakt_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.device_code == code.device_code)
+                {
                     *slot = None;
                 }
                 Ok(TrackerAuthPollDto {
@@ -1013,7 +1033,11 @@ impl AppFacade {
                 })
             }
             TraktDevicePollResult::Denied => {
-                if let Ok(mut slot) = self.pending_trakt_auth.lock() {
+                if let Ok(mut slot) = self.pending_trakt_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.device_code == code.device_code)
+                {
                     *slot = None;
                 }
                 Ok(TrackerAuthPollDto {
@@ -1052,8 +1076,9 @@ impl AppFacade {
             .await
             .map_err(|e| AppError::Platform(e.to_string()))?;
         let qr_svg = render_qr_svg(&pin.verification_url).unwrap_or_default();
+        let init_profile = self.active_profile_index();
         if let Ok(mut slot) = self.pending_simkl_auth.lock() {
-            *slot = Some(pin.clone());
+            *slot = Some((init_profile, pin.clone()));
         }
         Ok(TrackerDeviceAuthDto {
             user_code: pin.user_code,
@@ -1065,18 +1090,29 @@ impl AppFacade {
     }
 
     pub async fn trackers_simkl_auth_poll(&self) -> Result<TrackerAuthPollDto, AppError> {
-        let pending = self
-            .pending_simkl_auth
-            .lock()
-            .map_err(|_| AppError::Platform("simkl pending auth mutex poisoned".to_owned()))?
-            .clone();
+        let profile = self.active_profile_index();
+        let pending = {
+            let mut slot = self
+                .pending_simkl_auth
+                .lock()
+                .map_err(|_| AppError::Platform("simkl pending auth mutex poisoned".to_owned()))?;
+            match slot.clone() {
+                Some((init_profile, _pin)) if init_profile != profile => {
+                    *slot = None;
+                    return Err(AppError::Auth(
+                        "Active profile changed during Simkl authentication.".to_owned(),
+                    ));
+                }
+                Some((_, pin)) => Some(pin),
+                None => None,
+            }
+        };
         let Some(pin) = pending else {
             return Ok(TrackerAuthPollDto {
                 status: "expired".to_owned(),
                 username: None,
             });
         };
-        let profile = self.active_profile_index();
         match self
             .simkl_client
             .poll_pin_auth(profile, &pin.user_code)
@@ -1084,7 +1120,11 @@ impl AppFacade {
             .map_err(|e| AppError::Platform(e.to_string()))?
         {
             SimklPinPollResult::Authorized(_) => {
-                if let Ok(mut slot) = self.pending_simkl_auth.lock() {
+                if let Ok(mut slot) = self.pending_simkl_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.user_code == pin.user_code)
+                {
                     *slot = None;
                 }
                 self.record_log(LogLevel::Info, "nuvio_app::trackers", "Simkl account connected");
@@ -1098,7 +1138,11 @@ impl AppFacade {
                 username: None,
             }),
             SimklPinPollResult::Expired => {
-                if let Ok(mut slot) = self.pending_simkl_auth.lock() {
+                if let Ok(mut slot) = self.pending_simkl_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.user_code == pin.user_code)
+                {
                     *slot = None;
                 }
                 Ok(TrackerAuthPollDto {
@@ -1107,7 +1151,11 @@ impl AppFacade {
                 })
             }
             SimklPinPollResult::Failed => {
-                if let Ok(mut slot) = self.pending_simkl_auth.lock() {
+                if let Ok(mut slot) = self.pending_simkl_auth.lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|(p, c)| *p == profile && c.user_code == pin.user_code)
+                {
                     *slot = None;
                 }
                 Ok(TrackerAuthPollDto {

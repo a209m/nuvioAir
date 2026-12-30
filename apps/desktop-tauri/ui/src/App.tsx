@@ -1568,6 +1568,7 @@ export function App() {
         setHasEverSelectedProfile(true);
         setStartupLockedProfileIndex(null);
         if (!sameProfile) {
+          resetSessionState();
           router.resetForProfileSwitch();
           showToast(`Switched to ${target?.name || `profile #${index}`}`);
         }
@@ -1575,6 +1576,7 @@ export function App() {
       }
       try {
         const res = await ipc.switchProfile(index);
+        if (appDisposed) return false;
         setActiveProfileIndex(res.active_profile_index);
         setHasEverSelectedProfile(true);
         setStartupLockedProfileIndex(null);
@@ -1586,11 +1588,13 @@ export function App() {
           layout_mode: res.layout_mode,
         }));
         if (!sameProfile) {
+          resetSessionState();
           router.resetForProfileSwitch();
           showToast(`Switched to ${target?.name || `profile #${index}`}`);
         }
         return true;
       } catch (err) {
+        if (appDisposed) return false;
         const msg = normalizeError(err);
         setHomeError(msg);
         showToast(msg);
@@ -1793,17 +1797,12 @@ export function App() {
     }
     try {
       await ipc.wipeLocalData();
-      activeP2pStreamId = null;
-      setP2pStats(null);
+      if (appDisposed) return false;
+      resetSessionState();
       setHomeError(null);
-      setPlayerError(null);
-      setMediaPath("");
-      setTelemetry(EMPTY_TELEMETRY);
       setProfileStackOpen(false);
       setStartupUnlockProfileIndex(null);
       setStartupLockedProfileIndex(null);
-      deferredDeepLinks.length = 0;
-      deferredFileDrop = null;
       setMemberAccess(DEFAULT_MEMBER_ACCESS);
       setAvatarCatalog([]);
       setProfileBackgrounds([]);
@@ -1817,6 +1816,7 @@ export function App() {
       const wipeServerSeq = ++serverChangeSeq;
       receivedLiveAuthEvent = false;
       const fresh = await ipc.appReady();
+      if (appDisposed) return false;
       const allowForceServer = wipeServerSeq === serverChangeSeq;
       const allowForceAuth =
         allowForceServer && wipeAuthSeq === authChangeSeq && !receivedLiveAuthEvent;
@@ -1826,6 +1826,7 @@ export function App() {
       }
       showToast("Local data and keyring cleared");
     } catch (err) {
+      if (appDisposed) return false;
       setHomeError(normalizeError(err));
     }
   };
@@ -2522,6 +2523,7 @@ export function App() {
                       <Show when={tab === "Home"}>
                         <HomeScreen
                           active={active()}
+                          profileIndex={activeProfileIndex()}
                           mediaPath={mediaPath()}
                           onMediaPathChange={setMediaPath}
                           onPickMedia={() => void openPicker()}
@@ -2610,6 +2612,7 @@ export function App() {
             const r = () => currentRoute() as Extract<AppRoute, { name: "Detail" }>;
             return (
               <MetaDetailsScreen
+                profileIndex={activeProfileIndex()}
                 mediaType={r().type}
                 id={r().id}
                 title={r().title}

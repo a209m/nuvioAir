@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::crypto_bridge::register_crypto_bridge;
 use crate::dom_bridge::{max_cached_documents_for_tier, register_dom_bridge_with_limit};
-use crate::fetch_bridge::{FetchBridgeConfig, register_fetch_bridge};
+use crate::fetch_bridge::{FetchBridgeConfig, MAX_INFLIGHT_FETCHES, register_fetch_bridge};
 use crate::models::{
     PluginRuntimeResult, PluginScraper, PluginSettingsField, PluginSubtitleResult,
     js_plugin_media_type, normalize_plugin_type, to_stream_clear_keys,
@@ -123,6 +123,7 @@ impl BytecodeCache {
 /// memory/stack/interrupt enforcement (`P0-05`), and bytecode caching.
 pub struct PluginRuntime {
     semaphore: Arc<Semaphore>,
+    fetch_semaphore: Arc<Semaphore>,
     pause_tx: watch::Sender<bool>,
     bytecode_cache: Arc<BytecodeCache>,
     ram_tier: RamTier,
@@ -170,6 +171,7 @@ impl PluginRuntime {
         let (pause_tx, _) = watch::channel(false);
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent_plugins_for_tier(tier))),
+            fetch_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_FETCHES)),
             pause_tx,
             bytecode_cache: Arc::new(BytecodeCache::default()),
             ram_tier: tier,
@@ -368,6 +370,7 @@ impl PluginRuntime {
         });
 
         let cache = Arc::clone(&self.bytecode_cache);
+        let fetch_semaphore = Arc::clone(&self.fetch_semaphore);
         let owned_job = SandboxJob {
             scraper_id: job.scraper_id.clone(),
             code: job.code.clone(),
@@ -393,6 +396,7 @@ impl PluginRuntime {
                 &worker_rt,
                 execute_in_quickjs(
                     cache,
+                    fetch_semaphore,
                     owned_job,
                     flag_for_js,
                     deadline,
@@ -420,6 +424,7 @@ enum SandboxEntrypoint {
 
 async fn execute_in_quickjs(
     cache: Arc<BytecodeCache>,
+    fetch_semaphore: Arc<Semaphore>,
     job: SandboxJob,
     interrupt_flag: Arc<AtomicBool>,
     deadline: Instant,
@@ -484,6 +489,7 @@ async fn execute_in_quickjs(
                 allow_private_network: opts.allow_private_network,
                 timeout: opts.timeout,
                 global_cancel: host_cancel,
+                fetch_semaphore,
             },
         )
         .map_err(|e| format_js_err(&c, e))?;

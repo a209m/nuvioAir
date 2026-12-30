@@ -315,24 +315,30 @@ impl LazyBinaryManager {
             .filter(|p| !p.is_empty());
 
         let max_bin_bytes = (spec.max_uncompressed_bytes as u64).clamp(1, MAX_PACK_DOWNLOAD_BYTES as u64);
-        let extracted = match spec.format {
+        let archive_path = archive_guard.path().to_path_buf();
+        let dir_for_extract = dir.clone();
+        let filename_for_extract = spec.filename.clone();
+        let format = spec.format;
+        let extracted = tokio::task::spawn_blocking(move || match format {
             PackArchiveFormat::Zip => extract_from_zip(
-                archive_guard.path(),
-                &dir,
-                &spec.filename,
+                &archive_path,
+                &dir_for_extract,
+                &filename_for_extract,
                 &binary_target,
                 licenses_prefix.as_deref(),
                 max_bin_bytes,
-            )?,
+            ),
             PackArchiveFormat::TarGz => extract_from_tar_gz(
-                archive_guard.path(),
-                &dir,
-                &spec.filename,
+                &archive_path,
+                &dir_for_extract,
+                &filename_for_extract,
                 &binary_target,
                 licenses_prefix.as_deref(),
                 max_bin_bytes,
-            )?,
-        };
+            ),
+        })
+        .await
+        .map_err(|e| AppError::Platform(format!("pack extract task failed: {e}")))??;
         drop(archive_guard);
 
         let mut bin_guard = extracted.binary.ok_or_else(|| {
@@ -363,7 +369,10 @@ impl LazyBinaryManager {
         }
 
         let meta = fs::metadata(&final_path)?;
-        let actual_sha = sha256_file(&final_path)?;
+        let sha_path = final_path.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || sha256_file(&sha_path))
+            .await
+            .map_err(|e| AppError::Platform(format!("pack sha256 task failed: {e}")))??;
         let size_bytes = meta.len();
 
         on_progress(PackProgress {
@@ -652,7 +661,12 @@ where
                 "verifying_key_hex required when expected_ed25519_sig_hex is set".to_owned(),
             )
         })?;
-        verify_ed25519_file(tmp_guard.path(), sig_hex, pk_hex)?;
+        let verify_path = tmp_guard.path().to_path_buf();
+        let sig_owned = sig_hex.to_owned();
+        let pk_owned = pk_hex.to_owned();
+        tokio::task::spawn_blocking(move || verify_ed25519_file(&verify_path, &sig_owned, &pk_owned))
+            .await
+            .map_err(|e| AppError::Platform(format!("pack signature verify task failed: {e}")))??;
     }
 
     Ok((downloaded, actual_sha, tmp_guard))

@@ -761,9 +761,6 @@ function __nativePbkdf2Bytes(passwordBytes, saltBytes, iterations, keySizeBits, 
 function __nativeAesBytes(encrypt, mode, keyBytes, ivBytes, dataBytes) {
     var fn = encrypt ? __crypto_aes_encrypt_hex : __crypto_aes_decrypt_hex;
     var hex = fn(mode, __bytesToHex(keyBytes), __bytesToHex(ivBytes), __bytesToHex(dataBytes));
-    if (dataBytes.length > 0 && hex.length === 0 && !encrypt) {
-        throw new Error('AES decryption failed');
-    }
     return __hexToBytes(hex);
 }
 function __evpKdf(passwordBytes, saltBytes, keySizeBytes, ivSizeBytes) {
@@ -1047,6 +1044,12 @@ globalThis.crypto = {
         encrypt: async function(params, key, data) {
             var mode = __normalizeAlgorithmName(params);
             if (mode !== 'AES-CBC' && mode !== 'AES-GCM') throw new Error('Unsupported encrypt algorithm: ' + mode);
+            if (!key || key.type !== 'secret' || !Array.isArray(key.usages) || key.usages.indexOf('encrypt') === -1) {
+                throw new Error('Key does not support encrypt usage');
+            }
+            if (!key.algorithm || __normalizeAlgorithmName(key.algorithm) !== mode) {
+                throw new Error('Key algorithm does not match ' + mode);
+            }
             if (mode === 'AES-GCM' && params.tagLength && params.tagLength !== 128) throw new Error('Only 128-bit AES-GCM tags are supported');
             if (mode === 'AES-GCM' && params.additionalData) throw new Error('AES-GCM additionalData is not supported');
             return __bytesToArrayBuffer(__nativeAesBytes(true, mode, __toUint8Array(key._raw), __toUint8Array(params.iv || new Uint8Array(0)), __toUint8Array(data)));
@@ -1054,6 +1057,12 @@ globalThis.crypto = {
         decrypt: async function(params, key, data) {
             var mode = __normalizeAlgorithmName(params);
             if (mode !== 'AES-CBC' && mode !== 'AES-GCM') throw new Error('Unsupported decrypt algorithm: ' + mode);
+            if (!key || key.type !== 'secret' || !Array.isArray(key.usages) || key.usages.indexOf('decrypt') === -1) {
+                throw new Error('Key does not support decrypt usage');
+            }
+            if (!key.algorithm || __normalizeAlgorithmName(key.algorithm) !== mode) {
+                throw new Error('Key algorithm does not match ' + mode);
+            }
             if (mode === 'AES-GCM' && params.tagLength && params.tagLength !== 128) throw new Error('Only 128-bit AES-GCM tags are supported');
             if (mode === 'AES-GCM' && params.additionalData) throw new Error('AES-GCM additionalData is not supported');
             return __bytesToArrayBuffer(__nativeAesBytes(false, mode, __toUint8Array(key._raw), __toUint8Array(params.iv || new Uint8Array(0)), __toUint8Array(data)));

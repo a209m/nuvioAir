@@ -1033,6 +1033,9 @@ impl ProfileRepository {
         }
 
         let _switch_guard = self.profile_switch_mutex.lock().await;
+        if self.auth_repo.state() != auth {
+            return Ok(None);
+        }
         let current_idx = self.active_profile_index();
         let active = profiles
             .iter()

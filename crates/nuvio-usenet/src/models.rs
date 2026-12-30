@@ -1242,22 +1242,51 @@ impl UsenetEngineUrls {
     }
 
     /// Preserves `BDMV/STREAM/...` path segments while encoding each segment per RFC 3986.
-    pub fn stream_url(endpoint: &str, id: &str, path: &str) -> String {
+    /// Rejects empty, `.`, `..`, and backslash-containing segments.
+    pub fn stream_url(endpoint: &str, id: &str, path: &str) -> Result<String, UsenetPreparationError> {
+        if !is_valid_session_id(id) {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine returned invalid session identity.",
+            ));
+        }
         let prefix = format!("/stream/{id}/");
         let name = path.strip_prefix(&prefix).unwrap_or(path);
-        let encoded = name
-            .split('/')
-            .map(encode_path_segment)
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("{endpoint}/stream/{id}/{encoded}")
+        let mut encoded = Vec::new();
+        for seg in name.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                return Err(UsenetPreparationError::engine(
+                    "Usenet engine returned invalid stream path segment.",
+                ));
+            }
+            encoded.push(encode_path_segment(seg));
+        }
+        Ok(format!("{endpoint}/stream/{id}/{}", encoded.join("/")))
     }
 
-    pub fn subtitle_url(endpoint: &str, id: &str, sub_id: &str, filename: &str) -> String {
-        format!(
+    pub fn subtitle_url(
+        endpoint: &str,
+        id: &str,
+        sub_id: &str,
+        filename: &str,
+    ) -> Result<String, UsenetPreparationError> {
+        if !is_valid_session_id(id) {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine returned invalid session identity.",
+            ));
+        }
+        if filename.is_empty()
+            || filename == "."
+            || filename == ".."
+            || filename.contains(['/', '\\'])
+        {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine returned invalid subtitle filename.",
+            ));
+        }
+        Ok(format!(
             "{endpoint}/subtitle/{id}/{sub_id}/{}",
             encode_path_segment(filename)
-        )
+        ))
     }
 }
 
@@ -1343,5 +1372,26 @@ mod tests {
             UsenetKeptLinks::without_api_keys("https://example.test/get?id=9", &empty_cfg),
             "https://example.test/get?id=9"
         );
+    }
+
+    #[test]
+    fn engine_urls_reject_traversal_and_bad_segments() {
+        let sid = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            UsenetEngineUrls::stream_url(
+                "http://127.0.0.1:1234",
+                sid,
+                &format!("/stream/{sid}/BDMV/STREAM/00001.m2ts"),
+            )
+            .unwrap(),
+            format!("http://127.0.0.1:1234/stream/{sid}/BDMV/STREAM/00001.m2ts")
+        );
+        for bad in ["../secret", "./x", "a//b", "a\\b", "", "BDMV/../secret"] {
+            assert!(UsenetEngineUrls::stream_url("http://127.0.0.1:1234", sid, bad).is_err(), "expected err for {bad}");
+        }
+        assert!(UsenetEngineUrls::subtitle_url("http://127.0.0.1:1234", sid, "1", "en.srt").is_ok());
+        for bad in ["", ".", "..", "a/b.srt", "a\\b.srt"] {
+            assert!(UsenetEngineUrls::subtitle_url("http://127.0.0.1:1234", sid, "1", bad).is_err(), "expected err for {bad}");
+        }
     }
 }

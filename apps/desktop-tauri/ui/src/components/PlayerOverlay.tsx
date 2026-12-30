@@ -1112,6 +1112,16 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     return clientY <= Math.round(44 * scale);
   };
 
+  let modalEscapeInterceptor: (() => boolean) | null = null;
+  const registerModalEscapeInterceptor = (handler: () => boolean): (() => void) => {
+    modalEscapeInterceptor = handler;
+    return () => {
+      if (modalEscapeInterceptor === handler) {
+        modalEscapeInterceptor = null;
+      }
+    };
+  };
+
   const dispatchOverlayKey = (
     key: string,
     opts: { shiftKey?: boolean; repeat?: boolean; syntheticWake?: boolean } = {},
@@ -1143,6 +1153,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       } else if (partyDrawerOpen()) {
         setPartyDrawerOpen(false);
       } else if (activeModal()) {
+        if (modalEscapeInterceptor?.()) {
+          return true;
+        }
         setActiveModal(null);
       } else if (pipActive()) {
         void togglePip();
@@ -3289,6 +3302,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           }}
           onDispatch={(a) => void dispatchAction(a)}
           onNotify={showToastMsg}
+          onRegisterEscapeInterceptor={registerModalEscapeInterceptor}
           onClose={() => setActiveModal(null)}
         />
       </Show>

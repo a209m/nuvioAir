@@ -1363,7 +1363,7 @@ impl AppFacade {
             if fallback.pin_enabled && !self.is_profile_unlocked(fallback.profile_index) {
                 self.host.emit_event(AppEvent::ProfilesChanged {
                     profiles: updated.clone(),
-                    active_profile_index: fallback.profile_index,
+                    active_profile_index: self.active_profile_index(),
                 });
                 return Err(AppError::Auth(format!(
                     "PIN verification is required for fallback profile {}.",

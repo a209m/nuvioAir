@@ -158,6 +158,7 @@ pub struct DownloadEngine {
     limiter: Arc<DynamicConcurrencyLimiter>,
     active_tasks: Mutex<HashMap<String, ActiveTaskEntry>>,
     enqueue_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    item_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     torrent_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     speed_tracker: Mutex<DownloadSpeedTracker>,
     progress_tx: broadcast::Sender<DownloadProgressEvent>,
@@ -178,6 +179,7 @@ impl DownloadEngine {
             config,
             active_tasks: Mutex::new(HashMap::new()),
             enqueue_locks: Mutex::new(HashMap::new()),
+            item_locks: Mutex::new(HashMap::new()),
             torrent_locks: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(DownloadSpeedTracker::new()),
             progress_tx,
@@ -373,6 +375,8 @@ impl DownloadEngine {
     }
 
     pub async fn pause(self: &Arc<Self>, id: &str) -> Result<(), AppError> {
+        let item_lock = self.item_lock(id);
+        let _item_guard = item_lock.lock().await;
         let Some(item) = self.store.get(id)? else {
             return Ok(());
         };
@@ -380,21 +384,27 @@ impl DownloadEngine {
             return Ok(());
         }
         self.stop_worker_and_wait(id).await;
+        let Some(latest) = self.store.get(id)? else {
+            return Ok(());
+        };
+        if latest.status != DownloadStatus::Downloading && latest.status != DownloadStatus::Queued {
+            return Ok(());
+        }
         let part_len = self
             .store
-            .part_path(id, &item.meta.extension)
+            .part_path(id, &latest.meta.extension)
             .ok()
             .and_then(|p| fs::metadata(p).ok())
             .map(|m| m.len())
-            .unwrap_or(item.downloaded_bytes);
+            .unwrap_or(latest.downloaded_bytes);
         self.store
-            .update_progress(id, DownloadStatus::Paused, part_len, item.total_bytes, None)?;
+            .update_progress(id, DownloadStatus::Paused, part_len, latest.total_bytes, None)?;
         self.speed_tracker.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         let _ = self.progress_tx.send(DownloadProgressEvent {
             id: id.to_owned(),
             status: DownloadStatus::Paused,
             downloaded_bytes: part_len,
-            total_bytes: item.total_bytes,
+            total_bytes: latest.total_bytes,
             speed_bytes_per_sec: None,
             error_message: None,
         });
@@ -402,6 +412,8 @@ impl DownloadEngine {
     }
 
     pub async fn resume(self: &Arc<Self>, id: &str) -> Result<(), AppError> {
+        let item_lock = self.item_lock(id);
+        let _item_guard = item_lock.lock().await;
         let Some(mut item) = self.store.get(id)? else {
             return Err(AppError::NotFound(format!("download '{id}' not found")));
         };
@@ -439,6 +451,8 @@ impl DownloadEngine {
     }
 
     async fn cancel_and_cleanup(&self, id: &str) -> Result<(), AppError> {
+        let item_lock = self.item_lock(id);
+        let _item_guard = item_lock.lock().await;
         self.stop_worker_and_wait(id).await;
         self.speed_tracker.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         DownloadSubtitles::safe_remove_download_dir(self.store.downloads_root(), id)?;
@@ -1091,6 +1105,16 @@ impl DownloadEngine {
         Arc::clone(
             guard
                 .entry(logical_key.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn item_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.item_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+        Arc::clone(
+            guard
+                .entry(id.to_owned())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
     }

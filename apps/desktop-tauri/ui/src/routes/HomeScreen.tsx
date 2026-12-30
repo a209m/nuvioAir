@@ -61,6 +61,7 @@ import styles from "./HomeScreen.module.css";
 
 export interface HomeScreenProps {
   active?: boolean;
+  profileIndex?: number;
   mediaPath?: string;
   onMediaPathChange?: (val: string) => void;
   onPickMedia?: () => void;
@@ -814,10 +815,11 @@ export function HomeScreen(props: HomeScreenProps) {
     }
   };
   const DISMISSED_CW_KEY = "nuvio_dismissed_cw_ids";
-  const loadDismissedCw = (): Set<string> => {
+  const dismissedCwStorageKey = () => `${DISMISSED_CW_KEY}:${props.profileIndex ?? 1}`;
+  const loadDismissedCw = (storageKey: string): Set<string> => {
     try {
       if (typeof localStorage === "undefined") return new Set();
-      const raw = localStorage.getItem(DISMISSED_CW_KEY);
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return new Set();
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed)
@@ -827,18 +829,30 @@ export function HomeScreen(props: HomeScreenProps) {
       return new Set();
     }
   };
-  const saveDismissedCw = (next: Set<string>) => {
+  const saveDismissedCw = (storageKey: string, next: Set<string>) => {
     try {
       if (typeof localStorage !== "undefined") {
-        localStorage.setItem(DISMISSED_CW_KEY, JSON.stringify([...next]));
+        localStorage.setItem(storageKey, JSON.stringify([...next]));
       }
     } catch {
       // Ignore storage errors.
     }
   };
 
-  const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(loadDismissedCw());
+  const [dismissedCw, setDismissedCw] = createSignal<Set<string>>(
+    loadDismissedCw(dismissedCwStorageKey()),
+  );
   const [dismissingCw, setDismissingCw] = createSignal<Set<string>>(new Set());
+  createEffect(
+    on(
+      dismissedCwStorageKey,
+      (key) => {
+        setDismissedCw(loadDismissedCw(key));
+        setDismissingCw(new Set<string>());
+      },
+      { defer: true },
+    ),
+  );
   const [cwContextMenu, setCwContextMenu] = createSignal<CwContextMenuState | null>(null);
   const [rowsScrollMargin, setRowsScrollMargin] = createSignal(0);
   const [docHidden, setDocHidden] = createSignal(
@@ -1421,12 +1435,13 @@ export function HomeScreen(props: HomeScreenProps) {
   };
 
   const dismissCwItem = (videoId: string, persistLocal = false) => {
+    const storageKey = dismissedCwStorageKey();
     setDismissingCw((prev) => new Set([...prev, videoId]));
     window.setTimeout(() => {
-      if (!alive) return;
+      if (!alive || storageKey !== dismissedCwStorageKey()) return;
       setDismissedCw((prev) => {
         const next = new Set([...prev, videoId]);
-        if (persistLocal) saveDismissedCw(next);
+        if (persistLocal) saveDismissedCw(storageKey, next);
         return next;
       });
       setDismissingCw((prev) => {

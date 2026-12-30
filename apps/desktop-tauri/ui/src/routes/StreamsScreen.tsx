@@ -210,6 +210,16 @@ export function StreamsScreen(props: StreamsScreenProps) {
     });
   };
 
+  const measureStreamRow = (el: HTMLDivElement | undefined) => {
+    if (el && el.isConnected) {
+      virtualizer.measureElement(el);
+    } else if (el) {
+      queueMicrotask(() => {
+        if (mounted && el.isConnected) virtualizer.measureElement(el);
+      });
+    }
+  };
+
   onCleanup(() => {
     mounted = false;
     activationGen += 1;
@@ -870,7 +880,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
                         <Show when={entry()}>
                           {(item) => (
                             <div
-                              ref={(el) => virtualizer.measureElement(el)}
+                              ref={measureStreamRow}
                               data-index={vItem.index}
                               class={styles.virtualRow}
                               style={{ transform: `translateY(${vItem.start}px)` }}

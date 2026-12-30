@@ -1777,8 +1777,12 @@ fn window_toggle_fullscreen(
 }
 
 #[tauri::command]
-fn pick_media_file() -> Option<String> {
-    pick_media_file_native()
+async fn pick_media_file() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(pick_media_file_native)
+        .await
+        .inspect_err(|err| tracing::warn!(%err, "pick_media_file dialog task failed"))
+        .ok()
+        .flatten()
 }
 
 fn validate_player_open_target(target: &str) -> Result<(), String> {
@@ -2932,8 +2936,10 @@ fn external_players_launch(
 }
 
 #[tauri::command]
-fn external_player_pick_custom() -> Result<Option<String>, String> {
-    Ok(pick_executable_native())
+async fn external_player_pick_custom() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_executable_native)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3106,10 +3112,13 @@ fn subtitles_list_fonts(state: State<'_, Arc<AppState>>) -> Result<Vec<SubtitleF
 }
 
 #[tauri::command]
-fn subtitles_import_font(
+async fn subtitles_import_font(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<SubtitleFontDto>, String> {
-    let Some(path) = pick_font_file_native() else {
+    let Some(path) = tauri::async_runtime::spawn_blocking(pick_font_file_native)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(None);
     };
     let dto = state
@@ -5361,6 +5370,10 @@ fn has_active_background_jobs(state: &AppState) -> bool {
     }
     let downloads_active = facade.has_active_downloads_any_profile().unwrap_or(true);
     if downloads_active {
+        return true;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Defer daemon handoff when already inside a Tokio runtime to avoid nested block_on panic.
         return true;
     }
     let f = Arc::clone(&facade);

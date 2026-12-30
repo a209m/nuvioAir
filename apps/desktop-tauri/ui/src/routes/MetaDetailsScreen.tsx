@@ -245,10 +245,18 @@ function ActionCircleBtn(props: {
 
 const LOCAL_RATINGS_KEY = "nuvio_local_ratings";
 
-function readLocalRating(mediaType: string, id: string): number | null {
+function localRatingsStorageKey(profileId: number | string): string {
+  return `${LOCAL_RATINGS_KEY}:${profileId}`;
+}
+
+function readLocalRating(
+  mediaType: string,
+  id: string,
+  profileId: number | string,
+): number | null {
   try {
     if (typeof localStorage === "undefined") return null;
-    const raw = localStorage.getItem(LOCAL_RATINGS_KEY);
+    const raw = localStorage.getItem(localRatingsStorageKey(profileId));
     if (!raw) return null;
     const map = JSON.parse(raw) as Record<string, unknown>;
     const val = map[`${mediaType}:${id}`];
@@ -258,10 +266,16 @@ function readLocalRating(mediaType: string, id: string): number | null {
   }
 }
 
-function writeLocalRating(mediaType: string, id: string, rating: number | null): void {
+function writeLocalRating(
+  mediaType: string,
+  id: string,
+  rating: number | null,
+  profileId: number | string,
+): void {
   try {
     if (typeof localStorage === "undefined") return;
-    const raw = localStorage.getItem(LOCAL_RATINGS_KEY);
+    const storageKey = localRatingsStorageKey(profileId);
+    const raw = localStorage.getItem(storageKey);
     const map = (raw ? JSON.parse(raw) : {}) as Record<string, number>;
     const key = `${mediaType}:${id}`;
     if (rating === null) {
@@ -269,13 +283,14 @@ function writeLocalRating(mediaType: string, id: string, rating: number | null):
     } else {
       map[key] = rating;
     }
-    localStorage.setItem(LOCAL_RATINGS_KEY, JSON.stringify(map));
+    localStorage.setItem(storageKey, JSON.stringify(map));
   } catch {
     // Ignore storage errors.
   }
 }
 
 export function MetaDetailsScreen(props: {
+  profileIndex?: number;
   mediaType: string;
   id: string;
   title?: string;
@@ -366,10 +381,14 @@ export function MetaDetailsScreen(props: {
     });
   });
 
+  const activeProfileId = () => props.profileIndex ?? 1;
+
   const loadDetails = async () => {
     const seq = ++reqSeq;
+    const reqProfileId = activeProfileId();
     setLoading(true);
     setError(null);
+    setUserRating(null);
     setBgFailed(false);
     setActiveTabSelections({});
     setTrailerCategory("");
@@ -389,7 +408,7 @@ export function MetaDetailsScreen(props: {
       setInLibrary(res.in_library);
       setIsWatched(res.is_watched);
       setUserRating(
-        res.user_rating ?? readLocalRating(props.mediaType, props.id),
+        res.user_rating ?? readLocalRating(props.mediaType, props.id, reqProfileId),
       );
       const seeded = new Set(res.watched_episode_keys);
       for (const v of res.meta.videos) {
@@ -417,6 +436,7 @@ export function MetaDetailsScreen(props: {
   };
 
   createEffect(() => {
+    void props.profileIndex;
     void props.mediaType;
     void props.id;
     void loadDetails();
@@ -1632,7 +1652,7 @@ export function MetaDetailsScreen(props: {
                       focusId="details-rating-chip"
                       onRate={(val) => {
                         setUserRating(val);
-                        writeLocalRating(props.mediaType, props.id, val);
+                        writeLocalRating(props.mediaType, props.id, val, activeProfileId());
                         showToast(
                           val != null ? `Rated ${val}/10 (saved locally)` : "Rating cleared",
                         );

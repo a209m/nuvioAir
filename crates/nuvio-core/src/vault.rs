@@ -445,6 +445,8 @@ fn load_existing_vault(
     provider: &dyn MasterKeyProvider,
     force_fallback: bool,
 ) -> Result<VaultState, AppError> {
+    #[cfg(unix)]
+    enforce_vault_file_mode_0600(vault_path)?;
     let raw = fs::read(vault_path)?;
     if raw.len() < HEADER_LEN + 16 {
         return Err(AppError::Vault("vault.enc is truncated or corrupt".to_owned()));
@@ -580,10 +582,14 @@ fn derive_fallback_key(vault_path: &Path, salt: &[u8; SALT_LEN]) -> Result<Secre
 #[cfg(unix)]
 fn enforce_vault_file_mode_0600(vault_path: &Path) -> Result<(), AppError> {
     use std::os::unix::fs::PermissionsExt;
-    if !vault_path.exists() {
-        return Ok(());
+    let meta = match fs::symlink_metadata(vault_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Vault("vault.enc must not be a symlink".to_owned()));
     }
-    let meta = fs::metadata(vault_path)?;
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         tracing::warn!(

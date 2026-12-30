@@ -440,7 +440,7 @@ fn text_track_mdia(bytes: &[u8], trak: Mp4Box) -> Option<Mp4Box> {
     let mdia = find_child(bytes, trak, TYPE_MDIA).ok().flatten()?;
     let hdlr = find_child(bytes, mdia, TYPE_HDLR).ok().flatten()?;
     let mut r = BoxReader::new(bytes, hdlr);
-    r.skip(FULL_HEADER_SIZE + 4).ok()?;
+    r.skip((FULL_HEADER_SIZE - HEADER_SIZE) + 4).ok()?;
     let handler = r.read_u32().ok()?;
     matches!(
         handler,
@@ -497,7 +497,6 @@ fn parse_text_track(
 
 fn parse_tkhd_track_id(bytes: &[u8], tkhd: Mp4Box) -> Result<u32, AutoSyncError> {
     let mut r = BoxReader::new(bytes, tkhd);
-    r.skip(HEADER_SIZE)?;
     let version = r.read_u32()? >> 24;
     r.skip(if version == 0 { 8 } else { 16 })?;
     r.read_u32()
@@ -505,7 +504,6 @@ fn parse_tkhd_track_id(bytes: &[u8], tkhd: Mp4Box) -> Result<u32, AutoSyncError>
 
 fn parse_mvhd_timescale(bytes: &[u8], mvhd: Mp4Box) -> Result<u64, AutoSyncError> {
     let mut r = BoxReader::new(bytes, mvhd);
-    r.skip(HEADER_SIZE)?;
     let version = r.read_u32()? >> 24;
     r.skip(if version == 0 { 8 } else { 16 })?;
     Ok(u64::from(r.read_u32()?))
@@ -513,7 +511,6 @@ fn parse_mvhd_timescale(bytes: &[u8], mvhd: Mp4Box) -> Result<u64, AutoSyncError
 
 fn parse_mdhd(bytes: &[u8], mdhd: Mp4Box) -> Result<(u64, Option<String>), AutoSyncError> {
     let mut r = BoxReader::new(bytes, mdhd);
-    r.skip(HEADER_SIZE)?;
     let version = r.read_u32()? >> 24;
     r.skip(if version == 0 { 8 } else { 16 })?;
     let timescale = u64::from(r.read_u32()?);
@@ -532,7 +529,7 @@ fn parse_mdhd(bytes: &[u8], mdhd: Mp4Box) -> Result<(u64, Option<String>), AutoS
 
 fn parse_stsd_codec(bytes: &[u8], stsd: Mp4Box) -> Result<Option<Mp4SubtitleCodec>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stsd);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let entry_count = r.read_u32()? as usize;
     check_table_bounds(entry_count, 8, r.remaining(), "stsd")?;
     let mut last_codec = None;
@@ -568,7 +565,6 @@ struct EditList {
 
 fn parse_elst(bytes: &[u8], elst: Mp4Box) -> Result<EditList, AutoSyncError> {
     let mut r = BoxReader::new(bytes, elst);
-    r.skip(HEADER_SIZE)?;
     let version = r.read_u32()? >> 24;
     let entry_count = r.read_u32()? as usize;
     let entry_width = if version == 1 { 20 } else { 12 };
@@ -666,13 +662,13 @@ fn parse_stbl(
     };
     let chunk_count = if let Some(stco) = stco_box {
         let mut r = BoxReader::new(bytes, stco);
-        r.skip(FULL_HEADER_SIZE)?;
+        r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
         let n = r.read_u32()? as usize;
         check_table_bounds(n, 4, r.remaining(), "stco")?;
         n
     } else if let Some(co64) = co64_box {
         let mut r = BoxReader::new(bytes, co64);
-        r.skip(FULL_HEADER_SIZE)?;
+        r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
         let n = r.read_u32()? as usize;
         check_table_bounds(n, 8, r.remaining(), "co64")?;
         n
@@ -856,7 +852,7 @@ fn parse_stbl(
 
 fn parse_stsz(bytes: &[u8], stsz: Mp4Box) -> Result<Vec<u32>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stsz);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let fixed_size = r.read_u32()?;
     let sample_count = r.read_u32()? as usize;
     if sample_count > MAX_MP4_SAMPLES {
@@ -877,7 +873,7 @@ fn parse_stsz(bytes: &[u8], stsz: Mp4Box) -> Result<Vec<u32>, AutoSyncError> {
 
 fn parse_stz2(bytes: &[u8], stz2: Mp4Box) -> Result<Vec<u32>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stz2);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let field_size = (r.read_u32()? & 0xFF) as usize;
     let sample_count = r.read_u32()? as usize;
     if sample_count > MAX_MP4_SAMPLES {
@@ -926,7 +922,7 @@ fn parse_stz2(bytes: &[u8], stz2: Mp4Box) -> Result<Vec<u32>, AutoSyncError> {
 
 fn parse_stsc(bytes: &[u8], stsc: Mp4Box) -> Result<Vec<(u32, u32)>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stsc);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let count = r.read_u32()? as usize;
     if count == 0 {
         return Err(AutoSyncError::InvalidContainer("empty stsc".to_owned()));
@@ -962,7 +958,7 @@ fn count_chunk_samples(stsc: &[(u32, u32)], chunk_count: usize) -> usize {
 
 fn parse_stts(bytes: &[u8], stts: Mp4Box) -> Result<Vec<(u32, i32)>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stts);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let count = r.read_u32()? as usize;
     if count == 0 {
         return Err(AutoSyncError::InvalidContainer("empty stts".to_owned()));
@@ -979,7 +975,7 @@ fn parse_stts(bytes: &[u8], stts: Mp4Box) -> Result<Vec<(u32, i32)>, AutoSyncErr
 
 fn parse_ctts(bytes: &[u8], ctts: Mp4Box) -> Result<Vec<(u32, i32)>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, ctts);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let count = r.read_u32()? as usize;
     check_table_bounds(count, 8, r.remaining(), "ctts")?;
     let mut out = Vec::with_capacity(count);
@@ -993,7 +989,7 @@ fn parse_ctts(bytes: &[u8], ctts: Mp4Box) -> Result<Vec<(u32, i32)>, AutoSyncErr
 
 fn parse_stss(bytes: &[u8], stss: Mp4Box) -> Result<Option<Vec<usize>>, AutoSyncError> {
     let mut r = BoxReader::new(bytes, stss);
-    r.skip(FULL_HEADER_SIZE)?;
+    r.skip(FULL_HEADER_SIZE - HEADER_SIZE)?;
     let count = r.read_u32()? as usize;
     if count == 0 {
         return Ok(None);
@@ -1110,7 +1106,7 @@ impl<'a> BoxReader<'a> {
     fn new(bytes: &'a [u8], b: Mp4Box) -> Self {
         Self {
             bytes,
-            pos: b.start,
+            pos: b.data_start(),
             end: b.end,
         }
     }
@@ -1186,6 +1182,30 @@ fn binary_search_floor(arr: &[i64], value: i64) -> usize {
         idx = arr.len().saturating_sub(1);
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_reader_handles_extended_size_mvhd() {
+        // Build a 16-byte extended-size `mvhd` box (version 0, timescale = 1000).
+        let mut box_bytes = Vec::new();
+        let total_size: u64 = 16 + 20;
+        box_bytes.extend_from_slice(&1u32.to_be_bytes());
+        box_bytes.extend_from_slice(b"mvhd");
+        box_bytes.extend_from_slice(&total_size.to_be_bytes());
+        box_bytes.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        box_bytes.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        box_bytes.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+        box_bytes.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        box_bytes.extend_from_slice(&0u32.to_be_bytes()); // duration
+
+        let mvhd = read_box_at(&box_bytes, 0, box_bytes.len()).expect("parse extended mvhd");
+        assert_eq!(mvhd.header_size, 16);
+        assert_eq!(parse_mvhd_timescale(&box_bytes, mvhd).unwrap(), 1000);
+    }
 }
 
 fn binary_search_ceil(arr: &[i64], value: i64) -> usize {

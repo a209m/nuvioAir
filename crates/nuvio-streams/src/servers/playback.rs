@@ -250,14 +250,18 @@ impl ServerPlayback {
         Self::default()
     }
 
-    pub fn register(&self, session: ServerPlaybackSession) {
+    pub fn register(&self, session: ServerPlaybackSession) -> Option<Vec<QueuedPlaybackEvent>> {
         let url = session.url.clone();
         let mut tracker = ActivePlaybackTracker::new(session);
         tracker.generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(url, tracker);
+        guard.insert(url, tracker).map(|mut prev| {
+            let stop_ms = prev.last_report_at_ms;
+            prev.stop(stop_ms);
+            prev.queue.drain_ready()
+        })
     }
 
     pub fn session(&self, url: &str) -> Option<ServerPlaybackSession> {
@@ -296,14 +300,20 @@ impl ServerPlayback {
         is_loading: bool,
         is_ended: bool,
         now_ms: i64,
-    ) -> Option<ServerPlaybackEventType> {
+    ) -> (Option<ServerPlaybackEventType>, Vec<QueuedPlaybackEvent>) {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let tracker = guard.get_mut(url)?;
+        let Some(tracker) = guard.get_mut(url) else {
+            return (None, Vec::new());
+        };
         let emitted = tracker.on_snapshot(position_ms, is_playing, is_loading, is_ended, now_ms);
-        if is_ended {
+        let pending = if is_ended {
+            let events = tracker.queue.drain_ready();
             guard.remove(url);
-        }
-        emitted
+            events
+        } else {
+            Vec::new()
+        };
+        (emitted, pending)
     }
 
     pub fn drain_events(&self, url: &str) -> Vec<QueuedPlaybackEvent> {
@@ -349,7 +359,11 @@ impl ServerPlayback {
         next_tracker.generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        guard.insert(next.url.clone(), next_tracker);
+        if let Some(mut displaced) = guard.insert(next.url.clone(), next_tracker) {
+            let stop_ms = displaced.last_report_at_ms;
+            displaced.stop(stop_ms);
+            let _ = displaced.queue.drain_ready();
+        }
         Ok(Some(next))
     }
 
@@ -393,7 +407,11 @@ impl ServerPlayback {
         next_tracker.generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        guard.insert(next.url.clone(), next_tracker);
+        if let Some(mut displaced) = guard.insert(next.url.clone(), next_tracker) {
+            let stop_ms = displaced.last_report_at_ms;
+            displaced.stop(stop_ms);
+            let _ = displaced.queue.drain_ready();
+        }
         Ok(Some(next))
     }
 
@@ -405,5 +423,56 @@ impl ServerPlayback {
             .remove(url)?;
         tracker.stop(now_ms);
         Some(tracker.queue.drain_ready())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servers::models::{ServerItemRef, ServerPlaybackTarget};
+
+    fn test_session(url: &str, item_id: &str) -> ServerPlaybackSession {
+        ServerPlaybackSession {
+            target: ServerPlaybackTarget {
+                item: ServerItemRef {
+                    connection_id: "c1".to_owned(),
+                    item_id: item_id.to_owned(),
+                },
+                media_source_id: None,
+            },
+            media_source_id: "ms1".to_owned(),
+            url: url.to_owned(),
+            headers: Default::default(),
+            subtitles: Vec::new(),
+            play_session_id: None,
+            play_method: ServerPlayMethod::DirectPlay,
+            audio_tracks: Vec::new(),
+            burn_in_subtitles: Vec::new(),
+            transcode_reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn on_snapshot_drains_stop_and_register_stops_displaced() {
+        let playback = ServerPlayback::new();
+        assert!(playback.register(test_session("http://s/1", "a")).is_none());
+        let (ev, pending) = playback.on_snapshot("http://s/1", 0, true, false, false, 1_000);
+        assert_eq!(ev, Some(ServerPlaybackEventType::Start));
+        assert!(pending.is_empty());
+
+        // URL collision stops and drains the displaced tracker.
+        let displaced = playback
+            .register(test_session("http://s/1", "b"))
+            .expect("displaced events");
+        assert!(displaced
+            .iter()
+            .any(|q| q.event.event_type == ServerPlaybackEventType::Stop));
+
+        let (ev, ended_events) = playback.on_snapshot("http://s/1", 5_000, false, false, true, 6_000);
+        assert_eq!(ev, Some(ServerPlaybackEventType::Stop));
+        assert!(ended_events
+            .iter()
+            .any(|q| q.event.event_type == ServerPlaybackEventType::Stop));
+        assert!(playback.session("http://s/1").is_none());
     }
 }

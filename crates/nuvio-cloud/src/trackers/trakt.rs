@@ -617,12 +617,34 @@ impl TraktClient {
         page: usize,
         limit: usize,
     ) -> Result<Vec<Value>, TrackerError> {
+        if matches!(media_type, "" | "." | "..")
+            || media_type.contains(['/', '\\'])
+            || matches!(id, "" | "." | "..")
+            || id.contains(['/', '\\'])
+        {
+            return Err(TrackerError::InvalidInput(
+                "invalid Trakt media type or identifier".to_owned(),
+            ));
+        }
         let token = self.require_access_token(profile_id).await?;
-        let url = format!(
-            "{}/{media_type}/{id}/comments/likes?page={page}&limit={limit}",
-            self.config.base_url
-        );
-        let (_, bytes) = self.get_with_permit(&url, &token).await?;
+        let mut parsed = url::Url::parse(&self.config.base_url)
+            .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| TrackerError::InvalidInput("invalid Trakt base URL".to_owned()))?;
+            segs.pop_if_empty();
+            segs.push(media_type);
+            segs.push(id);
+            segs.push("comments");
+            segs.push("likes");
+        }
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.append_pair("page", &page.to_string());
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -632,12 +654,31 @@ impl TraktClient {
         media_type: &str,
         id: &str,
     ) -> Result<Vec<Value>, TrackerError> {
+        if matches!(media_type, "" | "." | "..")
+            || media_type.contains(['/', '\\'])
+            || matches!(id, "" | "." | "..")
+            || id.contains(['/', '\\'])
+        {
+            return Err(TrackerError::InvalidInput(
+                "invalid Trakt media type or identifier".to_owned(),
+            ));
+        }
         let token = self.require_access_token(profile_id).await?;
-        let url = format!(
-            "{}/{media_type}/{id}/related?extended=full,images",
-            self.config.base_url
-        );
-        let (_, bytes) = self.get_with_permit(&url, &token).await?;
+        let mut parsed = url::Url::parse(&self.config.base_url)
+            .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
+        {
+            let mut segs = parsed
+                .path_segments_mut()
+                .map_err(|_| TrackerError::InvalidInput("invalid Trakt base URL".to_owned()))?;
+            segs.pop_if_empty();
+            segs.push(media_type);
+            segs.push(id);
+            segs.push("related");
+        }
+        parsed
+            .query_pairs_mut()
+            .append_pair("extended", "full,images");
+        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 

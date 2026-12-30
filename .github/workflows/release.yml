@@ -426,9 +426,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Cross-compiles aarch64-apple-darwin on Intel macOS to avoid macos-15 arm64 queue; release.yml never executes the arm64 binary.
           - arch: arm64
             target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
             budget_platform: mac-arm64
           # Matches libmpv-build.yml runner choice.
           - arch: x86_64
@@ -436,6 +437,8 @@ jobs:
             runner: macos-15-intel
             budget_platform: mac-x64
     env:
+      SHADER_COMPILER: glslang
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
       MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
       MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
@@ -474,6 +477,8 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-${{ matrix.arch }}"
 
       - name: Compute libmpv cache key (matches libmpv-build.yml)
         id: cache-key
@@ -709,6 +714,7 @@ jobs:
     needs: precheck
     runs-on: ubuntu-24.04
     env:
+      SHADER_COMPILER: glslang
       APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
     steps:
       - uses: actions/checkout@v4
@@ -964,12 +970,8 @@ jobs:
           mkdir -p dist/publish
           find dist/all -maxdepth 1 -type f -exec cp -f {} dist/publish/ \;
 
-          # Private signing key is read from env directly by sign-checksums.py (never written into $GITHUB_WORKSPACE).
-          python3 scripts/ci/sign-checksums.py generate \
-            --out dist/publish/SHA256SUMS.txt \
-            dist/publish/*
-
-          # Build optional lazy pack manifest (nuvio_engine, nuvio-usenet, sherpa-onnx) if staged.
+          # Stage optional lazy pack artifacts (nuvio_engine, nuvio-usenet, sherpa-onnx) into dist/publish/
+          # before generating SHA256SUMS.txt so packs are checksummed and uploaded with the release.
           PACK_ARGS=()
           if [ -d dist/packs ]; then
             while IFS= read -r pfile; do
@@ -994,9 +996,22 @@ jobs:
                   exit 1
                   ;;
               esac
-              PACK_ARGS+=(--pack "${pid}:${ptarget}:${pfile}")
+              pbase="$(basename "${pfile}")"
+              pdest="dist/publish/${pbase}"
+              if [ -e "${pdest}" ]; then
+                echo "ERROR: artifact basename collision for ${pbase} (from ${pfile})" >&2
+                exit 1
+              fi
+              cp -f "${pfile}" "${pdest}"
+              PACK_ARGS+=(--pack "${pid}:${ptarget}:${pdest}")
             done < <(find dist/packs -type f | sort)
           fi
+
+          # Private signing key is read from env directly by sign-checksums.py (never written into $GITHUB_WORKSPACE).
+          python3 scripts/ci/sign-checksums.py generate \
+            --out dist/publish/SHA256SUMS.txt \
+            dist/publish/*
+
           python3 scripts/ci/sign-checksums.py packs-manifest \
             --version "${RELEASE_VERSION}" \
             --base-url "https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}" \

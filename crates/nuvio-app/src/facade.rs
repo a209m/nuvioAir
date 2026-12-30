@@ -160,18 +160,22 @@ pub(crate) fn insert_with_ttl_cap<K, V, O>(
 }
 
 pub(crate) struct CancelMapGuard<K: Eq + std::hash::Hash> {
-    map: Arc<Mutex<HashMap<K, CancellationToken>>>,
+    map: Arc<Mutex<HashMap<K, (u64, CancellationToken)>>>,
     key: K,
-    token: CancellationToken,
+    generation: u64,
 }
 
 impl<K: Eq + std::hash::Hash> CancelMapGuard<K> {
     pub(crate) fn new(
-        map: Arc<Mutex<HashMap<K, CancellationToken>>>,
+        map: Arc<Mutex<HashMap<K, (u64, CancellationToken)>>>,
         key: K,
-        token: CancellationToken,
+        generation: u64,
     ) -> Self {
-        Self { map, key, token }
+        Self {
+            map,
+            key,
+            generation,
+        }
     }
 }
 
@@ -180,10 +184,33 @@ impl<K: Eq + std::hash::Hash> Drop for CancelMapGuard<K> {
         if let Ok(mut map) = self.map.lock()
             && map
                 .get(&self.key)
-                .is_some_and(|cur| cur.is_cancelled() == self.token.is_cancelled())
+                .is_some_and(|(cur_gen, _)| *cur_gen == self.generation)
         {
             map.remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_map_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_only_removes_matching_generation() {
+        let map: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tok1 = CancellationToken::new();
+        let tok2 = CancellationToken::new();
+        map.lock().unwrap().insert(42, (1, tok1));
+        let old_guard = CancelMapGuard::new(Arc::clone(&map), 42, 1);
+        // Simulate replacement under the same key with a new generation.
+        map.lock().unwrap().insert(42, (2, tok2.clone()));
+        drop(old_guard);
+        assert!(map.lock().unwrap().contains_key(&42));
+        let new_guard = CancelMapGuard::new(Arc::clone(&map), 42, 2);
+        drop(new_guard);
+        assert!(map.lock().unwrap().is_empty());
+        assert!(!tok2.is_cancelled());
     }
 }
 
@@ -653,8 +680,9 @@ pub struct AppFacade {
     pub(crate) cw_cache_epoch: AtomicU64,
     pub(crate) next_launch_id: AtomicI64,
     pub(crate) next_search_req_id: AtomicU64,
-    pub(crate) active_search_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
-    pub(crate) active_stream_cancels: Arc<Mutex<HashMap<i64, CancellationToken>>>,
+    pub(crate) next_cancel_gen: AtomicU64,
+    pub(crate) active_search_cancels: Arc<Mutex<HashMap<u64, (u64, CancellationToken)>>>,
+    pub(crate) active_stream_cancels: Arc<Mutex<HashMap<i64, (u64, CancellationToken)>>>,
     pub(crate) pending_tracking_addons: Mutex<HashMap<(i64, String), AddonManifest>>,
     pub(crate) shuffle: Arc<EpisodeShuffle>,
     pub(crate) shuffle_sessions: Mutex<LruCache<ShuffleSessionKey, PersistedShuffleHistory>>,
@@ -708,8 +736,8 @@ pub struct AppFacade {
     pub(crate) trakt_client: Arc<TraktClient>,
     pub(crate) simkl_client: Arc<SimklClient>,
     pub(crate) mdblist_tracker_client: Arc<MdbListClient>,
-    pub(crate) pending_trakt_auth: Mutex<Option<TraktDeviceCode>>,
-    pub(crate) pending_simkl_auth: Mutex<Option<SimklPinCode>>,
+    pub(crate) pending_trakt_auth: Mutex<Option<(i64, TraktDeviceCode)>>,
+    pub(crate) pending_simkl_auth: Mutex<Option<(i64, SimklPinCode)>>,
     pub(crate) tracker_last_synced: Mutex<HashMap<(i64, String), i64>>,
     pub(crate) media_controls: Arc<OsMediaControls>,
     pub(crate) keep_awake: KeepAwakeManager,
@@ -1207,6 +1235,7 @@ impl AppFacade {
             cw_cache_epoch: AtomicU64::new(0),
             next_launch_id: AtomicI64::new(1),
             next_search_req_id: AtomicU64::new(1),
+            next_cancel_gen: AtomicU64::new(1),
             active_search_cancels: Arc::new(Mutex::new(HashMap::new())),
             active_stream_cancels: Arc::new(Mutex::new(HashMap::new())),
             pending_tracking_addons: Mutex::new(HashMap::new()),
@@ -1925,12 +1954,12 @@ impl AppFacade {
         self.addon_repo.clear_hydration_backoff();
         self.invalidate_cw_enrichment_cache();
         if let Ok(mut map) = self.active_search_cancels.lock() {
-            for (_, tok) in map.drain() {
+            for (_, (_, tok)) in map.drain() {
                 tok.cancel();
             }
         }
         if let Ok(mut map) = self.active_stream_cancels.lock() {
-            for (_, tok) in map.drain() {
+            for (_, (_, tok)) in map.drain() {
                 tok.cancel();
             }
         }

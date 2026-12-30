@@ -105,7 +105,6 @@ modules:
       - --enable-stripping
       - --disable-everything
       - --disable-avdevice
-      - --disable-postproc
       - --disable-encoders
       - --disable-muxers
       - --disable-indevs

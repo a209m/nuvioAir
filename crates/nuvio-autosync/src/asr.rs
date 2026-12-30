@@ -22,6 +22,7 @@ pub const ASR_ORT_VERSION: &str = "gigaspeech-2023-12-12-ort-v1";
 pub const ASR_DOWNLOAD_MB: u64 = 74;
 pub const OPENSUBTITLES_FALLBACK_URL: &str = "https://opensubtitles-v3.strem.io";
 pub const MAX_FALLBACK_REFERENCES: usize = 6;
+const MAX_ASR_PIPE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub const ORT_RELEASE_BASE_URL: &str =
     "https://github.com/NuvioMedia/speech-models/releases/download/gigaspeech-2023-12-12-ort-v1/";
@@ -261,32 +262,51 @@ impl AsrBackend for SherpaSubprocessBackend {
         let mut child = cmd
             .spawn()
             .map_err(|e| AutoSyncError::Asr(format!("failed to spawn sherpa-onnx: {e}")))?;
-        let mut stdout_pipe = child
+        let stdout_pipe = child
             .stdout
             .take()
             .ok_or_else(|| AutoSyncError::Asr("sherpa-onnx stdout pipe missing".to_owned()))?;
-        let mut stderr_pipe = child
+        let stderr_pipe = child
             .stderr
             .take()
             .ok_or_else(|| AutoSyncError::Asr("sherpa-onnx stderr pipe missing".to_owned()))?;
 
+        let read_bounded = |pipe: tokio::process::ChildStdout| async move {
+            let mut buf = Vec::new();
+            pipe.take(MAX_ASR_PIPE_BYTES + 1).read_to_end(&mut buf).await?;
+            if buf.len() as u64 > MAX_ASR_PIPE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "sherpa-onnx stdout exceeded maximum allowed size",
+                ));
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_bounded_err = |pipe: tokio::process::ChildStderr| async move {
+            let mut buf = Vec::new();
+            pipe.take(MAX_ASR_PIPE_BYTES + 1).read_to_end(&mut buf).await?;
+            if buf.len() as u64 > MAX_ASR_PIPE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "sherpa-onnx stderr exceeded maximum allowed size",
+                ));
+            }
+            Ok::<_, std::io::Error>(buf)
+        };
+
         let wait_future = async {
-            let mut stdout_buf = Vec::new();
-            let mut stderr_buf = Vec::new();
-            let (status_res, out_res, err_res) = tokio::join!(
+            let (status, stdout_buf, stderr_buf) = tokio::try_join!(
                 child.wait(),
-                stdout_pipe.read_to_end(&mut stdout_buf),
-                stderr_pipe.read_to_end(&mut stderr_buf),
-            );
-            let status = status_res?;
-            out_res?;
-            err_res?;
+                read_bounded(stdout_pipe),
+                read_bounded_err(stderr_pipe),
+            )?;
             Ok::<_, std::io::Error>((status, stdout_buf, stderr_buf))
         };
         let outcome = tokio::time::timeout(self.timeout, wait_future).await;
         let (status, stdout_buf, _stderr_buf) = match outcome {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => {
+                let _ = child.kill().await;
                 drop(wav_guard);
                 return Err(AutoSyncError::Asr(format!("failed to run sherpa-onnx: {e}")));
             }
@@ -344,10 +364,21 @@ pub fn merge_asr_tokens(tokens: &[String], timestamps: &[f64]) -> Vec<(f64, Stri
 }
 
 async fn write_wav_16k_mono_pcm16(path: &std::path::Path, samples: &[f32]) -> Result<(), AutoSyncError> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    let byte_len = samples
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| AutoSyncError::Asr("WAV sample buffer size overflow".to_owned()))?;
+    let data_len = u32::try_from(byte_len)
+        .map_err(|_| AutoSyncError::Asr("WAV data length exceeds u32::MAX".to_owned()))?;
+    let riff_size = data_len
+        .checked_add(36)
+        .ok_or_else(|| AutoSyncError::Asr("WAV RIFF size exceeds u32::MAX".to_owned()))?;
+    let total_cap = 44usize
+        .checked_add(byte_len)
+        .ok_or_else(|| AutoSyncError::Asr("WAV buffer capacity overflow".to_owned()))?;
+    let mut buf = Vec::with_capacity(total_cap);
     buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+    buf.extend_from_slice(&riff_size.to_le_bytes());
     buf.extend_from_slice(b"WAVEfmt ");
     buf.extend_from_slice(&16u32.to_le_bytes());
     buf.extend_from_slice(&1u16.to_le_bytes()); // PCM

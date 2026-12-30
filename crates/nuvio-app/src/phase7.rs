@@ -2203,6 +2203,9 @@ impl AppFacade {
             return Ok(msg_dto);
         }
         if let Ok(mut guard) = self.party_cache_state.lock() {
+            if !guard.active || guard.party_id.as_deref() != Some(active.id.as_str()) {
+                return Ok(msg_dto);
+            }
             upsert_party_chat_message(&mut guard.messages, msg_dto.clone());
         }
         self.host.emit_event(AppEvent::PartyChat {
@@ -2248,7 +2251,12 @@ impl AppFacade {
             return Ok(Vec::new());
         }
         if let Ok(mut guard) = self.party_cache_state.lock() {
-            guard.messages = msgs.clone();
+            if !guard.active || guard.party_id.as_deref() != Some(active.id.as_str()) {
+                return Ok(Vec::new());
+            }
+            for msg in msgs.iter().cloned() {
+                upsert_party_chat_message(&mut guard.messages, msg);
+            }
         }
         Ok(msgs)
     }

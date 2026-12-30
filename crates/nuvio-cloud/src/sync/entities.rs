@@ -1546,6 +1546,7 @@ impl LibrarySync {
         let mut since_event = cursor.cursor_event_id;
         let mut latest_events: BTreeMap<(String, String), LibraryDeltaSyncItem> = BTreeMap::new();
         loop {
+            let prev_since = since_event;
             let mut page = self
                 .client
                 .rpc_sync_pull_library_delta(profile_id, since_event, LIBRARY_DELTA_PAGE_SIZE)
@@ -1560,6 +1561,12 @@ impl LibrarySync {
             }
             if (count as i32) < LIBRARY_DELTA_PAGE_SIZE {
                 break;
+            }
+            if since_event <= prev_since {
+                return Err(SupabaseError::Network {
+                    message: "library delta pull cursor did not advance".to_owned(),
+                    is_timeout: false,
+                });
             }
         }
         if !guard
@@ -2122,6 +2129,7 @@ impl WatchProgressSync {
         let mut since_event = cursor.cursor_event_id;
         let mut latest_events: BTreeMap<String, WatchProgressDeltaSyncEntry> = BTreeMap::new();
         loop {
+            let prev_since = since_event;
             let mut page = self
                 .client
                 .rpc_sync_pull_watch_progress_delta(
@@ -2140,6 +2148,12 @@ impl WatchProgressSync {
             }
             if (count as i32) < WATCH_PROGRESS_DELTA_PAGE_SIZE {
                 break;
+            }
+            if since_event <= prev_since {
+                return Err(SupabaseError::Network {
+                    message: "watch progress delta pull cursor did not advance".to_owned(),
+                    is_timeout: false,
+                });
             }
         }
         if !guard
@@ -2542,6 +2556,7 @@ impl WatchedSync {
         let mut since_event = cursor.cursor_event_id;
         let mut events = Vec::new();
         loop {
+            let prev_since = since_event;
             let mut page = self
                 .client
                 .rpc_sync_pull_watched_items_delta(profile_id, since_event, WATCHED_DELTA_PAGE_SIZE)
@@ -2556,6 +2571,12 @@ impl WatchedSync {
             }
             if (count as i32) < WATCHED_DELTA_PAGE_SIZE {
                 break;
+            }
+            if since_event <= prev_since {
+                return Err(SupabaseError::Network {
+                    message: "watched items delta pull cursor did not advance".to_owned(),
+                    is_timeout: false,
+                });
             }
         }
         if !guard
@@ -3228,6 +3249,7 @@ pub struct HomeCatalogSettingsSync {
     auth_repo: Arc<AuthRepository>,
     profile_repo: Arc<ProfileRepository>,
     storage: Arc<AppStorage>,
+    sync_mutex: tokio::sync::Mutex<()>,
     completed_initial_pull: std::sync::Mutex<Option<HomePullToken>>,
     cached_shared: std::sync::Mutex<Option<HomeCachedShared>>,
     debounce_slot: DebouncedTaskSlot,
@@ -3246,6 +3268,7 @@ impl HomeCatalogSettingsSync {
             auth_repo,
             profile_repo,
             storage,
+            sync_mutex: tokio::sync::Mutex::new(()),
             completed_initial_pull: std::sync::Mutex::new(None),
             cached_shared: std::sync::Mutex::new(None),
             debounce_slot: DebouncedTaskSlot::default(),
@@ -3326,6 +3349,7 @@ impl HomeCatalogSettingsSync {
         profile_id: i32,
         cancel: Option<&CancellationToken>,
     ) -> Result<bool, SupabaseError> {
+        let _sync_guard = self.sync_mutex.lock().await;
         let Some(guard) = SyncScopeGuard::capture(
             &self.client,
             &self.auth_repo,
@@ -3359,14 +3383,13 @@ impl HomeCatalogSettingsSync {
             .and_then(|r| r.settings_json)
             .and_then(|v| v.as_object().cloned());
 
-        if let Ok(mut cache) = self.cached_shared.lock() {
-            *cache = Some(HomeCachedShared {
-                token: token.clone(),
-                settings_json: remote_obj.clone().unwrap_or_default(),
-            });
-        }
-
         let Some(obj) = remote_obj else {
+            if let Ok(mut cache) = self.cached_shared.lock() {
+                *cache = Some(HomeCachedShared {
+                    token: token.clone(),
+                    settings_json: Map::new(),
+                });
+            }
             self.mark_initial_pull_complete(token);
             return Ok(false);
         };
@@ -3374,6 +3397,12 @@ impl HomeCatalogSettingsSync {
         let mut decoded =
             serde_json::from_value::<SyncHomeCatalogPayload>(Value::Object(obj.clone()))
                 .map_err(SupabaseError::Serialization)?;
+        if let Ok(mut cache) = self.cached_shared.lock() {
+            *cache = Some(HomeCachedShared {
+                token: token.clone(),
+                settings_json: obj.clone(),
+            });
+        }
         if !obj.contains_key("show_catalog_type") {
             decoded.show_catalog_type = local.show_catalog_type;
         }
@@ -3470,6 +3499,7 @@ impl HomeCatalogSettingsSync {
         guard: &SyncScopeGuard,
         cancel: Option<&CancellationToken>,
     ) -> Result<bool, SupabaseError> {
+        let _sync_guard = self.sync_mutex.lock().await;
         if !guard
             .is_current(&self.client, &self.auth_repo, &self.profile_repo, cancel)
             .await

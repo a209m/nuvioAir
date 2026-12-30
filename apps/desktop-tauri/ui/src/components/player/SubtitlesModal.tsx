@@ -60,6 +60,7 @@ interface SubtitlesModalProps {
   onDelayReset: () => void;
   onDispatch: (action: PlayerAction) => void;
   onNotify: (msg: string) => void;
+  onRegisterEscapeInterceptor?: (handler: () => boolean) => () => void;
   onClose: () => void;
 }
 
@@ -163,6 +164,7 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
   const pendingSubTimers = new Set<number>();
   let subFileInputRef: HTMLInputElement | undefined;
   let unlistenPack: (() => void) | undefined;
+  let unregisterEscapeInterceptor: (() => void) | undefined;
 
   const loadStyleAndFonts = async () => {
     try {
@@ -213,16 +215,24 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
     }
   };
 
+  const handleEscapeIntercept = (): boolean => {
+    if (fontPickerOpen()) {
+      setFontPickerOpen(false);
+      return true;
+    }
+    return false;
+  };
+
   const handleFontPickerEsc = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && fontPickerOpen()) {
+    if (e.key === "Escape" && handleEscapeIntercept()) {
       e.preventDefault();
       e.stopPropagation();
-      setFontPickerOpen(false);
     }
   };
 
   onMount(() => {
     window.addEventListener("keydown", handleFontPickerEsc, true);
+    unregisterEscapeInterceptor = props.onRegisterEscapeInterceptor?.(handleEscapeIntercept);
     // DEV-only preview seeding: stripped completely when Vite replaces import.meta.env.DEV with false.
     if (import.meta.env.DEV && !isTauriRuntime() && typeof window !== "undefined") {
       if (new URLSearchParams(window.location.search).get("qa_player_oracle") === "subtitles") {
@@ -329,6 +339,7 @@ export function SubtitlesModal(props: SubtitlesModalProps) {
     pendingSubTimers.clear();
     pendingSubUrls.clear();
     window.removeEventListener("keydown", handleFontPickerEsc, true);
+    unregisterEscapeInterceptor?.();
     unlistenPack?.();
   });
 

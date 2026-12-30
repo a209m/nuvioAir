@@ -323,6 +323,14 @@ impl TmdbClient {
         if clean_imdb.is_empty() {
             return Ok(None);
         }
+        if !clean_imdb
+            .strip_prefix("tt")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid IMDb ID: {clean_imdb}"
+            )));
+        }
         let norm_type = normalize_lookup_media_type(media_type);
         let cache_key = format!("imdb:{clean_imdb}:{norm_type}");
         if let Some(hit) = self.caches.imdb_to_tmdb_cache.get(&cache_key) {
@@ -1585,5 +1593,19 @@ mod tests {
         assert_eq!(task.await.unwrap().unwrap().title.as_deref(), Some("ok"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn find_tmdb_id_by_imdb_rejects_non_imdb_ids() {
+        let client = TmdbClient::new(RuntimeConfig::default(), TmdbSettings::default())
+            .unwrap()
+            .with_base_url("http://127.0.0.1:1".to_owned());
+        for bad in ["tt123/../x", "tt123?foo=bar", "nm12345", "tt", "12345"] {
+            let err = client
+                .find_tmdb_id_by_imdb(bad, "movie")
+                .await
+                .expect_err("expected InvalidArgument");
+            assert!(matches!(err, AppError::InvalidArgument(_)), "bad={bad}, err={err:?}");
+        }
     }
 }

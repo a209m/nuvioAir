@@ -408,7 +408,18 @@ impl SidecarHttpClient {
             UsenetPreparationError::engine("Invalid session response from Usenet engine.")
         })?;
         let expected_prefix = format!("/stream/{}/", parsed.id);
-        if !is_valid_session_id(&parsed.id) || !parsed.path.starts_with(&expected_prefix) {
+        let rel_path = parsed.path.strip_prefix(&expected_prefix);
+        let has_unsafe_segment = rel_path.is_none_or(|rel| {
+            rel.split('/').any(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                seg.is_empty()
+                    || seg == "."
+                    || seg == ".."
+                    || seg.contains('\\')
+                    || lower.contains("%2e")
+            })
+        });
+        if !is_valid_session_id(&parsed.id) || has_unsafe_segment {
             return Err(UsenetPreparationError::engine(
                 "Usenet engine returned invalid session identity.",
             ));
@@ -470,7 +481,7 @@ impl SidecarHttpClient {
                 "Usenet engine returned invalid session identity.",
             ));
         }
-        let stream_url = UsenetEngineUrls::stream_url(&self.endpoint, &resp.id, &resp.path);
+        let stream_url = UsenetEngineUrls::stream_url(&self.endpoint, &resp.id, &resp.path)?;
         let mut subs = original.external_subtitles.clone();
         for sub in &resp.subtitles {
             if sub.id.parse::<u32>().is_err() {
@@ -484,7 +495,7 @@ impl SidecarHttpClient {
                     &resp.id,
                     &sub.id,
                     &sub.filename,
-                ),
+                )?,
                 language: sub.lang.clone(),
                 name: (!sub.filename.trim().is_empty()).then(|| sub.filename.clone()),
             });

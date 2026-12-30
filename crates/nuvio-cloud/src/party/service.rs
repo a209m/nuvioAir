@@ -338,12 +338,16 @@ impl WatchPartyService {
     }
 
     pub async fn end(&self) -> Result<(), PartyError> {
-        let (party_id, device_id) = {
+        let (session_gen, party_id, device_id) = {
             let inner = self.inner.lock().await;
             let Some(active) = inner.active.as_ref() else {
                 return Ok(());
             };
-            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+            (
+                inner.session_gen,
+                active.id.clone(),
+                inner.device_id.clone().unwrap_or_default(),
+            )
         };
         let snapshot = self
             .rpc_end(&party_id, &device_id)
@@ -352,7 +356,13 @@ impl WatchPartyService {
         if let Some(err) = PartyError::from_code(snapshot.error.as_deref()) {
             return Err(err);
         }
-        self.inner.lock().await.clear_session();
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.session_gen != session_gen {
+                return Ok(());
+            }
+            inner.clear_session();
+        }
         self.realtime.reset().await;
         Ok(())
     }
@@ -587,7 +597,7 @@ impl WatchPartyService {
     }
 
     pub async fn remove_member(&self, member_id: &str) -> Result<Option<ActiveParty>, PartyError> {
-        let (party_id, device_id) = {
+        let (session_gen, party_id, device_id) = {
             let inner = self.inner.lock().await;
             let Some(active) = inner.active.as_ref() else {
                 return Err(PartyError::NotFound);
@@ -595,7 +605,11 @@ impl WatchPartyService {
             if !active.is_host() {
                 return Err(PartyError::Removed);
             }
-            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+            (
+                inner.session_gen,
+                active.id.clone(),
+                inner.device_id.clone().unwrap_or_default(),
+            )
         };
         let snapshot = self
             .rpc_remove_member(&party_id, &device_id, member_id)
@@ -605,23 +619,33 @@ impl WatchPartyService {
             return Err(err);
         }
         let mut inner = self.inner.lock().await;
+        if inner.session_gen != session_gen {
+            return Ok(None);
+        }
         self.apply_snapshot_locked(&mut inner, snapshot);
         Ok(inner.active.clone())
     }
 
     pub async fn refresh_snapshot(&self) -> Result<Option<ActiveParty>, PartyError> {
-        let (party_id, device_id) = {
+        let (session_gen, party_id, device_id) = {
             let inner = self.inner.lock().await;
             let Some(active) = inner.active.as_ref() else {
                 return Ok(None);
             };
-            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+            (
+                inner.session_gen,
+                active.id.clone(),
+                inner.device_id.clone().unwrap_or_default(),
+            )
         };
         let snapshot = self
             .rpc_heartbeat(&party_id, &device_id)
             .await
             .map_err(map_supabase_error)?;
         let mut inner = self.inner.lock().await;
+        if inner.session_gen != session_gen {
+            return Ok(None);
+        }
         self.apply_snapshot_locked(&mut inner, snapshot);
         Ok(inner.active.clone())
     }
@@ -631,12 +655,16 @@ impl WatchPartyService {
         media: &PartyMedia,
         playback: Option<&PartyPlayback>,
     ) -> Result<ActiveParty, PartyError> {
-        let (party_id, device_id) = {
+        let (session_gen, party_id, device_id) = {
             let inner = self.inner.lock().await;
             let Some(active) = inner.active.as_ref() else {
                 return Err(PartyError::NotFound);
             };
-            (active.id.clone(), inner.device_id.clone().unwrap_or_default())
+            (
+                inner.session_gen,
+                active.id.clone(),
+                inner.device_id.clone().unwrap_or_default(),
+            )
         };
         let snapshot = self
             .rpc_update_playback(&party_id, &device_id, Some(media), playback)
@@ -647,6 +675,9 @@ impl WatchPartyService {
         }
         let (topic, updated, effective_playback) = {
             let mut inner_guard = self.inner.lock().await;
+            if inner_guard.session_gen != session_gen {
+                return Err(PartyError::Ended);
+            }
             let inner = &mut *inner_guard;
             apply_snapshot_inner(inner, snapshot);
             let Some(active) = inner.active.as_mut() else {
@@ -838,13 +869,16 @@ impl WatchPartyService {
                         .active
                         .as_ref()
                         .zip(inner.device_id.as_ref())
-                        .map(|(p, d)| (p.id.clone(), d.clone()))
+                        .map(|(p, d)| (inner.session_gen, p.id.clone(), d.clone()))
                 };
-                let Some((party_id, device_id)) = ids else {
+                let Some((session_gen, party_id, device_id)) = ids else {
                     return;
                 };
                 if let Ok(snapshot) = this_client.rpc_watch_party_heartbeat(&party_id, &device_id).await {
                     let mut inner = this_inner.lock().await;
+                    if inner.session_gen != session_gen {
+                        return;
+                    }
                     apply_snapshot_inner(&mut inner, snapshot);
                 }
             }

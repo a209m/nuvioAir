@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const MAX_FETCH_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_INFLIGHT_FETCHES: usize = 16;
+pub const MAX_INFLIGHT_FETCHES: usize = 16;
 const MAX_FETCH_HEADER_VALUE_CHARS: usize = 8 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const FETCH_TRUNCATION_SUFFIX: &str = "\n...[truncated]";
@@ -31,6 +31,7 @@ pub struct FetchBridgeConfig {
     pub allow_private_network: bool,
     pub timeout: Duration,
     pub global_cancel: CancellationToken,
+    pub fetch_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -159,7 +160,7 @@ pub fn register_fetch_bridge(ctx: &Ctx<'_>, config: FetchBridgeConfig) -> JsResu
     {
         let reg = Rc::clone(&registry);
         let cfg = config.clone();
-        let fetch_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_FETCHES));
+        let fetch_sem = Arc::clone(&config.fetch_semaphore);
         globals.set(
             "__native_fetch",
             Func::from(Async(

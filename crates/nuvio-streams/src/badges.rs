@@ -709,7 +709,7 @@ impl StreamBadgePresentation {
     }
 
     fn compiled_filters(&self, rules: &StreamBadgeRules) -> Arc<Vec<CompiledStreamBadgeFilter>> {
-        let mut guard = self.state.lock().expect("badge presentation mutex poisoned");
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.rules.as_ref() != Some(rules) {
             guard.filters = Arc::new(StreamBadgeMatcher::compile(rules));
             guard.rules = Some(rules.clone());

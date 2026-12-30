@@ -4530,14 +4530,15 @@ impl AppFacade {
         }
 
         let req_id = self.next_search_req_id.fetch_add(1, Ordering::Relaxed);
+        let cancel_gen = self.next_cancel_gen.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         if let Ok(mut map) = self.active_search_cancels.lock() {
-            map.insert(req_id, token.clone());
+            map.insert(req_id, (cancel_gen, token.clone()));
         }
         let cancel_guard = CancelMapGuard::new(
             Arc::clone(&self.active_search_cancels),
             req_id,
-            token.clone(),
+            cancel_gen,
         );
 
         let source = self.catalog_source(profile_index);
@@ -4617,7 +4618,7 @@ impl AppFacade {
 
     pub fn catalog_search_cancel(&self, req_id: u64) -> Result<(), AppError> {
         if let Ok(mut map) = self.active_search_cancels.lock()
-            && let Some(tok) = map.remove(&req_id)
+            && let Some((_, tok)) = map.remove(&req_id)
         {
             tok.cancel();
         }
@@ -6620,7 +6621,7 @@ mod tests {
             .active_search_cancels
             .lock()
             .unwrap()
-            .insert(999, tok.clone());
+            .insert(999, (1, tok.clone()));
         facade.switch_profile_async(2).await.unwrap();
         assert!(tok.is_cancelled());
         assert!(facade.home_cache.lock().unwrap().is_empty());

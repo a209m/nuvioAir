@@ -110,13 +110,18 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
     globals.set(
         "__crypto_aes_encrypt_hex",
         Func::from(
-            |mode: String, key_hex: String, iv_hex: String, data_hex: String| -> String {
+            |ctx: Ctx<'_>,
+             mode: String,
+             key_hex: String,
+             iv_hex: String,
+             data_hex: String|
+             -> JsResult<String> {
                 let key = decode_hex_lenient(&key_hex);
                 let iv = decode_hex_lenient(&iv_hex);
                 let data = decode_hex_lenient(&data_hex);
                 crypto_aes_encrypt(&mode, &key, &iv, &data)
                     .map(hex::encode)
-                    .unwrap_or_default()
+                    .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))
             },
         ),
     )?;
@@ -124,13 +129,18 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
     globals.set(
         "__crypto_aes_decrypt_hex",
         Func::from(
-            |mode: String, key_hex: String, iv_hex: String, data_hex: String| -> String {
+            |ctx: Ctx<'_>,
+             mode: String,
+             key_hex: String,
+             iv_hex: String,
+             data_hex: String|
+             -> JsResult<String> {
                 let key = decode_hex_lenient(&key_hex);
                 let iv = decode_hex_lenient(&iv_hex);
                 let data = decode_hex_lenient(&data_hex);
                 crypto_aes_decrypt(&mode, &key, &iv, &data)
                     .map(hex::encode)
-                    .unwrap_or_default()
+                    .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))
             },
         ),
     )?;

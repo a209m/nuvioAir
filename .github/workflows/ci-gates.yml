@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       include_macos:
-        description: "Include macOS (macos-15) Rust check"
+        description: "Include macOS (macos-26) Rust check"
         type: boolean
         default: true
 
@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_macos && '["windows-latest","macos-15","ubuntu-24.04"]' || '["windows-latest","ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.include_macos && '["windows-latest","macos-26","ubuntu-24.04"]' || '["windows-latest","ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
 

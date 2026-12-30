@@ -332,12 +332,31 @@ async fn fetch_ids(
     ids: &[String],
     limit_key: &str,
 ) -> Result<HashMap<String, Vec<MetaExternalRating>>, AppError> {
+    for id in ids {
+        if !id
+            .strip_prefix("tt")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid IMDb ID for MDBList lookup: {id}"
+            )));
+        }
+    }
     let is_single = ids.len() == 1;
-    let path = if is_single {
-        format!("/imdb/{}/{}/", group_key.media_type, ids[0])
-    } else {
-        format!("/imdb/{}/", group_key.media_type)
-    };
+    let mut path_url = url::Url::parse("https://mdblist.invalid")
+        .map_err(|e| AppError::InvalidArgument(format!("invalid MDBList base URL: {e}")))?;
+    {
+        let mut segs = path_url
+            .path_segments_mut()
+            .map_err(|_| AppError::InvalidArgument("invalid MDBList path".to_owned()))?;
+        segs.push("imdb");
+        segs.push(&group_key.media_type);
+        if is_single {
+            segs.push(&ids[0]);
+        }
+        segs.push("");
+    }
+    let path = path_url.path().to_owned();
     let batch_body = if is_single {
         None
     } else {

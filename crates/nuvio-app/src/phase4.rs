@@ -1326,16 +1326,17 @@ impl AppFacade {
             }
             _ => self.next_launch_id.fetch_add(1, Ordering::Relaxed),
         };
+        let cancel_gen = self.next_cancel_gen.fetch_add(1, Ordering::Relaxed);
         let cancel_token = CancellationToken::new();
         if let Ok(mut map) = self.active_stream_cancels.lock()
-            && let Some(prev) = map.insert(launch_id, cancel_token.clone())
+            && let Some((_, prev)) = map.insert(launch_id, (cancel_gen, cancel_token.clone()))
         {
             prev.cancel();
         }
         let cancel_guard = crate::facade::CancelMapGuard::new(
             Arc::clone(&self.active_stream_cancels),
             launch_id,
-            cancel_token.clone(),
+            cancel_gen,
         );
 
         let _ = self.addon_repo.hydrate_missing_manifests(profile_index).await;
@@ -1692,7 +1693,7 @@ impl AppFacade {
 
     pub fn streams_cancel(&self, launch_id: i64) -> Result<(), AppError> {
         if let Ok(mut map) = self.active_stream_cancels.lock()
-            && let Some(tok) = map.remove(&launch_id)
+            && let Some((_, tok)) = map.remove(&launch_id)
         {
             tok.cancel();
         }
