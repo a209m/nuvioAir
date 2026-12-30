@@ -239,7 +239,18 @@ ninja -C "${BUILD_ROOT}/libass" -j"${JOBS}" install
 #    ExternalRevisions/*_repo_revision files without local fetch_tarball SHA-256 verification.
 (
   cd "${SRC_DIR}/MoltenVK"
-  ./fetchDependencies --macos
+  for attempt in 1 2 3; do
+    if ./fetchDependencies --macos; then
+      break
+    fi
+    if [[ "${attempt}" -eq 3 ]]; then
+      echo "ERROR: MoltenVK fetchDependencies failed after 3 attempts" >&2
+      exit 1
+    fi
+    echo "WARN: MoltenVK fetchDependencies attempt ${attempt} failed; cleaning External/ and retrying in 5s..." >&2
+    rm -rf External
+    sleep 5
+  done
   make macos
 )
 MVK_DYLIB="${SRC_DIR}/MoltenVK/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
@@ -385,6 +396,33 @@ for opt_pair in "libass:enabled" "libplacebo:enabled"; do
     MPV_FLAGS+=("${extra_opt}")
   fi
 done
+
+# Export only public mpv_* API symbols (hides OpenSSL .S asm symbols that ignore -fvisibility=hidden).
+MPV_EXPORTS_FILE="${BUILD_ROOT}/libmpv.exports"
+printf '_mpv_*\n' > "${MPV_EXPORTS_FILE}"
+"$(find_python)" - "${SRC_DIR}/mpv/meson.build" "${MPV_EXPORTS_FILE}" <<'PY'
+import pathlib, sys
+meson_path = pathlib.Path(sys.argv[1])
+exports_file = str(pathlib.Path(sys.argv[2]).resolve())
+if "," in exports_file or "'" in exports_file:
+    raise SystemExit(f"ERROR: unsupported character (comma/quote) in exports path: {exports_file!r}")
+text = meson_path.read_text(encoding="utf-8")
+marker = "libmpv = library('mpv',"
+old = "link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']),"
+new = f"link_args: cc.get_supported_link_arguments(['-Wl,-Bsymbolic']) + ['-Wl,-exported_symbols_list,{exports_file}'],"
+start = text.find(marker)
+if start == -1:
+    raise SystemExit(f"ERROR: '{marker}' block not found in {meson_path}")
+end = text.find("build_by_default:", start)
+if end == -1:
+    raise SystemExit(f"ERROR: 'build_by_default:' terminator not found for libmpv in {meson_path}")
+block = text[start:end]
+if new not in block:
+    if block.count(old) != 1 or text.count(old) != 1:
+        raise SystemExit(f"ERROR: expected exactly one libmpv link_args line in {meson_path}")
+    updated = block.replace(old, new, 1)
+    meson_path.write_text(text[:start] + updated + text[end:], encoding="utf-8")
+PY
 
 meson setup "${BUILD_ROOT}/mpv" "${SRC_DIR}/mpv" "${MPV_FLAGS[@]}"
 ninja -C "${BUILD_ROOT}/mpv" -j"${JOBS}" install

@@ -80,6 +80,8 @@ jobs:
     outputs:
       signed: ${{ steps.sign_win.outputs.signed }}
     env:
+      # Matches libmpv-build.yml Windows matrix (mpv D3D11 requires shaderc; macOS/Linux stay on global glslang).
+      SHADER_COMPILER: shaderc
       WINDOWS_SIGN_PFX_PATH: ${{ secrets.WINDOWS_SIGN_PFX_PATH }}
       WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
       WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}

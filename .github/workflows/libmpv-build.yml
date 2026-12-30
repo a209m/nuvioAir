@@ -60,7 +60,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shader_compiler: [glslang, shaderc]
+        # mpv D3D11 requires shaderc (mpv/meson.build:1025); glslang duplicates both compilers (49.4 MiB > 45 MiB budget).
+        shader_compiler: [shaderc]
     env:
       SHADER_COMPILER: ${{ matrix.shader_compiler }}
       FFMPEG_LINK_MODE: static
@@ -236,15 +237,17 @@ jobs:
 
       - name: Install build deps (bundle)
         if: matrix.mode == 'bundle'
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y \
             build-essential curl tar xz-utils meson ninja-build pkg-config nasm \
             libass-dev libfreetype6-dev libfribidi-dev libharfbuzz-dev libunibreak-dev \
             libxml2-dev zlib1g-dev libbz2-dev libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxext-dev libxrandr-dev libxss-dev libxpresent-dev libdrm-dev libgl1-mesa-dev libegl1-mesa-dev \
             libva-dev libvulkan-dev glslang-tools glslang-dev spirv-cross python3-jinja2 ffmpeg
-          python3 -m pip install --quiet jinja2
+          python3 -m pip install --quiet --no-input jinja2
 
       - name: Compute build cache key
         id: cache-key

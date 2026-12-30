@@ -89,6 +89,12 @@ MPV_0_40_OPTIONAL_KEYS = frozenset({
     "target-colorspace-hint-strict",
 })
 
+# Lua built-in script options absent when custom libmpv is built with -Dlua=disabled.
+LUA_SCRIPT_OPTIONAL_KEYS = frozenset({
+    "osc",
+    "ytdl",
+})
+
 CONTAINER_MP4_BOXES = frozenset({
     b"moov", b"trak", b"mdia", b"minf", b"stbl", b"moof", b"traf",
 })
@@ -104,22 +110,33 @@ def parse_version_tuple(raw: str | None) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
+def supports_ffmpeg_multi_key_cenc(ffmpeg_version: str | None) -> bool:
+    """Return True if FFmpeg version supports multi-key `decryption_keys` (added in 8.1)."""
+    ver = parse_version_tuple(ffmpeg_version)
+    return ver is None or ver >= (8, 1, 0)
+
+
 def filter_legacy_mpv_option_errors(
     errors: list[str],
     mpv_version: str | None,
 ) -> tuple[list[str], list[str]]:
-    """Separate mpv 0.40+ optional HDR-hint misses when running against older distro mpv."""
+    """Separate optional Lua-script and mpv 0.40+ HDR-hint misses from fatal option errors."""
+    if not errors:
+        return [], []
     ver = parse_version_tuple(mpv_version)
-    if ver is None or ver >= (0, 40, 0):
-        return list(errors), []
+    allow_legacy_hdr = ver is not None and ver < (0, 40, 0)
     fatal: list[str] = []
     skipped: list[str] = []
     for err in errors:
-        is_legacy_opt = any(
+        is_lua_opt = any(
+            err.startswith(f"option {key}=") and err.endswith(": option not found")
+            for key in LUA_SCRIPT_OPTIONAL_KEYS
+        )
+        is_legacy_opt = allow_legacy_hdr and any(
             err.startswith(f"option {key}=") and err.endswith(": option not found")
             for key in MPV_0_40_OPTIONAL_KEYS
         )
-        if is_legacy_opt:
+        if is_lua_opt or is_legacy_opt:
             skipped.append(err)
         else:
             fatal.append(err)
@@ -1119,17 +1136,16 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         "has_decrypt_error_log": has_decrypt_error_log,
     })
 
-    # ClearKey multi-key (requires FFmpeg >= 8.0 for decryption_keys dict option)
-    ffmpeg_ver = parse_version_tuple(ffmpeg_version)
+    # ClearKey multi-key (requires FFmpeg >= 8.1 for decryption_keys dict option)
     multi_check_name = (
         "clearkey_multi_with_keys"
         if gen_info["fixtures"].get("clearkey_multi_mp4", {}).get("status") == "ok"
         else "clearkey_multi_demuxer_format"
     )
-    if ffmpeg_ver is not None and ffmpeg_ver < (8, 0, 0):
+    if not supports_ffmpeg_multi_key_cenc(ffmpeg_version):
         record_check(multi_check_name, True, {
             "skipped": True,
-            "reason": f"FFmpeg {ffmpeg_version} predates multi-key decryption_keys (requires >= 8.0)",
+            "reason": f"FFmpeg {ffmpeg_version} predates multi-key decryption_keys (requires >= 8.1)",
         })
     elif multi_check_name == "clearkey_multi_with_keys":
         multi_opts = {
@@ -1309,6 +1325,30 @@ def run_self_test() -> int:
     expect(fatal_37 == [] and len(skipped_37) == 2, "legacy mpv 0.37 filters 0.40+ optional HDR hints")
     fatal_41, skipped_41 = filter_legacy_mpv_option_errors(legacy_errs, "mpv 0.41.0")
     expect(len(fatal_41) == 2 and skipped_41 == [], "mpv 0.41 keeps missing HDR hints fatal")
+    fatal_none, skipped_none = filter_legacy_mpv_option_errors(legacy_errs, None)
+    expect(len(fatal_none) == 2 and skipped_none == [], "unknown mpv version keeps missing HDR hints fatal")
+    lua_errs = [
+        "option osc=no: option not found",
+        "option ytdl=no: option not found",
+        "option target-colorspace-hint-mode=source: option not found",
+    ]
+    fatal_lua, skipped_lua = filter_legacy_mpv_option_errors(lua_errs, "mpv v0.41.0")
+    expect(
+        fatal_lua == ["option target-colorspace-hint-mode=source: option not found"] and len(skipped_lua) == 2,
+        "mpv v0.41.0 skips absent Lua osc/ytdl options while keeping HDR hints fatal",
+    )
+    lua_invalid = ["option osc=no: invalid value", "option ytdl=no: invalid value"]
+    fatal_lua_bad, skipped_lua_bad = filter_legacy_mpv_option_errors(lua_invalid, "mpv v0.41.0")
+    expect(
+        fatal_lua_bad == lua_invalid and skipped_lua_bad == [],
+        "non-option-not-found osc/ytdl errors remain fatal",
+    )
+    expect(supports_ffmpeg_multi_key_cenc(None), "unknown ffmpeg version fails open for multi-key check")
+    expect(not supports_ffmpeg_multi_key_cenc("6.1.1-3ubuntu5"), "ffmpeg 6.1.1 lacks multi-key decryption_keys")
+    expect(not supports_ffmpeg_multi_key_cenc("8.0.4"), "ffmpeg 8.0.4 lacks multi-key decryption_keys")
+    expect(supports_ffmpeg_multi_key_cenc("8.1"), "ffmpeg 8.1 supports multi-key decryption_keys")
+    expect(supports_ffmpeg_multi_key_cenc("8.1.0"), "ffmpeg 8.1.0 supports multi-key decryption_keys")
+    expect(supports_ffmpeg_multi_key_cenc("8.1.1"), "ffmpeg 8.1.1 supports multi-key decryption_keys")
     expect(
         "decryption_key=" in clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY)]),
         "single-key clear_key_lavf_options includes singular decryption_key",

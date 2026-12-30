@@ -3,7 +3,7 @@
 # minimal GPLv3 FFmpeg + libplacebo + DirectWrite libass + libmpv-2.dll.
 #
 # Env knobs:
-#   SHADER_COMPILER=glslang|shaderc   (default: glslang; CI benchmarks both)
+#   SHADER_COMPILER=glslang|shaderc   (default: shaderc; mpv D3D11 requires shaderc)
 #   STRICT_SHA256=0|1                 (default: 1; pass STRICT_SHA256=0 only during bootstrap digest discovery)
 #   BUILD_ROOT=<dir>                  (default: ./build/libmpv-windows)
 #   OUT_DIR=<dir>                     (default: ./dist/libmpv/windows-<arch>-<shader>)
@@ -14,11 +14,11 @@
 
 set -euo pipefail
 
+SHADER_COMPILER="${SHADER_COMPILER:-shaderc}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/libmpv/common-ffmpeg-flags.sh
 source "${SCRIPT_DIR}/common-ffmpeg-flags.sh"
 
-SHADER_COMPILER="${SHADER_COMPILER:-glslang}"
 case "${SHADER_COMPILER}" in
   glslang|shaderc) ;;
   *)
