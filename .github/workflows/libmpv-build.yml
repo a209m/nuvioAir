@@ -242,7 +242,7 @@ jobs:
             build-essential curl tar xz-utils meson ninja-build pkg-config nasm \
             libass-dev libfreetype6-dev libfribidi-dev libharfbuzz-dev libunibreak-dev \
             libxml2-dev zlib1g-dev libbz2-dev libwayland-dev wayland-protocols libxkbcommon-dev \
-            libx11-dev libxext-dev libxrandr-dev libxss-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxss-dev libxpresent-dev libdrm-dev libgl1-mesa-dev libegl1-mesa-dev \
             libva-dev libvulkan-dev glslang-tools glslang-dev spirv-cross python3-jinja2 ffmpeg
           python3 -m pip install --quiet jinja2
 

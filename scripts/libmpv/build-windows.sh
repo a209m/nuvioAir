@@ -149,10 +149,16 @@ mkdir -p "${BUILD_ROOT}/ffmpeg"
 )
 
 # 6. Build libmpv-2.dll (no cplayer, no Lua/JS, no GLib bloat)
+# C driver links static C++ libplacebo.a; pass the matching C++ stdlib explicitly.
+case "${MSYSTEM:-}" in
+  CLANG64|CLANGARM64) MPV_CXX_STDLIB="-lc++" ;;
+  *) MPV_CXX_STDLIB="-Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state" ;;
+esac
 MPV_FLAGS=(
   --prefix="${PREFIX}"
   --libdir=lib
   --buildtype=release
+  -Dc_link_args="${LDFLAGS} ${MPV_CXX_STDLIB}"
   -Dlibmpv=true
   -Dcplayer=false
   -Dbuild-date=false
@@ -173,7 +179,9 @@ MPV_FLAGS=(
   -Ddirect3d=enabled
   -Dwasapi=enabled
   -Dvulkan="${PLACEBO_VULKAN}"
-  -Dshaderc="${PLACEBO_SHADERC}"
+  # mpv/meson.build:1025 requires shaderc + spirv-cross for Windows d3d11 + hwdec_d3d11va
+  # (libplacebo still honors PLACEBO_SHADERC / PLACEBO_GLSLANG independently).
+  -Dshaderc=enabled
   -Dtests=false
 )
 

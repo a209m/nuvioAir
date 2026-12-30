@@ -344,9 +344,9 @@ if include_openssl == "1":
         {"notes": "Built static with -fvisibility=hidden; GPLv3 (--enable-version3) required for Apache-2.0 compatibility."},
     ))
 
-if shader_compiler == "shaderc":
+if shader_compiler == "shaderc" or platform == "windows":
     sources.append(entry("shaderc", os.environ["SHADERC_VERSION"], f"https://github.com/google/shaderc/archive/refs/tags/v{os.environ['SHADERC_VERSION']}.tar.gz", "Apache-2.0", os.environ.get("SHADERC_SHA256", "")))
-elif shader_compiler == "glslang":
+if shader_compiler == "glslang":
     sources.append(entry("glslang", os.environ["GLSLANG_VERSION"], f"https://github.com/KhronosGroup/glslang/archive/refs/tags/{os.environ['GLSLANG_VERSION']}.tar.gz", "BSD-3-Clause AND Apache-2.0", os.environ.get("GLSLANG_SHA256", "")))
 
 if (cache / f"{os.environ['SPIRV_CROSS_VERSION']}.tar.gz").is_file():

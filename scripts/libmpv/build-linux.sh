@@ -258,7 +258,7 @@ build_bundled_libmpv() {
     --libdir=lib
     --buildtype=release
     -Dc_args="${CFLAGS}"
-    -Dc_link_args="${LDFLAGS} -Wl,-rpath,\$ORIGIN"
+    -Dc_link_args="${LDFLAGS} -Wl,-rpath,\$ORIGIN -Wl,--push-state,--no-as-needed -lstdc++ -Wl,--pop-state"
     -Dlibmpv=true
     -Dcplayer=false
     -Dbuild-date=false
