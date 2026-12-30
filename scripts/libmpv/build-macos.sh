@@ -307,6 +307,32 @@ Libs: -L\${libdir} -lMoltenVK
 Cflags: -I\${includedir}
 EOF
 
+# libplacebo v7.360.1 omits `dirs: vulkan_lib_dirs` for glslang and glslang-default-resource-limits,
+# causing `__Z19GetDefaultResourcesv` to be missing at dlopen time on macOS.
+if [[ "${SHADER_COMPILER}" == "glslang" ]]; then
+  "$(find_python)" - "${SRC_DIR}/libplacebo/src/glsl/meson.build" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+old_init = (
+    "  glslang_deps = [\n"
+    "    cxx.find_library('glslang-default-resource-limits', required: false)\n"
+    "  ]"
+)
+new_init = "  glslang_deps = []"
+old_find = "    glslang_deps += cxx.find_library('glslang', required: required, static: static)"
+new_find = (
+    "    glslang_deps += cxx.find_library('glslang', required: required, static: static, dirs: vulkan_lib_dirs)\n"
+    "    glslang_deps += cxx.find_library('glslang-default-resource-limits', required: required, static: static, dirs: vulkan_lib_dirs)"
+)
+if new_find not in text:
+    if text.count(old_init) != 1 or text.count(old_find) != 1:
+        raise SystemExit(f"ERROR: expected glslang find_library snippets not unique/found in {p}")
+    text = text.replace(old_init, new_init, 1).replace(old_find, new_find, 1)
+    p.write_text(text, encoding="utf-8")
+PY
+fi
+
 meson setup "${BUILD_ROOT}/libplacebo" "${SRC_DIR}/libplacebo" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
   --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
   -Dvulkan-sdk="${PREFIX}" -Dprefer_static=true \
@@ -317,6 +343,16 @@ meson setup "${BUILD_ROOT}/libplacebo" "${SRC_DIR}/libplacebo" ${MESON_CROSS_ARG
   -Dlcms=disabled -Ddovi=enabled -Dlibdovi=disabled \
   -Ddemos=false -Dtests=false -Dbench=false -Dfuzz=false
 ninja -C "${BUILD_ROOT}/libplacebo" -j"${JOBS}" install
+
+if [[ "${SHADER_COMPILER}" == "glslang" ]]; then
+  PLACEBO_PC="${PREFIX}/lib/pkgconfig/libplacebo.pc"
+  if ! grep -qE '(libglslang\.a|-lglslang([[:space:]]|$))' "${PLACEBO_PC}" \
+    || ! grep -qE '(libglslang-default-resource-limits\.a|-lglslang-default-resource-limits([[:space:]]|$))' "${PLACEBO_PC}"; then
+    echo "ERROR: libplacebo.pc missing glslang or glslang-default-resource-limits linkage!" >&2
+    cat "${PLACEBO_PC}" >&2
+    exit 1
+  fi
+fi
 
 # 7. Build minimal GPLv3 FFmpeg (OpenSSL 3.5.7 hidden + VideoToolbox + AudioToolbox)
 FFMPEG_MAC_FLAGS=(
