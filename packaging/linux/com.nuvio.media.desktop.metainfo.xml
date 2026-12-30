@@ -29,6 +29,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.5" date="2026-12-30">
+      <description>
+        <p>Rotate Ed25519 signing keys, embed verified nuvio-engine P2P pack signatures, and add dev build size tooling.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-30">
       <description>
         <p>RAM optimization and memory hardening, security/stability audit fixes, and trimmed cross-platform GPLv3 libmpv builds.</p>
