@@ -29,6 +29,7 @@ use crate::options::{
     sanitize_and_split_http_headers, seek_by_args, seek_to_args,
 };
 use crate::pip::PipAspectLock;
+#[cfg(target_os = "windows")]
 use crate::surface::windows::build_rtx_vf_chain;
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;

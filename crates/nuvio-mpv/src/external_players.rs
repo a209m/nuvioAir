@@ -634,13 +634,12 @@ pub fn validate_external_media_url(raw: &str, has_clear_key: bool) -> Result<Str
     }
     let canonical = std::fs::canonicalize(path)
         .map_err(|e| AppError::InvalidArgument(format!("failed to canonicalize local media path: {e}")))?;
-    let mut rendered = canonical.to_string_lossy().into_owned();
+    let rendered = canonical.to_string_lossy().into_owned();
     #[cfg(target_os = "windows")]
-    if let Some(stripped) = rendered.strip_prefix(r"\\?\")
-        && stripped.as_bytes().get(1) == Some(&b':')
-    {
-        rendered = stripped.to_owned();
-    }
+    let rendered = match rendered.strip_prefix(r"\\?\") {
+        Some(stripped) if stripped.as_bytes().get(1) == Some(&b':') => stripped.to_owned(),
+        _ => rendered,
+    };
     if rendered.is_empty()
         || rendered.starts_with('-')
         || rendered.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n')
@@ -891,13 +890,12 @@ fn validate_subtitle_target(raw: &str) -> Option<String> {
         return None;
     }
     let canonical = std::fs::canonicalize(path).ok()?;
-    let mut rendered = canonical.to_string_lossy().into_owned();
+    let rendered = canonical.to_string_lossy().into_owned();
     #[cfg(target_os = "windows")]
-    if let Some(stripped) = rendered.strip_prefix(r"\\?\")
-        && stripped.as_bytes().get(1) == Some(&b':')
-    {
-        rendered = stripped.to_owned();
-    }
+    let rendered = match rendered.strip_prefix(r"\\?\") {
+        Some(stripped) if stripped.as_bytes().get(1) == Some(&b':') => stripped.to_owned(),
+        _ => rendered,
+    };
     if rendered.is_empty()
         || rendered.starts_with('-')
         || rendered.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n')

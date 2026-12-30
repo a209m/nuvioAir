@@ -5297,7 +5297,7 @@ fn apply_linux_prelaunch_memory_pressure() {
     // Applies to WebKit network processes created after this call. Tauri v2 /
     // tauri-runtime-wry 2.14.0 constructs `WebContext` internally without exposing
     // the construct-only `memory-pressure-settings` property for WebProcesses.
-    WebsiteDataManager::set_memory_pressure_settings(&settings);
+    WebsiteDataManager::set_memory_pressure_settings(&mut settings);
     tracing::debug!(?tier, ?policy, "configured WebKitGTK memory pressure policy");
 }
 
