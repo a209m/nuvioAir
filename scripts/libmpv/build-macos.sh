@@ -472,6 +472,10 @@ for dylib in "${OUT_DIR}"/*.dylib; do
     otool -L "${dylib}" >&2
     exit 1
   fi
+  # Ensure @loader_path is in LC_RPATH (meson install strips build-time -Wl,-rpath flags)
+  if ! otool -l "${dylib}" | grep -qE '^[[:space:]]+path @loader_path '; then
+    install_name_tool -add_rpath "@loader_path" "${dylib}"
+  fi
   strip -x "${dylib}"
   # Re-apply ad-hoc code signature after install_name_tool + strip (required on Apple Silicon arm64 or dlopen SIGKILLs)
   codesign --force --sign - "${dylib}"
