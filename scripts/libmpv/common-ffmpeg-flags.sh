@@ -35,6 +35,8 @@ export LIBICONV_VERSION="${LIBICONV_VERSION:-1.18}"
 export NV_CODEC_HEADERS_VERSION="${NV_CODEC_HEADERS_VERSION:-12.2.72.0}"
 export GLAD_VERSION="${GLAD_VERSION:-2.0.8}"
 export FAST_FLOAT_VERSION="${FAST_FLOAT_VERSION:-6.1.6}"
+export VULKAN_HEADERS_VERSION="${VULKAN_HEADERS_VERSION:-1.4.337}"
+export NASM_VERSION="${NASM_VERSION:-2.16.03}"
 
 # --- Source tarball URLs (Complete Corresponding Source tracking) ---
 # shellcheck disable=SC2034
@@ -51,13 +53,20 @@ SPIRV_CROSS_URL="https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/$
 NV_CODEC_HEADERS_URL="https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n${NV_CODEC_HEADERS_VERSION}.tar.gz"
 GLAD_URL="https://github.com/Dav1dde/glad/archive/refs/tags/v${GLAD_VERSION}.tar.gz"
 FAST_FLOAT_URL="https://github.com/fastfloat/fast_float/archive/refs/tags/v${FAST_FLOAT_VERSION}.tar.gz"
+VULKAN_HEADERS_URL="https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_HEADERS_VERSION}.tar.gz"
+FREETYPE_TAG="VER-${FREETYPE_VERSION//./-}"
+FREETYPE_URL="https://gitlab.freedesktop.org/freetype/freetype/-/archive/${FREETYPE_TAG}/freetype-${FREETYPE_TAG}.tar.gz"
+FRIBIDI_URL="https://github.com/fribidi/fribidi/releases/download/v${FRIBIDI_VERSION}/fribidi-${FRIBIDI_VERSION}.tar.xz"
+HARFBUZZ_URL="https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VERSION}/harfbuzz-${HARFBUZZ_VERSION}.tar.xz"
+LIBUNIBREAK_URL="https://github.com/adah1972/libunibreak/releases/download/libunibreak_${LIBUNIBREAK_VERSION//./_}/libunibreak-${LIBUNIBREAK_VERSION}.tar.gz"
+NASM_URL="https://www.nasm.us/pub/nasm/releasebuilds/${NASM_VERSION}/nasm-${NASM_VERSION}.tar.xz"
 
 # Default shader compiler for libplacebo across all platforms (glslang trims bundle size
 # vs shaderc; CI may override with SHADER_COMPILER=shaderc to benchmark both).
 : "${SHADER_COMPILER:=glslang}"
 export SHADER_COMPILER
 
-# SHA-256 verification is enforced by default (STRICT_SHA256=1). All 13 pinned
+# SHA-256 verification is enforced by default (STRICT_SHA256=1). All 19 pinned
 # upstream tarball digests below were computed directly from the tagged archives.
 : "${STRICT_SHA256:=1}"
 : "${FFMPEG_SHA256:=4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a}"
@@ -73,6 +82,16 @@ export SHADER_COMPILER
 : "${NV_CODEC_HEADERS_SHA256:=dbeaec433d93b850714760282f1d0992b1254fc3b5a6cb7d76fc1340a1e47563}"
 : "${GLAD_SHA256:=44f06f9195427c7017f5028d0894f57eb216b0a8f7c4eda7ce883732aeb2d0fc}"
 : "${FAST_FLOAT_SHA256:=4458aae4b0eb55717968edda42987cabf5f7fc737aee8fede87a70035dba9ab0}"
+: "${VULKAN_HEADERS_SHA256:=13845b9dc873758cdc1f2be6219f7fc99afea0a2c80586043b5bb435b99e590b}"
+: "${FREETYPE_SHA256:=bc5c898e4756d373e0d991bab053036c5eb2aa7c0d5c67e8662ddc6da40c4103}"
+: "${FRIBIDI_SHA256:=1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c}"
+: "${HARFBUZZ_SHA256:=480b6d25014169300669aa1fc39fb356c142d5028324ea52b3a27648b9beaad8}"
+: "${LIBUNIBREAK_SHA256:=cc4de0099cf7ff05005ceabff4afed4c582a736abc38033e70fdac86335ce93f}"
+: "${NASM_SHA256:=1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148}"
+export FFMPEG_SHA256 MPV_SHA256 LIBPLACEBO_SHA256 LIBASS_SHA256 LIBDAV1D_SHA256 \
+  OPENSSL_SHA256 MOLTENVK_SHA256 SHADERC_SHA256 GLSLANG_SHA256 SPIRV_CROSS_SHA256 \
+  NV_CODEC_HEADERS_SHA256 GLAD_SHA256 FAST_FLOAT_SHA256 VULKAN_HEADERS_SHA256 \
+  FREETYPE_SHA256 FRIBIDI_SHA256 HARFBUZZ_SHA256 LIBUNIBREAK_SHA256 NASM_SHA256
 
 # --- Non-negotiable playback-only FFmpeg feature floor (GPLv3) ---
 FFMPEG_DECODERS="h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,msmpeg4v3,mjpeg,png,webp"
@@ -240,15 +259,18 @@ extract_tarball() {
   tar -xf "${archive}" -C "${out_dir}" --strip-components=1
 }
 
-# GitLab archive tarballs of libplacebo omit git submodules (`3rdparty/glad` and `3rdparty/fast_float`),
-# required for `-Dopengl=enabled` and macOS 12.0 libc++ `std::from_chars(double)`.
+# GitLab archive tarballs of libplacebo omit git submodules (`3rdparty/glad`, `3rdparty/fast_float`,
+# and `3rdparty/Vulkan-Headers`), required for `-Dopengl=enabled`, macOS 12.0 libc++ `std::from_chars(double)`,
+# Windows `vulkan/stubs.c`, and Linux builds where distro Vulkan headers predate `VK_VERSION_1_4`.
 populate_libplacebo_3rdparty() {
   local placebo_dir="$1" cache_dir="$2"
-  local glad_tar fast_float_tar
+  local glad_tar fast_float_tar vulkan_headers_tar
   glad_tar="$(fetch_tarball glad "${GLAD_URL}" "${GLAD_SHA256}" "${cache_dir}")"
   fast_float_tar="$(fetch_tarball fast_float "${FAST_FLOAT_URL}" "${FAST_FLOAT_SHA256}" "${cache_dir}")"
+  vulkan_headers_tar="$(fetch_tarball Vulkan-Headers "${VULKAN_HEADERS_URL}" "${VULKAN_HEADERS_SHA256}" "${cache_dir}")"
   extract_tarball "${glad_tar}" "${placebo_dir}/3rdparty/glad"
   extract_tarball "${fast_float_tar}" "${placebo_dir}/3rdparty/fast_float"
+  extract_tarball "${vulkan_headers_tar}" "${placebo_dir}/3rdparty/Vulkan-Headers"
 }
 
 # Emit GPLv3 Complete Corresponding Source (CCS) manifest JSON.
@@ -301,6 +323,7 @@ sources = [
     entry("dav1d", os.environ["LIBDAV1D_VERSION"], f"https://code.videolan.org/videolan/dav1d/-/archive/{os.environ['LIBDAV1D_VERSION']}/dav1d-{os.environ['LIBDAV1D_VERSION']}.tar.gz", "BSD-2-Clause", os.environ.get("LIBDAV1D_SHA256", "")),
     entry("glad", os.environ["GLAD_VERSION"], f"https://github.com/Dav1dde/glad/archive/refs/tags/v{os.environ['GLAD_VERSION']}.tar.gz", "MIT", os.environ.get("GLAD_SHA256", "")),
     entry("fast_float", os.environ["FAST_FLOAT_VERSION"], f"https://github.com/fastfloat/fast_float/archive/refs/tags/v{os.environ['FAST_FLOAT_VERSION']}.tar.gz", "Apache-2.0 OR MIT", os.environ.get("FAST_FLOAT_SHA256", "")),
+    entry("Vulkan-Headers", os.environ["VULKAN_HEADERS_VERSION"], f"https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v{os.environ['VULKAN_HEADERS_VERSION']}.tar.gz", "Apache-2.0 OR MIT", os.environ.get("VULKAN_HEADERS_SHA256", "")),
 ]
 
 if os.environ.get("ENABLE_NVDEC") == "1" or (cache / f"n{os.environ['NV_CODEC_HEADERS_VERSION']}.tar.gz").is_file():
@@ -335,6 +358,16 @@ if (cache / f"{os.environ['SPIRV_CROSS_VERSION']}.tar.gz").is_file():
         "Apache-2.0",
         os.environ.get("SPIRV_CROSS_SHA256", ""),
     ))
+
+freetype_tag = f"VER-{os.environ['FREETYPE_VERSION'].replace('.', '-')}"
+for comp, env_ver, url, lic, env_sha in (
+    ("freetype", "FREETYPE_VERSION", f"https://gitlab.freedesktop.org/freetype/freetype/-/archive/{freetype_tag}/freetype-{freetype_tag}.tar.gz", "FTL OR GPL-2.0-or-later", "FREETYPE_SHA256"),
+    ("fribidi", "FRIBIDI_VERSION", f"https://github.com/fribidi/fribidi/releases/download/v{os.environ['FRIBIDI_VERSION']}/fribidi-{os.environ['FRIBIDI_VERSION']}.tar.xz", "LGPL-2.1-or-later", "FRIBIDI_SHA256"),
+    ("harfbuzz", "HARFBUZZ_VERSION", f"https://github.com/harfbuzz/harfbuzz/releases/download/{os.environ['HARFBUZZ_VERSION']}/harfbuzz-{os.environ['HARFBUZZ_VERSION']}.tar.xz", "MIT", "HARFBUZZ_SHA256"),
+    ("libunibreak", "LIBUNIBREAK_VERSION", f"https://github.com/adah1972/libunibreak/releases/download/libunibreak_{os.environ['LIBUNIBREAK_VERSION'].replace('.', '_')}/libunibreak-{os.environ['LIBUNIBREAK_VERSION']}.tar.gz", "Zlib", "LIBUNIBREAK_SHA256"),
+):
+    if (cache / url.rsplit("/", 1)[-1]).is_file():
+        sources.append(entry(comp, os.environ[env_ver], url, lic, os.environ.get(env_sha, "")))
 
 if platform == "macos":
     sources.append(entry("MoltenVK", os.environ["MOLTENVK_VERSION"], f"https://github.com/KhronosGroup/MoltenVK/archive/refs/tags/v{os.environ['MOLTENVK_VERSION']}.tar.gz", "Apache-2.0", os.environ.get("MOLTENVK_SHA256", "")))

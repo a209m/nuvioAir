@@ -62,16 +62,25 @@ COMMON_CXXFLAGS="-O2 ${ARCH_FLAGS} -stdlib=libc++ -fvisibility=hidden"
 COMMON_LDFLAGS="${ARCH_FLAGS} -stdlib=libc++ -Wl,-dead_strip"
 
 export CC CXX SDKROOT
-BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
-BREW_PC_PATHS=""
-if [[ -n "${BREW_PREFIX}" ]]; then
-  BREW_PC_PATHS="${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/share/pkgconfig:${BREW_PREFIX}/opt/libxml2/lib/pkgconfig"
-  COMMON_CFLAGS="${COMMON_CFLAGS} -I${BREW_PREFIX}/include"
-  COMMON_CXXFLAGS="${COMMON_CXXFLAGS} -I${BREW_PREFIX}/include"
-  COMMON_LDFLAGS="${COMMON_LDFLAGS} -L${BREW_PREFIX}/lib"
-fi
-export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig${BREW_PC_PATHS:+:${BREW_PC_PATHS}}${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
 export PATH="${PREFIX}/bin:${PATH}"
+export LIBRARY_PATH="${PREFIX}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+export CPATH="${PREFIX}/include${CPATH:+:${CPATH}}"
+
+mkdir -p "${PREFIX}/lib/pkgconfig" "${PREFIX}/include"
+cat > "${PREFIX}/lib/pkgconfig/libxml-2.0.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+libdir=${SDKROOT}/usr/lib
+includedir=${SDKROOT}/usr/include/libxml2
+
+Name: libXML
+Version: 2.9.13
+Description: macOS SDK libxml2
+Libs: -lxml2
+Cflags: -I${SDKROOT}/usr/include/libxml2
+EOF
 
 if [[ "${ARCH}" == "arm64" ]]; then
   OPENSSL_TARGET="darwin64-arm64-cc"
@@ -105,26 +114,47 @@ fi
 
 echo "==> Building macOS libmpv (arch=${ARCH}, min=${MACOSX_DEPLOYMENT_TARGET}, shader=${SHADER_COMPILER}, OpenSSL=${OPENSSL_VERSION} hidden)"
 
-# 1. Fetch pinned upstream release tag tarballs (all 7 below + glad/fast_float in step 6 flow through fetch_tarball).
-#    No commit SHAs are fabricated here; *_SHA256 digests in common-ffmpeg-flags.sh must be populated from verified CI fetches.
-#    Pinned versions: openssl=${OPENSSL_VERSION}, dav1d=${LIBDAV1D_VERSION}, libass=${LIBASS_VERSION},
-#    MoltenVK=v${MOLTENVK_VERSION}, libplacebo=v${LIBPLACEBO_VERSION}, ffmpeg=${FFMPEG_VERSION}, mpv=v${MPV_VERSION},
-#    glad=v${GLAD_VERSION}, fast_float=v${FAST_FLOAT_VERSION}.
+# 1. Fetch pinned upstream release tag tarballs hermetically (zero Homebrew deps).
+if [[ "${ARCH}" == "x86_64" ]] && [[ ! -x "${PREFIX}/bin/nasm" ]]; then
+  NASM_TAR="$(fetch_tarball nasm "${NASM_URL}" "${NASM_SHA256}" "${SRC_CACHE}")"
+  extract_tarball "${NASM_TAR}" "${SRC_DIR}/nasm"
+  (
+    cd "${SRC_DIR}/nasm"
+    ./configure --prefix="${PREFIX}"
+    make -j"${JOBS}"
+    make install
+  )
+fi
+
 OPENSSL_TAR="$(fetch_tarball openssl "${OPENSSL_URL}" "${OPENSSL_SHA256}" "${SRC_CACHE}")"
 DAV1D_TAR="$(fetch_tarball dav1d "${LIBDAV1D_URL}" "${LIBDAV1D_SHA256}" "${SRC_CACHE}")"
 LIBASS_TAR="$(fetch_tarball libass "${LIBASS_URL}" "${LIBASS_SHA256}" "${SRC_CACHE}")"
+FREETYPE_TAR="$(fetch_tarball freetype "${FREETYPE_URL}" "${FREETYPE_SHA256}" "${SRC_CACHE}")"
+FRIBIDI_TAR="$(fetch_tarball fribidi "${FRIBIDI_URL}" "${FRIBIDI_SHA256}" "${SRC_CACHE}")"
+HARFBUZZ_TAR="$(fetch_tarball harfbuzz "${HARFBUZZ_URL}" "${HARFBUZZ_SHA256}" "${SRC_CACHE}")"
+LIBUNIBREAK_TAR="$(fetch_tarball libunibreak "${LIBUNIBREAK_URL}" "${LIBUNIBREAK_SHA256}" "${SRC_CACHE}")"
 MOLTENVK_TAR="$(fetch_tarball MoltenVK "${MOLTENVK_URL}" "${MOLTENVK_SHA256}" "${SRC_CACHE}")"
 PLACEBO_TAR="$(fetch_tarball libplacebo "${LIBPLACEBO_URL}" "${LIBPLACEBO_SHA256}" "${SRC_CACHE}")"
 FFMPEG_TAR="$(fetch_tarball ffmpeg "${FFMPEG_URL}" "${FFMPEG_SHA256}" "${SRC_CACHE}")"
 MPV_TAR="$(fetch_tarball mpv "${MPV_URL}" "${MPV_SHA256}" "${SRC_CACHE}")"
+if [[ "${SHADER_COMPILER}" == "glslang" ]]; then
+  GLSLANG_TAR="$(fetch_tarball glslang "${GLSLANG_URL}" "${GLSLANG_SHA256}" "${SRC_CACHE}")"
+fi
 
 extract_tarball "${OPENSSL_TAR}" "${SRC_DIR}/openssl"
 extract_tarball "${DAV1D_TAR}" "${SRC_DIR}/dav1d"
 extract_tarball "${LIBASS_TAR}" "${SRC_DIR}/libass"
+extract_tarball "${FREETYPE_TAR}" "${SRC_DIR}/freetype"
+extract_tarball "${FRIBIDI_TAR}" "${SRC_DIR}/fribidi"
+extract_tarball "${HARFBUZZ_TAR}" "${SRC_DIR}/harfbuzz"
+extract_tarball "${LIBUNIBREAK_TAR}" "${SRC_DIR}/libunibreak"
 extract_tarball "${MOLTENVK_TAR}" "${SRC_DIR}/MoltenVK"
 extract_tarball "${PLACEBO_TAR}" "${SRC_DIR}/libplacebo"
 extract_tarball "${FFMPEG_TAR}" "${SRC_DIR}/ffmpeg"
 extract_tarball "${MPV_TAR}" "${SRC_DIR}/mpv"
+if [[ "${SHADER_COMPILER}" == "glslang" ]]; then
+  extract_tarball "${GLSLANG_TAR}" "${SRC_DIR}/glslang"
+fi
 
 # 2. Build static hidden-visibility OpenSSL 3.5.7 (prevents symbol clashes w/ P2P/system OpenSSL)
 mkdir -p "${BUILD_ROOT}/openssl"
@@ -145,10 +175,47 @@ meson setup "${BUILD_ROOT}/dav1d" "${SRC_DIR}/dav1d" ${MESON_CROSS_ARGS[@]+"${ME
   -Denable_tools=false -Denable_tests=false -Denable_examples=false
 ninja -C "${BUILD_ROOT}/dav1d" -j"${JOBS}" install
 
+# 3b. Build static text stack (freetype, fribidi, harfbuzz w/o glib/cairo/icu, libunibreak)
+meson setup "${BUILD_ROOT}/freetype" "${SRC_DIR}/freetype" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
+  --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
+  -Dc_args="${COMMON_CFLAGS}" -Dc_link_args="${COMMON_LDFLAGS}" \
+  -Dzlib=system -Dbzip2=disabled -Dpng=disabled -Dharfbuzz=disabled -Dbrotli=disabled -Dtests=disabled
+ninja -C "${BUILD_ROOT}/freetype" -j"${JOBS}" install
+
+meson setup "${BUILD_ROOT}/fribidi" "${SRC_DIR}/fribidi" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
+  --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
+  -Dc_args="${COMMON_CFLAGS}" -Dc_link_args="${COMMON_LDFLAGS}" \
+  -Ddocs=false -Dtests=false -Dbin=false
+ninja -C "${BUILD_ROOT}/fribidi" -j"${JOBS}" install
+
+meson setup "${BUILD_ROOT}/harfbuzz" "${SRC_DIR}/harfbuzz" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
+  --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
+  -Dc_args="${COMMON_CFLAGS}" -Dcpp_args="${COMMON_CXXFLAGS}" \
+  -Dc_link_args="${COMMON_LDFLAGS}" -Dcpp_link_args="${COMMON_LDFLAGS}" \
+  -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dchafa=disabled \
+  -Dicu=disabled -Dgraphite=disabled -Dgraphite2=disabled \
+  -Dcoretext=enabled -Dfreetype=enabled \
+  -Dtests=disabled -Ddocs=disabled -Dutilities=disabled -Dintrospection=disabled
+ninja -C "${BUILD_ROOT}/harfbuzz" -j"${JOBS}" install
+
+LIBUNIBREAK_HOST_ARGS=()
+if [[ "${HOST_ARCH}" != "${ARCH}" ]]; then
+  LIBUNIBREAK_HOST_ARGS=(--host="${ARCH}-apple-darwin")
+fi
+mkdir -p "${BUILD_ROOT}/libunibreak"
+(
+  cd "${BUILD_ROOT}/libunibreak"
+  "${SRC_DIR}/libunibreak/configure" ${LIBUNIBREAK_HOST_ARGS[@]+"${LIBUNIBREAK_HOST_ARGS[@]}"} \
+    --prefix="${PREFIX}" --libdir="${PREFIX}/lib" --enable-static --disable-shared \
+    CFLAGS="${COMMON_CFLAGS}" LDFLAGS="${COMMON_LDFLAGS}"
+  make -j"${JOBS}"
+  make install
+)
+
 # 4. Build CoreText libass (drops GLib/fontconfig/pcre2)
 meson setup "${BUILD_ROOT}/libass" "${SRC_DIR}/libass" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
   --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
-  -Dc_args="${COMMON_CFLAGS}" -Dc_link_args="${COMMON_LDFLAGS}" \
+  -Dc_args="${COMMON_CFLAGS} -I${PREFIX}/include" -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
   -Dfontconfig=disabled -Ddirectwrite=disabled -Dcoretext=enabled \
   -Drequire-system-font-provider=true -Dtest=disabled -Dprofile=disabled -Dfuzz=disabled
 ninja -C "${BUILD_ROOT}/libass" -j"${JOBS}" install
@@ -171,7 +238,24 @@ else
   exit 1
 fi
 
-# 6. Build libplacebo with Vulkan (MoltenVK) + configurable shader compiler
+# 6. Build static glslang (when selected) + libplacebo with MoltenVK & bundled Vulkan headers
+if [[ "${SHADER_COMPILER}" == "glslang" ]]; then
+  cmake -S "${SRC_DIR}/glslang" -B "${BUILD_ROOT}/glslang" -G Ninja \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+    -DCMAKE_C_FLAGS="${COMMON_CFLAGS}" \
+    -DCMAKE_CXX_FLAGS="${COMMON_CXXFLAGS}" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_EXTERNAL=OFF \
+    -DENABLE_OPT=OFF \
+    -DENABLE_GLSLANG_BINARIES=OFF \
+    -DGLSLANG_TESTS=OFF \
+    -DALLOW_EXTERNAL_SPIRV_TOOLS=OFF
+  ninja -C "${BUILD_ROOT}/glslang" -j"${JOBS}" install
+fi
+
 PLACEBO_SHADERC=disabled
 PLACEBO_GLSLANG=disabled
 if [[ "${SHADER_COMPILER}" == "shaderc" ]]; then
@@ -182,9 +266,27 @@ fi
 
 populate_libplacebo_3rdparty "${SRC_DIR}/libplacebo" "${SRC_CACHE}"
 
+# Expose pinned Vulkan headers and link directly to bundled libMoltenVK (no Homebrew vulkan-loader/ICD lookup).
+cp -Rf "${SRC_DIR}/libplacebo/3rdparty/Vulkan-Headers/include/vulkan" "${PREFIX}/include/"
+cp -Rf "${SRC_DIR}/libplacebo/3rdparty/Vulkan-Headers/include/vk_video" "${PREFIX}/include/"
+cat > "${PREFIX}/lib/pkgconfig/vulkan.pc" <<EOF
+prefix=${PREFIX}
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: Vulkan
+Description: Bundled Vulkan headers linked directly to MoltenVK
+Version: ${VULKAN_HEADERS_VERSION}
+Libs: -L\${libdir} -lMoltenVK
+Cflags: -I\${includedir}
+EOF
+
 meson setup "${BUILD_ROOT}/libplacebo" "${SRC_DIR}/libplacebo" ${MESON_CROSS_ARGS[@]+"${MESON_CROSS_ARGS[@]}"} \
   --prefix="${PREFIX}" --libdir=lib --default-library=static --buildtype=release \
-  -Dc_args="${COMMON_CFLAGS}" -Dcpp_args="${COMMON_CXXFLAGS}" -Dc_link_args="${COMMON_LDFLAGS}" \
+  -Dvulkan-sdk="${PREFIX}" -Dprefer_static=true \
+  -Dc_args="${COMMON_CFLAGS} -I${PREFIX}/include" -Dcpp_args="${COMMON_CXXFLAGS} -I${PREFIX}/include" \
+  -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" -Dcpp_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib" \
   -Dvulkan=enabled -Dopengl=enabled -Dd3d11=disabled \
   -Dshaderc="${PLACEBO_SHADERC}" -Dglslang="${PLACEBO_GLSLANG}" \
   -Dlcms=disabled -Ddovi=enabled -Dlibdovi=disabled \
@@ -231,9 +333,10 @@ MPV_FLAGS=(
   --prefix="${PREFIX}"
   --libdir=lib
   --buildtype=release
-  -Dc_args="${COMMON_CFLAGS}"
-  -Dcpp_args="${COMMON_CXXFLAGS}"
-  -Dc_link_args="${COMMON_LDFLAGS} -Wl,-rpath,@loader_path"
+  -Dc_args="${COMMON_CFLAGS} -I${PREFIX}/include"
+  -Dcpp_args="${COMMON_CXXFLAGS} -I${PREFIX}/include"
+  -Dc_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib -Wl,-rpath,@loader_path"
+  -Dcpp_link_args="${COMMON_LDFLAGS} -L${PREFIX}/lib -Wl,-rpath,@loader_path"
   -Dlibmpv=true
   -Dcplayer=false
   -Dbuild-date=false

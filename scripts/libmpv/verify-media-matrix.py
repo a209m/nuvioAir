@@ -166,6 +166,70 @@ def reorder_saiz_before_saio(data: bytes) -> bytes:
     return bytes(out)
 
 
+def mp4_nonempty_senc_track_ids(data: bytes) -> set[int]:
+    """Return distinct `tfhd.track_id` values for `moof/traf` boxes holding a non-empty `senc`."""
+    track_ids: set[int] = set()
+    offset = 0
+    total = len(data)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1 and offset + 16 <= total:
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            return track_ids
+        payload = data[offset + header : offset + size]
+        if box_type == b"traf":
+            if mp4_has_nonempty_senc(payload):
+                t_off = 0
+                t_total = len(payload)
+                while t_off + 8 <= t_total:
+                    t_size, t_type = struct.unpack_from(">I4s", payload, t_off)
+                    t_hdr = 8
+                    if t_size == 1 and t_off + 16 <= t_total:
+                        t_size = struct.unpack_from(">Q", payload, t_off + 8)[0]
+                        t_hdr = 16
+                    elif t_size == 0:
+                        t_size = t_total - t_off
+                    if t_size < t_hdr or t_off + t_size > t_total:
+                        break
+                    if t_type == b"tfhd" and t_size - t_hdr >= 8:
+                        track_ids.add(struct.unpack_from(">I", payload, t_off + t_hdr + 4)[0])
+                        break
+                    t_off += t_size
+        elif box_type == b"moof":
+            track_ids.update(mp4_nonempty_senc_track_ids(payload))
+        offset += size
+    return track_ids
+
+
+def mp4_has_nonempty_senc(data: bytes) -> bool:
+    """Return True if any MP4 `senc` box (inside `moov/stbl` or `moof/traf`) has sample_count > 0."""
+    offset = 0
+    total = len(data)
+    while offset + 8 <= total:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1 and offset + 16 <= total:
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            return False
+        payload = data[offset + header : offset + size]
+        if box_type == b"senc":
+            if len(payload) >= 8 and struct.unpack_from(">I", payload, 4)[0] > 0:
+                return True
+        elif box_type in CONTAINER_MP4_BOXES and mp4_has_nonempty_senc(payload):
+            return True
+        offset += size
+    return False
+
+
 def parse_byte_size(value: int | str | None) -> int | None:
     """Normalize mpv byte-size option/property readbacks (int bytes or unit strings)."""
     if value is None or isinstance(value, bool):
@@ -339,13 +403,20 @@ CLEARKEY_DECRYPT_ERROR_TOKENS = (
 
 
 def write_clearkey_mpd(path: pathlib.Path, mp4_name: str, mp4_bytes: bytes, kid_hex: str) -> None:
-    init_start, init_end = find_init_range(mp4_bytes)
-    sidx = find_mp4_box_range(mp4_bytes, b"sidx")
+    is_fragmented = find_mp4_box_range(mp4_bytes, b"moof") is not None
     kid_uuid = hex_to_uuid(kid_hex)
     pssh_b64 = build_clearkey_pssh_b64(kid_hex)
-    seg_base_attrs = ""
-    if sidx is not None:
-        seg_base_attrs = f' indexRange="{sidx[0]}-{sidx[1]}"'
+    if is_fragmented:
+        init_start, init_end = find_init_range(mp4_bytes)
+        sidx = find_mp4_box_range(mp4_bytes, b"sidx")
+        seg_base_attrs = f' indexRange="{sidx[0]}-{sidx[1]}"' if sidx is not None else ""
+        segment_base_xml = (
+            f"\n        <SegmentBase{seg_base_attrs}>"
+            f'\n          <Initialization range="{init_start}-{init_end}"/>'
+            f"\n        </SegmentBase>"
+        )
+    else:
+        segment_base_xml = ""
 
     xml_text = f"""<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011"
@@ -361,10 +432,7 @@ def write_clearkey_mpd(path: pathlib.Path, mp4_name: str, mp4_bytes: bytes, kid_
         <cenc:pssh>{pssh_b64}</cenc:pssh>
       </ContentProtection>
       <Representation id="v1" bandwidth="150000" width="320" height="180" frameRate="24">
-        <BaseURL>{mp4_name}</BaseURL>
-        <SegmentBase{seg_base_attrs}>
-          <Initialization range="{init_start}-{init_end}"/>
-        </SegmentBase>
+        <BaseURL>{mp4_name}</BaseURL>{segment_base_xml}
       </Representation>
     </AdaptationSet>
   </Period>
@@ -546,8 +614,28 @@ def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, 
         "-encryption_key", SINGLE_KEY,
         str(ck_single),
     ])
-    ck_single.write_bytes(reorder_saiz_before_saio(ck_single.read_bytes()))
-    record("clearkey_single_mp4", ck_single, note=f"video-only fMP4, kid={SINGLE_KID}")
+    ck_bytes = ck_single.read_bytes()
+    if mp4_has_nonempty_senc(ck_bytes):
+        ck_single.write_bytes(reorder_saiz_before_saio(ck_bytes))
+        record("clearkey_single_mp4", ck_single, note=f"video-only fMP4, kid={SINGLE_KID}")
+    else:
+        # FFmpeg < 7.0 movenc only writes CENC atoms in moov/stbl, not moof/traf.
+        # Keep non-fragmented MP4 without +faststart so saio file offsets stay valid.
+        run_ffmpeg(ffmpeg_bin, [
+            "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+            "-encryption_scheme", "cenc-aes-ctr",
+            "-encryption_kid", SINGLE_KID,
+            "-encryption_key", SINGLE_KEY,
+            str(ck_single),
+        ])
+        ck_bytes = reorder_saiz_before_saio(ck_single.read_bytes())
+        if not mp4_has_nonempty_senc(ck_bytes):
+            raise RuntimeError("clearkey_single.mp4 missing non-empty senc box even after non-fragmented fallback")
+        ck_single.write_bytes(ck_bytes)
+        note = f"video-only MP4 (non-fragmented fallback for ffmpeg < 7.0 CENC), kid={SINGLE_KID}"
+        record("clearkey_single_mp4", ck_single, note=note)
+        results["notes"].append(note)
 
     ck_mpd = fixtures_dir / "clearkey_single.mpd"
     write_clearkey_mpd(ck_mpd, ck_single.name, ck_single.read_bytes(), SINGLE_KID)
@@ -579,6 +667,8 @@ def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, 
                 "-encryption_key", MULTI_KEY_2,
                 str(a_enc),
             ])
+            v_ok = mp4_has_nonempty_senc(v_enc.read_bytes())
+            a_ok = mp4_has_nonempty_senc(a_enc.read_bytes())
             run_ffmpeg(ffmpeg_bin, [
                 "-i", str(v_enc), "-i", str(a_enc),
                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
@@ -589,17 +679,23 @@ def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, 
         ck_multi.write_bytes(raw_multi)
         has_k1 = bytes.fromhex(SINGLE_KID) in raw_multi
         has_k2 = bytes.fromhex(MULTI_KID_2) in raw_multi
-        if has_k1 and has_k2:
-            record("clearkey_multi_mp4", ck_multi, note=f"{multi_note} (both KIDs verified)")
+        senc_tracks = mp4_nonempty_senc_track_ids(raw_multi)
+        if v_ok and a_ok and len(senc_tracks) >= 2 and has_k1 and has_k2:
+            record("clearkey_multi_mp4", ck_multi, note=f"{multi_note} (both KIDs and tracks {sorted(senc_tracks)} verified)")
         else:
             ck_multi.unlink(missing_ok=True)
+            reason = (
+                "Remux dropped distinct KIDs"
+                if v_ok and a_ok and len(senc_tracks) >= 2
+                else f"Incomplete encrypted tracks in fragmented CENC output (track_ids={sorted(senc_tracks)})"
+            )
             results["fixtures"]["clearkey_multi_mp4"] = {
                 "file": ck_multi.name,
                 "status": "fallback",
                 "bytes": 0,
-                "note": "Remux dropped distinct KIDs; verify multi-entry demuxer-lavf-o against clearkey_single.mp4.",
+                "note": f"{reason}; verify multi-entry demuxer-lavf-o against clearkey_single.mp4.",
             }
-            results["notes"].append("clearkey_multi.mp4 fell back to multi-entry demuxer-lavf-o test on clearkey_single.mp4.")
+            results["notes"].append(f"clearkey_multi.mp4 fell back to multi-entry demuxer-lavf-o test on clearkey_single.mp4 ({reason}).")
     except RuntimeError as exc:
         ck_multi.unlink(missing_ok=True)
         results["fixtures"]["clearkey_multi_mp4"] = {
@@ -1147,6 +1243,59 @@ def run_self_test() -> int:
         "reorder_saiz_before_saio places saiz before saio after senc",
     )
 
+    empty_senc = box(b"senc", struct.pack(">II", 0, 0))
+    nonempty_senc_36 = box(b"senc", struct.pack(">II", 0, 36))
+    nonempty_senc_24 = box(b"senc", struct.pack(">II", 0, 24))
+    expect(
+        not mp4_has_nonempty_senc(box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", empty_senc)))))),
+        "mp4_has_nonempty_senc rejects empty senc in moov/stbl",
+    )
+    expect(
+        mp4_has_nonempty_senc(box(b"moov", box(b"trak", box(b"mdia", box(b"minf", box(b"stbl", nonempty_senc_36)))))),
+        "mp4_has_nonempty_senc accepts non-empty senc in moov/stbl",
+    )
+    expect(
+        mp4_has_nonempty_senc(box(b"moof", box(b"traf", nonempty_senc_24))),
+        "mp4_has_nonempty_senc accepts non-empty senc in moof/traf",
+    )
+    expect(not mp4_has_nonempty_senc(box(b"moov", box(b"mvhd", b"0000"))), "mp4_has_nonempty_senc returns False without senc")
+    expect(not mp4_has_nonempty_senc(box(b"senc", b"\x00\x00\x00")), "mp4_has_nonempty_senc rejects truncated senc payload")
+    expect(not mp4_has_nonempty_senc(struct.pack(">I4s", 4, b"senc")), "mp4_has_nonempty_senc rejects size < header")
+    expect(not mp4_has_nonempty_senc(struct.pack(">I4s", 99, b"senc") + b"0" * 8), "mp4_has_nonempty_senc rejects size overrun")
+    ext_senc = struct.pack(">I4sQ", 1, b"senc", 16 + 8) + struct.pack(">II", 0, 12)
+    expect(mp4_has_nonempty_senc(ext_senc), "mp4_has_nonempty_senc accepts 64-bit extended size box")
+    eof_senc = struct.pack(">I4s", 0, b"senc") + struct.pack(">II", 0, 7)
+    expect(mp4_has_nonempty_senc(eof_senc), "mp4_has_nonempty_senc accepts size==0 EOF box")
+    traf_t1_a = box(b"traf", box(b"tfhd", struct.pack(">II", 0, 1)) + nonempty_senc_24)
+    traf_t1_b = box(b"traf", box(b"tfhd", struct.pack(">II", 0, 1)) + nonempty_senc_36)
+    traf_t2 = box(b"traf", box(b"tfhd", struct.pack(">II", 0, 2)) + nonempty_senc_24)
+    expect(
+        mp4_nonempty_senc_track_ids(box(b"moof", traf_t1_a) + box(b"moof", traf_t1_b)) == {1},
+        "mp4_nonempty_senc_track_ids deduplicates repeated fragments of same track",
+    )
+    expect(
+        mp4_nonempty_senc_track_ids(box(b"moof", traf_t1_a + traf_t2)) == {1, 2},
+        "mp4_nonempty_senc_track_ids collects distinct encrypted tracks",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        mpd_frag = pathlib.Path(td) / "frag.mpd"
+        mpd_plain = pathlib.Path(td) / "plain.mpd"
+        write_clearkey_mpd(mpd_frag, "frag.mp4", box(b"moov", b"") + box(b"moof", b""), SINGLE_KID)
+        write_clearkey_mpd(mpd_plain, "plain.mp4", box(b"moov", b""), SINGLE_KID)
+        frag_xml = mpd_frag.read_text(encoding="utf-8")
+        plain_xml = mpd_plain.read_text(encoding="utf-8")
+        ET.fromstring(frag_xml)
+        ET.fromstring(plain_xml)
+        expect(
+            "<SegmentBase" in frag_xml and "<Initialization range=" in frag_xml,
+            "write_clearkey_mpd emits SegmentBase and Initialization range for fragmented MP4",
+        )
+        expect(
+            "<SegmentBase" not in plain_xml and "<BaseURL>plain.mp4</BaseURL>" in plain_xml,
+            "write_clearkey_mpd omits SegmentBase for non-fragmented MP4",
+        )
+
     expect(parse_version_tuple("mpv 0.37.0") == (0, 37, 0), "parse_version_tuple mpv 0.37.0")
     expect(parse_version_tuple("mpv 0.41.0") == (0, 41, 0), "parse_version_tuple mpv 0.41.0")
     expect(parse_version_tuple("6.1.1-3ubuntu5") == (6, 1, 1), "parse_version_tuple ffmpeg 6.1.1")
@@ -1168,13 +1317,103 @@ def run_self_test() -> int:
     seg_part = [p for p in single_lavf.split(",") if p.startswith("seg_format_options=")][0]
     expect(f":decryption_key={SINGLE_KEY}" in seg_part, "single-key seg_format_options includes decryption_key")
 
+    with tempfile.TemporaryDirectory() as td:
+        gen_dir = pathlib.Path(td)
+        manifest_data = {
+            "generation": {
+                "fixtures": {"h264_aac": {"file": "h264_aac.mp4", "status": "ok", "bytes": 42}},
+                "notes": ["from-manifest"],
+                "total_bytes": 42,
+                "total_mib": 0.0,
+            }
+        }
+        (gen_dir / "media-matrix-report.json").write_text(json.dumps(manifest_data), encoding="utf-8")
+        loaded = load_existing_gen_info(gen_dir)
+        expect(loaded["notes"] == ["from-manifest"], "load_existing_gen_info reads generation from media-matrix-report.json")
+
+        scan_dir = gen_dir / "scan"
+        scan_dir.mkdir()
+        (scan_dir / "h264_aac.mp4").write_bytes(b"1234")
+        scanned = load_existing_gen_info(scan_dir)
+        expect(
+            scanned["fixtures"]["h264_aac"]["status"] == "ok"
+            and scanned["fixtures"]["av1_8bit"]["status"] == "missing"
+            and scanned["fixtures"]["clearkey_multi_mp4"]["status"] == "fallback",
+            "load_existing_gen_info scans fixtures dir without manifest",
+        )
+
+        corrupt_dir = gen_dir / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "media-matrix-report.json").write_text("{truncated", encoding="utf-8")
+        try:
+            load_existing_gen_info(corrupt_dir)
+            expect(False, "load_existing_gen_info must reject corrupt JSON")
+        except ValueError:
+            expect(True, "load_existing_gen_info rejects corrupt JSON")
+
+        bad_schema_dir = gen_dir / "bad_schema"
+        bad_schema_dir.mkdir()
+        (bad_schema_dir / "media-matrix-report.json").write_text(json.dumps({"generation": {}}), encoding="utf-8")
+        try:
+            load_existing_gen_info(bad_schema_dir)
+            expect(False, "load_existing_gen_info must reject manifest missing fixtures dict")
+        except ValueError:
+            expect(True, "load_existing_gen_info rejects manifest missing fixtures dict")
+
     print(f"SELF-TEST OK: {passed} assertions passed.")
     return 0
+
+
+EXPECTED_FIXTURE_FILES: tuple[tuple[str, str], ...] = (
+    ("h264_aac", "h264_aac.mp4"),
+    ("hevc_10bit_hdr10", "hevc_10bit_hdr10.mkv"),
+    ("hevc_10bit_hlg", "hevc_10bit_hlg.mkv"),
+    ("av1_8bit", "av1_8bit.mkv"),
+    ("styled_multilingual_ass", "styled_multilingual.ass"),
+    ("sample_srt", "sample.srt"),
+    ("clearkey_single_mp4", "clearkey_single.mp4"),
+    ("clearkey_single_mpd", "clearkey_single.mpd"),
+    ("clearkey_multi_mp4", "clearkey_multi.mp4"),
+    ("audiosync_pcm_probe", "audiosync_pcm_probe.mkv"),
+)
+
+
+def load_existing_gen_info(fixtures_dir: pathlib.Path) -> dict[str, Any]:
+    """Load fixture metadata from media-matrix-report.json or scan fixtures_dir."""
+    manifest = fixtures_dir / "media-matrix-report.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {manifest}: {exc}") from exc
+        gen = data.get("generation") if isinstance(data, dict) else None
+        if not isinstance(gen, dict) or not isinstance(gen.get("fixtures"), dict):
+            raise ValueError(f"Manifest {manifest} missing generation.fixtures dict")
+        return gen
+    fixtures: dict[str, Any] = {}
+    total_bytes = 0
+    for key, fname in EXPECTED_FIXTURE_FILES:
+        path = fixtures_dir / fname
+        size = path.stat().st_size if path.is_file() else 0
+        if size > 0:
+            total_bytes += size
+            fixtures[key] = {"file": fname, "status": "ok", "bytes": size}
+        elif key == "clearkey_multi_mp4":
+            fixtures[key] = {"file": fname, "status": "fallback", "bytes": 0}
+        else:
+            fixtures[key] = {"file": fname, "status": "missing", "bytes": 0}
+    return {
+        "fixtures": fixtures,
+        "notes": ["Loaded pre-generated fixtures without manifest."],
+        "total_bytes": total_bytes,
+        "total_mib": round(total_bytes / (1024 * 1024), 3),
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate and verify NuvioAir libmpv media matrix.")
     parser.add_argument("--generate-only", action="store_true", help="Only synthesize fixtures.")
+    parser.add_argument("--skip-generate", action="store_true", help="Verify pre-generated fixtures without ffmpeg.")
     parser.add_argument("--fixtures-dir", default="fixtures/generated", help="Fixture output directory.")
     parser.add_argument("--libmpv", default=None, help="Path to libmpv shared library.")
     parser.add_argument("--report", default=None, help="Path for JSON report.")
@@ -1184,13 +1423,19 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        print("ERROR: ffmpeg not found on PATH.", file=sys.stderr)
+    if args.generate_only and args.skip_generate:
+        print("ERROR: --generate-only and --skip-generate are mutually exclusive.", file=sys.stderr)
         return 2
 
     fixtures_dir = pathlib.Path(args.fixtures_dir)
-    gen_info = generate_fixtures(fixtures_dir, ffmpeg_bin)
+    if args.skip_generate:
+        gen_info = load_existing_gen_info(fixtures_dir)
+    else:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            print("ERROR: ffmpeg not found on PATH.", file=sys.stderr)
+            return 2
+        gen_info = generate_fixtures(fixtures_dir, ffmpeg_bin)
     report: dict[str, Any] = {"generation": gen_info}
 
     exit_code = 0

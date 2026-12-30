@@ -26,6 +26,34 @@ permissions:
   contents: read
 
 jobs:
+  fixtures:
+    name: Generate Media Fixtures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Generate synthetic media fixtures
+        run: |
+          python3 scripts/libmpv/verify-media-matrix.py \
+            --generate-only \
+            --fixtures-dir fixtures/generated
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: media-fixtures
+          path: fixtures/generated
+          retention-days: 1
+          if-no-files-found: error
+
   windows:
     name: Windows x64 (${{ matrix.shader_compiler }})
     runs-on: windows-latest
@@ -113,6 +141,7 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
+    needs: [fixtures]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -135,21 +164,8 @@ jobs:
           python-version: "3.11"
 
       - name: Install build tools
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          missing=()
-          for pkg in meson ninja pkg-config nasm yasm freetype fribidi harfbuzz libunibreak libxml2 vulkan-headers vulkan-loader glslang spirv-cross ffmpeg; do
-            if ! brew list --formula "$pkg" >/dev/null 2>&1; then
-              missing+=("$pkg")
-            fi
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            brew install "${missing[@]}"
-          fi
-          python3 -m pip install --quiet jinja2
+          python3 -m pip install --quiet meson jinja2
 
       - name: Compute build cache key
         id: cache-key
@@ -169,9 +185,15 @@ jobs:
           OUT_DIR="${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}" \
           bash scripts/libmpv/build-macos.sh
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-fixtures
+          path: fixtures/generated
+
       - name: Run media verification matrix
         run: |
           python3 scripts/libmpv/verify-media-matrix.py \
+            --skip-generate \
             --fixtures-dir fixtures/generated \
             --libmpv "${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/libmpv.2.dylib" \
             --report "${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/media-matrix-report.json"
@@ -222,6 +244,7 @@ jobs:
             libxml2-dev zlib1g-dev libbz2-dev libwayland-dev wayland-protocols libxkbcommon-dev \
             libx11-dev libxext-dev libxrandr-dev libxss-dev libgl1-mesa-dev libegl1-mesa-dev \
             libva-dev libvulkan-dev glslang-tools glslang-dev spirv-cross python3-jinja2 ffmpeg
+          python3 -m pip install --quiet jinja2
 
       - name: Compute build cache key
         id: cache-key
