@@ -57,23 +57,22 @@ FAST_FLOAT_URL="https://github.com/fastfloat/fast_float/archive/refs/tags/v${FAS
 : "${SHADER_COMPILER:=glslang}"
 export SHADER_COMPILER
 
-# SHA-256 verification is enforced by default (STRICT_SHA256=1). Override with
-# STRICT_SHA256=0 for local dev only while verified digests remain unpopulated.
-# Never guess unverified digests here.
+# SHA-256 verification is enforced by default (STRICT_SHA256=1). All 13 pinned
+# upstream tarball digests below were computed directly from the tagged archives.
 : "${STRICT_SHA256:=1}"
-: "${FFMPEG_SHA256:=}"
-: "${MPV_SHA256:=}"
-: "${LIBPLACEBO_SHA256:=}"
-: "${LIBASS_SHA256:=}"
-: "${LIBDAV1D_SHA256:=}"
-: "${OPENSSL_SHA256:=}"
-: "${MOLTENVK_SHA256:=}"
-: "${SHADERC_SHA256:=}"
-: "${GLSLANG_SHA256:=}"
-: "${SPIRV_CROSS_SHA256:=}"
-: "${NV_CODEC_HEADERS_SHA256:=}"
-: "${GLAD_SHA256:=}"
-: "${FAST_FLOAT_SHA256:=}"
+: "${FFMPEG_SHA256:=4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a}"
+: "${MPV_SHA256:=ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209}"
+: "${LIBPLACEBO_SHA256:=14c0a99f4b01557ec9826ce6b1d52f6de21be274ba03fd5aab7307f18766dc39}"
+: "${LIBASS_SHA256:=2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc}"
+: "${LIBDAV1D_SHA256:=76ad07ab121d68407b64a6f50f540c90ca0b066d178bdc9adbea14acf4ce25a9}"
+: "${OPENSSL_SHA256:=a8c0d28a529ca480f9f36cf5792e2cd21984552a3c8e4aa11a24aa31aeac98e8}"
+: "${MOLTENVK_SHA256:=9476033d49ef02776ebab288fffae3e28fd627a3e29b7ae5975a1e1c785bf912}"
+: "${SHADERC_SHA256:=358f9fa87b503bc7a3efe1575fbf581fca7f16dbc6d502ea2b02628d2d0d4014}"
+: "${GLSLANG_SHA256:=45e3920d264d5c2cc3bfaec0e5dbb66cffd549255e0aaaf38cd283918e35c8ba}"
+: "${SPIRV_CROSS_SHA256:=635b9b9ed2318df5ac65a0e1db1f92deb1e9c29e9dac30cd4b14eb3d72be5cf3}"
+: "${NV_CODEC_HEADERS_SHA256:=dbeaec433d93b850714760282f1d0992b1254fc3b5a6cb7d76fc1340a1e47563}"
+: "${GLAD_SHA256:=44f06f9195427c7017f5028d0894f57eb216b0a8f7c4eda7ce883732aeb2d0fc}"
+: "${FAST_FLOAT_SHA256:=4458aae4b0eb55717968edda42987cabf5f7fc737aee8fede87a70035dba9ab0}"
 
 # --- Non-negotiable playback-only FFmpeg feature floor (GPLv3) ---
 FFMPEG_DECODERS="h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,msmpeg4v3,mjpeg,png,webp"

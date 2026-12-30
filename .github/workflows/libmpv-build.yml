@@ -135,8 +135,20 @@ jobs:
           python-version: "3.11"
 
       - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install meson ninja pkg-config nasm yasm freetype fribidi harfbuzz libunibreak libxml2 vulkan-headers vulkan-loader glslang spirv-cross ffmpeg
+          missing=()
+          for pkg in meson ninja pkg-config nasm yasm freetype fribidi harfbuzz libunibreak libxml2 vulkan-headers vulkan-loader glslang spirv-cross ffmpeg; do
+            if ! brew list --formula "$pkg" >/dev/null 2>&1; then
+              missing+=("$pkg")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          fi
           python3 -m pip install --quiet jinja2
 
       - name: Compute build cache key
@@ -208,7 +220,7 @@ jobs:
             build-essential curl tar xz-utils meson ninja-build pkg-config nasm \
             libass-dev libfreetype6-dev libfribidi-dev libharfbuzz-dev libunibreak-dev \
             libxml2-dev zlib1g-dev libbz2-dev libwayland-dev wayland-protocols libxkbcommon-dev \
-            libx11-dev libxext-dev libxrandr-dev libxscrnsaver-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxss-dev libgl1-mesa-dev libegl1-mesa-dev \
             libva-dev libvulkan-dev glslang-tools glslang-dev spirv-cross python3-jinja2 ffmpeg
 
       - name: Compute build cache key

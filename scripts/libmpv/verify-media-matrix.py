@@ -20,6 +20,7 @@ import locale
 import math
 import os
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -81,6 +82,88 @@ WINDOWS_ONLY_OPTION_KEYS = frozenset({
     "hwdec-extra-frames",
     "vd-lavc-threads",
 })
+
+# Options introduced in mpv 0.40+; skipped only when verifying older distro libmpv (< 0.40).
+MPV_0_40_OPTIONAL_KEYS = frozenset({
+    "target-colorspace-hint-mode",
+    "target-colorspace-hint-strict",
+})
+
+CONTAINER_MP4_BOXES = frozenset({
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"moof", b"traf",
+})
+
+
+def parse_version_tuple(raw: str | None) -> tuple[int, int, int] | None:
+    """Extract (major, minor, patch) from mpv/ffmpeg version strings."""
+    if not raw:
+        return None
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def filter_legacy_mpv_option_errors(
+    errors: list[str],
+    mpv_version: str | None,
+) -> tuple[list[str], list[str]]:
+    """Separate mpv 0.40+ optional HDR-hint misses when running against older distro mpv."""
+    ver = parse_version_tuple(mpv_version)
+    if ver is None or ver >= (0, 40, 0):
+        return list(errors), []
+    fatal: list[str] = []
+    skipped: list[str] = []
+    for err in errors:
+        is_legacy_opt = any(
+            err.startswith(f"option {key}=") and err.endswith(": option not found")
+            for key in MPV_0_40_OPTIONAL_KEYS
+        )
+        if is_legacy_opt:
+            skipped.append(err)
+        else:
+            fatal.append(err)
+    return fatal, skipped
+
+
+def reorder_saiz_before_saio(data: bytes) -> bytes:
+    """Swap adjacent saio+saiz boxes inside ISO BMFF containers for FFmpeg 6.1 compatibility.
+
+    FFmpeg 8.x movenc writes [saio][saiz] in traf; FFmpeg 6.1 mov.c rejects saio seen before saiz.
+    Swapping the adjacent pair preserves parent box sizes and every absolute offset outside the pair.
+    """
+    out = bytearray()
+    offset = 0
+    total = len(data)
+    boxes: list[tuple[bytes, bytes]] = []
+    while offset + 8 <= total:
+        size, box_type = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1 and offset + 16 <= total:
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        elif size == 0:
+            size = total - offset
+        if size < header or offset + size > total:
+            return data
+        raw = data[offset : offset + size]
+        if box_type in CONTAINER_MP4_BOXES:
+            raw = raw[:header] + reorder_saiz_before_saio(raw[header:])
+        boxes.append((box_type, raw))
+        offset += size
+    if offset != total:
+        return data
+
+    i = 0
+    while i < len(boxes):
+        if i + 1 < len(boxes) and boxes[i][0] == b"saio" and boxes[i + 1][0] == b"saiz":
+            out.extend(boxes[i + 1][1])
+            out.extend(boxes[i][1])
+            i += 2
+        else:
+            out.extend(boxes[i][1])
+            i += 1
+    return bytes(out)
 
 
 def parse_byte_size(value: int | str | None) -> int | None:
@@ -340,7 +423,11 @@ def clear_key_lavf_options(pairs: list[tuple[str, str]], sep: str = "=", pair_se
     # FFmpeg's dash demuxer uses av_dict_parse_string("=", ":"), where `:` inside values
     # must be backslash-escaped.
     escaped_keys = keys_str.replace("\\", "\\\\").replace(":", "\\:")
-    seg_opts = f"decryption_keys={escaped_keys}"
+    if len(pairs) == 1:
+        k = pairs[0][1].lower()
+        seg_opts = f"decryption_keys={escaped_keys}:decryption_key={k}"
+    else:
+        seg_opts = f"decryption_keys={escaped_keys}"
     parts = [
         f"cenc_decryption_keys=%{len(keys_str)}%{keys_str}",
         f"decryption_keys=%{len(keys_str)}%{keys_str}",
@@ -459,6 +546,7 @@ def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, 
         "-encryption_key", SINGLE_KEY,
         str(ck_single),
     ])
+    ck_single.write_bytes(reorder_saiz_before_saio(ck_single.read_bytes()))
     record("clearkey_single_mp4", ck_single, note=f"video-only fMP4, kid={SINGLE_KID}")
 
     ck_mpd = fixtures_dir / "clearkey_single.mpd"
@@ -497,7 +585,8 @@ def generate_fixtures(fixtures_dir: pathlib.Path, ffmpeg_bin: str) -> dict[str, 
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 str(ck_multi),
             ])
-        raw_multi = ck_multi.read_bytes()
+        raw_multi = reorder_saiz_before_saio(ck_multi.read_bytes())
+        ck_multi.write_bytes(raw_multi)
         has_k1 = bytes.fromhex(SINGLE_KID) in raw_multi
         has_k2 = bytes.fromhex(MULTI_KID_2) in raw_multi
         if has_k1 and has_k2:
@@ -647,10 +736,12 @@ class LibMpvHandle:
         timeout_s: float = 15.0,
         log_level: str = "warn",
         wait_for_eof: bool = False,
+        mpv_version: str | None = None,
     ) -> dict[str, Any]:
         opts = dict(UNIFIED_MPV_OPTIONS)
         opts.update(extra_opts)
-        ctx, opt_errors = self.create_ctx(opts, log_level=log_level)
+        ctx, raw_opt_errors = self.create_ctx(opts, log_level=log_level)
+        opt_errors, skipped_legacy_opts = filter_legacy_mpv_option_errors(raw_opt_errors, mpv_version)
         logs: list[str] = []
         file_loaded = False
         end_reason: int | None = None
@@ -715,7 +806,7 @@ class LibMpvHandle:
             timed_out = not completed
             if track_count is None:
                 track_count = self.get_int(ctx, "track-list/count")
-            return {
+            result: dict[str, Any] = {
                 "ok": file_loaded and end_reason != MPV_END_FILE_REASON_ERROR and not opt_errors and not timed_out,
                 "timed_out": timed_out,
                 "file_loaded": file_loaded,
@@ -730,6 +821,9 @@ class LibMpvHandle:
                 "option_errors": opt_errors,
                 "logs_tail": logs[-20:],
             }
+            if skipped_legacy_opts:
+                result["skipped_legacy_options"] = skipped_legacy_opts
+            return result
         finally:
             self.lib.mpv_terminate_destroy(ctx)
 
@@ -760,20 +854,26 @@ def check_demuxer_readback(mpv: LibMpvHandle, ctx: int, expected_opts: dict[str,
 def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[str, Any]) -> dict[str, Any]:
     mpv = LibMpvHandle(libmpv_path)
     api_ver = mpv.lib.mpv_client_api_version()
-    base_ctx, base_opt_errors = mpv.create_ctx({**UNIFIED_MPV_OPTIONS, "vo": "null", "ao": "null"})
+    base_ctx, raw_base_opt_errors = mpv.create_ctx({**UNIFIED_MPV_OPTIONS, "vo": "null", "ao": "null"})
     try:
         mpv_version = mpv.get_str(base_ctx, "mpv-version")
         ffmpeg_version = mpv.get_str(base_ctx, "ffmpeg-version")
         balanced_demuxer_errors = check_demuxer_readback(mpv, base_ctx, UNIFIED_MPV_OPTIONS)
     finally:
         mpv.lib.mpv_terminate_destroy(base_ctx)
+    base_opt_errors, base_skipped_legacy = filter_legacy_mpv_option_errors(
+        raw_base_opt_errors, mpv_version
+    )
 
     large_opts = build_mpv_options("large")
-    large_ctx, large_opt_errors = mpv.create_ctx({**large_opts, "vo": "null", "ao": "null"})
+    large_ctx, raw_large_opt_errors = mpv.create_ctx({**large_opts, "vo": "null", "ao": "null"})
     try:
         large_demuxer_errors = check_demuxer_readback(mpv, large_ctx, large_opts)
     finally:
         mpv.lib.mpv_terminate_destroy(large_ctx)
+    large_opt_errors, large_skipped_legacy = filter_legacy_mpv_option_errors(
+        raw_large_opt_errors, mpv_version
+    )
 
     report: dict[str, Any] = {
         "libmpv_path": str(pathlib.Path(libmpv_path).resolve()),
@@ -784,6 +884,8 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         "checks": {},
         "passed": True,
     }
+    if base_skipped_legacy:
+        report["skipped_legacy_options"] = base_skipped_legacy
 
     def record_check(name: str, ok: bool, detail: dict[str, Any]) -> None:
         report["checks"][name] = {**detail, "ok": ok}
@@ -791,19 +893,28 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
             report["passed"] = False
 
     windows_keys_present = sorted(WINDOWS_ONLY_OPTION_KEYS & set(UNIFIED_MPV_OPTIONS))
+    unified_detail: dict[str, Any] = {
+        "option_errors": base_opt_errors,
+        "demuxer_errors": balanced_demuxer_errors,
+        "windows_only_keys": windows_keys_present,
+    }
+    if base_skipped_legacy:
+        unified_detail["skipped_legacy_options"] = base_skipped_legacy
     record_check(
         "unified_options",
         len(base_opt_errors) == 0 and len(balanced_demuxer_errors) == 0 and not windows_keys_present,
-        {
-            "option_errors": base_opt_errors,
-            "demuxer_errors": balanced_demuxer_errors,
-            "windows_only_keys": windows_keys_present,
-        },
+        unified_detail,
     )
+    large_detail: dict[str, Any] = {
+        "option_errors": large_opt_errors,
+        "demuxer_errors": large_demuxer_errors,
+    }
+    if large_skipped_legacy:
+        large_detail["skipped_legacy_options"] = large_skipped_legacy
     record_check(
         "demuxer_large_opt_in",
         len(large_opt_errors) == 0 and len(large_demuxer_errors) == 0,
-        {"option_errors": large_opt_errors, "demuxer_errors": large_demuxer_errors},
+        large_detail,
     )
 
     null_opts = {"vo": "null", "ao": "null", "keep-open": "no"}
@@ -818,13 +929,18 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         if gen_info["fixtures"].get(key, {}).get("status") == "skipped":
             record_check(key, True, {"skipped": True, "reason": "encoder unavailable during fixture gen"})
             continue
-        res = mpv.run_file(fixtures_dir / fname, null_opts)
+        res = mpv.run_file(fixtures_dir / fname, null_opts, mpv_version=mpv_version)
         ok = bool(res["ok"] and (res["width"] or 0) > 0)
         record_check(key, ok, res)
 
     # Subtitle attachment checks (ASS v4+ multilingual/RTL/karaoke + SRT)
     for key, sname in [("sub_ass_multilingual", "styled_multilingual.ass"), ("sub_srt", "sample.srt")]:
-        res = mpv.run_file(fixtures_dir / "h264_aac.mp4", null_opts, sub_path=fixtures_dir / sname)
+        res = mpv.run_file(
+            fixtures_dir / "h264_aac.mp4",
+            null_opts,
+            sub_path=fixtures_dir / sname,
+            mpv_version=mpv_version,
+        )
         ok = bool(res["ok"] and res["sub_added"])
         record_check(key, ok, res)
 
@@ -850,6 +966,7 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
             pcm_opts,
             timeout_s=20.0,
             wait_for_eof=True,
+            mpv_version=mpv_version,
         )
         raw = pcm_path.read_bytes() if pcm_path.is_file() else b""
         n_samples = len(raw) // 4
@@ -878,10 +995,20 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
 
     # ClearKey single-key (positive + negative)
     single_opts = {**null_opts, "demuxer-lavf-o": clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY)])}
-    ck_ok = mpv.run_file(fixtures_dir / "clearkey_single.mp4", single_opts, log_level="error")
+    ck_ok = mpv.run_file(
+        fixtures_dir / "clearkey_single.mp4",
+        single_opts,
+        log_level="error",
+        mpv_version=mpv_version,
+    )
     record_check("clearkey_single_with_key", bool(ck_ok["ok"] and (ck_ok["width"] or 0) > 0), ck_ok)
 
-    ck_no_key = mpv.run_file(fixtures_dir / "clearkey_single.mp4", null_opts, log_level="error")
+    ck_no_key = mpv.run_file(
+        fixtures_dir / "clearkey_single.mp4",
+        null_opts,
+        log_level="error",
+        mpv_version=mpv_version,
+    )
     has_decrypt_error_log = any(
         tok in " ".join(ck_no_key.get("logs_tail", [])).lower()
         for tok in CLEARKEY_DECRYPT_ERROR_TOKENS
@@ -896,27 +1023,53 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         "has_decrypt_error_log": has_decrypt_error_log,
     })
 
-    # ClearKey multi-key (dual-track fixture if present, else multi-entry demuxer-lavf-o on single)
-    if gen_info["fixtures"].get("clearkey_multi_mp4", {}).get("status") == "ok":
+    # ClearKey multi-key (requires FFmpeg >= 8.0 for decryption_keys dict option)
+    ffmpeg_ver = parse_version_tuple(ffmpeg_version)
+    multi_check_name = (
+        "clearkey_multi_with_keys"
+        if gen_info["fixtures"].get("clearkey_multi_mp4", {}).get("status") == "ok"
+        else "clearkey_multi_demuxer_format"
+    )
+    if ffmpeg_ver is not None and ffmpeg_ver < (8, 0, 0):
+        record_check(multi_check_name, True, {
+            "skipped": True,
+            "reason": f"FFmpeg {ffmpeg_version} predates multi-key decryption_keys (requires >= 8.0)",
+        })
+    elif multi_check_name == "clearkey_multi_with_keys":
         multi_opts = {
             **null_opts,
             "demuxer-lavf-o": clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY), (MULTI_KID_2, MULTI_KEY_2)]),
         }
-        ck_m = mpv.run_file(fixtures_dir / "clearkey_multi.mp4", multi_opts, log_level="error")
-        record_check("clearkey_multi_with_keys", bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), ck_m)
+        ck_m = mpv.run_file(
+            fixtures_dir / "clearkey_multi.mp4",
+            multi_opts,
+            log_level="error",
+            mpv_version=mpv_version,
+        )
+        record_check(multi_check_name, bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), ck_m)
     else:
         multi_fmt_opts = {
             **null_opts,
             "demuxer-lavf-o": clear_key_lavf_options([(MULTI_KID_2, MULTI_KEY_2), (SINGLE_KID, SINGLE_KEY)]),
         }
-        ck_m = mpv.run_file(fixtures_dir / "clearkey_single.mp4", multi_fmt_opts, log_level="error")
-        record_check("clearkey_multi_demuxer_format", bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), {
+        ck_m = mpv.run_file(
+            fixtures_dir / "clearkey_single.mp4",
+            multi_fmt_opts,
+            log_level="error",
+            mpv_version=mpv_version,
+        )
+        record_check(multi_check_name, bool(ck_m["ok"] and (ck_m["width"] or 0) > 0), {
             **ck_m,
             "note": "Tested multi-entry demuxer-lavf-o against clearkey_single.mp4.",
         })
 
     # DASH MPD (exercises libxml2 + ClearKey)
-    dash_res = mpv.run_file(fixtures_dir / "clearkey_single.mpd", single_opts, log_level="error")
+    dash_res = mpv.run_file(
+        fixtures_dir / "clearkey_single.mpd",
+        single_opts,
+        log_level="error",
+        mpv_version=mpv_version,
+    )
     record_check("dash_mpd_libxml2", bool(dash_res["file_loaded"] and dash_res["end_reason"] != MPV_END_FILE_REASON_ERROR), dash_res)
 
     return report
@@ -979,6 +1132,41 @@ def run_self_test() -> int:
         not ({"error", "invalid", "missing"} & set(CLEARKEY_DECRYPT_ERROR_TOKENS)),
         "ClearKey log tokens exclude broad generic words",
     )
+
+    def box(btype: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+    senc = box(b"senc", b"1234")
+    saio = box(b"saio", b"AAAA")
+    saiz = box(b"saiz", b"BB")
+    traf = box(b"traf", senc + saio + saiz)
+    reordered = reorder_saiz_before_saio(box(b"moof", traf))
+    expect(len(reordered) == len(box(b"moof", traf)), "reorder_saiz_before_saio preserves total length")
+    expect(
+        reordered.find(b"senc") < reordered.find(b"saiz") < reordered.find(b"saio"),
+        "reorder_saiz_before_saio places saiz before saio after senc",
+    )
+
+    expect(parse_version_tuple("mpv 0.37.0") == (0, 37, 0), "parse_version_tuple mpv 0.37.0")
+    expect(parse_version_tuple("mpv 0.41.0") == (0, 41, 0), "parse_version_tuple mpv 0.41.0")
+    expect(parse_version_tuple("6.1.1-3ubuntu5") == (6, 1, 1), "parse_version_tuple ffmpeg 6.1.1")
+    expect(parse_version_tuple("8.0.4") == (8, 0, 4), "parse_version_tuple ffmpeg 8.0.4")
+
+    legacy_errs = [
+        "option target-colorspace-hint-mode=source: option not found",
+        "option target-colorspace-hint-strict=no: option not found",
+    ]
+    fatal_37, skipped_37 = filter_legacy_mpv_option_errors(legacy_errs, "mpv 0.37.0")
+    expect(fatal_37 == [] and len(skipped_37) == 2, "legacy mpv 0.37 filters 0.40+ optional HDR hints")
+    fatal_41, skipped_41 = filter_legacy_mpv_option_errors(legacy_errs, "mpv 0.41.0")
+    expect(len(fatal_41) == 2 and skipped_41 == [], "mpv 0.41 keeps missing HDR hints fatal")
+    expect(
+        "decryption_key=" in clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY)]),
+        "single-key clear_key_lavf_options includes singular decryption_key",
+    )
+    single_lavf = clear_key_lavf_options([(SINGLE_KID, SINGLE_KEY)])
+    seg_part = [p for p in single_lavf.split(",") if p.startswith("seg_format_options=")][0]
+    expect(f":decryption_key={SINGLE_KEY}" in seg_part, "single-key seg_format_options includes decryption_key")
 
     print(f"SELF-TEST OK: {passed} assertions passed.")
     return 0
