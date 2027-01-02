@@ -507,13 +507,18 @@ jobs:
           STAGED_DIR="apps/desktop-tauri/libmpv-runtime"
           rm -rf "${STAGED_DIR}"
           mkdir -p "${STAGED_DIR}"
-          if [ ! -f "${LIBMPV_SRC}/libmpv.2.dylib" ]; then
+          if [ ! -e "${LIBMPV_SRC}/libmpv.2.dylib" ]; then
             echo "ERROR: libmpv.2.dylib not found in ${LIBMPV_SRC}; run libmpv-build.yml and pass libmpv_run_id." >&2
             exit 1
           fi
+          cp -fL "${LIBMPV_SRC}/libmpv.2.dylib" "${STAGED_DIR}/libmpv.2.dylib"
           while IFS= read -r dylib; do
-            cp -f "${dylib}" "${STAGED_DIR}/$(basename "${dylib}")"
-          done < <(find "${LIBMPV_SRC}" -maxdepth 1 -type f -name '*.dylib' | sort)
+            base="$(basename "${dylib}")"
+            case "${base}" in
+              libmpv*.dylib) continue ;;
+            esac
+            cp -fL "${dylib}" "${STAGED_DIR}/${base}"
+          done < <(find "${LIBMPV_SRC}" -maxdepth 1 \( -type f -o -type l \) -name '*.dylib' | sort)
           echo "Staged macOS libmpv dylibs into ${STAGED_DIR}:"
           ls -lh "${STAGED_DIR}"
 

@@ -36,7 +36,8 @@ INSTALLER_BUDGETS_MB: dict[str, dict[str, int]] = {
         "mac-x64": 32,
         "linux-deb": 20,
         "linux-rpm": 20,
-        "linux-appimage": 55,
+        # Ubuntu 24.04 AppImage bundles libwebkit2gtk-4.1, libjavascriptcoregtk-4.1, libicu74, and libmpv.so.2 (~106 MB baseline).
+        "linux-appimage": 115,
         "linux-flatpak": 55,
     },
     "bundled": {
@@ -45,7 +46,7 @@ INSTALLER_BUDGETS_MB: dict[str, dict[str, int]] = {
         "mac-x64": 40,
         "linux-deb": 30,
         "linux-rpm": 30,
-        "linux-appimage": 65,
+        "linux-appimage": 125,
         "linux-flatpak": 65,
     },
 }

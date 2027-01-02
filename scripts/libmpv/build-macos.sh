@@ -293,9 +293,11 @@ populate_moltenvk_external_deps() {
       -derivedDataPath "${mvk_dir}/External/build" \
       SKIP_PACKAGING=Y \
       build
-    export PROJECT_DIR="." CONFIGURATION="Release" SKIP_PACKAGING=""
+    export PROJECT_DIR="." CONFIGURATION="Release" SKIP_PACKAGING="" KEEP_CACHE=""
+    set +u
     . "./Scripts/create_ext_lib_xcframeworks.sh"
     . "./Scripts/package_ext_libs_finish.sh"
+    set -u
   )
 }
 
