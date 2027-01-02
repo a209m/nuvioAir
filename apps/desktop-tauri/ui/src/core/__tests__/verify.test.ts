@@ -53,6 +53,12 @@ import {
   resolvePosterOverlayCandidates,
 } from "../posterActionHelpers.ts";
 import {
+  createInitialLaunchState,
+  deriveStreamLaunchView,
+  formatStreamLaunchError,
+  streamItemKey,
+} from "../streamLaunchHelpers.ts";
+import {
   deriveUpdateDialogViewModel,
   formatVersionTag,
   safeHttpsUrl,
@@ -2297,4 +2303,121 @@ test("computeAnchoredPosterOverlayLayout anchors poster in place and flips menu 
     menuHeight: 220,
   });
   assert.equal(rtlLeftEdge.menuPlacement, "right");
+});
+
+test("streamItemKey produces stable keys across id, info_hash, magnet URL, direct URL, and name", () => {
+  assert.equal(streamItemKey({ id: "  st-42 ", addon_id: "torrentio", info_hash: "abc" }), "st-42");
+  assert.equal(
+    streamItemKey({
+      addon_id: "torrentio",
+      info_hash: "F08DDF454AA2955CAC535C44FDCD2C0B8A8A3269",
+    }),
+    "torrentio:f08ddf454aa2955cac535c44fdcd2c0b8a8a3269",
+  );
+  assert.equal(
+    streamItemKey({
+      addon_id: "torrentio",
+      url: "magnet:?xt=urn:btih:CE81C76992D2CE799927969E8CD20077A733758F&dn=Test",
+    }),
+    "torrentio:ce81c76992d2ce799927969e8cd20077a733758f",
+  );
+  assert.equal(
+    streamItemKey({ addon_id: "direct", url: "https://example.com/v.mp4" }),
+    "direct:https://example.com/v.mp4",
+  );
+  assert.equal(
+    streamItemKey({ addon_id: "plugin", name: "1080p WEB" }),
+    "plugin:1080p WEB",
+  );
+  assert.equal(streamItemKey({ addon_id: "plugin" }, 3), "plugin:3");
+});
+
+test("deriveStreamLaunchView renders accurate copy, telemetry, slow-swarm hint, and install progress", () => {
+  const base = createInitialLaunchState({
+    streamKey: "k1",
+    streamLabel: "Avengers.Doomsday.2026.2160p",
+    kind: "p2p",
+    phase: "fetching_metadata",
+    infoHash: "f08ddf454aa2955cac535c44fdcd2c0b8a8a3269",
+    startedAtMs: 1_000,
+  });
+
+  const searching = deriveStreamLaunchView(base, 4_200);
+  assert.equal(searching.headline, "Fetching torrent metadata…");
+  assert.equal(searching.detail, "Searching trackers & DHT… · 3s");
+  assert.equal(searching.hint, null);
+  assert.equal(searching.badge, "Connecting…");
+  assert.equal(searching.progressPct, null);
+
+  const slowZeroSeeds = deriveStreamLaunchView(
+    {
+      ...base,
+      knownPeers: 1080,
+      connectingPeers: 58,
+      connectedPeers: 4,
+      connectedSeeds: 0,
+      elapsedMs: 16_000,
+    },
+    17_000,
+  );
+  assert.equal(slowZeroSeeds.detail, "1,080 peers found · 4 connected · 0 seeds · 16s");
+  assert.equal(slowZeroSeeds.hint, "Slow swarm — try another stream or cancel");
+  assert.equal(slowZeroSeeds.progressPct, null);
+
+  const healthySeeds = deriveStreamLaunchView(
+    {
+      ...base,
+      knownPeers: 2519,
+      connectedPeers: 6,
+      connectedSeeds: 3,
+      elapsedMs: 15_000,
+    },
+    16_000,
+  );
+  assert.equal(healthySeeds.hint, null);
+
+  const installing = deriveStreamLaunchView(
+    {
+      ...base,
+      phase: "installing_engine",
+      packBytes: 5 * 1024 * 1024,
+      packTotalBytes: 20 * 1024 * 1024,
+    },
+    5_000,
+  );
+  assert.equal(installing.headline, "Installing P2P engine…");
+  assert.equal(installing.badge, "Installing…");
+  assert.equal(installing.detail, "5.0 MB / 20.0 MB · 25%");
+  assert.equal(installing.progressPct, 25);
+
+  const debrid = deriveStreamLaunchView(
+    { ...base, kind: "debrid", phase: "resolving_debrid" },
+    3_500,
+  );
+  assert.equal(debrid.headline, "Resolving debrid stream…");
+  assert.equal(debrid.badge, "Resolving…");
+  assert.equal(debrid.detail, "Contacting provider… · 2s");
+});
+
+test("formatStreamLaunchError hides cancellations, explains timeouts, and strips Rust prefixes", () => {
+  assert.equal(formatStreamLaunchError(""), null);
+  assert.equal(formatStreamLaunchError("platform error: p2p_open_cancelled: P2P stream open was cancelled."), null);
+
+  const timeout = formatStreamLaunchError("platform error: Torrent metadata did not arrive in time");
+  assert.deepEqual(timeout, {
+    title: "Torrent metadata timed out",
+    detail:
+      "No active seeders responded with metadata for this torrent. Try another stream with more seeders or retry.",
+    canRetry: true,
+  });
+
+  const taggedTimeout = formatStreamLaunchError("platform error: p2p_metadata_timeout: Torrent metadata did not arrive in time");
+  assert.equal(taggedTimeout?.title, "Torrent metadata timed out");
+
+  const stripped = formatStreamLaunchError("platform error: network error: connection reset by peer");
+  assert.deepEqual(stripped, {
+    title: "Couldn't start stream",
+    detail: "connection reset by peer",
+    canRetry: true,
+  });
 });

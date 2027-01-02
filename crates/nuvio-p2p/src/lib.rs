@@ -30,9 +30,9 @@ pub use magnet::{
     dedupe_trackers, merge_with_default_trackers,
 };
 pub use models::{
-    P2pCacheClearResult, P2pCacheState, P2pEngineStats, P2pEvent, P2pEventType, P2pStatsSnapshot,
-    P2pStatus, P2pStreamHandle, P2pStreamMode, P2pStreamRequest, P2pStreamStats, P2pStreamingState,
-    P2pTorrentFile,
+    P2pCacheClearResult, P2pCacheState, P2pEngineStats, P2pEvent, P2pEventType, P2pOpenProgress,
+    P2pStatsSnapshot, P2pStatus, P2pStreamHandle, P2pStreamMode, P2pStreamRequest,
+    P2pStreamStats, P2pStreamingState, P2pTorrentFile,
 };
 pub use pack::{
     ENGINE_ARTIFACTS, NUVIO_ENGINE_BACKEND_VERSION, NUVIO_ENGINE_PACK_NAME,

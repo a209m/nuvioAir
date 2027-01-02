@@ -105,6 +105,9 @@ impl UiHost for TauriUiHost {
                     }),
                 );
             }
+            AppEvent::P2pOpenProgress { progress } => {
+                let _ = self.app.emit("p2p:open_progress", progress);
+            }
             AppEvent::PartyState { state } => {
                 let _ = self.app.emit("party:state", state);
             }

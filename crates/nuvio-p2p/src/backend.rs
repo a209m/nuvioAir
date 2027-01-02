@@ -3,12 +3,12 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::abi::{
@@ -21,8 +21,8 @@ use crate::config::{
 use crate::error::P2pError;
 use crate::magnet::{build_magnet_uri_with_defaults, canonical_info_hash};
 use crate::models::{
-    P2pCacheClearResult, P2pEvent, P2pEventType, P2pStatsSnapshot, P2pStatus, P2pStreamHandle,
-    P2pStreamMode, P2pStreamRequest, P2pStreamingState,
+    P2pCacheClearResult, P2pEvent, P2pEventType, P2pOpenProgress, P2pStatsSnapshot, P2pStatus,
+    P2pStreamHandle, P2pStreamMode, P2pStreamRequest, P2pStreamingState,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -46,6 +46,10 @@ pub trait P2pBackend: Send + Sync {
         target_bytes: u64,
     ) -> BoxFuture<'_, Result<P2pCacheClearResult, P2pError>>;
     fn shutdown(&self) -> BoxFuture<'_, Result<(), P2pError>>;
+    fn cancel_pending_playback_open(&self) {}
+    fn poll_open_progress(&self) -> BoxFuture<'_, Option<P2pOpenProgress>> {
+        Box::pin(async { None })
+    }
 }
 
 const EVENT_POLL_IDLE_SLEEP: Duration = Duration::from_millis(15);
@@ -67,12 +71,49 @@ struct EventPumpHandle {
     thread: ThreadJoinHandle<()>,
 }
 
+struct PendingOpenInfo {
+    open_gen: u64,
+    info_hash: String,
+    phase: &'static str,
+    started_at: Instant,
+}
+
+struct PendingOpenGuard {
+    state: Arc<StdMutex<BackendState>>,
+    open_gen: u64,
+}
+
+impl PendingOpenGuard {
+    fn set_phase(&self, phase: &'static str) {
+        if let Ok(mut st) = self.state.lock()
+            && let Some(info) = st.pending_playback_open.as_mut()
+            && info.open_gen == self.open_gen
+        {
+            info.phase = phase;
+        }
+    }
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock()
+            && st
+                .pending_playback_open
+                .as_ref()
+                .is_some_and(|info| info.open_gen == self.open_gen)
+        {
+            st.pending_playback_open = None;
+        }
+    }
+}
+
 struct BackendState {
     library: Option<Arc<NuvioEngineLibrary>>,
     engine: Option<Arc<NuvioEngineHandle>>,
     config_key: Option<P2pEngineConfigKey>,
     event_pump: Option<EventPumpHandle>,
     active_playback_stream_id: Option<String>,
+    pending_playback_open: Option<PendingOpenInfo>,
     download_stream_ids: HashSet<String>,
     streams: HashMap<String, StreamEntry>,
     pending_commands: Arc<StdMutex<HashMap<u64, PendingCommand>>>,
@@ -85,6 +126,8 @@ pub struct NuvioEngineBackend {
     explicit_library_path: Option<PathBuf>,
     settings: StdMutex<P2pSettings>,
     lifecycle_lock: Mutex<()>,
+    playback_open_gen: Arc<AtomicU64>,
+    playback_open_notify: Arc<Notify>,
     state: Arc<StdMutex<BackendState>>,
 }
 
@@ -96,17 +139,25 @@ impl NuvioEngineBackend {
             explicit_library_path: None,
             settings: StdMutex::new(settings),
             lifecycle_lock: Mutex::new(()),
+            playback_open_gen: Arc::new(AtomicU64::new(0)),
+            playback_open_notify: Arc::new(Notify::new()),
             state: Arc::new(StdMutex::new(BackendState {
                 library: None,
                 engine: None,
                 config_key: None,
                 event_pump: None,
                 active_playback_stream_id: None,
+                pending_playback_open: None,
                 download_stream_ids: HashSet::new(),
                 streams: HashMap::new(),
                 pending_commands: Arc::new(StdMutex::new(HashMap::new())),
             })),
         }
+    }
+
+    fn cancel_playback_open_inner(&self) {
+        self.playback_open_gen.fetch_add(1, Ordering::AcqRel);
+        self.playback_open_notify.notify_waiters();
     }
 
     pub fn with_library_path(mut self, path: PathBuf) -> Self {
@@ -223,6 +274,25 @@ impl NuvioEngineBackend {
     where
         F: FnOnce() -> Result<u64, P2pError> + Send + 'static,
     {
+        self.send_and_await_command_cancellable(expected, timeout, None, invoke)
+            .await
+    }
+
+    async fn send_and_await_command_cancellable<F>(
+        &self,
+        expected: P2pEventType,
+        timeout: Duration,
+        cancel_gen: Option<u64>,
+        invoke: F,
+    ) -> Result<P2pEvent, P2pError>
+    where
+        F: FnOnce() -> Result<u64, P2pError> + Send + 'static,
+    {
+        if let Some(expected_gen) = cancel_gen
+            && self.playback_open_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return Err(P2pError::Cancelled);
+        }
         let (tx, rx) = oneshot::channel();
         let pending = self.state.lock().map_err(poison_err)?.pending_commands.clone();
         let pending_bg = Arc::clone(&pending);
@@ -240,17 +310,41 @@ impl NuvioEngineBackend {
             message: format!("command dispatch task failed: {e}"),
         })??;
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(P2pError::Native {
+        let cancel_result = match cancel_gen {
+            Some(expected_gen) => {
+                tokio::select! {
+                    res = rx => CommandWait::Resolved(res),
+                    _ = tokio::time::sleep(timeout) => CommandWait::TimedOut,
+                    _ = wait_playback_open_cancelled(
+                        &self.playback_open_gen,
+                        expected_gen,
+                        &self.playback_open_notify,
+                    ) => CommandWait::Cancelled,
+                }
+            }
+            None => match tokio::time::timeout(timeout, rx).await {
+                Ok(res) => CommandWait::Resolved(res),
+                Err(_) => CommandWait::TimedOut,
+            },
+        };
+
+        match cancel_result {
+            CommandWait::Resolved(Ok(result)) => result,
+            CommandWait::Resolved(Err(_)) => Err(P2pError::Native {
                 code: -1,
                 message: "command event channel closed".to_owned(),
             }),
-            Err(_) => {
+            CommandWait::TimedOut => {
                 if let Ok(mut map) = pending.lock() {
                     map.remove(&request_id);
                 }
                 Err(P2pError::MetadataTimeout)
+            }
+            CommandWait::Cancelled => {
+                if let Ok(mut map) = pending.lock() {
+                    map.remove(&request_id);
+                }
+                Err(P2pError::Cancelled)
             }
         }
     }
@@ -309,8 +403,57 @@ impl NuvioEngineBackend {
         let canonical_hash = canonical_info_hash(&request.info_hash)?;
         let magnet_uri = build_magnet_uri_with_defaults(&canonical_hash, &request.trackers)?;
 
-        let _guard = self.lifecycle_lock.lock().await;
+        let cancel_gen = if mode == P2pStreamMode::Streaming {
+            // Pre-empt any previous in-flight playback open before waiting on `lifecycle_lock`.
+            let next_gen = self.playback_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.playback_open_notify.notify_waiters();
+            Some(next_gen)
+        } else {
+            None
+        };
+
+        let _guard = match cancel_gen {
+            Some(expected_gen) => {
+                tokio::select! {
+                    guard = self.lifecycle_lock.lock() => guard,
+                    _ = wait_playback_open_cancelled(
+                        &self.playback_open_gen,
+                        expected_gen,
+                        &self.playback_open_notify,
+                    ) => return Err(P2pError::Cancelled),
+                }
+            }
+            None => self.lifecycle_lock.lock().await,
+        };
+
+        let open_guard = if let Some(expected_gen) = cancel_gen {
+            if self.playback_open_gen.load(Ordering::Acquire) != expected_gen {
+                return Err(P2pError::Cancelled);
+            }
+            {
+                let mut st = self.state.lock().map_err(poison_err)?;
+                st.pending_playback_open = Some(PendingOpenInfo {
+                    open_gen: expected_gen,
+                    info_hash: canonical_hash.clone(),
+                    phase: "starting_engine",
+                    started_at: Instant::now(),
+                });
+            }
+            Some(PendingOpenGuard {
+                state: Arc::clone(&self.state),
+                open_gen: expected_gen,
+            })
+        } else {
+            None
+        };
+
         let engine = self.ensure_engine().await?;
+
+        if let Some(expected_gen) = cancel_gen
+            && self.playback_open_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return Err(P2pError::Cancelled);
+        }
 
         if mode == P2pStreamMode::Streaming {
             let prev = self
@@ -322,6 +465,10 @@ impl NuvioEngineBackend {
             if let Some(prev_id) = prev {
                 let _ = self.stop_stream_locked(&engine, &prev_id).await;
             }
+        }
+
+        if let Some(guard) = open_guard.as_ref() {
+            guard.set_phase("fetching_metadata");
         }
 
         let engine_stats = Arc::clone(&engine);
@@ -337,16 +484,19 @@ impl NuvioEngineBackend {
         let engine_add = Arc::clone(&engine);
         let magnet_add = magnet_uri.clone();
         let ev = match self
-            .send_and_await_command(P2pEventType::TorrentMetadataReady, METADATA_TIMEOUT, move || {
-                engine_add.add_magnet(&magnet_add)
-            })
+            .send_and_await_command_cancellable(
+                P2pEventType::TorrentMetadataReady,
+                METADATA_TIMEOUT,
+                cancel_gen,
+                move || engine_add.add_magnet(&magnet_add),
+            )
             .await
         {
             Ok(ev) => ev,
-            Err(P2pError::MetadataTimeout) => {
+            Err(err @ (P2pError::MetadataTimeout | P2pError::Cancelled)) => {
                 self.remove_torrent_if_unreferenced(&engine, &canonical_hash)
                     .await;
-                return Err(P2pError::MetadataTimeout);
+                return Err(err);
             }
             Err(err) => return Err(err),
         };
@@ -356,19 +506,28 @@ impl NuvioEngineBackend {
             ev.torrent_id
         };
 
+        if let Some(guard) = open_guard.as_ref() {
+            guard.set_phase("preparing_stream");
+        }
+
         let engine_prep = Arc::clone(&engine);
         let tid_prep = torrent_id.clone();
         let file_idx = request.file_idx;
         let filename_prep = request.filename.clone();
         let prepared = match self
-            .send_and_await_command(P2pEventType::StreamPrepared, METADATA_TIMEOUT, move || {
-                engine_prep.prepare_stream(
-                    &tid_prep,
-                    file_idx,
-                    filename_prep.as_deref(),
-                    mode,
-                )
-            })
+            .send_and_await_command_cancellable(
+                P2pEventType::StreamPrepared,
+                METADATA_TIMEOUT,
+                cancel_gen,
+                move || {
+                    engine_prep.prepare_stream(
+                        &tid_prep,
+                        file_idx,
+                        filename_prep.as_deref(),
+                        mode,
+                    )
+                },
+            )
             .await
         {
             Ok(ev) => ev,
@@ -464,12 +623,14 @@ impl NuvioEngineBackend {
     }
 
     async fn teardown_engine_locked(&self) {
+        self.cancel_playback_open_inner();
         let (pump, engine, pending) = {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
             st.config_key = None;
             st.active_playback_stream_id = None;
+            st.pending_playback_open = None;
             st.download_stream_ids.clear();
             st.streams.clear();
             (st.event_pump.take(), st.engine.take(), st.pending_commands.clone())
@@ -497,7 +658,9 @@ impl NuvioEngineBackend {
 
 impl Drop for NuvioEngineBackend {
     fn drop(&mut self) {
+        self.cancel_playback_open_inner();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_playback_open = None;
         let pump = guard.event_pump.take();
         let pending = guard.pending_commands.clone();
         let handle = guard.engine.take();
@@ -707,6 +870,72 @@ impl P2pBackend for NuvioEngineBackend {
             self.teardown_engine_locked().await;
             Ok(())
         })
+    }
+
+    fn cancel_pending_playback_open(&self) {
+        self.cancel_playback_open_inner();
+    }
+
+    fn poll_open_progress(&self) -> BoxFuture<'_, Option<P2pOpenProgress>> {
+        Box::pin(async move {
+            let (info_hash, phase, elapsed_ms, engine) = {
+                let st = self.state.lock().ok()?;
+                let info = st.pending_playback_open.as_ref()?;
+                (
+                    info.info_hash.clone(),
+                    info.phase.to_owned(),
+                    info.started_at.elapsed().as_millis() as u64,
+                    st.engine.clone(),
+                )
+            };
+            let stats = match engine {
+                Some(e) => tokio::task::spawn_blocking(move || e.stats().ok())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let (known_peers, connecting_peers, connected_peers, connected_seeds, tracker_replies, dht_replies) =
+                match stats {
+                    Some(s) => (
+                        s.known_peers,
+                        s.connecting_peers.saturating_add(s.handshaking_peers),
+                        s.connected_peers,
+                        s.connected_seeds,
+                        s.tracker_reply_events,
+                        s.dht_reply_events,
+                    ),
+                    None => (0, 0, 0, 0, 0, 0),
+                };
+            Some(P2pOpenProgress {
+                info_hash,
+                phase,
+                elapsed_ms,
+                timeout_ms: METADATA_TIMEOUT.as_millis() as u64,
+                known_peers,
+                connecting_peers,
+                connected_peers,
+                connected_seeds,
+                tracker_replies,
+                dht_replies,
+            })
+        })
+    }
+}
+
+enum CommandWait {
+    Resolved(Result<Result<P2pEvent, P2pError>, oneshot::error::RecvError>),
+    TimedOut,
+    Cancelled,
+}
+
+async fn wait_playback_open_cancelled(open_gen: &AtomicU64, expected: u64, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        if open_gen.load(Ordering::Acquire) != expected {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -994,5 +1223,76 @@ mod tests {
         backend.state.lock().unwrap().streams.remove("dl-1");
         assert!(!backend.is_torrent_referenced(shared_tid));
         assert!(backend.active_playback_stream_url().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_playback_open_aborts_in_flight_command_immediately() {
+        let backend = Arc::new(NuvioEngineBackend::new(
+            PathBuf::from("data"),
+            PathBuf::from("cache"),
+            P2pSettings::default(),
+        ));
+        let pending = backend.state.lock().unwrap().pending_commands.clone();
+        let expected_gen = backend.playback_open_gen.load(Ordering::Acquire);
+        let cancel_backend = Arc::clone(&backend);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_backend.cancel_pending_playback_open();
+        });
+
+        let start = Instant::now();
+        let err = backend
+            .send_and_await_command_cancellable(
+                P2pEventType::TorrentMetadataReady,
+                Duration::from_secs(30),
+                Some(expected_gen),
+                || Ok(99),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, P2pError::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "cancel took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_open_progress_reports_active_phase_and_clears_on_guard_drop() {
+        let backend = NuvioEngineBackend::new(
+            PathBuf::from("data"),
+            PathBuf::from("cache"),
+            P2pSettings::default(),
+        );
+        assert!(backend.poll_open_progress().await.is_none());
+
+        let hash = "f08ddf454aa2955cac535c44fdcd2c0b8a8a3269";
+        let guard = {
+            let mut st = backend.state.lock().unwrap();
+            st.pending_playback_open = Some(PendingOpenInfo {
+                open_gen: 7,
+                info_hash: hash.to_owned(),
+                phase: "starting_engine",
+                started_at: Instant::now(),
+            });
+            PendingOpenGuard {
+                state: Arc::clone(&backend.state),
+                open_gen: 7,
+            }
+        };
+
+        let p1 = backend.poll_open_progress().await.expect("progress present");
+        assert_eq!(p1.info_hash, hash);
+        assert_eq!(p1.phase, "starting_engine");
+        assert_eq!(p1.timeout_ms, METADATA_TIMEOUT.as_millis() as u64);
+
+        guard.set_phase("fetching_metadata");
+        let p2 = backend.poll_open_progress().await.expect("progress present");
+        assert_eq!(p2.phase, "fetching_metadata");
+
+        drop(guard);
+        assert!(backend.poll_open_progress().await.is_none());
     }
 }

@@ -261,6 +261,21 @@ pub struct P2pCacheState {
     pub has_measurement: bool,
 }
 
+/// Live progress snapshot emitted while opening a P2P playback stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pOpenProgress {
+    pub info_hash: String,
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub timeout_ms: u64,
+    pub known_peers: u32,
+    pub connecting_peers: u32,
+    pub connected_peers: u32,
+    pub connected_seeds: u32,
+    pub tracker_replies: u32,
+    pub dht_replies: u32,
+}
+
 /// Snapshot of backend installation and runtime health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct P2pStatus {

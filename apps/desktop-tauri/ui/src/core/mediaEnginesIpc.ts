@@ -233,6 +233,19 @@ export interface P2pStatsSnapshot {
   state: P2pStreamingState;
 }
 
+export interface P2pOpenProgressEvent {
+  info_hash: string;
+  phase: "starting_engine" | "fetching_metadata" | "preparing_stream" | string;
+  elapsed_ms: number;
+  timeout_ms: number;
+  known_peers: number;
+  connecting_peers: number;
+  connected_peers: number;
+  connected_seeds: number;
+  tracker_replies: number;
+  dht_replies: number;
+}
+
 /* ==========================================================================
  * Usenet DTOs (`crates/nuvio-usenet/src/{models,nntp}.rs`)
  * ========================================================================== */
@@ -625,6 +638,9 @@ export const downloadsSubscribeProgress = async (
 export const onPackProgress = (cb: (ev: PackProgressEvent) => void): Promise<UnlistenFn> =>
   listen<PackProgressEvent>("pack:progress", (event) => cb(event.payload));
 
+export const onP2pOpenProgress = (cb: (ev: P2pOpenProgressEvent) => void): Promise<UnlistenFn> =>
+  listen<P2pOpenProgressEvent>("p2p:open_progress", (event) => cb(event.payload));
+
 export const mediaEnginesIpc = {
   p2pStatus,
   p2pInstallEngine,
@@ -664,4 +680,5 @@ export const mediaEnginesIpc = {
   downloadsSetConcurrency,
   downloadsSubscribeProgress,
   onPackProgress,
+  onP2pOpenProgress,
 };

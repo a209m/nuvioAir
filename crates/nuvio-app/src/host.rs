@@ -33,6 +33,9 @@ pub enum AppEvent {
         total_bytes: Option<u64>,
         error: Option<String>,
     },
+    P2pOpenProgress {
+        progress: nuvio_p2p::P2pOpenProgress,
+    },
     PartyState { state: Box<WatchPartyStateDto> },
     PartyChat { message: PartyChatMessageDto },
     PartySyncCommand { command: PartySyncCommandDto },

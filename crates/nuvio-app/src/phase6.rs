@@ -823,10 +823,12 @@ impl AppFacade {
     }
 
     pub fn cancel_and_take_p2p_stream(&self) -> Option<String> {
-        self.p2p_active_stream.lock().ok().and_then(|mut g| {
+        let taken = self.p2p_active_stream.lock().ok().and_then(|mut g| {
             g.0 = g.0.wrapping_add(1);
             g.1.take()
-        })
+        });
+        self.p2p_backend.cancel_pending_playback_open();
+        taken
     }
 
     async fn try_import_legacy_nuvio_engine(&self) -> bool {
@@ -1131,16 +1133,51 @@ impl AppFacade {
             ));
         }
 
-        let handle = self
-            .p2p_backend
-            .open_stream(req)
-            .await
-            .map_err(|err| match err {
-                nuvio_p2p::P2pError::NotInstalled { .. } => AppError::Platform(
-                    "p2p_engine_not_installed: P2P engine is not installed. Install it from Settings > Media Engines or set NUVIO_P2P_ENGINE_PATH.".to_owned(),
-                ),
-                other => AppError::Platform(other.to_string()),
-            })?;
+        let expected_hash = req.info_hash.clone();
+        self.host.emit_event(AppEvent::P2pOpenProgress {
+            progress: nuvio_p2p::P2pOpenProgress {
+                info_hash: expected_hash.clone(),
+                phase: "starting_engine".to_owned(),
+                elapsed_ms: 0,
+                timeout_ms: nuvio_p2p::METADATA_TIMEOUT.as_millis() as u64,
+                ..Default::default()
+            },
+        });
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let progress_backend = Arc::clone(&self.p2p_backend);
+        let progress_host = Arc::clone(&self.host);
+        let _progress_guard = AbortOnDrop(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Some(progress) = progress_backend.poll_open_progress().await
+                    && progress.info_hash == expected_hash
+                {
+                    progress_host.emit_event(AppEvent::P2pOpenProgress { progress });
+                }
+            }
+        }));
+
+        let open_res = self.p2p_backend.open_stream(req).await;
+        drop(_progress_guard);
+        let handle = open_res.map_err(|err| match err {
+            nuvio_p2p::P2pError::NotInstalled { .. } => AppError::Platform(
+                "p2p_engine_not_installed: P2P engine is not installed. Install it from Settings > Media Engines or set NUVIO_P2P_ENGINE_PATH.".to_owned(),
+            ),
+            nuvio_p2p::P2pError::Cancelled => AppError::Platform(
+                "p2p_open_cancelled: P2P stream open was cancelled.".to_owned(),
+            ),
+            nuvio_p2p::P2pError::MetadataTimeout => AppError::Platform(
+                "p2p_metadata_timeout: Torrent metadata did not arrive in time".to_owned(),
+            ),
+            other => AppError::Platform(other.to_string()),
+        })?;
 
         let accepted = self
             .p2p_active_stream
@@ -1167,11 +1204,16 @@ impl AppFacade {
         let target = match stream_id {
             None => self.cancel_and_take_p2p_stream(),
             Some(id) => {
+                let mut cancelled_active = false;
                 if let Ok(mut g) = self.p2p_active_stream.lock()
                     && g.1.as_deref() == Some(id)
                 {
                     g.1 = None;
                     g.0 = g.0.wrapping_add(1);
+                    cancelled_active = true;
+                }
+                if cancelled_active {
+                    self.p2p_backend.cancel_pending_playback_open();
                 }
                 Some(id.to_owned())
             }

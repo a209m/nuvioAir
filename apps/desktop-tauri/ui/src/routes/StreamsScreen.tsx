@@ -15,9 +15,19 @@ import {
   type StreamItemDto,
 } from "../core/librarySourcesIpc";
 import { P2pConsentModal } from "../components/player/SkipNextOverlays";
-import { showToast } from "../components/Primitives";
+import { LoadingArc, showToast } from "../components/Primitives";
+import { StreamLaunchStatus } from "../components/StreamLaunchStatus";
 import { extractP2pTrackers, mediaEnginesIpc } from "../core/mediaEnginesIpc";
 import { router } from "../core/router";
+import {
+  createInitialLaunchState,
+  deriveStreamLaunchView,
+  extractMagnetInfoHash,
+  formatStreamLaunchError,
+  normalizeStreamLaunchPhase,
+  streamItemKey,
+  type StreamLaunchState,
+} from "../core/streamLaunchHelpers";
 import styles from "./StreamsScreen.module.css";
 
 export interface StreamsScreenProps {
@@ -140,7 +150,9 @@ export function StreamsScreen(props: StreamsScreenProps) {
   const [autoPlay, setAutoPlay] = createSignal<AutoPlayWinnerDto | null>(null);
   const [autoPlayCancelled, setAutoPlayCancelled] = createSignal(false);
   const [countdown, setCountdown] = createSignal(0);
-  const [resolvingKey, setResolvingKey] = createSignal<string | null>(null);
+  const [launchState, setLaunchState] = createSignal<StreamLaunchState | null>(null);
+  const [nowTick, setNowTick] = createSignal(Date.now());
+  const [lastFailedStream, setLastFailedStream] = createSignal<StreamItemDto | null>(null);
   const [pendingP2pStream, setPendingP2pStream] = createSignal<StreamItemDto | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
@@ -150,8 +162,34 @@ export function StreamsScreen(props: StreamsScreenProps) {
   let reqSeq = 0;
   let activationGen = 0;
   let mounted = true;
-  let activatingStream = false;
+  let p2pOpenInFlight = false;
+  let p2pBoundHash: string | null = null;
+  let previewApplied = false;
   let countdownTimer: number | undefined;
+
+  const clearLaunchState = () => {
+    p2pOpenInFlight = false;
+    p2pBoundHash = null;
+    setLaunchState(null);
+  };
+
+  const cancelActiveLaunch = () => {
+    const wasP2p = p2pOpenInFlight;
+    activationGen += 1;
+    clearLaunchState();
+    if (wasP2p) {
+      void mediaEnginesIpc.p2pCloseStream(null).catch((err) => {
+        console.debug("p2p_close_stream failed during cancel:", normalizeError(err));
+      });
+    }
+  };
+
+  const activeLaunchView = createMemo(() => {
+    const cur = launchState();
+    return cur ? deriveStreamLaunchView(cur, nowTick()) : null;
+  });
+
+  const launchError = createMemo(() => formatStreamLaunchError(error()));
 
   const stopCountdown = () => {
     if (countdownTimer !== undefined) {
@@ -222,11 +260,138 @@ export function StreamsScreen(props: StreamsScreenProps) {
 
   onCleanup(() => {
     mounted = false;
-    activationGen += 1;
+    cancelActiveLaunch();
     stopCountdown();
     void librarySourcesIpc.streamsCancel(props.launchId).catch((err) => {
       console.debug("streams_cancel failed during cleanup:", normalizeError(err));
     });
+  });
+
+  createEffect(() => {
+    if (!launchState()) return;
+    setNowTick(Date.now());
+    const timer = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    onCleanup(() => window.clearInterval(timer));
+  });
+
+  createEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && launchState() !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelActiveLaunch();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
+  });
+
+  createEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlistenP2p: (() => void) | null = null;
+    let unlistenPack: (() => void) | null = null;
+    void mediaEnginesIpc
+      .onP2pOpenProgress((ev) => {
+        if (!mounted || disposed) return;
+        const evHash = ev.info_hash.toLowerCase();
+        setLaunchState((cur) => {
+          if (!cur || cur.kind !== "p2p" || cur.phase === "installing_engine") return cur;
+          const exactMatch = cur.infoHash === evHash;
+          const base32Match =
+            cur.infoHash != null &&
+            cur.infoHash.length === 32 &&
+            (p2pBoundHash === null || p2pBoundHash === evHash);
+          if (!exactMatch && !base32Match) return cur;
+          p2pBoundHash = evHash;
+          return {
+            ...cur,
+            phase: normalizeStreamLaunchPhase(ev.phase),
+            elapsedMs: ev.elapsed_ms,
+            timeoutMs: ev.timeout_ms > 0 ? ev.timeout_ms : cur.timeoutMs,
+            knownPeers: ev.known_peers,
+            connectingPeers: ev.connecting_peers,
+            connectedPeers: ev.connected_peers,
+            connectedSeeds: ev.connected_seeds,
+            trackerReplies: ev.tracker_replies,
+            dhtReplies: ev.dht_replies,
+          };
+        });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenP2p = fn;
+      })
+      .catch((err) => {
+        console.debug("onP2pOpenProgress listen failed:", normalizeError(err));
+      });
+    void mediaEnginesIpc
+      .onPackProgress((ev) => {
+        if (!mounted || disposed || ev.pack_id !== "nuvio_engine") return;
+        if (ev.phase !== "download" && ev.phase !== "verify") return;
+        setLaunchState((cur) => {
+          if (!cur || cur.phase !== "installing_engine") return cur;
+          return {
+            ...cur,
+            packBytes: ev.bytes,
+            packTotalBytes: ev.total_bytes ?? cur.packTotalBytes,
+          };
+        });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenPack = fn;
+      })
+      .catch((err) => {
+        console.debug("onPackProgress listen failed:", normalizeError(err));
+      });
+    onCleanup(() => {
+      disposed = true;
+      unlistenP2p?.();
+      unlistenPack?.();
+    });
+  });
+
+  createEffect(() => {
+    if (!import.meta.env.DEV || isTauriRuntime() || previewApplied) return;
+    const mode = new URLSearchParams(window.location.search).get("stream_preview");
+    if (mode !== "loading" && mode !== "slow" && mode !== "error") return;
+    const firstStream = groups().flatMap((g) => g.streams)[0];
+    if (!firstStream) return;
+    previewApplied = true;
+    stopCountdown();
+    batch(() => {
+      setAutoPlay(null);
+      setAutoPlayCancelled(true);
+    });
+    if (mode === "error") {
+      setLastFailedStream(firstStream);
+      setError("platform error: p2p_metadata_timeout: Torrent metadata did not arrive in time");
+      return;
+    }
+    const isSlow = mode === "slow";
+    const elapsedMs = isSlow ? 16_000 : 4_000;
+    const now = Date.now();
+    setLaunchState({
+      ...createInitialLaunchState({
+        streamKey: streamItemKey(firstStream),
+        streamLabel: streamDisplayLabel(firstStream),
+        kind: "p2p",
+        phase: "fetching_metadata",
+        infoHash: firstStream.info_hash ?? "0123456789abcdef0123456789abcdef01234567",
+        startedAtMs: now - elapsedMs,
+      }),
+      elapsedMs,
+      knownPeers: isSlow ? 1080 : 1240,
+      connectingPeers: isSlow ? 58 : 68,
+      connectedPeers: isSlow ? 4 : 5,
+      connectedSeeds: isSlow ? 0 : 2,
+      trackerReplies: isSlow ? 15 : 14,
+      dhtReplies: isSlow ? 52 : 26,
+    });
+    setNowTick(now);
   });
 
   createEffect(() => {
@@ -241,6 +406,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
     setGroups([]);
     setIsLoading(true);
     setError(null);
+    setLastFailedStream(null);
     setSelectedGroupId(null);
 
     let receivedUpdate = false;
@@ -514,143 +680,186 @@ export function StreamsScreen(props: StreamsScreenProps) {
   };
 
   const activateStream = async (stream: StreamItemDto) => {
-    if (activatingStream) return;
-    activatingStream = true;
+    const key = streamItemKey(stream);
+    if (launchState()?.streamKey === key) return;
+
+    const ytId = youtubeIdOf(stream);
+    const isExternal = stream.action_kind === "ExternalUrl" && Boolean(stream.external_url);
+    const needsDebrid = isDebridAction(stream) && !stream.debrid_resolved && !stream.url;
+    const directUrl = stream.url?.trim() ?? "";
+    const hasDirectUrl = directUrl.length > 0 && !/^magnet:/i.test(directUrl);
+    const trimmedHash = stream.info_hash?.trim() ?? "";
+    const p2pInfoHash = trimmedHash || (!hasDirectUrl ? extractMagnetInfoHash(directUrl) : null);
+    const isNewP2p = !ytId && !isExternal && !needsDebrid && !hasDirectUrl && Boolean(p2pInfoHash);
+
+    if (launchState() !== null) {
+      const wasP2p = p2pOpenInFlight;
+      activationGen += 1;
+      clearLaunchState();
+      // Let a replacement P2P open pre-empt directly in Rust so a trailing close cannot cancel it.
+      if (wasP2p && !isNewP2p) {
+        void mediaEnginesIpc.p2pCloseStream(null).catch((err) => {
+          console.debug("p2p_close_stream failed on stream switch:", normalizeError(err));
+        });
+      }
+    }
+
     const myGen = ++activationGen;
     stopCountdown();
     batch(() => {
       setAutoPlay(null);
       setAutoPlayCancelled(true);
       setError(null);
+      setLastFailedStream(null);
     });
 
-    try {
-      const ytId = youtubeIdOf(stream);
-      if (ytId) {
-        const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}`;
+    if (ytId) {
+      const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}`;
+      try {
+        await ipc.openExternalUrl(ytUrl);
+      } catch {
+        window.open(ytUrl, "_blank", "noopener,noreferrer");
+      }
+      showToast("Opened YouTube stream externally");
+      return;
+    }
+
+    if (isExternal && stream.external_url) {
+      const safe = safeExternalUrl(stream.external_url);
+      if (!safe) {
+        setError("Blocked unsafe external URL.");
+        return;
+      }
+      try {
+        await ipc.openExternalUrl(safe);
+      } catch {
+        window.open(safe, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+
+    if (needsDebrid) {
+      setLaunchState(
+        createInitialLaunchState({
+          streamKey: key,
+          streamLabel: streamDisplayLabel(stream),
+          kind: "debrid",
+          phase: "resolving_debrid",
+          infoHash: null,
+        }),
+      );
+      try {
+        const res = await librarySourcesIpc.streamsResolveDebrid({
+          launch_id: props.launchId,
+          addon_id: stream.addon_id,
+          stream,
+          season: props.season ?? null,
+          episode: props.episode ?? null,
+        });
+        if (!mounted || myGen !== activationGen) return;
+        if (!res.ok || !res.url) {
+          setLastFailedStream(stream);
+          setError(res.error_message ?? `Debrid resolve failed (${res.status}).`);
+          return;
+        }
+        clearLaunchState();
+        launchPlayback(stream, res.url);
+      } catch (err) {
+        if (!mounted || myGen !== activationGen) return;
+        setLastFailedStream(stream);
+        setError(normalizeError(err));
+      } finally {
+        if (mounted && myGen === activationGen) clearLaunchState();
+      }
+      return;
+    }
+
+    if (hasDirectUrl) {
+      if (isYoutubeWebUrl(directUrl)) {
         try {
-          await ipc.openExternalUrl(ytUrl);
+          await ipc.openExternalUrl(directUrl);
         } catch {
-          window.open(ytUrl, "_blank", "noopener,noreferrer");
+          window.open(directUrl, "_blank", "noopener,noreferrer");
         }
         showToast("Opened YouTube stream externally");
         return;
       }
+      launchPlayback(stream, directUrl);
+      return;
+    }
 
-      if (stream.action_kind === "ExternalUrl" && stream.external_url) {
-        const safe = safeExternalUrl(stream.external_url);
-        if (!safe) {
-          setError("Blocked unsafe external URL.");
-          return;
-        }
-        try {
-          await ipc.openExternalUrl(safe);
-        } catch {
-          window.open(safe, "_blank", "noopener,noreferrer");
-        }
+    if (!p2pInfoHash) {
+      showToast("Stream source requires external resolution.");
+      return;
+    }
+
+    p2pOpenInFlight = true;
+    p2pBoundHash = null;
+    setLaunchState(
+      createInitialLaunchState({
+        streamKey: key,
+        streamLabel: streamDisplayLabel(stream),
+        kind: "p2p",
+        phase: "starting_engine",
+        infoHash: p2pInfoHash,
+      }),
+    );
+    const p2pReq = {
+      info_hash: p2pInfoHash,
+      file_idx: stream.file_idx ?? null,
+      filename: stream.filename ?? null,
+      trackers: extractP2pTrackers(stream.sources),
+    };
+    try {
+      const handle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
+      if (!mounted || myGen !== activationGen) {
+        void mediaEnginesIpc.p2pCloseStream(handle.stream_id).catch((err) => {
+          console.debug("p2p_close_stream failed after unmount:", normalizeError(err));
+        });
         return;
       }
-
-      if (isDebridAction(stream) && !stream.debrid_resolved && !stream.url) {
-        const key = stream.id ?? `${stream.addon_id}:${stream.info_hash ?? stream.name ?? ""}`;
-        setResolvingKey(key);
-        try {
-          const res = await librarySourcesIpc.streamsResolveDebrid({
-            launch_id: props.launchId,
-            addon_id: stream.addon_id,
-            stream,
-            season: props.season ?? null,
-            episode: props.episode ?? null,
-          });
-          if (!mounted) return;
-          if (!res.ok || !res.url) {
-            setError(res.error_message ?? `Debrid resolve failed (${res.status}).`);
-            return;
-          }
-          launchPlayback(stream, res.url);
-        } catch (err) {
-          if (!mounted) return;
-          setError(normalizeError(err));
-        } finally {
-          if (mounted) setResolvingKey(null);
-        }
+      clearLaunchState();
+      launchPlayback(stream, handle.url, { p2pStreamId: handle.stream_id });
+    } catch (err) {
+      if (!mounted || myGen !== activationGen) return;
+      const msg = normalizeError(err);
+      if (msg.includes("p2p_open_cancelled")) {
         return;
       }
-
-      const directUrl = stream.url?.trim() ?? "";
-      const hasDirectUrl = directUrl.length > 0 && !/^magnet:/i.test(directUrl);
-      const trimmedHash = stream.info_hash?.trim() ?? "";
-      const magnetHashMatch =
-        !trimmedHash && directUrl
-          ? directUrl.match(/[?&]xt=urn:btih:([a-zA-Z0-9]{32,40})/i)
-          : null;
-      const p2pInfoHash = trimmedHash || magnetHashMatch?.[1] || null;
-
-      if (hasDirectUrl) {
-        if (isYoutubeWebUrl(directUrl)) {
-          try {
-            await ipc.openExternalUrl(directUrl);
-          } catch {
-            window.open(directUrl, "_blank", "noopener,noreferrer");
-          }
-          showToast("Opened YouTube stream externally");
-          return;
-        }
-        launchPlayback(stream, directUrl);
-      } else if (p2pInfoHash) {
-        const key = stream.id ?? `${stream.addon_id}:${p2pInfoHash}`;
-        setResolvingKey(key);
-        const p2pReq = {
-          info_hash: p2pInfoHash,
-          file_idx: stream.file_idx ?? null,
-          filename: stream.filename ?? null,
-          trackers: extractP2pTrackers(stream.sources),
-        };
+      if (msg.includes("p2p_consent_required") || msg.includes("p2p_disabled")) {
+        setPendingP2pStream(stream);
+        return;
+      }
+      if (msg.includes("p2p_engine_not_installed")) {
         try {
-          const handle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
+          setLaunchState((cur) => (cur ? { ...cur, phase: "installing_engine" } : cur));
+          await mediaEnginesIpc.p2pInstallEngine();
+          if (!mounted || myGen !== activationGen) return;
+          setLaunchState((cur) => (cur ? { ...cur, phase: "starting_engine" } : cur));
+          const retryHandle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
           if (!mounted || myGen !== activationGen) {
-            void mediaEnginesIpc.p2pCloseStream(handle.stream_id).catch((err) => {
-              console.debug("p2p_close_stream failed after unmount:", normalizeError(err));
+            void mediaEnginesIpc.p2pCloseStream(retryHandle.stream_id).catch((closeErr) => {
+              console.debug("p2p_close_stream failed after stale install:", normalizeError(closeErr));
             });
             return;
           }
-          launchPlayback(stream, handle.url, { p2pStreamId: handle.stream_id });
-        } catch (err) {
+          clearLaunchState();
+          launchPlayback(stream, retryHandle.url, { p2pStreamId: retryHandle.stream_id });
+          return;
+        } catch (retryErr) {
           if (!mounted || myGen !== activationGen) return;
-          const msg = normalizeError(err);
-          if (msg.includes("p2p_consent_required") || msg.includes("p2p_disabled")) {
-            setPendingP2pStream(stream);
-            return;
+          const retryMsg = normalizeError(retryErr);
+          if (!retryMsg.includes("p2p_open_cancelled")) {
+            setLastFailedStream(stream);
+            setError(retryMsg);
           }
-          if (msg.includes("p2p_engine_not_installed")) {
-            try {
-              showToast("Installing P2P engine…");
-              await mediaEnginesIpc.p2pInstallEngine();
-              if (!mounted || myGen !== activationGen) return;
-              const retryHandle = await mediaEnginesIpc.p2pOpenStream(p2pReq);
-              if (!mounted || myGen !== activationGen) {
-                void mediaEnginesIpc.p2pCloseStream(retryHandle.stream_id).catch((closeErr) => {
-                  console.debug("p2p_close_stream failed after stale install:", normalizeError(closeErr));
-                });
-                return;
-              }
-              launchPlayback(stream, retryHandle.url, { p2pStreamId: retryHandle.stream_id });
-              return;
-            } catch (retryErr) {
-              if (!mounted || myGen !== activationGen) return;
-              setError(normalizeError(retryErr));
-              return;
-            }
-          }
-          setError(msg);
-        } finally {
-          if (mounted) setResolvingKey(null);
+          return;
         }
-      } else {
-        showToast("Stream source requires external resolution.");
       }
+      setLastFailedStream(stream);
+      setError(msg);
     } finally {
-      activatingStream = false;
+      if (mounted && myGen === activationGen) clearLaunchState();
     }
   };
 
@@ -695,6 +904,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
         class={styles.backBtn}
         aria-label="Back"
         onClick={() => {
+          cancelActiveLaunch();
           void librarySourcesIpc.streamsCancel(props.launchId).catch((err) => {
             console.debug("streams_cancel failed on back:", normalizeError(err));
           });
@@ -849,13 +1059,24 @@ export function StreamsScreen(props: StreamsScreenProps) {
               </div>
             </Show>
 
-            <Show when={error()}>
-              {(msg) => (
-                <div class={styles.errorBox} role="alert">
-                  {msg()}
-                </div>
-              )}
-            </Show>
+            <StreamLaunchStatus
+              activeView={activeLaunchView()}
+              streamLabel={launchState()?.streamLabel ?? null}
+              error={launchError()}
+              onCancel={cancelActiveLaunch}
+              onRetry={
+                lastFailedStream()
+                  ? () => {
+                      const target = lastFailedStream();
+                      if (target) void activateStream(target);
+                    }
+                  : undefined
+              }
+              onDismissError={() => {
+                setError(null);
+                setLastFailedStream(null);
+              }}
+            />
 
             <Show
               when={virtualEntries().length > 0}
@@ -929,8 +1150,8 @@ export function StreamsScreen(props: StreamsScreenProps) {
                                   );
                                 }
                                 const st = cur.stream;
-                                const rowKey = st.id ?? `${st.addon_id}:${st.info_hash ?? st.name ?? vItem.index}`;
-                                const isResolving = () => resolvingKey() === rowKey;
+                                const rowKey = streamItemKey(st, vItem.index);
+                                const isResolving = () => launchState()?.streamKey === rowKey;
                                 const labelBadges = st.badges.filter(isLabelBadge);
                                 const imageBadges = st.badges.filter((b) => !isLabelBadge(b));
                                 const derivedFallback =
@@ -946,7 +1167,8 @@ export function StreamsScreen(props: StreamsScreenProps) {
                                     <div
                                       role="button"
                                       tabindex={0}
-                                      class={`${styles.streamCard} ${isResolving() ? styles.streamCardDisabled : ""}`}
+                                      class={`${styles.streamCard} ${isResolving() ? styles.streamCardResolving : ""}`}
+                                      aria-busy={isResolving() ? "true" : undefined}
                                       data-focus-id={`stream-row-${vItem.index}`}
                                       onClick={() => void activateStream(st)}
                                       onContextMenu={(e) => {
@@ -1036,16 +1258,30 @@ export function StreamsScreen(props: StreamsScreenProps) {
                                       </div>
 
                                       <div class={styles.addonCol}>
-                                        <Show when={logo}>
-                                          {(src) => (
-                                            <img
-                                              class={styles.addonLogo}
-                                              src={src()}
-                                              alt={st.addon_name}
-                                            />
-                                          )}
+                                        <Show
+                                          when={!isResolving()}
+                                          fallback={
+                                            <div class={styles.resolvingBadge}>
+                                              <span aria-hidden="true">
+                                                <LoadingArc size={20} />
+                                              </span>
+                                              <span class={styles.resolvingLabel}>
+                                                {activeLaunchView()?.badge ?? "Loading…"}
+                                              </span>
+                                            </div>
+                                          }
+                                        >
+                                          <Show when={logo}>
+                                            {(src) => (
+                                              <img
+                                                class={styles.addonLogo}
+                                                src={src()}
+                                                alt={st.addon_name}
+                                              />
+                                            )}
+                                          </Show>
+                                          <span class={styles.addonName}>{st.addon_name}</span>
                                         </Show>
-                                        <span class={styles.addonName}>{st.addon_name}</span>
                                       </div>
                                     </div>
                                   </div>
