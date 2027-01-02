@@ -1,9 +1,16 @@
 /* Pure-TS helpers for stream launch loading, progress copy, and error formatting (zero DOM deps). */
 
 const MAGNET_BTIH_RE = /[?&]xt=urn:btih:([a-zA-Z0-9]{32,40})/i;
-const SLOW_SWARM_THRESHOLD_SEC = 12;
-const BYTES_PER_MIB = 1024 * 1024;
-const DEFAULT_METADATA_TIMEOUT_MS = 45_000;
+const BYTES_PER_MIB = 1_048_576;
+const BYTES_PER_KIB = 1_024;
+const P2P_BYTE_PROGRESS_MIDPOINT = 5_242_880;
+const P2P_BUFFER_TARGET_MS = 10_000;
+const P2P_NETWORK_STAGE_WEIGHT = 0.45;
+const P2P_DELIVERY_STAGE_WEIGHT = 0.30;
+const P2P_PLAYER_STAGE_START = 0.75;
+const P2P_INITIAL_LOADING_MAX = 0.95;
+
+export const DEFAULT_PLAYBACK_METADATA_TIMEOUT_MS = 180_000;
 
 export type StreamLaunchPhase =
   | "starting_engine"
@@ -35,6 +42,7 @@ export interface StreamLaunchState {
   connectedSeeds: number;
   trackerReplies: number;
   dhtReplies: number;
+  downloadRateBps: number;
   packBytes: number;
   packTotalBytes: number | null;
 }
@@ -42,9 +50,9 @@ export interface StreamLaunchState {
 export interface StreamLaunchViewModel {
   headline: string;
   detail: string;
-  hint: string | null;
+  openingMessage: string;
   badge: string;
-  progressPct: number | null;
+  progress: number | null;
 }
 
 export interface FormattedStreamError {
@@ -72,6 +80,67 @@ export function streamItemKey(stream: StreamKeyInput, fallbackIndex?: number): s
   return `${stream.addon_id}:${fallbackIndex ?? 0}`;
 }
 
+export function formatP2pSpeed(bytesPerSec: number): string {
+  const safe = Math.max(0, Number.isFinite(bytesPerSec) ? bytesPerSec : 0);
+  if (safe >= BYTES_PER_MIB) {
+    return `${(Math.round((safe / BYTES_PER_MIB) * 10) / 10).toFixed(1)} MB/s`;
+  }
+  if (safe >= BYTES_PER_KIB) {
+    return `${Math.round(safe / BYTES_PER_KIB)} KB/s`;
+  }
+  return `${Math.round(safe)} B/s`;
+}
+
+export function formatP2pMegabytes(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  return `${(Math.round((safe / BYTES_PER_MIB) * 10) / 10).toFixed(1)} MB`;
+}
+
+function saturatingProgress(value: number, midpoint: number): number {
+  const safe = Math.max(0, Number.isFinite(value) ? value : 0);
+  return safe / (safe + midpoint);
+}
+
+/** Exact port of NuvioDesktop `p2pInitialLoadingProgress` (PlayerScreenSupport.kt:29-48). */
+export function computeP2pInitialLoadingProgress(
+  bufferedAheadMs: number,
+  downloadedBytes: number,
+  deliveredBytes: number,
+): number {
+  const networkProgress =
+    saturatingProgress(downloadedBytes, P2P_BYTE_PROGRESS_MIDPOINT) * P2P_NETWORK_STAGE_WEIGHT;
+  const deliveryProgress =
+    saturatingProgress(deliveredBytes, P2P_BYTE_PROGRESS_MIDPOINT) * P2P_DELIVERY_STAGE_WEIGHT;
+  const engineProgress = networkProgress + deliveryProgress;
+  const safeBufferMs = Math.max(0, Number.isFinite(bufferedAheadMs) ? bufferedAheadMs : 0);
+  const playerProgress =
+    safeBufferMs > 0
+      ? P2P_PLAYER_STAGE_START +
+        Math.min(1, safeBufferMs / P2P_BUFFER_TARGET_MS) *
+          (P2P_INITIAL_LOADING_MAX - P2P_PLAYER_STAGE_START)
+      : 0;
+  return Math.min(P2P_INITIAL_LOADING_MAX, Math.max(0, Math.max(engineProgress, playerProgress)));
+}
+
+function formatPeerInfo(seeds: number, peers: number): string {
+  const safeSeeds = Math.max(0, Math.floor(Number.isFinite(seeds) ? seeds : 0));
+  const safePeers = Math.max(0, Math.floor(Number.isFinite(peers) ? peers : 0));
+  return `${safeSeeds} seeds · ${safePeers} peers`;
+}
+
+export function formatP2pBufferingMessage(
+  downloadedBytes: number,
+  deliveredBytes: number,
+  seeds: number,
+  peers: number,
+  downloadSpeedBps: number,
+): string {
+  const safeDown = Math.max(0, Number.isFinite(downloadedBytes) ? downloadedBytes : 0);
+  const safeDel = Math.max(0, Number.isFinite(deliveredBytes) ? deliveredBytes : 0);
+  const loadingBytes = Math.max(safeDown, safeDel);
+  return `${formatP2pMegabytes(loadingBytes)} downloaded · ${formatPeerInfo(seeds, peers)} · ${formatP2pSpeed(downloadSpeedBps)}`;
+}
+
 function phaseHeadline(phase: StreamLaunchPhase): string {
   switch (phase) {
     case "starting_engine":
@@ -81,9 +150,9 @@ function phaseHeadline(phase: StreamLaunchPhase): string {
     case "fetching_metadata":
       return "Fetching torrent metadata…";
     case "preparing_stream":
-      return "Preparing stream…";
+      return "Preparing torrent stream…";
     case "resolving_debrid":
-      return "Resolving debrid stream…";
+      return "Preparing stream…";
   }
 }
 
@@ -102,55 +171,38 @@ function phaseBadge(phase: StreamLaunchPhase): string {
   }
 }
 
-function formatMegabytes(bytes: number): string {
-  const mb = Math.max(0, bytes) / BYTES_PER_MIB;
-  return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
-}
-
 function formatElapsedSeconds(elapsedMs: number): number {
   return Math.max(0, Math.floor(elapsedMs / 1000));
 }
 
-function formatCount(value: number): string {
-  return Math.max(0, Math.floor(value)).toLocaleString("en-US");
-}
-
-function buildMetadataDetail(state: StreamLaunchState, elapsedSec: number): string {
-  const hasPeerTelemetry =
-    state.knownPeers > 0 || state.connectedPeers > 0 || state.connectingPeers > 0;
-  if (!hasPeerTelemetry) {
-    return `Searching trackers & DHT… · ${elapsedSec}s`;
-  }
-  const parts = [
-    `${formatCount(state.knownPeers)} peers found`,
-    `${formatCount(state.connectedPeers)} connected`,
-    `${formatCount(state.connectedSeeds)} seeds`,
-    `${elapsedSec}s`,
-  ];
-  return parts.join(" · ");
-}
-
-function buildPackInstallView(state: StreamLaunchState, elapsedSec: number): {
-  detail: string;
-  progressPct: number | null;
-} {
+function buildPackInstallView(
+  state: StreamLaunchState,
+  elapsedSec: number,
+): { detail: string; openingMessage: string; progress: number | null } {
   if (state.packTotalBytes != null && state.packTotalBytes > 0) {
     const clamped = Math.min(state.packTotalBytes, Math.max(0, state.packBytes));
-    const pct = Math.round((clamped / state.packTotalBytes) * 100);
+    const ratio = clamped / state.packTotalBytes;
+    const pct = Math.round(ratio * 100);
+    const mb = formatP2pMegabytes(clamped);
+    const totalMb = formatP2pMegabytes(state.packTotalBytes);
     return {
-      detail: `${formatMegabytes(clamped)} / ${formatMegabytes(state.packTotalBytes)} · ${pct}%`,
-      progressPct: pct,
+      detail: `${mb} / ${totalMb} (${pct}%)`,
+      openingMessage: `Installing P2P engine… · ${mb} / ${totalMb} (${pct}%)`,
+      progress: ratio,
     };
   }
   if (state.packBytes > 0) {
+    const mb = formatP2pMegabytes(state.packBytes);
     return {
-      detail: `${formatMegabytes(state.packBytes)} downloaded · ${elapsedSec}s`,
-      progressPct: null,
+      detail: `${mb} downloaded · ${elapsedSec}s`,
+      openingMessage: `Installing P2P engine… · ${mb} downloaded`,
+      progress: null,
     };
   }
   return {
     detail: `Downloading runtime package… · ${elapsedSec}s`,
-    progressPct: null,
+    openingMessage: "Installing P2P engine…",
+    progress: null,
   };
 }
 
@@ -165,28 +217,25 @@ export function deriveStreamLaunchView(
 
   if (state.phase === "installing_engine") {
     const install = buildPackInstallView(state, elapsedSec);
-    return { headline, detail: install.detail, hint: null, badge, progressPct: install.progressPct };
-  }
-
-  if (state.phase === "fetching_metadata") {
-    const detail = buildMetadataDetail(state, elapsedSec);
-    const isSlowSwarm = elapsedSec >= SLOW_SWARM_THRESHOLD_SEC && state.connectedSeeds === 0;
     return {
       headline,
-      detail,
-      hint: isSlowSwarm ? "Slow swarm — try another stream or cancel" : null,
+      detail: install.detail,
+      openingMessage: install.openingMessage,
       badge,
-      progressPct: null,
+      progress: install.progress,
     };
   }
 
-  if (state.phase === "preparing_stream") {
+  if (state.phase === "fetching_metadata" || state.phase === "preparing_stream") {
+    const peerInfo = formatPeerInfo(state.connectedSeeds, state.connectedPeers);
+    const speed = formatP2pSpeed(state.downloadRateBps);
+    const detail = `${peerInfo} · ${speed}`;
     return {
       headline,
-      detail: `Buffering video metadata… · ${elapsedSec}s`,
-      hint: null,
+      detail,
+      openingMessage: `${headline} · ${detail}`,
       badge,
-      progressPct: null,
+      progress: null,
     };
   }
 
@@ -194,18 +243,18 @@ export function deriveStreamLaunchView(
     return {
       headline,
       detail: `Initializing peer engine… · ${elapsedSec}s`,
-      hint: null,
+      openingMessage: "Starting P2P engine…",
       badge,
-      progressPct: null,
+      progress: null,
     };
   }
 
   return {
     headline,
     detail: `Contacting provider… · ${elapsedSec}s`,
-    hint: null,
+    openingMessage: "Preparing stream…",
     badge,
-    progressPct: null,
+    progress: null,
   };
 }
 
@@ -239,13 +288,14 @@ export function createInitialLaunchState(opts: {
     infoHash: opts.infoHash ? opts.infoHash.toLowerCase() : null,
     startedAtMs: opts.startedAtMs ?? Date.now(),
     elapsedMs: 0,
-    timeoutMs: opts.timeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_PLAYBACK_METADATA_TIMEOUT_MS,
     knownPeers: 0,
     connectingPeers: 0,
     connectedPeers: 0,
     connectedSeeds: 0,
     trackerReplies: 0,
     dhtReplies: 0,
+    downloadRateBps: 0,
     packBytes: 0,
     packTotalBytes: null,
   };
@@ -276,7 +326,9 @@ function stripErrorPrefixes(raw: string): string {
   return cleaned;
 }
 
-export function formatStreamLaunchError(rawError: string | null | undefined): FormattedStreamError | null {
+export function formatStreamLaunchError(
+  rawError: string | null | undefined,
+): FormattedStreamError | null {
   const raw = rawError?.trim() ?? "";
   if (!raw) return null;
   if (/p2p_open_cancelled/i.test(raw)) return null;

@@ -18,7 +18,8 @@ pub use backend::{BoxFuture, NuvioEngineBackend, P2pBackend, resolve_engine_path
 pub use config::{
     CURRENT_CONSENT_POLICY_VERSION, DEFAULT_MEMORY_CACHE_CAPACITY_BYTES,
     DEFAULT_WARM_TORRENT_TIMEOUT_MS, GIB, MAX_DESKTOP_MEMORY_STORAGE_BYTES, METADATA_TIMEOUT, MIB,
-    MIN_MEMORY_STORAGE_BYTES, P2pCacheSize, P2pConsent, P2pEngineConfig, P2pEngineConfigKey,
+    MIN_MEMORY_STORAGE_BYTES, PLAYBACK_METADATA_TIMEOUT, P2pCacheSize, P2pConsent,
+    P2pEngineConfig, P2pEngineConfigKey,
     P2pSettings, P2pStorageMode, P2pTorrentProfile, P2pUploadMode, PROFILE_SETTINGS_NAMESPACE,
     SAMPLE_LOG_INTERVAL, STATS_POLL_INTERVAL, auto_memory_storage_capacity_bytes,
     build_engine_config, desktop_memory_storage_capacity_bytes, evict_disk_cache_dir,

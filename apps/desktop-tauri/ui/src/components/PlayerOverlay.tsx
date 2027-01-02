@@ -10,7 +10,13 @@ import {
   untrack,
 } from "solid-js";
 import { ipc, isTauriRuntime, normalizeError, protocolUrl } from "../core/ipc";
+import { resolveArtworkUrl } from "../core/librarySourcesIpc";
 import { resolveMediaAssetUrl } from "../core/phase2Helpers";
+import {
+  computeP2pInitialLoadingProgress,
+  formatP2pBufferingMessage,
+} from "../core/streamLaunchHelpers";
+import { OpeningOverlay } from "./OpeningOverlay";
 import {
   buildSkipIntervalKey,
   computeSkipPromptVisible,
@@ -138,6 +144,8 @@ export interface PlayerOverlayProps {
   onExit: () => void;
   // Optional Wave 2B parity props (backwards-compatible with App.tsx)
   title?: string;
+  backdropUrl?: string | null;
+  logoUrl?: string | null;
   metaId?: string;
   imdbId?: string;
   videoId?: string;
@@ -799,12 +807,14 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   });
 
   // Reset per-media transient overlays whenever active media path switches
+  const [initialLoadCompleted, setInitialLoadCompleted] = createSignal(devPreviewActive);
   let prevMediaPath = props.mediaPath;
   createEffect(() => {
     const nextPath = props.mediaPath;
     if (nextPath === prevMediaPath) return;
     prevMediaPath = nextPath;
     if (import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) return;
+    setInitialLoadCompleted(false);
     setMediaTitle(props.title);
     setEpisodeTextOverride(undefined);
     setSkipIntervals([]);
@@ -1009,7 +1019,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     }, OVERLAY_IDLE_FADE_MS);
   });
 
-  const bottomBarVisible = () => !overlayIdle() && !pipLocked();
+  const bottomBarVisible = () => !overlayIdle() && !pipLocked() && !openingActive();
 
   createEffect(() => {
     const el = bottomBarVisible() ? bottomBarEl() : undefined;
@@ -1667,6 +1677,39 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   };
 
   const displayTitle = () => mediaTitle() ?? fileBasename(props.mediaPath);
+  createEffect(() => {
+    if (initialLoadCompleted()) return;
+    const t = telemetry();
+    if (t.time_pos > 0 || t.fps > 0 || (!t.buffering && t.duration > 0) || Boolean(activeError())) {
+      setInitialLoadCompleted(true);
+    }
+  });
+  const openingActive = createMemo(
+    () => !initialLoadCompleted() && !activeError() && !props.p2pConsentRequired,
+  );
+  const openingMessage = createMemo(() => {
+    const p2p = props.p2pStats;
+    if (p2p) {
+      return formatP2pBufferingMessage(
+        p2p.downloadedBytes ?? 0,
+        p2p.deliveredBytes ?? 0,
+        p2p.seeders ?? 0,
+        p2p.peers,
+        p2p.downloadSpeedBps,
+      );
+    }
+    return telemetry().buffering ? "Buffering…" : "Starting stream…";
+  });
+  const openingProgress = createMemo(() => {
+    const p2p = props.p2pStats;
+    if (!p2p) return null;
+    const bufferedAheadMs = Math.max(0, (bufferedSecs() - telemetry().time_pos) * 1000);
+    return computeP2pInitialLoadingProgress(
+      bufferedAheadMs,
+      p2p.downloadedBytes ?? 0,
+      p2p.deliveredBytes ?? 0,
+    );
+  });
   const episodeLabel = () => {
     const override = episodeTextOverride();
     if (override) return override;
@@ -2048,7 +2091,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       }}
     >
       {/* Exact upstream non-blocking top & bottom scrim gradients */}
-      <Show when={!overlayIdle() && !pipLocked()}>
+      <Show when={!openingActive() && !overlayIdle() && !pipLocked()}>
         <div
           class={`${styles.topGradient} ${chromeVisible() ? "" : styles.hiddenChrome}`}
           aria-hidden="true"
@@ -2060,7 +2103,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       </Show>
 
       {/* Top Bar — right-only action strip matching controls.html:194-205 (hidden behind active modal) */}
-      <Show when={!overlayIdle() && !pipLocked() && !activeModal() && !partyDrawerOpen()}>
+      <Show when={!openingActive() && !overlayIdle() && !pipLocked() && !activeModal() && !partyDrawerOpen()}>
         <header
           class={`${styles.topBar} ${chromeVisible() ? "" : styles.hiddenChrome}`}
         >
@@ -2172,7 +2215,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       </Show>
 
       {/* Top-center floating Watch Party pill matching controls.html:207-211 + party.css:5-28 */}
-      <Show when={chromeVisible() && !pipLocked() && !activeModal() && !partyDrawerOpen() && partyState()?.active ? partyState() : null}>
+      <Show when={!openingActive() && chromeVisible() && !pipLocked() && !activeModal() && !partyDrawerOpen() && partyState()?.active ? partyState() : null}>
         {(ps) => (
           <button
             type="button"
@@ -2218,6 +2261,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       </Show>
 
       {/* Center Transport & Buffering Spinner */}
+      <Show when={!openingActive()}>
       <div class={styles.centerStage}>
         <Show when={telemetry().buffering && !activeError()}>
           <div class={styles.spinnerRing} role="status" aria-label="Buffering" />
@@ -2262,6 +2306,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           </div>
         </Show>
       </div>
+      </Show>
 
       {/* Hold-Speed Indicator & Transient Toast */}
       <Show when={holdSpeedActive()}>
@@ -3468,6 +3513,19 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           }}
         />
       </Show>
+
+      <OpeningOverlay
+        visible={openingActive()}
+        artworkUrl={resolveArtworkUrl(props.backdropUrl, 1280)}
+        logoUrl={resolveArtworkUrl(props.logoUrl, 1280)}
+        title={displayTitle()}
+        message={openingMessage()}
+        progress={openingProgress()}
+        isFullscreen={props.isFullscreen}
+        closeLabel="Close player"
+        onToggleFullscreen={() => requestToggleFullscreen(false)}
+        onClose={handleExit}
+      />
     </div>
   );
 }

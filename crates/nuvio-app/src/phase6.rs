@@ -1139,7 +1139,7 @@ impl AppFacade {
                 info_hash: expected_hash.clone(),
                 phase: "starting_engine".to_owned(),
                 elapsed_ms: 0,
-                timeout_ms: nuvio_p2p::METADATA_TIMEOUT.as_millis() as u64,
+                timeout_ms: nuvio_p2p::PLAYBACK_METADATA_TIMEOUT.as_millis() as u64,
                 ..Default::default()
             },
         });

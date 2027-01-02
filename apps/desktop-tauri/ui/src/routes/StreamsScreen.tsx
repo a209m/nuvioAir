@@ -15,8 +15,8 @@ import {
   type StreamItemDto,
 } from "../core/librarySourcesIpc";
 import { P2pConsentModal } from "../components/player/SkipNextOverlays";
-import { LoadingArc, showToast } from "../components/Primitives";
-import { StreamLaunchStatus } from "../components/StreamLaunchStatus";
+import { OpeningOverlay } from "../components/OpeningOverlay";
+import { appFullscreen, LoadingArc, showToast } from "../components/Primitives";
 import { extractP2pTrackers, mediaEnginesIpc } from "../core/mediaEnginesIpc";
 import { router } from "../core/router";
 import {
@@ -157,6 +157,8 @@ export function StreamsScreen(props: StreamsScreenProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [reloadTick, setReloadTick] = createSignal(0);
   const [logoFailed, setLogoFailed] = createSignal(false);
+  const [previewLogoUrl, setPreviewLogoUrl] = createSignal<string | null>(null);
+  const [previewBackdropUrl, setPreviewBackdropUrl] = createSignal<string | null>(null);
 
   const [scrollRef, setScrollRef] = createSignal<HTMLDivElement | null>(null);
   let reqSeq = 0;
@@ -278,10 +280,16 @@ export function StreamsScreen(props: StreamsScreenProps) {
 
   createEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && launchState() !== null) {
+      if (e.key !== "Escape") return;
+      if (launchState() !== null) {
         e.preventDefault();
         e.stopPropagation();
         cancelActiveLaunch();
+      } else if (launchError() !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setError(null);
+        setLastFailedStream(null);
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -317,6 +325,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
             connectedSeeds: ev.connected_seeds,
             trackerReplies: ev.tracker_replies,
             dhtReplies: ev.dht_replies,
+            downloadRateBps: ev.download_rate_bps ?? cur.downloadRateBps,
           };
         });
       })
@@ -357,7 +366,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
   createEffect(() => {
     if (!import.meta.env.DEV || isTauriRuntime() || previewApplied) return;
     const mode = new URLSearchParams(window.location.search).get("stream_preview");
-    if (mode !== "loading" && mode !== "slow" && mode !== "error") return;
+    if (mode !== "loading" && mode !== "logo" && mode !== "progress" && mode !== "error") return;
     const firstStream = groups().flatMap((g) => g.streams)[0];
     if (!firstStream) return;
     previewApplied = true;
@@ -367,29 +376,63 @@ export function StreamsScreen(props: StreamsScreenProps) {
       setAutoPlayCancelled(true);
     });
     if (mode === "error") {
+      const testBackdropSvg =
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">` +
+        `<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">` +
+        `<stop offset="0%" stop-color="hsl(212 36% 24%)"/><stop offset="55%" stop-color="hsl(26 42% 28%)"/>` +
+        `<stop offset="100%" stop-color="hsl(220 26% 12%)"/></linearGradient>` +
+        `<radialGradient id="sun" cx="68%" cy="34%" r="40%">` +
+        `<stop offset="0%" stop-color="hsl(32 68% 58%)" stop-opacity="0.72"/>` +
+        `<stop offset="100%" stop-color="hsl(28 45% 24%)" stop-opacity="0"/></radialGradient></defs>` +
+        `<rect width="1280" height="720" fill="url(#bg)"/>` +
+        `<rect width="1280" height="720" fill="url(#sun)"/></svg>`;
+      setPreviewBackdropUrl(`data:image/svg+xml;utf8,${encodeURIComponent(testBackdropSvg)}`);
       setLastFailedStream(firstStream);
       setError("platform error: p2p_metadata_timeout: Torrent metadata did not arrive in time");
       return;
     }
-    const isSlow = mode === "slow";
-    const elapsedMs = isSlow ? 16_000 : 4_000;
+    const testBackdropSvg =
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">` +
+      `<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">` +
+      `<stop offset="0%" stop-color="hsl(212 36% 24%)"/><stop offset="55%" stop-color="hsl(26 42% 28%)"/>` +
+      `<stop offset="100%" stop-color="hsl(220 26% 12%)"/></linearGradient>` +
+      `<radialGradient id="sun" cx="68%" cy="34%" r="40%">` +
+      `<stop offset="0%" stop-color="hsl(32 68% 58%)" stop-opacity="0.72"/>` +
+      `<stop offset="100%" stop-color="hsl(28 45% 24%)" stop-opacity="0"/></radialGradient></defs>` +
+      `<rect width="1280" height="720" fill="url(#bg)"/>` +
+      `<rect width="1280" height="720" fill="url(#sun)"/></svg>`;
+    setPreviewBackdropUrl(`data:image/svg+xml;utf8,${encodeURIComponent(testBackdropSvg)}`);
+    if (mode === "logo" || mode === "progress") {
+      const testLogoSvg =
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120">` +
+        `<text x="180" y="76" text-anchor="middle" font-family="sans-serif" ` +
+        `font-size="56" font-weight="900" letter-spacing="6" fill="white">NUVIO</text></svg>`;
+      setPreviewLogoUrl(`data:image/svg+xml;utf8,${encodeURIComponent(testLogoSvg)}`);
+    } else {
+      setPreviewLogoUrl(null);
+    }
+    const elapsedMs = 8_000;
     const now = Date.now();
+    const isProgress = mode === "progress";
     setLaunchState({
       ...createInitialLaunchState({
         streamKey: streamItemKey(firstStream),
         streamLabel: streamDisplayLabel(firstStream),
         kind: "p2p",
-        phase: "fetching_metadata",
+        phase: isProgress ? "installing_engine" : "fetching_metadata",
         infoHash: firstStream.info_hash ?? "0123456789abcdef0123456789abcdef01234567",
         startedAtMs: now - elapsedMs,
       }),
       elapsedMs,
-      knownPeers: isSlow ? 1080 : 1240,
-      connectingPeers: isSlow ? 58 : 68,
-      connectedPeers: isSlow ? 4 : 5,
-      connectedSeeds: isSlow ? 0 : 2,
-      trackerReplies: isSlow ? 15 : 14,
-      dhtReplies: isSlow ? 52 : 26,
+      knownPeers: isProgress ? 0 : 1240,
+      connectingPeers: isProgress ? 0 : 68,
+      connectedPeers: isProgress ? 0 : 5,
+      connectedSeeds: mode === "logo" ? 2 : 0,
+      trackerReplies: isProgress ? 0 : 14,
+      dhtReplies: isProgress ? 0 : 26,
+      downloadRateBps: mode === "logo" ? 2_621_440 : 0,
+      packBytes: isProgress ? 62 * 1024 * 1024 : 0,
+      packTotalBytes: isProgress ? 100 * 1024 * 1024 : null,
     });
     setNowTick(now);
   });
@@ -864,7 +907,10 @@ export function StreamsScreen(props: StreamsScreenProps) {
   };
 
   const backdropSrc = () => resolveArtworkUrl(backdrop(), 1280);
-  const logoSrc = () => resolveArtworkUrl(props.logoUrl, 640);
+  const logoSrc = () => resolveArtworkUrl(props.logoUrl, 1280);
+  const overlayBackdropSrc = () => backdropSrc() ?? previewBackdropUrl();
+  const overlayLogoSrc = () => logoSrc() ?? previewLogoUrl();
+  const overlayOpen = () => launchState() !== null || launchError() !== null;
   const isEpisode = () => props.season != null && props.episode != null;
 
   const resumeText = createMemo(() => {
@@ -903,6 +949,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
         type="button"
         class={styles.backBtn}
         aria-label="Back"
+        aria-hidden={overlayOpen() ? "true" : undefined}
         onClick={() => {
           cancelActiveLaunch();
           void librarySourcesIpc.streamsCancel(props.launchId).catch((err) => {
@@ -917,7 +964,7 @@ export function StreamsScreen(props: StreamsScreenProps) {
       </button>
 
       {/* 40% Left / 60% Right StreamsTabletLayout */}
-      <div class={styles.splitLayout}>
+      <div class={styles.splitLayout} aria-hidden={overlayOpen() ? "true" : undefined}>
         <div class={styles.leftColumn}>
           <div class={styles.infoPanel}>
             <Show
@@ -1058,25 +1105,6 @@ export function StreamsScreen(props: StreamsScreenProps) {
                 </div>
               </div>
             </Show>
-
-            <StreamLaunchStatus
-              activeView={activeLaunchView()}
-              streamLabel={launchState()?.streamLabel ?? null}
-              error={launchError()}
-              onCancel={cancelActiveLaunch}
-              onRetry={
-                lastFailedStream()
-                  ? () => {
-                      const target = lastFailedStream();
-                      if (target) void activateStream(target);
-                    }
-                  : undefined
-              }
-              onDismissError={() => {
-                setError(null);
-                setLastFailedStream(null);
-              }}
-            />
 
             <Show
               when={virtualEntries().length > 0}
@@ -1299,6 +1327,34 @@ export function StreamsScreen(props: StreamsScreenProps) {
           </div>
         </div>
       </div>
+
+      <OpeningOverlay
+        visible={overlayOpen()}
+        artworkUrl={overlayBackdropSrc()}
+        logoUrl={overlayLogoSrc()}
+        title={props.title}
+        message={activeLaunchView()?.openingMessage ?? null}
+        progress={activeLaunchView()?.progress ?? null}
+        error={launchState() === null ? launchError() : null}
+        isFullscreen={appFullscreen()}
+        onToggleFullscreen={props.onToggleFullscreen}
+        onClose={() => {
+          if (launchState() !== null) {
+            cancelActiveLaunch();
+          } else {
+            setError(null);
+            setLastFailedStream(null);
+          }
+        }}
+        onRetry={
+          lastFailedStream()
+            ? () => {
+                const target = lastFailedStream();
+                if (target) void activateStream(target);
+              }
+            : undefined
+        }
+      />
 
       <Show when={pendingP2pStream()}>
         {(stream) => (

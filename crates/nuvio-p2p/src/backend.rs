@@ -15,8 +15,9 @@ use crate::abi::{
     NuvioEngineHandle, NuvioEngineLibrary, unexpected_stream_stop_error, unexpected_torrent_error,
 };
 use crate::config::{
-    METADATA_TIMEOUT, P2pEngineConfigKey, P2pSettings, SAMPLE_LOG_INTERVAL,
-    auto_memory_storage_capacity_bytes, build_engine_config, migrate_nested_payload_directory,
+    METADATA_TIMEOUT, PLAYBACK_METADATA_TIMEOUT, P2pEngineConfigKey, P2pSettings,
+    SAMPLE_LOG_INTERVAL, auto_memory_storage_capacity_bytes, build_engine_config,
+    migrate_nested_payload_directory,
 };
 use crate::error::P2pError;
 use crate::magnet::{build_magnet_uri_with_defaults, canonical_info_hash};
@@ -479,6 +480,11 @@ impl NuvioEngineBackend {
             .map(|s| s.total_payload_download_bytes)
             .unwrap_or(0);
 
+        let command_timeout = match mode {
+            P2pStreamMode::Streaming => PLAYBACK_METADATA_TIMEOUT,
+            P2pStreamMode::Download => METADATA_TIMEOUT,
+        };
+
         // Always wait for `TorrentMetadataReady` (`add_magnet` emits `TorrentAdded` first;
         // live/warm re-adds return `TorrentMetadataReady` immediately and merge fresh trackers).
         let engine_add = Arc::clone(&engine);
@@ -486,7 +492,7 @@ impl NuvioEngineBackend {
         let ev = match self
             .send_and_await_command_cancellable(
                 P2pEventType::TorrentMetadataReady,
-                METADATA_TIMEOUT,
+                command_timeout,
                 cancel_gen,
                 move || engine_add.add_magnet(&magnet_add),
             )
@@ -517,7 +523,7 @@ impl NuvioEngineBackend {
         let prepared = match self
             .send_and_await_command_cancellable(
                 P2pEventType::StreamPrepared,
-                METADATA_TIMEOUT,
+                command_timeout,
                 cancel_gen,
                 move || {
                     engine_prep.prepare_stream(
@@ -895,29 +901,38 @@ impl P2pBackend for NuvioEngineBackend {
                     .flatten(),
                 None => None,
             };
-            let (known_peers, connecting_peers, connected_peers, connected_seeds, tracker_replies, dht_replies) =
-                match stats {
-                    Some(s) => (
-                        s.known_peers,
-                        s.connecting_peers.saturating_add(s.handshaking_peers),
-                        s.connected_peers,
-                        s.connected_seeds,
-                        s.tracker_reply_events,
-                        s.dht_reply_events,
-                    ),
-                    None => (0, 0, 0, 0, 0, 0),
-                };
-            Some(P2pOpenProgress {
-                info_hash,
-                phase,
-                elapsed_ms,
-                timeout_ms: METADATA_TIMEOUT.as_millis() as u64,
+            let (
                 known_peers,
                 connecting_peers,
                 connected_peers,
                 connected_seeds,
                 tracker_replies,
                 dht_replies,
+                download_rate_bps,
+            ) = match stats {
+                Some(s) => (
+                    s.known_peers,
+                    s.connecting_peers.saturating_add(s.handshaking_peers),
+                    s.connected_peers,
+                    s.connected_seeds,
+                    s.tracker_reply_events,
+                    s.dht_reply_events,
+                    s.download_rate_bps,
+                ),
+                None => (0, 0, 0, 0, 0, 0, 0),
+            };
+            Some(P2pOpenProgress {
+                info_hash,
+                phase,
+                elapsed_ms,
+                timeout_ms: PLAYBACK_METADATA_TIMEOUT.as_millis() as u64,
+                known_peers,
+                connecting_peers,
+                connected_peers,
+                connected_seeds,
+                tracker_replies,
+                dht_replies,
+                download_rate_bps,
             })
         })
     }
@@ -1286,7 +1301,10 @@ mod tests {
         let p1 = backend.poll_open_progress().await.expect("progress present");
         assert_eq!(p1.info_hash, hash);
         assert_eq!(p1.phase, "starting_engine");
-        assert_eq!(p1.timeout_ms, METADATA_TIMEOUT.as_millis() as u64);
+        assert_eq!(METADATA_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(PLAYBACK_METADATA_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(p1.timeout_ms, PLAYBACK_METADATA_TIMEOUT.as_millis() as u64);
+        assert_eq!(p1.download_rate_bps, 0);
 
         guard.set_phase("fetching_metadata");
         let p2 = backend.poll_open_progress().await.expect("progress present");

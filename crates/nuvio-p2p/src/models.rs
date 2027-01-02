@@ -274,6 +274,8 @@ pub struct P2pOpenProgress {
     pub connected_seeds: u32,
     pub tracker_replies: u32,
     pub dht_replies: u32,
+    #[serde(default)]
+    pub download_rate_bps: u64,
 }
 
 /// Snapshot of backend installation and runtime health.

@@ -1004,6 +1004,8 @@ export function App() {
       episode?: number;
       filename?: string;
       videoSizeBytes?: number;
+      backdropUrl?: string;
+      logoUrl?: string;
       headers?: Record<string, string>;
       externalSubtitles?: string[];
       isServerTarget?: boolean;
@@ -1051,6 +1053,8 @@ export function App() {
         episode: opts?.episode,
         filename: opts?.filename,
         videoSizeBytes: opts?.videoSizeBytes,
+        backdropUrl: opts?.backdropUrl,
+        logoUrl: opts?.logoUrl,
       },
       { launchSingleTop: true },
     );
@@ -1096,6 +1100,8 @@ export function App() {
                 peers: stats.peers,
                 seeders: stats.seeds,
                 progress: stats.buffer_pct,
+                downloadedBytes: stats.downloaded,
+                deliveredBytes: stats.delivered,
               });
             }
           })
@@ -2606,6 +2612,8 @@ export function App() {
                   episode={pr()?.episode}
                   filename={pr()?.filename}
                   videoSizeBytes={pr()?.videoSizeBytes}
+                  backdropUrl={pr()?.backdropUrl}
+                  logoUrl={pr()?.logoUrl}
                   partyAvailable={server().capabilities.watch_party}
                   partyCanStart={(() => {
                     const a = auth();
@@ -2817,6 +2825,7 @@ export function App() {
                     season: payload.season,
                     episode: payload.episode,
                     backdropUrl: payload.backdropUrl,
+                    logoUrl: payload.logoUrl,
                     manualSelection: payload.manual,
                   })
                 }
@@ -2969,6 +2978,7 @@ export function App() {
                 season={r().season}
                 episode={r().episode}
                 backdropUrl={r().backdropUrl}
+                logoUrl={r().logoUrl}
                 manualSelection={r().manualSelection}
                 onPlayStream={(stream, resolvedUrl, opts) => {
                   if (!resolvedUrl) return;
@@ -2998,6 +3008,8 @@ export function App() {
                     episode: r().episode,
                     filename: stream.filename ?? undefined,
                     videoSizeBytes: stream.video_size ?? undefined,
+                    backdropUrl: r().backdropUrl,
+                    logoUrl: r().logoUrl,
                     headers: directHeaders,
                     hasClearKey: Boolean((stream as { has_clear_keys?: boolean }).has_clear_keys),
                   });

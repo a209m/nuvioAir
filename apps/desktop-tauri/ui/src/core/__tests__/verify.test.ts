@@ -53,8 +53,13 @@ import {
   resolvePosterOverlayCandidates,
 } from "../posterActionHelpers.ts";
 import {
+  computeP2pInitialLoadingProgress,
   createInitialLaunchState,
+  DEFAULT_PLAYBACK_METADATA_TIMEOUT_MS,
   deriveStreamLaunchView,
+  formatP2pBufferingMessage,
+  formatP2pMegabytes,
+  formatP2pSpeed,
   formatStreamLaunchError,
   streamItemKey,
 } from "../streamLaunchHelpers.ts";
@@ -2332,7 +2337,8 @@ test("streamItemKey produces stable keys across id, info_hash, magnet URL, direc
   assert.equal(streamItemKey({ addon_id: "plugin" }, 3), "plugin:3");
 });
 
-test("deriveStreamLaunchView renders accurate copy, telemetry, slow-swarm hint, and install progress", () => {
+test("deriveStreamLaunchView renders Nuvio opening copy, speed/peer telemetry, and install progress", () => {
+  assert.equal(DEFAULT_PLAYBACK_METADATA_TIMEOUT_MS, 180_000);
   const base = createInitialLaunchState({
     streamKey: "k1",
     streamLabel: "Avengers.Doomsday.2026.2160p",
@@ -2344,25 +2350,24 @@ test("deriveStreamLaunchView renders accurate copy, telemetry, slow-swarm hint, 
 
   const searching = deriveStreamLaunchView(base, 4_200);
   assert.equal(searching.headline, "Fetching torrent metadata…");
-  assert.equal(searching.detail, "Searching trackers & DHT… · 3s");
-  assert.equal(searching.hint, null);
+  assert.equal(searching.openingMessage, "Fetching torrent metadata… · 0 seeds · 0 peers · 0 B/s");
   assert.equal(searching.badge, "Connecting…");
-  assert.equal(searching.progressPct, null);
+  assert.equal(searching.progress, null);
 
-  const slowZeroSeeds = deriveStreamLaunchView(
+  const zeroSeeds = deriveStreamLaunchView(
     {
       ...base,
       knownPeers: 1080,
       connectingPeers: 58,
       connectedPeers: 4,
       connectedSeeds: 0,
+      downloadRateBps: 0,
       elapsedMs: 16_000,
     },
     17_000,
   );
-  assert.equal(slowZeroSeeds.detail, "1,080 peers found · 4 connected · 0 seeds · 16s");
-  assert.equal(slowZeroSeeds.hint, "Slow swarm — try another stream or cancel");
-  assert.equal(slowZeroSeeds.progressPct, null);
+  assert.equal(zeroSeeds.openingMessage, "Fetching torrent metadata… · 0 seeds · 4 peers · 0 B/s");
+  assert.equal(zeroSeeds.progress, null);
 
   const healthySeeds = deriveStreamLaunchView(
     {
@@ -2370,11 +2375,27 @@ test("deriveStreamLaunchView renders accurate copy, telemetry, slow-swarm hint, 
       knownPeers: 2519,
       connectedPeers: 6,
       connectedSeeds: 3,
+      downloadRateBps: 2.5 * 1_048_576,
       elapsedMs: 15_000,
     },
     16_000,
   );
-  assert.equal(healthySeeds.hint, null);
+  assert.equal(
+    healthySeeds.openingMessage,
+    "Fetching torrent metadata… · 3 seeds · 6 peers · 2.5 MB/s",
+  );
+
+  const preparing = deriveStreamLaunchView(
+    { ...base, phase: "preparing_stream", connectedSeeds: 2, connectedPeers: 5, downloadRateBps: 512 * 1024 },
+    10_000,
+  );
+  assert.equal(preparing.openingMessage, "Preparing torrent stream… · 2 seeds · 5 peers · 512 KB/s");
+
+  const starting = deriveStreamLaunchView(
+    { ...base, phase: "starting_engine" },
+    2_000,
+  );
+  assert.equal(starting.openingMessage, "Starting P2P engine…");
 
   const installing = deriveStreamLaunchView(
     {
@@ -2387,16 +2408,33 @@ test("deriveStreamLaunchView renders accurate copy, telemetry, slow-swarm hint, 
   );
   assert.equal(installing.headline, "Installing P2P engine…");
   assert.equal(installing.badge, "Installing…");
-  assert.equal(installing.detail, "5.0 MB / 20.0 MB · 25%");
-  assert.equal(installing.progressPct, 25);
+  assert.equal(installing.openingMessage, "Installing P2P engine… · 5.0 MB / 20.0 MB (25%)");
+  assert.equal(installing.progress, 0.25);
 
   const debrid = deriveStreamLaunchView(
     { ...base, kind: "debrid", phase: "resolving_debrid" },
     3_500,
   );
-  assert.equal(debrid.headline, "Resolving debrid stream…");
+  assert.equal(debrid.headline, "Preparing stream…");
   assert.equal(debrid.badge, "Resolving…");
-  assert.equal(debrid.detail, "Contacting provider… · 2s");
+  assert.equal(debrid.openingMessage, "Preparing stream…");
+});
+
+test("p2p formatting and initial loading progress match NuvioDesktop math", () => {
+  assert.equal(formatP2pSpeed(0), "0 B/s");
+  assert.equal(formatP2pSpeed(420 * 1024), "420 KB/s");
+  assert.equal(formatP2pSpeed(3.4 * 1_048_576), "3.4 MB/s");
+  assert.equal(formatP2pMegabytes(0), "0.0 MB");
+  assert.equal(formatP2pMegabytes(2.4 * 1_048_576), "2.4 MB");
+  assert.equal(
+    formatP2pBufferingMessage(2.4 * 1_048_576, 1.0 * 1_048_576, 4, 12, 3.4 * 1_048_576),
+    "2.4 MB downloaded · 4 seeds · 12 peers · 3.4 MB/s",
+  );
+  assert.equal(computeP2pInitialLoadingProgress(0, 0, 0), 0);
+  assert.ok(Math.abs(computeP2pInitialLoadingProgress(0, 5_242_880, 0) - 0.225) < 1e-6);
+  assert.ok(Math.abs(computeP2pInitialLoadingProgress(0, 5_242_880, 5_242_880) - 0.375) < 1e-6);
+  assert.ok(Math.abs(computeP2pInitialLoadingProgress(10_000, 0, 0) - 0.95) < 1e-6);
+  assert.ok(Math.abs(computeP2pInitialLoadingProgress(25_000, 100_000_000, 100_000_000) - 0.95) < 1e-6);
 });
 
 test("formatStreamLaunchError hides cancellations, explains timeouts, and strips Rust prefixes", () => {

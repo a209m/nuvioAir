@@ -307,6 +307,7 @@ export function MetaDetailsScreen(props: {
     season?: number;
     episode?: number;
     backdropUrl?: string;
+    logoUrl?: string;
   }) => void;
   onToggleFullscreen?: () => void;
 }) {
@@ -568,6 +569,7 @@ export function MetaDetailsScreen(props: {
     const resolvedSeason = season ?? fallbackEp?.season ?? undefined;
     const resolvedEpisode = episode ?? fallbackEp?.episode ?? undefined;
     const backdropUrl = m.background ?? m.poster ?? undefined;
+    const logoUrl = m.logo ?? undefined;
     const resolvedImdbId = m.imdb_id ?? (/^tt\d+/i.test(m.id) ? m.id : undefined);
     if (props.onOpenStreams) {
       props.onOpenStreams({
@@ -579,6 +581,7 @@ export function MetaDetailsScreen(props: {
         season: resolvedSeason,
         episode: resolvedEpisode,
         backdropUrl,
+        logoUrl,
       });
     } else {
       router.push({
@@ -592,6 +595,7 @@ export function MetaDetailsScreen(props: {
         season: resolvedSeason,
         episode: resolvedEpisode,
         backdropUrl,
+        logoUrl,
         manualSelection: manual,
       });
     }

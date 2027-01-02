@@ -49,6 +49,7 @@ export type AppRoute =
       season?: number;
       episode?: number;
       backdropUrl?: string;
+      logoUrl?: string;
       manualSelection?: boolean;
     }
   | {
@@ -64,6 +65,8 @@ export type AppRoute =
       episode?: number;
       filename?: string;
       videoSizeBytes?: number;
+      backdropUrl?: string;
+      logoUrl?: string;
     }
   | {
       name: "Catalog";

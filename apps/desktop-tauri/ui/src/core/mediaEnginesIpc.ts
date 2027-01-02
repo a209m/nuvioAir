@@ -244,6 +244,7 @@ export interface P2pOpenProgressEvent {
   connected_seeds: number;
   tracker_replies: number;
   dht_replies: number;
+  download_rate_bps?: number;
 }
 
 /* ==========================================================================

@@ -578,6 +578,8 @@ export interface P2pStatsSnapshot {
   peers: number;
   seeders?: number;
   progress?: number;
+  downloadedBytes?: number;
+  deliveredBytes?: number;
 }
 
 export interface AutoSyncCueItem {
