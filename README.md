@@ -48,6 +48,8 @@ Measurements are taken from empirical Windows 11 x64 runs in [`docs/phase0/go-no
 | :--- | :--- | :--- | :--- |
 | **Core installer (lazy P2P)** | `209.45 MB` Win MSI / `160.8 MB` Linux DEB | `<= 34 MB` Win / `<= 20 MB` Linux DEB-RPM / `<= 32 MB` macOS arm64 | Enforced CI budgets; current Windows release `.exe` is `~29.0 MiB` raw (`libmpv-2.dll` ships separately) |
 | **Idle RAM (all processes)** | `~420–680 MB` *(est.)* | **`~143 MiB`** physical *(Windows)* | **`4.5 MiB`** Rust host + `138.1 MiB` OS WebView2 processes |
+| **1080p playback RAM** | — | **`~230 MB`** *(Windows)* | Live desktop playback RAM usage |
+| **2160p (4K) playback RAM** | — | **`~670 MB`** *(Windows)* | Live 4K desktop playback RAM usage |
 | **Warm startup to IPC** | Multi-second JVM/Skiko init | **`340–420 ms`** | Hard cold-start CI gate: `<= 1,300 ms` |
 | **4K 10-bit HDR10 playback** | Higher (JVM + Skiko + WebView + static `libmpv`) | **`0.2%` CPU**, `24.0 fps`, `0` drops | Net app + WebView2 overhead above raw `libmpv`: `~217 MiB` on Intel Arc UMA |
 | **UI runtime dependencies** | JVM 25 + Compose/Skiko + OS WebView | **4 npm deps** + Vanilla CSS Modules | `solid-js`, `@tanstack/solid-virtual`, `@tauri-apps/api`, `lottie-web` |
