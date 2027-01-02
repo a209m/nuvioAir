@@ -640,7 +640,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [detailTabLayout, setDetailTabLayout] = createSignal(readBoolPref("nuvio_detail_tab_layout", false));
   const [detailOverallRatings, setDetailOverallRatings] = createSignal(readBoolPref("nuvio_detail_overall_ratings", true));
   const [detailEpRatings, setDetailEpRatings] = createSignal<EpisodeRatingsId>(readStrPref("nuvio_detail_ep_ratings", "show"));
-  const [appVersion, setAppVersion] = createSignal("0.1.6");
+  const [appVersion, setAppVersion] = createSignal("0.1.7");
 
   // Membership
   const [membership, setMembership] = createSignal<MembershipOverviewDto | null>(null);
