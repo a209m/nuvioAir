@@ -33,6 +33,8 @@ const MAX_PBKDF2_ITERATIONS: u32 = 250_000;
 const MAX_PBKDF2_KEY_BITS: usize = 8192;
 const MAX_PBKDF2_INPUT_BYTES: usize = 64 * 1024;
 const MAX_RSA_MODULUS_BITS: usize = 4096;
+const MAX_RSA_PKCS8_DER_BYTES: usize = 8 * 1024;
+const MAX_RSA_SPKI_DER_BYTES: usize = 4 * 1024;
 
 pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
     let globals = ctx.globals();
@@ -149,7 +151,7 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
         "__crypto_sign_hex",
         Func::from(
             |ctx: Ctx<'_>, alg: String, key_hex: String, data_hex: String| -> JsResult<String> {
-                ensure_ecdsa_sha256(&alg)
+                ensure_supported_sign_algorithm(&alg)
                     .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))?;
                 let key = decode_hex_lenient(&key_hex);
                 let data = decode_hex_lenient(&data_hex);
@@ -169,7 +171,7 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
              sig_hex: String,
              data_hex: String|
              -> JsResult<bool> {
-                ensure_ecdsa_sha256(&alg)
+                ensure_supported_sign_algorithm(&alg)
                     .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))?;
                 let key = decode_hex_lenient(&key_hex);
                 let sig = decode_hex_lenient(&sig_hex);
@@ -545,6 +547,79 @@ const SHA1_DIGEST_INFO_PREFIX: [u8; 15] = [
     0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
 ];
 
+/// Recognized normalized PKCS#1 v1.5 RSA prefixes, ordered longest-first.
+const RSA_SIGN_PREFIXES: [&str; 6] = [
+    "RSASSAPKCS1V1.5",
+    "RSASSAPKCS1V15",
+    "RSAPKCS1V1.5",
+    "RSAPKCS1V15",
+    "RSASSA",
+    "RSA",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RsaHash {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn validate_rsa_modulus_bits(bits: usize) -> Result<(), String> {
+    if bits == 0 || bits > MAX_RSA_MODULUS_BITS {
+        return Err(format!(
+            "RSA modulus size out of bounds: {bits} bits (max {MAX_RSA_MODULUS_BITS})"
+        ));
+    }
+    Ok(())
+}
+
+fn compute_rsa_crt_exponents(
+    d: &BigUint,
+    p: &BigUint,
+    q: &BigUint,
+) -> Result<(BigUint, BigUint), String> {
+    let one = BigUint::from(1u32);
+    if p <= &one || q <= &one {
+        return Err("RSA private key prime must be greater than 1".to_owned());
+    }
+    if p == q {
+        return Err("RSA private key primes must be distinct".to_owned());
+    }
+    Ok((d % (p - &one), d % (q - &one)))
+}
+
+fn validate_rsa_der_len(bytes: &[u8], max_bytes: usize, label: &str) -> Result<(), String> {
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "RSA {label} DER size {} bytes exceeds {max_bytes}-byte limit",
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_rsa_hash(alg: &str) -> Result<RsaHash, String> {
+    let tok = norm_token(alg);
+    let hash_tok = if let Some(prefix) = RSA_SIGN_PREFIXES.iter().find(|p| tok.starts_with(**p)) {
+        &tok[prefix.len()..]
+    } else if let Some(prefix) = tok.strip_suffix("WITHRSA") {
+        prefix
+    } else {
+        return Err(format!("unsupported RSA algorithm: {alg}"));
+    };
+
+    match hash_tok {
+        "SHA1" => Ok(RsaHash::Sha1),
+        "SHA256" => Ok(RsaHash::Sha256),
+        "SHA384" => Ok(RsaHash::Sha384),
+        "SHA512" => Ok(RsaHash::Sha512),
+        _ => Err(format!(
+            "unsupported RSA hash algorithm '{alg}' (supported: SHA-1, SHA-256, SHA-384, SHA-512)"
+        )),
+    }
+}
+
 fn ensure_ecdsa_sha256(alg: &str) -> Result<(), String> {
     let tok = norm_token(alg);
     if tok.contains("ECDSA") && tok != "ECDSASHA256" && tok != "ECDSA" {
@@ -555,20 +630,20 @@ fn ensure_ecdsa_sha256(alg: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn crypto_sign(alg: &str, pkcs8_der: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    let upper = alg.to_ascii_uppercase();
-    if upper.contains("ECDSA") {
-        ensure_ecdsa_sha256(alg)?;
-        let sk = P256SigningKey::from_pkcs8_der(pkcs8_der)
-            .map_err(|e| format!("invalid ECDSA PKCS#8 key: {e}"))?;
-        let sig: P256Signature = sk.sign(data);
-        // WebCrypto IEEE P1363 raw r||s (64 bytes for P-256).
-        return Ok(sig.to_bytes().to_vec());
+fn ensure_supported_sign_algorithm(alg: &str) -> Result<(), String> {
+    let tok = norm_token(alg);
+    if tok.contains("ECDSA") {
+        ensure_ecdsa_sha256(alg)
+    } else if tok.contains("RSA") {
+        parse_rsa_hash(alg).map(|_| ())
+    } else {
+        Err(format!("unsupported signing/verify algorithm: {alg}"))
     }
-    if upper.contains("RSASSA") || upper.contains("RSA") {
-        let priv_key = RsaPrivateKey::from_pkcs8_der(pkcs8_der)
-            .map_err(|e| format!("invalid RSA PKCS#8 key: {e}"))?;
-        let sig_bytes = if upper.contains("SHA1") {
+}
+
+fn sign_rsa_with_hash(priv_key: RsaPrivateKey, hash: RsaHash, data: &[u8]) -> Result<Vec<u8>, String> {
+    match hash {
+        RsaHash::Sha1 => {
             let digest = Sha1::digest(data);
             let scheme = Pkcs1v15Sign {
                 hash_len: Some(20),
@@ -576,25 +651,81 @@ pub fn crypto_sign(alg: &str, pkcs8_der: &[u8], data: &[u8]) -> Result<Vec<u8>, 
             };
             priv_key
                 .sign(scheme, &digest)
-                .map_err(|e| format!("RSA SHA-1 sign failed: {e}"))?
-        } else if upper.contains("SHA384") {
-            let signing_key = RsaSigningKey::<Sha384>::new(priv_key);
-            signing_key.sign(data).to_vec()
-        } else if upper.contains("SHA512") {
-            let signing_key = RsaSigningKey::<Sha512>::new(priv_key);
-            signing_key.sign(data).to_vec()
-        } else {
-            let signing_key = RsaSigningKey::<Sha256>::new(priv_key);
-            signing_key.sign(data).to_vec()
-        };
-        return Ok(sig_bytes);
+                .map_err(|e| format!("RSA SHA-1 sign failed: {e}"))
+        }
+        RsaHash::Sha256 => RsaSigningKey::<Sha256>::new(priv_key)
+            .try_sign(data)
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("RSA SHA-256 sign failed: {e}")),
+        RsaHash::Sha384 => RsaSigningKey::<Sha384>::new(priv_key)
+            .try_sign(data)
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("RSA SHA-384 sign failed: {e}")),
+        RsaHash::Sha512 => RsaSigningKey::<Sha512>::new(priv_key)
+            .try_sign(data)
+            .map(|s| s.to_vec())
+            .map_err(|e| format!("RSA SHA-512 sign failed: {e}")),
+    }
+}
+
+fn verify_rsa_with_hash(
+    pub_key: RsaPublicKey,
+    hash: RsaHash,
+    sig: &[u8],
+    data: &[u8],
+) -> Result<bool, String> {
+    let parse_sig = || {
+        rsa::pkcs1v15::Signature::try_from(sig)
+            .map_err(|e| format!("invalid RSA signature: {e}"))
+    };
+    match hash {
+        RsaHash::Sha1 => {
+            let digest = Sha1::digest(data);
+            let scheme = Pkcs1v15Sign {
+                hash_len: Some(20),
+                prefix: Box::new(SHA1_DIGEST_INFO_PREFIX),
+            };
+            Ok(pub_key.verify(scheme, &digest, sig).is_ok())
+        }
+        RsaHash::Sha256 => Ok(RsaVerifyingKey::<Sha256>::new(pub_key)
+            .verify(data, &parse_sig()?)
+            .is_ok()),
+        RsaHash::Sha384 => Ok(RsaVerifyingKey::<Sha384>::new(pub_key)
+            .verify(data, &parse_sig()?)
+            .is_ok()),
+        RsaHash::Sha512 => Ok(RsaVerifyingKey::<Sha512>::new(pub_key)
+            .verify(data, &parse_sig()?)
+            .is_ok()),
+    }
+}
+
+pub fn crypto_sign(alg: &str, pkcs8_der: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let tok = norm_token(alg);
+    if tok.contains("ECDSA") {
+        ensure_ecdsa_sha256(alg)?;
+        let sk = P256SigningKey::from_pkcs8_der(pkcs8_der)
+            .map_err(|e| format!("invalid ECDSA PKCS#8 key: {e}"))?;
+        let sig: P256Signature = sk.sign(data);
+        // WebCrypto IEEE P1363 raw r||s (64 bytes for P-256).
+        return Ok(sig.to_bytes().to_vec());
+    }
+    if tok.contains("RSA") {
+        let hash = parse_rsa_hash(alg)?;
+        validate_rsa_der_len(pkcs8_der, MAX_RSA_PKCS8_DER_BYTES, "PKCS#8")?;
+        let priv_key = RsaPrivateKey::from_pkcs8_der(pkcs8_der)
+            .map_err(|e| format!("invalid RSA PKCS#8 key: {e}"))?;
+        validate_rsa_modulus_bits(priv_key.n().bits())?;
+        priv_key
+            .validate()
+            .map_err(|e| format!("invalid RSA private key: {e}"))?;
+        return sign_rsa_with_hash(priv_key, hash, data);
     }
     Err(format!("unsupported signing algorithm: {alg}"))
 }
 
 pub fn crypto_verify(alg: &str, spki_der: &[u8], sig: &[u8], data: &[u8]) -> Result<bool, String> {
-    let upper = alg.to_ascii_uppercase();
-    if upper.contains("ECDSA") {
+    let tok = norm_token(alg);
+    if tok.contains("ECDSA") {
         ensure_ecdsa_sha256(alg)?;
         let vk = P256VerifyingKey::from_public_key_der(spki_der)
             .map_err(|e| format!("invalid ECDSA SPKI key: {e}"))?;
@@ -606,34 +737,13 @@ pub fn crypto_verify(alg: &str, spki_der: &[u8], sig: &[u8], data: &[u8]) -> Res
         .map_err(|e| format!("invalid ECDSA signature: {e}"))?;
         return Ok(vk.verify(data, &parsed).is_ok());
     }
-    if upper.contains("RSASSA") || upper.contains("RSA") {
+    if tok.contains("RSA") {
+        let hash = parse_rsa_hash(alg)?;
+        validate_rsa_der_len(spki_der, MAX_RSA_SPKI_DER_BYTES, "SPKI")?;
         let pub_key = RsaPublicKey::from_public_key_der(spki_der)
             .map_err(|e| format!("invalid RSA SPKI key: {e}"))?;
-        let ok = if upper.contains("SHA1") {
-            let digest = Sha1::digest(data);
-            let scheme = Pkcs1v15Sign {
-                hash_len: Some(20),
-                prefix: Box::new(SHA1_DIGEST_INFO_PREFIX),
-            };
-            pub_key.verify(scheme, &digest, sig).is_ok()
-        } else {
-            let parsed = rsa::pkcs1v15::Signature::try_from(sig)
-                .map_err(|e| format!("invalid RSA signature: {e}"))?;
-            if upper.contains("SHA384") {
-                RsaVerifyingKey::<Sha384>::new(pub_key)
-                    .verify(data, &parsed)
-                    .is_ok()
-            } else if upper.contains("SHA512") {
-                RsaVerifyingKey::<Sha512>::new(pub_key)
-                    .verify(data, &parsed)
-                    .is_ok()
-            } else {
-                RsaVerifyingKey::<Sha256>::new(pub_key)
-                    .verify(data, &parsed)
-                    .is_ok()
-            }
-        };
-        return Ok(ok);
+        validate_rsa_modulus_bits(pub_key.n().bits())?;
+        return verify_rsa_with_hash(pub_key, hash, sig, data);
     }
     Err(format!("unsupported verify algorithm: {alg}"))
 }
@@ -688,12 +798,7 @@ fn jwk_to_key_material(jwk_json: &str, _alg_name: &str) -> Result<(&'static str,
         "RSA" => {
             let n = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "n")?);
             let e = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "e")?);
-            if n.bits() == 0 || n.bits() > MAX_RSA_MODULUS_BITS {
-                return Err(format!(
-                    "RSA modulus size out of bounds: {} bits (max {MAX_RSA_MODULUS_BITS})",
-                    n.bits()
-                ));
-            }
+            validate_rsa_modulus_bits(n.bits())?;
             if jwk.get("d").is_some() {
                 let d = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "d")?);
                 let p = BigUint::from_bytes_be(&jwk_b64_decode(&jwk, "p")?);
@@ -782,16 +887,19 @@ fn key_material_to_jwk(
 
     if upper_alg.contains("RSA") {
         if key_type == "private" {
+            validate_rsa_der_len(bytes, MAX_RSA_PKCS8_DER_BYTES, "PKCS#8")?;
             let priv_key = RsaPrivateKey::from_pkcs8_der(bytes).map_err(|e| e.to_string())?;
+            validate_rsa_modulus_bits(priv_key.n().bits())?;
+            priv_key
+                .validate()
+                .map_err(|e| format!("invalid RSA private key: {e}"))?;
             let primes = priv_key.primes();
             if primes.len() < 2 {
                 return Err("RSA private key missing primes".to_owned());
             }
             let p = &primes[0];
             let q = &primes[1];
-            let one = BigUint::from(1u32);
-            let dp = priv_key.d() % (p - &one);
-            let dq = priv_key.d() % (q - &one);
+            let (dp, dq) = compute_rsa_crt_exponents(priv_key.d(), p, q)?;
             let mut obj = serde_json::Map::new();
             obj.insert("kty".to_owned(), Value::String("RSA".to_owned()));
             obj.insert("n".to_owned(), Value::String(URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be())));
@@ -808,7 +916,9 @@ fn key_material_to_jwk(
             obj.insert("ext".to_owned(), Value::Bool(true));
             return Ok(Value::Object(obj).to_string());
         } else {
+            validate_rsa_der_len(bytes, MAX_RSA_SPKI_DER_BYTES, "SPKI")?;
             let pub_key = RsaPublicKey::from_public_key_der(bytes).map_err(|e| e.to_string())?;
+            validate_rsa_modulus_bits(pub_key.n().bits())?;
             return Ok(json!({
                 "kty": "RSA",
                 "n": URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be()),
@@ -820,4 +930,220 @@ fn key_material_to_jwk(
     }
 
     Err(format!("unsupported JWK export algorithm: {alg_name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_der_len(len: usize, out: &mut Vec<u8>) {
+        if len < 128 {
+            out.push(len as u8);
+            return;
+        }
+        let raw = len.to_be_bytes();
+        let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(raw.len() - 1);
+        let slice = &raw[first_nz..];
+        out.push(0x80 | slice.len() as u8);
+        out.extend_from_slice(slice);
+    }
+
+    fn encode_der_tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + payload.len());
+        out.push(tag);
+        encode_der_len(payload.len(), &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_der_uint(value: &BigUint) -> Vec<u8> {
+        let mut bytes = value.to_bytes_be();
+        if bytes.is_empty() {
+            bytes.push(0);
+        } else if bytes[0] & 0x80 != 0 {
+            bytes.insert(0, 0);
+        }
+        encode_der_tlv(0x02, &bytes)
+    }
+
+    /// Encodes a crafted PKCS#8 DER RSA PrivateKeyInfo with arbitrary `p` and `q` values.
+    fn encode_crafted_rsa_pkcs8_der(p: &BigUint, q: &BigUint) -> Vec<u8> {
+        let zero = BigUint::from(0u32);
+        let n = BigUint::from(3233u32); // 61 * 53
+        let e = BigUint::from(17u32);
+        let d = BigUint::from(2753u32);
+        let mut rsa_body = Vec::new();
+        for field in [&zero, &n, &e, &d, p, q, &zero, &zero, &zero] {
+            rsa_body.extend_from_slice(&encode_der_uint(field));
+        }
+        let rsa_seq = encode_der_tlv(0x30, &rsa_body);
+        // rsaEncryption OID 1.2.840.113549.1.1.1 + NULL
+        let alg_id = encode_der_tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+            ],
+        );
+        let mut pkcs8_body = Vec::new();
+        pkcs8_body.extend_from_slice(&encode_der_uint(&zero));
+        pkcs8_body.extend_from_slice(&alg_id);
+        pkcs8_body.extend_from_slice(&encode_der_tlv(0x04, &rsa_seq));
+        encode_der_tlv(0x30, &pkcs8_body)
+    }
+
+    #[test]
+    fn compute_rsa_crt_exponents_rejects_degenerate_primes() {
+        let d = BigUint::from(65537u32);
+        let valid_p = BigUint::from(61u32);
+        let valid_q = BigUint::from(53u32);
+        let zero = BigUint::from(0u32);
+        let one = BigUint::from(1u32);
+
+        for (p, q) in [
+            (&zero, &valid_q),
+            (&one, &valid_q),
+            (&valid_p, &zero),
+            (&valid_p, &one),
+            (&zero, &zero),
+            (&one, &one),
+            (&valid_p, &valid_p),
+        ] {
+            assert!(
+                compute_rsa_crt_exponents(&d, p, q).is_err(),
+                "expected Err for p={p}, q={q}"
+            );
+        }
+
+        let (dp, dq) = compute_rsa_crt_exponents(&BigUint::from(2753u32), &valid_p, &valid_q)
+            .expect("valid primes must succeed");
+        assert_eq!(dp, BigUint::from(53u32));
+        assert_eq!(dq, BigUint::from(49u32));
+    }
+
+    #[test]
+    fn key_material_to_jwk_rejects_crafted_primes_and_exports_valid_key() {
+        let valid_p = BigUint::from(61u32);
+        let valid_q = BigUint::from(53u32);
+        let zero = BigUint::from(0u32);
+        let one = BigUint::from(1u32);
+
+        for (p, q) in [
+            (&zero, &valid_q),
+            (&one, &valid_q),
+            (&valid_p, &zero),
+            (&valid_p, &one),
+        ] {
+            let crafted = encode_crafted_rsa_pkcs8_der(p, q);
+            assert!(
+                key_material_to_jwk("private", "RSASSA-PKCS1-V1_5", "SHA256", &crafted).is_err(),
+                "crafted DER with p={p}, q={q} must return Err"
+            );
+        }
+
+        let priv_key = RsaPrivateKey::new(&mut OsRng, 1024).expect("generate RSA-1024");
+        let der = priv_key.to_pkcs8_der().expect("encode PKCS#8");
+        let jwk_str = key_material_to_jwk("private", "RSASSA-PKCS1-V1_5", "SHA256", der.as_bytes())
+            .expect("export valid RSA private key to JWK");
+        let jwk: Value = serde_json::from_str(&jwk_str).expect("valid JWK JSON");
+        assert_eq!(jwk["kty"], json!("RSA"));
+        for field in ["n", "e", "d", "p", "q", "dp", "dq", "qi"] {
+            assert!(
+                jwk.get(field).and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "exported JWK missing non-empty '{field}'"
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_sign_and_verify_strict_hash_parsing_and_cross_hash_rejection() {
+        let priv_key = RsaPrivateKey::new(&mut OsRng, 1024).expect("generate RSA-1024");
+        let pub_key = RsaPublicKey::from(&priv_key);
+        let pkcs8 = priv_key.to_pkcs8_der().expect("PKCS#8 DER");
+        let spki = pub_key.to_public_key_der().expect("SPKI DER");
+        let msg = b"strict-rsa-hash-test-payload";
+
+        let valid_cases = [
+            ("RSASSA-PKCS1-v1_5-SHA-1", RsaHash::Sha1),
+            ("RSA-SHA-1", RsaHash::Sha1),
+            ("RSASSA-PKCS1-v1_5-SHA-256", RsaHash::Sha256),
+            ("RSA-SHA-256", RsaHash::Sha256),
+            ("RSASSA-PKCS1-v1_5-SHA-384", RsaHash::Sha384),
+            ("RSA-SHA-384", RsaHash::Sha384),
+            ("RSASSA-PKCS1-v1_5-SHA-512", RsaHash::Sha512),
+            ("RSA-SHA-512", RsaHash::Sha512),
+            ("RSASSA-PKCS1-v1.5-SHA-384", RsaHash::Sha384),
+            ("SHA384withRSA", RsaHash::Sha384),
+        ];
+
+        for (alg, expected_hash) in valid_cases {
+            assert_eq!(parse_rsa_hash(alg).expect("valid RSA hash"), expected_hash, "alg={alg}");
+            let sig = crypto_sign(alg, pkcs8.as_bytes(), msg).expect("sign must succeed");
+            assert!(
+                crypto_verify(alg, spki.as_bytes(), &sig, msg).expect("verify must succeed"),
+                "self-verify failed for {alg}"
+            );
+            if expected_hash != RsaHash::Sha256 {
+                assert!(
+                    !crypto_verify("RSA-SHA-256", spki.as_bytes(), &sig, msg)
+                        .expect("cross-verify must return Ok(false)"),
+                    "{alg} signature must NOT verify as RSA-SHA-256"
+                );
+            }
+        }
+
+        let invalid_algs = [
+            "RSA-MD5",
+            "RSASSA-PKCS1-v1_5-MD5",
+            "RSA-SHA-224",
+            "RSA-SHA3-256",
+            "RSA-PSS-SHA-256",
+            "RSASSA-SHA-256-MD5",
+            "MD5withRSA",
+            "SHA256withRSA-PSS",
+            "RSA-FOO",
+            "RSA",
+            "RSASSA-PKCS1-v1_5",
+        ];
+        for alg in invalid_algs {
+            assert!(parse_rsa_hash(alg).is_err(), "parse_rsa_hash should reject {alg}");
+            assert!(
+                ensure_supported_sign_algorithm(alg).is_err(),
+                "ensure_supported_sign_algorithm should reject {alg}"
+            );
+            assert!(
+                crypto_sign(alg, pkcs8.as_bytes(), msg).is_err(),
+                "crypto_sign should reject {alg}"
+            );
+            assert!(
+                crypto_verify(alg, spki.as_bytes(), &[0u8; 128], msg).is_err(),
+                "crypto_verify should reject {alg}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_rsa_key_and_oversized_der_return_err_without_panic() {
+        let tiny_key = RsaPrivateKey::from_components(
+            BigUint::from(3233u32),
+            BigUint::from(17u32),
+            BigUint::from(2753u32),
+            vec![BigUint::from(61u32), BigUint::from(53u32)],
+        )
+        .expect("tiny valid RSA key");
+        let tiny_pkcs8 = tiny_key.to_pkcs8_der().expect("encode tiny PKCS#8");
+        for alg in ["RSA-SHA-256", "RSA-SHA-384", "RSA-SHA-512"] {
+            assert!(
+                crypto_sign(alg, tiny_pkcs8.as_bytes(), b"msg").is_err(),
+                "tiny key must return Err instead of panicking for {alg}"
+            );
+        }
+
+        let oversized_pkcs8 = vec![0x30u8; MAX_RSA_PKCS8_DER_BYTES + 1];
+        assert!(crypto_sign("RSA-SHA-256", &oversized_pkcs8, b"msg").is_err());
+        assert!(key_material_to_jwk("private", "RSA", "SHA256", &oversized_pkcs8).is_err());
+
+        let oversized_spki = vec![0x30u8; MAX_RSA_SPKI_DER_BYTES + 1];
+        assert!(crypto_verify("RSA-SHA-256", &oversized_spki, &[0u8; 128], b"msg").is_err());
+        assert!(key_material_to_jwk("public", "RSA", "SHA256", &oversized_spki).is_err());
+    }
 }

@@ -1279,3 +1279,46 @@ fn release_date_parser_and_pack_seasons_parity() {
     };
     assert_eq!(pack.episode_size(Some(&ep_counts)), 1_000_000_000);
 }
+
+#[tokio::test]
+async fn nntp_endless_greeting_fails_fast_as_unreachable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        if sock.write_all(b"200 ").await.is_err() {
+            return;
+        }
+        let chunk = [b'A'; 4096];
+        loop {
+            if sock.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let tester = NntpTester::new();
+    let provider = UsenetProvider {
+        id: "p-endless".to_owned(),
+        name: "EndlessMock".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port,
+        tls: false,
+        username: String::new(),
+        password: String::new(),
+        connections: 4,
+        enabled: true,
+        priority: 1,
+    };
+
+    let start = Instant::now();
+    let report = tester.test(&provider, true, false).await;
+    assert_eq!(report.result, NntpTestResult::Unreachable);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "expected fast failure, took {:?}",
+        start.elapsed()
+    );
+}

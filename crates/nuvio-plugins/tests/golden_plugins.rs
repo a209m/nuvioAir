@@ -1537,3 +1537,283 @@ async fn partial_repository_fetch_succeeds_and_refresh_preserves_failed_scripts(
 
     server.abort();
 }
+
+fn test_der_len(len: usize, out: &mut Vec<u8>) {
+    if len < 128 {
+        out.push(len as u8);
+        return;
+    }
+    let raw = len.to_be_bytes();
+    let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(raw.len() - 1);
+    let slice = &raw[first_nz..];
+    out.push(0x80 | slice.len() as u8);
+    out.extend_from_slice(slice);
+}
+
+fn test_der_tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.push(tag);
+    test_der_len(payload.len(), &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn test_der_uint(bytes_be: &[u8]) -> Vec<u8> {
+    let trimmed = match bytes_be.iter().position(|&b| b != 0) {
+        Some(idx) => &bytes_be[idx..],
+        None => &[0u8],
+    };
+    let mut payload = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed[0] & 0x80 != 0 {
+        payload.push(0);
+    }
+    payload.extend_from_slice(trimmed);
+    test_der_tlv(0x02, &payload)
+}
+
+fn crafted_rsa_pkcs8_der(p: u8, q: u8) -> Vec<u8> {
+    let zero: &[u8] = &[0];
+    let n: &[u8] = &3233u16.to_be_bytes();
+    let e: &[u8] = &[17];
+    let d: &[u8] = &2753u16.to_be_bytes();
+    let p_bytes = [p];
+    let q_bytes = [q];
+    let mut rsa_body = Vec::new();
+    for field in [zero, n, e, d, &p_bytes, &q_bytes, zero, zero, zero] {
+        rsa_body.extend_from_slice(&test_der_uint(field));
+    }
+    let rsa_seq = test_der_tlv(0x30, &rsa_body);
+    let alg_id = test_der_tlv(
+        0x30,
+        &[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut pkcs8_body = Vec::new();
+    pkcs8_body.extend_from_slice(&test_der_uint(zero));
+    pkcs8_body.extend_from_slice(&alg_id);
+    pkcs8_body.extend_from_slice(&test_der_tlv(0x04, &rsa_seq));
+    test_der_tlv(0x30, &pkcs8_body)
+}
+
+#[tokio::test]
+async fn rsa_crafted_pkcs8_jwk_export_and_strict_hash_algorithms_in_quickjs() {
+    let crafted_hexes: Vec<String> = [(0u8, 53u8), (1, 53), (61, 0), (61, 1)]
+        .into_iter()
+        .map(|(p, q)| hex::encode(crafted_rsa_pkcs8_der(p, q)))
+        .collect();
+    let crafted_json = serde_json::to_string(&crafted_hexes).unwrap();
+
+    let mut rng = rand::rngs::OsRng;
+    let rsa_sk = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
+    let rsa_vk = rsa::RsaPublicKey::from(&rsa_sk);
+    let rsa_pkcs8_b64 = BASE64_STD.encode(rsa_sk.to_pkcs8_der().unwrap().as_bytes());
+    let rsa_spki_b64 = BASE64_STD.encode(rsa_vk.to_public_key_der().unwrap().as_bytes());
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        function b64ToBytes(s) {{
+            var bin = atob(s);
+            var out = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+            return out;
+        }}
+        function hexToBytes(h) {{
+            var out = new Uint8Array(h.length / 2);
+            for (var i = 0; i < h.length; i += 2) out[i / 2] = parseInt(h.substr(i, 2), 16);
+            return out;
+        }}
+        module.exports.getStreams = async function() {{
+            var enc = new TextEncoder();
+            var crafted = {crafted_json};
+            var directEmptyCount = 0;
+            var subtleRejectedCount = 0;
+            for (var i = 0; i < crafted.length; i++) {{
+                if (__crypto_key_to_jwk_json("private", "RSASSA-PKCS1-V1_5", "SHA256", crafted[i]) === "") {{
+                    directEmptyCount++;
+                }}
+                var badKey = await crypto.subtle.importKey(
+                    "pkcs8",
+                    hexToBytes(crafted[i]),
+                    {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }},
+                    true,
+                    ["sign"]
+                );
+                try {{
+                    await crypto.subtle.exportKey("jwk", badKey);
+                }} catch (e) {{
+                    subtleRejectedCount++;
+                }}
+            }}
+
+            // Valid RSA private key JWK export + re-import round-trip.
+            var validPriv = await crypto.subtle.importKey(
+                "pkcs8",
+                b64ToBytes("{rsa_pkcs8_b64}"),
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }},
+                true,
+                ["sign"]
+            );
+            var validPub256 = await crypto.subtle.importKey(
+                "spki",
+                b64ToBytes("{rsa_spki_b64}"),
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }},
+                true,
+                ["verify"]
+            );
+            var exportedJwk = await crypto.subtle.exportKey("jwk", validPriv);
+            var reimportedPriv = await crypto.subtle.importKey(
+                "jwk",
+                exportedJwk,
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }},
+                true,
+                ["sign"]
+            );
+            var rtSig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", reimportedPriv, enc.encode("roundtrip"));
+            var rtOk = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", validPub256, rtSig, enc.encode("roundtrip"));
+
+            // Strict RSA hash algorithm checks for SHA-1, SHA-256, SHA-384, SHA-512.
+            var hashes = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
+            var hashResults = {{}};
+            var msg = enc.encode("rsa-hash-matrix");
+            for (var j = 0; j < hashes.length; j++) {{
+                var h = hashes[j];
+                var sk = await crypto.subtle.importKey(
+                    "pkcs8",
+                    b64ToBytes("{rsa_pkcs8_b64}"),
+                    {{ name: "RSASSA-PKCS1-v1_5", hash: h }},
+                    false,
+                    ["sign"]
+                );
+                var pk = await crypto.subtle.importKey(
+                    "spki",
+                    b64ToBytes("{rsa_spki_b64}"),
+                    {{ name: "RSASSA-PKCS1-v1_5", hash: h }},
+                    false,
+                    ["verify"]
+                );
+                var sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", sk, msg);
+                var selfOk = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pk, sig, msg);
+                var cross256 = h === "SHA-256"
+                    ? null
+                    : await crypto.subtle.verify("RSASSA-PKCS1-v1_5", validPub256, sig, msg);
+                hashResults[h] = {{ selfOk: selfOk, cross256: cross256 }};
+            }}
+
+            // Missing/empty/null hash rejected on RSASSA-PKCS1-v1_5 importKey and sign.
+            var missingHashCases = [
+                {{ name: "RSASSA-PKCS1-v1_5" }},
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "" }},
+                {{ name: "RSASSA-PKCS1-v1_5", hash: {{ name: "" }} }},
+                {{ name: "RSASSA-PKCS1-v1_5", hash: null }}
+            ];
+            var importMissingHashRejectedCount = 0;
+            for (var m = 0; m < missingHashCases.length; m++) {{
+                try {{
+                    await crypto.subtle.importKey(
+                        "pkcs8",
+                        b64ToBytes("{rsa_pkcs8_b64}"),
+                        missingHashCases[m],
+                        false,
+                        ["sign"]
+                    );
+                }} catch (e) {{
+                    importMissingHashRejectedCount++;
+                }}
+            }}
+            var signEmptyHashRejected = false;
+            try {{
+                await crypto.subtle.sign({{ name: "RSASSA-PKCS1-v1_5", hash: "" }}, validPriv, msg);
+            }} catch (e) {{
+                signEmptyHashRejected = true;
+            }}
+
+            // MD5 rejected in both WebCrypto sign and verify.
+            var md5Priv = await crypto.subtle.importKey(
+                "pkcs8",
+                b64ToBytes("{rsa_pkcs8_b64}"),
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "MD5" }},
+                false,
+                ["sign"]
+            );
+            var md5Pub = await crypto.subtle.importKey(
+                "spki",
+                b64ToBytes("{rsa_spki_b64}"),
+                {{ name: "RSASSA-PKCS1-v1_5", hash: "MD5" }},
+                false,
+                ["verify"]
+            );
+            var md5SignRejected = false;
+            try {{
+                await crypto.subtle.sign("RSASSA-PKCS1-v1_5", md5Priv, msg);
+            }} catch (e) {{
+                md5SignRejected = true;
+            }}
+            var md5VerifyRejected = false;
+            try {{
+                await crypto.subtle.verify("RSASSA-PKCS1-v1_5", md5Pub, new Uint8Array(128), msg);
+            }} catch (e) {{
+                md5VerifyRejected = true;
+            }}
+
+            // Direct bridge rejects unsupported RSA-SHA-224 in both sign and verify.
+            var sha224SignRejected = false;
+            try {{
+                __crypto_sign_hex("RSA-SHA-224", "00", "01");
+            }} catch (e) {{
+                sha224SignRejected = true;
+            }}
+            var sha224VerifyRejected = false;
+            try {{
+                __crypto_verify_hex("RSA-SHA-224", "00", "00", "01");
+            }} catch (e) {{
+                sha224VerifyRejected = true;
+            }}
+
+            return [{{
+                title: JSON.stringify({{
+                    directEmptyCount: directEmptyCount,
+                    subtleRejectedCount: subtleRejectedCount,
+                    hasAllPrivateJwkFields: !!(exportedJwk.n && exportedJwk.e && exportedJwk.d && exportedJwk.p && exportedJwk.q && exportedJwk.dp && exportedJwk.dq && exportedJwk.qi),
+                    rtOk: rtOk,
+                    hashResults: hashResults,
+                    importMissingHashRejectedCount: importMissingHashRejectedCount,
+                    signEmptyHashRejected: signEmptyHashRejected,
+                    md5SignRejected: md5SignRejected,
+                    md5VerifyRejected: md5VerifyRejected,
+                    sha224SignRejected: sha224SignRejected,
+                    sha224VerifyRejected: sha224VerifyRejected
+                }}),
+                url: "https://example.test/rsa-regression"
+            }}];
+        }};
+        "#
+    );
+
+    let res = rt
+        .execute_plugin(
+            "rsa-regression",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["directEmptyCount"], json!(4));
+    assert_eq!(v["subtleRejectedCount"], json!(4));
+    assert_eq!(v["hasAllPrivateJwkFields"], json!(true));
+    assert_eq!(v["rtOk"], json!(true));
+    assert_eq!(v["hashResults"]["SHA-1"], json!({ "selfOk": true, "cross256": false }));
+    assert_eq!(v["hashResults"]["SHA-256"], json!({ "selfOk": true, "cross256": null }));
+    assert_eq!(v["hashResults"]["SHA-384"], json!({ "selfOk": true, "cross256": false }));
+    assert_eq!(v["hashResults"]["SHA-512"], json!({ "selfOk": true, "cross256": false }));
+    assert_eq!(v["importMissingHashRejectedCount"], json!(4));
+    assert_eq!(v["signEmptyHashRejected"], json!(true));
+    assert_eq!(v["md5SignRejected"], json!(true));
+    assert_eq!(v["md5VerifyRejected"], json!(true));
+    assert_eq!(v["sha224SignRejected"], json!(true));
+    assert_eq!(v["sha224VerifyRejected"], json!(true));
+}

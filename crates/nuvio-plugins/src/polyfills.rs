@@ -732,6 +732,13 @@ function __normalizeHashName(hash) {
     if (name === 'SHA1' || name === 'SHA256' || name === 'SHA384' || name === 'SHA512' || name === 'MD5') return name;
     throw new Error('Unsupported hash algorithm: ' + name);
 }
+function __normalizeExplicitHashName(hash) {
+    var name = hash && typeof hash === 'object' ? hash.name : hash;
+    if (name === undefined || name === null || String(name).trim() === '') {
+        throw new Error('Missing hash algorithm');
+    }
+    return __normalizeHashName(name);
+}
 function __normalizeAlgorithmName(algo) {
     var name = algo && algo.name ? algo.name : algo;
     name = String(name || '').toUpperCase();
@@ -975,13 +982,17 @@ function __webCryptoAlgorithm(algo) {
     var out = { name: name };
     if (algo && typeof algo === 'object' && algo.length) out.length = algo.length;
     if (algo && typeof algo === 'object' && algo.namedCurve) out.namedCurve = algo.namedCurve;
-    if (algo && typeof algo === 'object' && algo.hash) out.hash = { name: __normalizeHashName(algo.hash) };
+    if (algo && typeof algo === 'object' && algo.hash !== undefined) out.hash = { name: __normalizeExplicitHashName(algo.hash) };
     return out;
 }
 function __signatureAlgorithmName(algo, key) {
     var name = __normalizeAlgorithmName(algo || (key && key.algorithm));
-    var hash = algo && algo.hash ? __normalizeHashName(algo.hash) : (key && key.algorithm && key.algorithm.hash ? key.algorithm.hash.name : 'SHA256');
-    if (name === 'RSASSA-PKCS1-V1_5') return 'RSASSA-PKCS1-V1_5-' + hash;
+    var hasExplicitHash = algo && typeof algo === 'object' && algo.hash !== undefined;
+    if (name === 'RSASSA-PKCS1-V1_5') {
+        var rsaHashSource = hasExplicitHash ? algo.hash : (key && key.algorithm ? key.algorithm.hash : null);
+        return 'RSASSA-PKCS1-V1_5-' + __normalizeExplicitHashName(rsaHashSource);
+    }
+    var hash = hasExplicitHash ? __normalizeExplicitHashName(algo.hash) : (key && key.algorithm && key.algorithm.hash ? key.algorithm.hash.name : 'SHA256');
     if (name === 'ECDSA') return 'ECDSA-' + hash;
     return name;
 }
@@ -993,6 +1004,9 @@ globalThis.crypto = {
         importKey: async function(fmt, data, algo, extractable, usages) {
             fmt = String(fmt || 'raw').toLowerCase();
             var algorithm = __webCryptoAlgorithm(algo || {});
+            if (algorithm.name === 'RSASSA-PKCS1-V1_5' && (!algorithm.hash || !algorithm.hash.name)) {
+                throw new Error('RSASSA-PKCS1-v1_5 requires a hash algorithm');
+            }
             if (fmt === 'jwk') {
                 var parsed = __crypto_jwk_to_key_hex(JSON.stringify(data || {}), algorithm.name);
                 if (!parsed) throw new Error('Invalid or unsupported JWK');

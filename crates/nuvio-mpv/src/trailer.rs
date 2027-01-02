@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use nuvio_core::{AppError, build_http_client};
+use nuvio_core::{AppError, build_http_client, read_bounded_bytes, read_bounded_text};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,9 @@ pub const TRAILER_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const TRAILER_CACHE_CAPACITY: usize = 64;
 pub const TRAILER_IDLE_REAP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MN_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+pub const MAX_TRAILER_WATCH_HTML_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TRAILER_PLAYER_JSON_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_YOUTUBE_BASE_URL: &str = "https://www.youtube.com";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InnerTubeClient {
@@ -296,6 +299,9 @@ pub struct TrailerExtractor {
     client: reqwest::Client,
     cache: Mutex<LruCache<String, CachedTrailer>>,
     ttl: Duration,
+    base_url: String,
+    max_watch_html_bytes: usize,
+    max_player_json_bytes: usize,
 }
 
 impl TrailerExtractor {
@@ -305,11 +311,35 @@ impl TrailerExtractor {
     }
 
     pub fn with_http_client(client: reqwest::Client) -> Self {
+        Self::with_http_client_and_base_url(client, DEFAULT_YOUTUBE_BASE_URL)
+    }
+
+    pub fn with_http_client_and_base_url(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self::with_http_client_config(
+            client,
+            base_url,
+            MAX_TRAILER_WATCH_HTML_BYTES,
+            MAX_TRAILER_PLAYER_JSON_BYTES,
+        )
+    }
+
+    fn with_http_client_config(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+        max_watch_html_bytes: usize,
+        max_player_json_bytes: usize,
+    ) -> Self {
         let cap = NonZeroUsize::new(TRAILER_CACHE_CAPACITY).unwrap();
         Self {
             client,
             cache: Mutex::new(LruCache::new(cap)),
             ttl: TRAILER_CACHE_TTL,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            max_watch_html_bytes,
+            max_player_json_bytes,
         }
     }
 
@@ -347,17 +377,18 @@ impl TrailerExtractor {
         }
 
         let work = async {
-            let watch_url = format!("https://www.youtube.com/watch?v={video_id}&hl=en");
-            let html = self
+            let watch_url = format!("{}/watch?v={video_id}&hl=en", self.base_url);
+            let resp = self
                 .client
                 .get(&watch_url)
                 .timeout(TRAILER_REQUEST_TIMEOUT)
                 .send()
                 .await
-                .map_err(|e| AppError::Network(format!("watch page failed: {e}")))?
-                .text()
-                .await
-                .map_err(|e| AppError::Network(format!("watch body failed: {e}")))?;
+                .map_err(|e| AppError::Network(format!("watch page failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!("watch page HTTP {}", resp.status())));
+            }
+            let html = read_bounded_text(resp, self.max_watch_html_bytes).await?;
 
             let (api_key, visitor_data) = parse_watch_config(&html)
                 .ok_or_else(|| AppError::NotFound("INNERTUBE_API_KEY not found".to_owned()))?;
@@ -366,16 +397,21 @@ impl TrailerExtractor {
             let mut best_audio: Option<(i64, String)> = None;
             let mut best_prog: Option<(i64, String, String)> = None;
             let mut best_hls: Option<String> = None;
+            let mut last_err: Option<AppError> = None;
 
             for client in &INNERTUBE_CLIENTS {
                 if cancel.is_cancelled() {
                     return Err(AppError::Network("trailer extraction cancelled".to_owned()));
                 }
-                let Ok(json) = self
+                let json = match self
                     .fetch_player_response(&api_key, &video_id, client, visitor_data.as_deref())
                     .await
-                else {
-                    continue;
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
                 };
                 let Some(sd) = json.get("streamingData") else {
                     continue;
@@ -469,6 +505,8 @@ impl TrailerExtractor {
                     headers: HashMap::new(),
                     mode,
                 }
+            } else if let Some(err) = last_err {
+                return Err(err);
             } else {
                 return Err(AppError::NotFound("no playable trailer streams found".to_owned()));
             };
@@ -492,7 +530,7 @@ impl TrailerExtractor {
         client: &InnerTubeClient,
         visitor_data: Option<&str>,
     ) -> Result<serde_json::Value, AppError> {
-        let mut endpoint = Url::parse("https://www.youtube.com/youtubei/v1/player")
+        let mut endpoint = Url::parse(&format!("{}/youtubei/v1/player", self.base_url))
             .map_err(|e| AppError::InvalidArgument(e.to_string()))?;
         endpoint.query_pairs_mut().append_pair("key", api_key);
 
@@ -523,7 +561,7 @@ impl TrailerExtractor {
             .client
             .post(endpoint)
             .timeout(TRAILER_REQUEST_TIMEOUT)
-            .header("origin", "https://www.youtube.com")
+            .header("origin", DEFAULT_YOUTUBE_BASE_URL)
             .header("x-youtube-client-name", client.id)
             .header("x-youtube-client-version", client.version)
             .header("user-agent", client.user_agent)
@@ -531,12 +569,18 @@ impl TrailerExtractor {
         if let Some(vd) = visitor_data {
             req = req.header("x-goog-visitor-id", vd);
         }
-        req.send()
+        let resp = req
+            .send()
             .await
-            .map_err(|e| AppError::Network(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| AppError::Network(e.to_string()))
+            .map_err(|e| AppError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!(
+                "player response HTTP {}",
+                resp.status()
+            )));
+        }
+        let raw = read_bounded_bytes(resp, self.max_player_json_bytes).await?;
+        serde_json::from_slice(&raw).map_err(|e| AppError::Network(e.to_string()))
     }
 }
 
@@ -852,5 +896,456 @@ impl Default for TrailerEngine {
 impl Drop for TrailerEngine {
     fn drop(&mut self) {
         self.force_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[derive(Clone)]
+    enum MockBody {
+        Fixed { status: u16, content_type: &'static str, body: Vec<u8> },
+        ChunkedStream {
+            content_type: &'static str,
+            chunk_size: usize,
+            chunk_count: usize,
+            chunk_delay: Duration,
+            bytes_sent: Arc<AtomicUsize>,
+        },
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 1024];
+        loop {
+            let Ok(n) = socket.read(&mut tmp).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_text = String::from_utf8_lossy(&buf[..pos]);
+                let content_len = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let needed = pos + 4 + content_len;
+                while buf.len() < needed {
+                    let Ok(m) = socket.read(&mut tmp).await else {
+                        break;
+                    };
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..m]);
+                }
+                break;
+            }
+            if buf.len() >= 16 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn spawn_mock_youtube_server<F>(route: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> MockBody + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        let route = Arc::new(route);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let route = Arc::clone(&route);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut socket).await;
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match route(path) {
+                        MockBody::Fixed {
+                            status,
+                            content_type,
+                            body,
+                        } => {
+                            let head = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                        }
+                        MockBody::ChunkedStream {
+                            content_type,
+                            chunk_size,
+                            chunk_count,
+                            chunk_delay,
+                            bytes_sent,
+                        } => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                            );
+                            if socket.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let payload = vec![b'A'; chunk_size];
+                            let frame_head = format!("{chunk_size:x}\r\n");
+                            for _ in 0..chunk_count {
+                                if socket.write_all(frame_head.as_bytes()).await.is_err()
+                                    || socket.write_all(&payload).await.is_err()
+                                    || socket.write_all(b"\r\n").await.is_err()
+                                {
+                                    return;
+                                }
+                                bytes_sent.fetch_add(chunk_size, Ordering::SeqCst);
+                                if !chunk_delay.is_zero() {
+                                    tokio::time::sleep(chunk_delay).await;
+                                }
+                            }
+                            let _ = socket.write_all(b"0\r\n\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    fn test_client() -> reqwest::Client {
+        build_http_client(true, Duration::from_secs(5)).expect("build test client")
+    }
+
+    #[tokio::test]
+    async fn watch_html_content_length_over_limit_rejected() {
+        let limit = 256usize;
+        let oversized = vec![b'x'; limit + 1024];
+        let body_clone = oversized.clone();
+        let (base_url, server) = spawn_mock_youtube_server(move |_| MockBody::Fixed {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: body_clone.clone(),
+        })
+        .await;
+
+        let extractor =
+            TrailerExtractor::with_http_client_config(test_client(), base_url, limit, 4096);
+        let err = extractor
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("oversized Content-Length watch HTML must fail");
+        match err {
+            AppError::Network(msg) => assert!(
+                msg.contains(&limit.to_string()),
+                "expected limit in error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_html_chunked_stream_over_limit_aborts_promptly() {
+        let limit = 1024usize;
+        let chunk_size = 16 * 1024;
+        let chunk_count = 256usize; // 4 MiB total
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let sent_srv = Arc::clone(&bytes_sent);
+
+        let (base_url, server) = spawn_mock_youtube_server(move |_| MockBody::ChunkedStream {
+            content_type: "text/html; charset=utf-8",
+            chunk_size,
+            chunk_count,
+            chunk_delay: Duration::from_millis(2),
+            bytes_sent: Arc::clone(&sent_srv),
+        })
+        .await;
+
+        let extractor =
+            TrailerExtractor::with_http_client_config(test_client(), base_url, limit, 4096);
+        let start = Instant::now();
+        let err = extractor
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("oversized chunked watch HTML must fail");
+        let elapsed = start.elapsed();
+
+        match err {
+            AppError::Network(msg) => assert!(
+                msg.contains(&limit.to_string()),
+                "expected limit in error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        assert!(elapsed < Duration::from_secs(2), "stream abort took {elapsed:?}");
+        let sent = bytes_sent.load(Ordering::SeqCst);
+        let total = chunk_size * chunk_count;
+        assert!(
+            sent < total / 4,
+            "expected prompt stream abort well before full body: sent {sent} of {total}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn player_json_over_limit_rejected_for_content_length_and_chunked() {
+        let json_limit = 256usize;
+        let watch_html = br#"<html><script>var cfg={"INNERTUBE_API_KEY":"TEST_KEY","VISITOR_DATA":"VD"};</script></html>"#.to_vec();
+        let oversized_json = format!(r#"{{"pad":"{}"}}"#, "z".repeat(json_limit + 512)).into_bytes();
+
+        // 1. Fixed Content-Length > limit
+        let w1 = watch_html.clone();
+        let j1 = oversized_json.clone();
+        let (base_url_fixed, server_fixed) = spawn_mock_youtube_server(move |path| {
+            if path.starts_with("/watch") {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "text/html",
+                    body: w1.clone(),
+                }
+            } else {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "application/json",
+                    body: j1.clone(),
+                }
+            }
+        })
+        .await;
+
+        let extractor_fixed =
+            TrailerExtractor::with_http_client_config(test_client(), base_url_fixed, 4096, json_limit);
+        let err_fixed = extractor_fixed
+            .fetch_player_response("TEST_KEY", "dQw4w9WgXcQ", &INNERTUBE_CLIENTS[0], Some("VD"))
+            .await
+            .expect_err("oversized Content-Length player JSON must fail");
+        match err_fixed {
+            AppError::Network(msg) => assert!(
+                msg.contains(&json_limit.to_string()),
+                "expected limit in error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        let extract_err_fixed = extractor_fixed
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("extract must fail cleanly when all player responses exceed limit");
+        match extract_err_fixed {
+            AppError::Network(msg) => assert!(
+                msg.contains(&json_limit.to_string()),
+                "expected limit in extract error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network from extract, got {other:?}"),
+        }
+        server_fixed.abort();
+
+        // 2. Chunked stream without Content-Length
+        let chunk_size = 16 * 1024;
+        let chunk_count = 256usize; // 4 MiB total
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let sent_srv = Arc::clone(&bytes_sent);
+        let w2 = watch_html;
+        let (base_url_chunked, server_chunked) = spawn_mock_youtube_server(move |path| {
+            if path.starts_with("/watch") {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "text/html",
+                    body: w2.clone(),
+                }
+            } else {
+                MockBody::ChunkedStream {
+                    content_type: "application/json",
+                    chunk_size,
+                    chunk_count,
+                    chunk_delay: Duration::from_millis(2),
+                    bytes_sent: Arc::clone(&sent_srv),
+                }
+            }
+        })
+        .await;
+
+        let extractor_chunked = TrailerExtractor::with_http_client_config(
+            test_client(),
+            base_url_chunked,
+            4096,
+            json_limit,
+        );
+        let err_chunked = extractor_chunked
+            .fetch_player_response("TEST_KEY", "dQw4w9WgXcQ", &INNERTUBE_CLIENTS[0], Some("VD"))
+            .await
+            .expect_err("oversized chunked player JSON must fail");
+        match err_chunked {
+            AppError::Network(msg) => assert!(
+                msg.contains(&json_limit.to_string()),
+                "expected limit in error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        let sent = bytes_sent.load(Ordering::SeqCst);
+        let total = chunk_size * chunk_count;
+        assert!(
+            sent < total / 4,
+            "expected prompt chunked JSON abort: sent {sent} of {total}"
+        );
+        let extract_err_chunked = extractor_chunked
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("extract must fail cleanly on oversized chunked player JSON");
+        match extract_err_chunked {
+            AppError::Network(msg) => assert!(
+                msg.contains(&json_limit.to_string()),
+                "expected limit in extract chunked error message, got: {msg}"
+            ),
+            other => panic!("expected AppError::Network from extract, got {other:?}"),
+        }
+        server_chunked.abort();
+    }
+
+    #[tokio::test]
+    async fn valid_within_limit_watch_and_player_json_extracts_trailer_source() {
+        let watch_html = br#"<html><script>var cfg={"INNERTUBE_API_KEY":"TEST_KEY","VISITOR_DATA":"VD"};</script></html>"#.to_vec();
+        let player_json = serde_json::json!({
+            "streamingData": {
+                "hlsManifestUrl": "https://cdn.example.test/trailer.m3u8"
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        let (base_url, server) = spawn_mock_youtube_server(move |path| {
+            if path.starts_with("/watch") {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "text/html; charset=utf-8",
+                    body: watch_html.clone(),
+                }
+            } else {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "application/json",
+                    body: player_json.clone(),
+                }
+            }
+        })
+        .await;
+
+        let extractor =
+            TrailerExtractor::with_http_client_and_base_url(test_client(), format!("{base_url}/"));
+        let source = extractor
+            .extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect("valid within-limit extraction must succeed");
+        assert_eq!(source.video_url, "https://cdn.example.test/trailer.m3u8");
+        assert!(source.is_hls);
+        assert_eq!(source.mode, TrailerMode::Html5Direct);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_html_multi_chunk_crossing_limit_exact_limit_and_http_error_status() {
+        let watch_html = br#"<html><script>var cfg={"INNERTUBE_API_KEY":"TEST_KEY"};</script></html>"#.to_vec();
+        let exact_limit = watch_html.len();
+        let w_exact = watch_html.clone();
+        let (base_exact, srv_exact) = spawn_mock_youtube_server(move |path| {
+            if path.starts_with("/watch") {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "text/html",
+                    body: w_exact.clone(),
+                }
+            } else {
+                MockBody::Fixed {
+                    status: 200,
+                    content_type: "application/json",
+                    body: br#"{"streamingData":{"hlsManifestUrl":"https://cdn.example.test/exact.m3u8"}}"#.to_vec(),
+                }
+            }
+        })
+        .await;
+        let ext_exact =
+            TrailerExtractor::with_http_client_config(test_client(), base_exact, exact_limit, 4096);
+        let ok = ext_exact
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect("exact-limit watch HTML must succeed");
+        assert_eq!(ok.video_url, "https://cdn.example.test/exact.m3u8");
+        srv_exact.abort();
+
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let sent_srv = Arc::clone(&bytes_sent);
+        let (base_multi, srv_multi) = spawn_mock_youtube_server(move |_| MockBody::ChunkedStream {
+            content_type: "text/html",
+            chunk_size: 64,
+            chunk_count: 16,
+            chunk_delay: Duration::from_millis(1),
+            bytes_sent: Arc::clone(&sent_srv),
+        })
+        .await;
+        let ext_multi =
+            TrailerExtractor::with_http_client_config(test_client(), base_multi, 256, 4096);
+        let err_multi = ext_multi
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("multi-chunk stream crossing limit must fail");
+        match err_multi {
+            AppError::Network(msg) => assert!(msg.contains("256"), "unexpected msg: {msg}"),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        assert!(bytes_sent.load(Ordering::SeqCst) < 1024);
+        srv_multi.abort();
+
+        let (base_status, srv_status) = spawn_mock_youtube_server(move |path| {
+            if path.starts_with("/watch") {
+                MockBody::Fixed {
+                    status: 429,
+                    content_type: "text/html",
+                    body: b"rate limited".to_vec(),
+                }
+            } else {
+                MockBody::Fixed {
+                    status: 503,
+                    content_type: "application/json",
+                    body: b"{}".to_vec(),
+                }
+            }
+        })
+        .await;
+        let ext_status =
+            TrailerExtractor::with_http_client_config(test_client(), base_status, 4096, 4096);
+        let err_watch = ext_status
+            .extract("dQw4w9WgXcQ", CancellationToken::new())
+            .await
+            .expect_err("non-2xx watch status must fail");
+        match err_watch {
+            AppError::Network(msg) => assert!(msg.contains("429"), "unexpected msg: {msg}"),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        let err_player = ext_status
+            .fetch_player_response("TEST_KEY", "dQw4w9WgXcQ", &INNERTUBE_CLIENTS[0], None)
+            .await
+            .expect_err("non-2xx player status must fail");
+        match err_player {
+            AppError::Network(msg) => assert!(msg.contains("503"), "unexpected msg: {msg}"),
+            other => panic!("expected AppError::Network, got {other:?}"),
+        }
+        srv_status.abort();
     }
 }

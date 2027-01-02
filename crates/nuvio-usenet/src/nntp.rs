@@ -115,9 +115,13 @@ where
         if byte[0] == b'\n' {
             break;
         }
-        if buf.len() < MAX_NNTP_LINE {
-            buf.push(byte[0]);
+        if buf.len() >= MAX_NNTP_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("NNTP response line exceeds {MAX_NNTP_LINE}-byte limit"),
+            ));
         }
+        buf.push(byte[0]);
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -686,9 +690,94 @@ impl TunePlan {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::IpAddr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
-    use super::{is_nntp_ip_allowed, parse_reply_code};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    use super::{MAX_NNTP_LINE, is_nntp_ip_allowed, parse_reply_code, read_line_unbuffered};
+
+    struct EndlessByteReader {
+        byte: u8,
+        reads: usize,
+        bytes: usize,
+    }
+
+    impl AsyncRead for EndlessByteReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads += 1;
+            let len = buf.remaining();
+            if len > 0 {
+                let slice = vec![self.byte; len];
+                buf.put_slice(&slice);
+                self.bytes += len;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_line_unbuffered_rejects_endless_non_newline_stream_within_limit() {
+        let mut reader = EndlessByteReader {
+            byte: b'A',
+            reads: 0,
+            bytes: 0,
+        };
+        let err = read_line_unbuffered(&mut reader).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(reader.reads <= MAX_NNTP_LINE + 1);
+        assert!(reader.bytes <= MAX_NNTP_LINE + 1);
+    }
+
+    #[tokio::test]
+    async fn read_line_unbuffered_rejects_oversized_crlf_line() {
+        let mut raw = vec![b'A'; MAX_NNTP_LINE + 50];
+        raw.extend_from_slice(b"\r\n");
+        let mut slice: &[u8] = &raw;
+        let err = read_line_unbuffered(&mut slice).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(slice.len(), 51, "must stop reading at byte MAX_NNTP_LINE + 1");
+    }
+
+    #[tokio::test]
+    async fn read_line_unbuffered_accepts_boundary_valid_lines() {
+        let mut lf_line = vec![b'A'; MAX_NNTP_LINE];
+        lf_line.push(b'\n');
+        let mut lf_slice: &[u8] = &lf_line;
+        assert_eq!(
+            read_line_unbuffered(&mut lf_slice).await.unwrap(),
+            Some("A".repeat(MAX_NNTP_LINE))
+        );
+
+        let mut crlf_line = vec![b'B'; MAX_NNTP_LINE - 1];
+        crlf_line.extend_from_slice(b"\r\n");
+        let mut crlf_slice: &[u8] = &crlf_line;
+        assert_eq!(
+            read_line_unbuffered(&mut crlf_slice).await.unwrap(),
+            Some("B".repeat(MAX_NNTP_LINE - 1))
+        );
+
+        let mut max_crlf_line = vec![b'C'; MAX_NNTP_LINE];
+        max_crlf_line.extend_from_slice(b"\r\n");
+        let mut max_crlf_slice: &[u8] = &max_crlf_line;
+        assert_eq!(
+            read_line_unbuffered(&mut max_crlf_slice).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let eof_line = vec![b'D'; MAX_NNTP_LINE];
+        let mut eof_slice: &[u8] = &eof_line;
+        assert_eq!(
+            read_line_unbuffered(&mut eof_slice).await.unwrap(),
+            Some("D".repeat(MAX_NNTP_LINE))
+        );
+    }
 
     #[test]
     fn parse_reply_code_handles_multibyte_utf8_without_panic() {

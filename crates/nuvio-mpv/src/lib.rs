@@ -44,7 +44,8 @@ pub use player::{
 };
 pub use trailer::{
     INNERTUBE_CLIENTS, InnerTubeClient, LetterboxBars, LetterboxDetector, LetterboxTracker,
-    MN_PROBE_TIMEOUT, TRAILER_CACHE_CAPACITY, TRAILER_CACHE_TTL, TRAILER_IDLE_REAP_TIMEOUT,
+    MAX_TRAILER_PLAYER_JSON_BYTES, MAX_TRAILER_WATCH_HTML_BYTES, MN_PROBE_TIMEOUT,
+    TRAILER_CACHE_CAPACITY, TRAILER_CACHE_TTL, TRAILER_IDLE_REAP_TIMEOUT,
     TRAILER_REQUEST_TIMEOUT, TRAILER_TOTAL_TIMEOUT, TrailerBackend, TrailerEngine,
     TrailerEngineStats, TrailerExtractor, TrailerMode, TrailerSource, build_mn_alternate_urls,
     choose_trailer_mode, extract_youtube_video_id, probe_best_stream_url,
