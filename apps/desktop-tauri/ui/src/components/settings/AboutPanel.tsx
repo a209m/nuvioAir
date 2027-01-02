@@ -263,7 +263,7 @@ export function AboutPanel(props: AboutPanelProps) {
             <bdi dir="ltr">nuvioAir · Made with ♥</bdi>
           </p>
           <p class={styles.aboutFooterMeta}>
-            <bdi dir="ltr">Version {updateInfo()?.current_version ?? props.appVersion ?? "0.1.8"}</bdi>
+            <bdi dir="ltr">Version {updateInfo()?.current_version ?? props.appVersion ?? "0.1.9"}</bdi>
           </p>
           <p class={styles.aboutFooterMeta}>
             <bdi dir="ltr">Based on Nuvio 1.1.0-beta.10</bdi>

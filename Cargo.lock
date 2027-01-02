@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-app"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "hex",
@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-autosync"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "flate2",
  "hex",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-catalog"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "lru",
@@ -3351,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-cloud"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3399,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-daemon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "dispatch2",
  "gtk",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-desktop-tauri"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "block2",
  "libc",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-mpv"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "libloading 0.8.9",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-os"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-p2p"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "libloading 0.8.9",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-plugins"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-streams"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "nuvio-usenet"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "nuvio-core",
