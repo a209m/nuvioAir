@@ -29,6 +29,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.6" date="2027-01-02">
+      <description>
+        <p>Resolve desktop UI, playback, sync, streams, and Watch Party RPC and synchronization issues.</p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-12-30">
       <description>
         <p>Rotate Ed25519 signing keys, embed verified nuvio-engine P2P pack signatures, and add dev build size tooling.</p>
