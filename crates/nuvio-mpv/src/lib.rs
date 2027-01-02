@@ -22,7 +22,7 @@ pub use external_players::{
     MpvIpcParser, VLC_DEFAULT_POLL_INTERVAL, VlcTelnetParser, build_launch_plan,
     discover_players, generate_mpv_ipc_endpoint, monitor_mpv_ipc, monitor_mpv_stream,
     monitor_vlc_telnet, mpv_observe_commands, parse_desktop_exec_program, random_nonce_hex,
-    strip_control_chars, validate_external_media_url,
+    is_disallowed_script_executable, strip_control_chars, validate_external_media_url,
 };
 pub use options::{
     ClearKeyLavfOptions, EndFileErrorKind, MAX_HTTP_HEADER_LINE_BYTES, MAX_HTTP_HEADERS,

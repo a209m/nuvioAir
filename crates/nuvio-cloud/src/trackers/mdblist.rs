@@ -1,10 +1,11 @@
 //! MDBList tracker sync, scrobble v2 (`app_name = "NuvioMobile"`), watchlist/history/ratings,
 //! and 30-day persisted scrobble journal in SQLite `local_caches` (auto-pruned on write & load).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nuvio_core::{
     AppStorage, DEFAULT_REQUEST_TIMEOUT, MDBLIST_SCROBBLE_APP_NAME, build_http_client,
@@ -29,6 +30,9 @@ pub const MDBLIST_DEFAULT_BASE_URL: &str = "https://api.mdblist.com";
 pub const MDBLIST_JOURNAL_RETENTION_DAYS: i64 = 30;
 pub const MDBLIST_JOURNAL_RETENTION_MS: i64 = MDBLIST_JOURNAL_RETENTION_DAYS * 24 * 3600 * 1_000;
 pub const MDBLIST_JOURNAL_CACHE_NS: &str = "mdblist_scrobble_journal";
+pub const MAX_MDBLIST_JOURNAL_ENTRIES: usize = 500;
+const MDBLIST_REFRESH_MARGIN_MS: i64 = 60_000;
+const MDBLIST_MAX_EXPIRES_IN_SECS: i64 = 365 * 86_400;
 
 pub fn mdblist_auth_vault_key(profile_id: i64) -> String {
     format!("p{profile_id}:tracker:mdblist:auth")
@@ -39,6 +43,7 @@ pub struct MdbListConfig {
     pub base_url: String,
     pub app_version: String,
     pub watched_threshold_percent: i32,
+    pub client_id: Option<String>,
 }
 
 impl MdbListConfig {
@@ -47,11 +52,18 @@ impl MdbListConfig {
             base_url: MDBLIST_DEFAULT_BASE_URL.to_owned(),
             app_version: nuvio_core::AppVersionPolicy::VERSION_NAME.to_owned(),
             watched_threshold_percent: TRACKER_COMPLETION_PERCENT as i32,
+            client_id: None,
         }
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_owned();
+        self
+    }
+
+    pub fn with_client_id(mut self, client_id: impl Into<String>) -> Self {
+        let trimmed = client_id.into().trim().to_owned();
+        self.client_id = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 }
@@ -77,6 +89,15 @@ pub struct MdbListAuthTokens {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at_epoch_ms: Option<i64>,
+}
+
+impl MdbListAuthTokens {
+    pub fn needs_refresh(&self, now_ms: i64) -> bool {
+        self.expires_at_epoch_ms
+            .is_some_and(|exp| exp.saturating_sub(now_ms) <= MDBLIST_REFRESH_MARGIN_MS)
+    }
 }
 
 impl fmt::Debug for MdbListAuthTokens {
@@ -87,6 +108,7 @@ impl fmt::Debug for MdbListAuthTokens {
                 "refresh_token",
                 &self.refresh_token.as_deref().map(redact_token),
             )
+            .field("expires_at_epoch_ms", &self.expires_at_epoch_ms)
             .finish()
     }
 }
@@ -107,6 +129,7 @@ pub struct MdbListClient {
     config: MdbListConfig,
     http: Client,
     storage: Arc<AppStorage>,
+    refresh_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     journal_mutex: tokio::sync::Mutex<()>,
     clock: TrackerClock,
 }
@@ -122,6 +145,7 @@ impl MdbListClient {
             config,
             http,
             storage,
+            refresh_locks: Mutex::new(HashMap::new()),
             journal_mutex: tokio::sync::Mutex::new(()),
             clock: system_clock(),
         }
@@ -279,7 +303,7 @@ impl MdbListClient {
         Ok(entries)
     }
 
-    /// Appends a journal entry and prunes anything older than 30 days before persisting.
+    /// Appends a journal entry and prunes anything older than 30 days or past the entry cap.
     pub async fn append_journal_entry(
         &self,
         profile_id: i64,
@@ -290,6 +314,10 @@ impl MdbListClient {
         let mut entries = self.load_journal_locked(profile_id).await?;
         entries.push(entry);
         prune_expired_journal(&mut entries, now_ms);
+        if entries.len() > MAX_MDBLIST_JOURNAL_ENTRIES {
+            let excess = entries.len() - MAX_MDBLIST_JOURNAL_ENTRIES;
+            entries.drain(..excess);
+        }
         self.persist_journal(profile_id, &entries, now_ms).await?;
         Ok(entries)
     }
@@ -313,6 +341,95 @@ impl MdbListClient {
         .await
     }
 
+    pub async fn refresh_token(&self, profile_id: i64) -> Result<MdbListAuthTokens, TrackerError> {
+        let initial = self.load_tokens(profile_id).await?;
+        let profile_lock = {
+            let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(locks.entry(profile_id).or_default())
+        };
+        let _refresh_guard = profile_lock.lock().await;
+        let current = self
+            .load_tokens(profile_id)
+            .await?
+            .ok_or(TrackerError::NotAuthenticated)?;
+        if let Some(prev) = initial.as_ref()
+            && (current.access_token != prev.access_token
+                || current.refresh_token != prev.refresh_token)
+        {
+            return Ok(current);
+        }
+        let refresh_tok = current
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(TrackerError::Unauthorized)?;
+        let client_id = self
+            .config
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(TrackerError::Unauthorized)?;
+        let url = format!("{}/oauth/token/", self.config.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .header("Accept", "application/json")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_tok),
+                ("client_id", client_id),
+            ])
+            .send()
+            .await
+            .map_err(|e| TrackerError::Network(e.to_string()))?;
+        let status = resp.status();
+        let bytes = read_bounded_bytes(resp, TRACKER_RESPONSE_MAX_BYTES).await?;
+        if !status.is_success() {
+            let err_code = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+            if matches!(err_code.as_deref(), Some("invalid_grant") | Some("invalid_token")) {
+                let _ = self.clear_tokens(profile_id).await;
+                return Err(TrackerError::Unauthorized);
+            }
+            return Err(TrackerError::Http {
+                status: status.as_u16(),
+                message: err_code.unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
+            });
+        }
+        let raw: Value =
+            serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))?;
+        let access_token = raw
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| TrackerError::Decode("missing access_token in MDBList refresh".to_owned()))?;
+        let next_refresh = raw
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| current.refresh_token.clone());
+        let now_ms = (self.clock)();
+        let expires_at_epoch_ms = raw
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .filter(|&s| s > 0)
+            .map(|secs| now_ms.saturating_add(secs.min(MDBLIST_MAX_EXPIRES_IN_SECS).saturating_mul(1_000)));
+        let tokens = MdbListAuthTokens {
+            access_token,
+            refresh_token: next_refresh,
+            expires_at_epoch_ms,
+        };
+        self.save_tokens(profile_id, &tokens).await?;
+        Ok(tokens)
+    }
+
     async fn request_json(
         &self,
         profile_id: i64,
@@ -321,37 +438,59 @@ impl MdbListClient {
         body: Option<&Value>,
         conflict_is_soft_success: bool,
     ) -> Result<(bool, Value), TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
+        let mut token = self.require_access_token(profile_id).await?;
         let url = format!("{}{path_and_query}", self.config.base_url);
-        let mut req = self
-            .http
-            .request(method, url)
-            .header("Accept", "application/json")
-            .bearer_auth(&token);
-        if let Some(payload) = body {
-            req = req.json(payload);
+        for attempt in 0..2 {
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .header("Accept", "application/json")
+                .bearer_auth(&token);
+            if let Some(payload) = body {
+                req = req.json(payload);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| TrackerError::Network(e.to_string()))?;
+            let status = resp.status();
+            let bytes = read_bounded_bytes(resp, TRACKER_RESPONSE_MAX_BYTES).await?;
+            if status == StatusCode::UNAUTHORIZED {
+                if attempt == 0 {
+                    let current = self.load_tokens(profile_id).await?;
+                    if let Some(ref cur) = current
+                        && !cur.access_token.trim().is_empty()
+                        && cur.access_token != token
+                    {
+                        token = cur.access_token.clone();
+                        continue;
+                    }
+                    if current
+                        .as_ref()
+                        .and_then(|c| c.refresh_token.as_deref())
+                        .is_some_and(|r| !r.trim().is_empty())
+                        && self.config.client_id.is_some()
+                    {
+                        token = self.refresh_token(profile_id).await?.access_token;
+                        continue;
+                    }
+                }
+                return Err(TrackerError::Unauthorized);
+            }
+            if status.is_success() || (status == StatusCode::CONFLICT && conflict_is_soft_success) {
+                let value = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))?
+                };
+                return Ok((status == StatusCode::CONFLICT, value));
+            }
+            return Err(TrackerError::Http {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            });
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| TrackerError::Network(e.to_string()))?;
-        let status = resp.status();
-        let bytes = read_bounded_bytes(resp, TRACKER_RESPONSE_MAX_BYTES).await?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(TrackerError::Unauthorized);
-        }
-        if status.is_success() || (status == StatusCode::CONFLICT && conflict_is_soft_success) {
-            let value = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))?
-            };
-            return Ok((status == StatusCode::CONFLICT, value));
-        }
-        Err(TrackerError::Http {
-            status: status.as_u16(),
-            message: String::from_utf8_lossy(&bytes).into_owned(),
-        })
+        Err(TrackerError::Unauthorized)
     }
 
     async fn require_access_token(&self, profile_id: i64) -> Result<String, TrackerError> {
@@ -361,6 +500,15 @@ impl MdbListClient {
             .ok_or(TrackerError::NotAuthenticated)?;
         if tokens.access_token.trim().is_empty() {
             return Err(TrackerError::NotAuthenticated);
+        }
+        if tokens
+            .refresh_token
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+            && self.config.client_id.is_some()
+            && tokens.needs_refresh((self.clock)())
+        {
+            return Ok(self.refresh_token(profile_id).await?.access_token);
         }
         Ok(tokens.access_token)
     }

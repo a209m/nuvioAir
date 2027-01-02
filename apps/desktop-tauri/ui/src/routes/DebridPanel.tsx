@@ -23,6 +23,7 @@ import { ipc, normalizeError } from "../core/ipc";
 import {
   formatBytes,
   librarySourcesIpc,
+  reduceDebridPollOutcome,
   safeExternalUrl,
   type CloudLibraryFileDto,
   type CloudLibraryItemDto,
@@ -385,21 +386,24 @@ export function DebridPanel(props: DebridPanelProps) {
         try {
           const poll = await librarySourcesIpc.debridDevicePoll(auth.provider_id, auth.device_code);
           if (!mounted || gen !== pollGen) return;
-          if (poll.status === "authorized" && poll.provider) {
+          const outcome = reduceDebridPollOutcome(poll);
+          if (outcome.kind === "authorized") {
+            const linked = outcome.provider;
             stopPolling();
             setDeviceAuth(null);
-            setProviders((prev) => prev.map((p) => (p.id === poll.provider!.id ? poll.provider! : p)));
-            showToast(`${poll.provider.display_name} linked`);
-          } else if (poll.status === "expired" || poll.status === "failed" || poll.status === "unsupported") {
+            setProviders((prev) => prev.map((p) => (p.id === linked.id ? linked : p)));
+            showToast(`${linked.display_name} linked`);
+          } else if (outcome.kind === "terminal") {
             stopPolling();
             setDeviceAuth(null);
-            setDialogError(poll.error_message ?? `Device authorization ${poll.status}.`);
+            setDialogError(outcome.message);
           } else {
             scheduleNext();
           }
         } catch (err) {
           if (!mounted || gen !== pollGen) return;
           stopPolling();
+          setDeviceAuth(null);
           setDialogError(normalizeError(err));
         }
       };

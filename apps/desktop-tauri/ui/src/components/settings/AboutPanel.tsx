@@ -10,6 +10,7 @@ import {
   IconShield,
 } from "../../core/icons";
 import { ipc, isTauriRuntime, normalizeError } from "../../core/ipc";
+import { safeHttpsUrl } from "../../core/updateDialogHelpers";
 import {
   aboutGetLicenses,
   aboutGetSupporters,
@@ -171,11 +172,14 @@ export function AboutPanel(props: AboutPanelProps) {
   };
 
   const openSafeUrl = (url: string) => {
-    if (!/^https:\/\//i.test(url)) return;
+    const safe = safeHttpsUrl(url);
+    if (!safe) return;
     if (isTauriRuntime()) {
-      void ipc.openExternalUrl(url).catch((err) => setError(normalizeError(err)));
+      void ipc.openExternalUrl(safe).catch((err) => {
+        if (!disposed) setError(normalizeError(err));
+      });
     } else if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(safe, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -347,30 +351,40 @@ export function AboutPanel(props: AboutPanelProps) {
                       >
                         {installingUpdate() ? "Downloading & verifying…" : "Install & Restart"}
                       </button>
-                      <Show when={info().download_url && /^https:\/\//i.test(info().download_url!)}>
-                        <button
-                          type="button"
-                          class={primitiveStyles.btnSecondary}
-                          disabled={installingUpdate()}
-                          onClick={() => openSafeUrl(info().download_url!)}
-                        >
-                          <IconExternalLink size={14} />
-                          Download Manually
-                        </button>
+                      <Show when={safeHttpsUrl(info().download_url)}>
+                        {(safeUrl) => (
+                          <button
+                            type="button"
+                            class={primitiveStyles.btnSecondary}
+                            disabled={installingUpdate()}
+                            onClick={() => openSafeUrl(safeUrl())}
+                          >
+                            <IconExternalLink size={14} />
+                            Download Manually
+                          </button>
+                        )}
                       </Show>
                     </div>
                   </Show>
-                  <Show when={info().available && !info().verified_signature && info().download_url && /^https:\/\//i.test(info().download_url!)}>
-                    <div>
-                      <button
-                        type="button"
-                        class={primitiveStyles.btnSecondary}
-                        onClick={() => openSafeUrl(info().download_url!)}
-                      >
-                        <IconExternalLink size={14} />
-                        Download Update
-                      </button>
-                    </div>
+                  <Show
+                    when={
+                      info().available &&
+                      !info().verified_signature &&
+                      safeHttpsUrl(info().download_url)
+                    }
+                  >
+                    {(safeUrl) => (
+                      <div>
+                        <button
+                          type="button"
+                          class={primitiveStyles.btnSecondary}
+                          onClick={() => openSafeUrl(safeUrl())}
+                        >
+                          <IconExternalLink size={14} />
+                          Download Update
+                        </button>
+                      </div>
+                    )}
                   </Show>
                 </div>
               )}
@@ -469,17 +483,19 @@ export function AboutPanel(props: AboutPanelProps) {
                         </summary>
                         <div class={styles.licenseBody}>
                           <span>{lic.copyright}</span>
-                          <Show when={lic.url && /^https:\/\//i.test(lic.url)}>
-                            <div>
-                              <button
-                                type="button"
-                                class={primitiveStyles.btnSecondary}
-                                onClick={() => openSafeUrl(lic.url)}
-                              >
-                                <IconExternalLink size={12} />
-                                {lic.url}
-                              </button>
-                            </div>
+                          <Show when={safeHttpsUrl(lic.url)}>
+                            {(safeUrl) => (
+                              <div>
+                                <button
+                                  type="button"
+                                  class={primitiveStyles.btnSecondary}
+                                  onClick={() => openSafeUrl(safeUrl())}
+                                >
+                                  <IconExternalLink size={12} />
+                                  {safeUrl()}
+                                </button>
+                              </div>
+                            )}
                           </Show>
                         </div>
                       </details>

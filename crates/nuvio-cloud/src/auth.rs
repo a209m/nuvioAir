@@ -319,7 +319,15 @@ impl AuthRepository {
                 true
             }
             Err(err) if is_jwt_expired_error(&err) => {
-                self.refresh_session(&session.access_token).await.is_ok()
+                match self.refresh_session(&session.access_token).await {
+                    Ok(refreshed) => {
+                        if self.auth_epoch() == start_epoch {
+                            *self.validated_user_id.lock().await = Some(refreshed.user.id);
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
             }
             Err(err) if is_invalid_session_error(&err) => {
                 self.clear_local_session_after_invalidation(start_epoch, err.to_string())

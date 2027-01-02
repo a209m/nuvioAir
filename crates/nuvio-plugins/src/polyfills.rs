@@ -120,6 +120,32 @@ if (typeof globalThis.clearInterval === 'undefined') {
     globalThis.clearInterval = function(id) { delete __plugin_timers[id]; };
 }
 
+// --- DOMException polyfill ---
+if (typeof globalThis.DOMException === 'undefined') {
+    var __DOM_EXCEPTION_CODES = {
+        NotSupportedError: 9,
+        InvalidAccessError: 15,
+        TypeMismatchError: 17,
+        AbortError: 20,
+        QuotaExceededError: 22,
+        TimeoutError: 23
+    };
+    class DOMException extends Error {
+        constructor(message, name) {
+            super(message == null ? '' : String(message));
+            this.name = name == null ? 'Error' : String(name);
+            this.code = __DOM_EXCEPTION_CODES[this.name] || 0;
+        }
+    }
+    DOMException.NOT_SUPPORTED_ERR = 9;
+    DOMException.INVALID_ACCESS_ERR = 15;
+    DOMException.TYPE_MISMATCH_ERR = 17;
+    DOMException.ABORT_ERR = 20;
+    DOMException.QUOTA_EXCEEDED_ERR = 22;
+    DOMException.TIMEOUT_ERR = 23;
+    globalThis.DOMException = DOMException;
+}
+
 // --- AbortController / AbortSignal (wired to Rust CancellationToken, P1-18) ---
 function __make_abort_error(reason) {
     if (reason instanceof Error) return reason;
@@ -973,9 +999,25 @@ function __makeCryptoKey(type, algorithm, extractable, usages, rawBytes) {
         type: type,
         extractable: !!extractable,
         algorithm: algorithm,
-        usages: usages || [],
+        usages: Array.isArray(usages) ? usages.slice() : [],
         _raw: __copyUint8Array(rawBytes)
     };
+}
+function __derivePbkdf2Bits(params, key, len) {
+    if (__normalizeAlgorithmName(params) !== 'PBKDF2') {
+        throw new Error('Only PBKDF2 derivation is supported');
+    }
+    if (!key || !key.algorithm || __normalizeAlgorithmName(key.algorithm) !== 'PBKDF2') {
+        throw new Error('Key algorithm does not match PBKDF2');
+    }
+    var iterations = params && params.iterations !== undefined ? params.iterations : 1000;
+    return __nativePbkdf2Bytes(
+        __toUint8Array(key._raw),
+        __toUint8Array(params.salt),
+        iterations,
+        len,
+        params.hash || 'SHA-256'
+    );
 }
 function __webCryptoAlgorithm(algo) {
     var name = __normalizeAlgorithmName(algo);
@@ -1046,14 +1088,22 @@ globalThis.crypto = {
             return __makeCryptoKey('secret', algorithm, extractable, usages || [], bytes);
         },
         deriveBits: async function(params, key, len) {
-            if (__normalizeAlgorithmName(params) !== 'PBKDF2') throw new Error('Only PBKDF2 deriveBits is supported');
-            return __bytesToArrayBuffer(__nativePbkdf2Bytes(__toUint8Array(key._raw), __toUint8Array(params.salt), params.iterations || 1000, len, params.hash || 'SHA-256'));
+            if (!key || key.type !== 'secret' || !Array.isArray(key.usages) || key.usages.indexOf('deriveBits') === -1) {
+                throw new Error('Key does not support deriveBits usage');
+            }
+            return __bytesToArrayBuffer(__derivePbkdf2Bits(params, key, len));
         },
         deriveKey: async function(params, key, derivedKeyAlgo, extractable, usages) {
+            if (!key || key.type !== 'secret' || !Array.isArray(key.usages) || key.usages.indexOf('deriveKey') === -1) {
+                throw new Error('Key does not support deriveKey usage');
+            }
             var algorithm = __webCryptoAlgorithm(derivedKeyAlgo || {});
+            if (algorithm.name !== 'AES-CBC' && algorithm.name !== 'AES-GCM' && algorithm.name !== 'HMAC') {
+                throw new Error('Unsupported derived key algorithm: ' + algorithm.name);
+            }
             var length = algorithm.length || 256;
-            var raw = await globalThis.crypto.subtle.deriveBits(params, key, length);
-            return __makeCryptoKey('secret', algorithm, extractable, usages || [], new Uint8Array(raw));
+            var raw = __derivePbkdf2Bits(params, key, length);
+            return __makeCryptoKey('secret', algorithm, extractable, usages || [], raw);
         },
         encrypt: async function(params, key, data) {
             var mode = __normalizeAlgorithmName(params);
@@ -1110,9 +1160,23 @@ globalThis.crypto = {
     },
     getRandomValues: function(arr) {
         if (!arr) return arr;
+        if ((typeof Float32Array !== 'undefined' && arr instanceof Float32Array)
+            || (typeof Float64Array !== 'undefined' && arr instanceof Float64Array)
+            || (typeof DataView !== 'undefined' && arr instanceof DataView)) {
+            throw new DOMException('The provided value is not an integer TypedArray.', 'TypeMismatchError');
+        }
         var byteLength = arr.byteLength != undefined ? arr.byteLength : arr.length;
-        if (!byteLength) return arr;
+        if (typeof byteLength !== 'number' || !isFinite(byteLength) || byteLength < 0 || byteLength > 65536) {
+            throw new DOMException(
+                'The ArrayBufferView byte length (' + byteLength + ') exceeds the maximum of 65536 bytes.',
+                'QuotaExceededError'
+            );
+        }
+        if (byteLength === 0) return arr;
         var random = __hexToBytes(__crypto_get_random_values_hex(byteLength));
+        if (random.length !== byteLength) {
+            throw new Error('Failed to generate ' + byteLength + ' random bytes');
+        }
         if (arr.buffer && arr.byteLength != undefined) {
             new Uint8Array(arr.buffer, arr.byteOffset || 0, arr.byteLength).set(random);
         } else {

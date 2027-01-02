@@ -654,7 +654,8 @@ async fn server_discovery_accepts_valid_and_rejects_invalid_documents() {
     .await;
     *url_holder.lock().unwrap() = server.base_url.clone();
 
-    let svc = ServerDiscoveryService::new("https://my-official.supabase.co");
+    let svc = ServerDiscoveryService::new("https://my-official.supabase.co")
+        .with_allow_private_network(true);
     let ok = svc.discover(&format!("{}/ok", server.base_url)).await.unwrap();
     assert!(ok.is_custom);
     assert_eq!(ok.backend_url, server.base_url);
@@ -1201,4 +1202,108 @@ async fn client_auto_refreshes_expired_jwt_and_pin_rejects_http_errors() {
     let _ = client.origin_client_id().await.unwrap();
     auth.switch_server(Some(ServerConfiguration::custom_for_test("http://127.0.0.1:9998", "k2"))).await.unwrap();
     assert!(storage.vault().get_secret(&pin_key).unwrap().is_none());
+}
+
+// =========================================================================
+// H-01: Default-strict SSRF rejection on ServerDiscoveryService
+// =========================================================================
+
+#[tokio::test]
+async fn server_discovery_blocks_ssrf_targets_by_default() {
+    let server = MockHttpServer::start(|_| {
+        MockResp::json(
+            200,
+            json!({
+                "version": 1,
+                "service": "nuvio",
+                "self_hosted": true,
+                "backend_url": "http://127.0.0.1:8000",
+                "publishable_key": "pk_priv",
+                "capabilities": {"email_password_auth": true}
+            }),
+        )
+    })
+    .await;
+
+    let svc = ServerDiscoveryService::new("https://my-official.supabase.co");
+    for bad in [
+        format!("{}/ok", server.base_url),
+        "http://127.0.0.1:54321".to_owned(),
+        "http://localhost:54321".to_owned(),
+        "http://169.254.169.254/latest/meta-data".to_owned(),
+        "http://[::1]:54321".to_owned(),
+        "ftp://1.1.1.1".to_owned(),
+        "https://user:pass@1.1.1.1".to_owned(),
+    ] {
+        let err = svc.discover(&bad).await.expect_err(&format!("expected SSRF block for {bad}"));
+        assert_eq!(err.failure, ServerDiscoveryFailure::InvalidUrl, "url={bad}, err={err:?}");
+    }
+
+    let doc = r#"{"version":1,"service":"nuvio","self_hosted":true,"backend_url":"http://127.0.0.1:8000","publishable_key":"pk","capabilities":{"email_password_auth":true}}"#;
+    let err = svc
+        .parse_document("https://1.1.1.1/.well-known/nuvio", false, doc)
+        .expect_err("expected private backend_url rejection");
+    assert_eq!(err.failure, ServerDiscoveryFailure::InvalidUrl);
+}
+
+// =========================================================================
+// L-15: validate_session caches validated_user_id after expired-JWT refresh
+// =========================================================================
+
+#[tokio::test]
+async fn validate_session_caches_user_id_after_expired_jwt_refresh() {
+    let user_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let u_calls = user_calls.clone();
+    let r_calls = refresh_calls.clone();
+
+    let server = MockHttpServer::start(move |req| {
+        if req.target == "/auth/v1/user" {
+            u_calls.fetch_add(1, Ordering::SeqCst);
+            return MockResp::json(401, json!({"message": "JWT expired"}));
+        }
+        if req.target == "/auth/v1/token?grant_type=refresh_token" {
+            r_calls.fetch_add(1, Ordering::SeqCst);
+            return MockResp::json(
+                200,
+                json!({
+                    "access_token": "refreshed-tok",
+                    "refresh_token": "ref-2",
+                    "token_type": "bearer",
+                    "expires_in": 3600,
+                    "user": {"id": "u1", "email": "u@example.com"}
+                }),
+            );
+        }
+        MockResp::empty(404)
+    })
+    .await;
+
+    let tmp = TestDir::new("validate_cache");
+    let storage = tmp.open_storage();
+    let runtime = RuntimeConfig::default();
+    let store = Arc::new(ServerConfigurationStore::new(storage.clone(), &runtime));
+    let client = SupabaseClient::new(
+        ServerConfiguration::custom_for_test(&server.base_url, "anon"),
+        storage.clone(),
+        Arc::new(BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    let auth = AuthRepository::new(client, storage.clone(), store);
+
+    // Write session directly into vault so validated_user_id starts empty.
+    let session = sample_session("expired-tok", "ref-1", "u1");
+    let key = session_vault_key(&server.base_url);
+    storage
+        .vault()
+        .set_secret(&key, &serde_json::to_string(&session).unwrap())
+        .unwrap();
+    assert!(auth.validate_session().await);
+    assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Second validate_session() must hit cached validated_user_id without calling /auth/v1/user.
+    assert!(auth.validate_session().await);
+    assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
 }

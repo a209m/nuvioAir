@@ -24,6 +24,7 @@ import { TrailerPlayer } from "../components/TrailerPlayer";
 import { IconVolume, IconVolumeMuted } from "../components/player/PlayerIcons";
 import { safeHexColor } from "../core/customTheme";
 import {
+  createTtlLruCache,
   discoveryIpc,
   evalCriticallyDampedSpring,
   formatEpisodeCode,
@@ -115,16 +116,15 @@ type MetaPreviewWithTrailer = MetaPreviewDto & {
   trailer_key?: string | null;
 };
 
-const heroTrailerCache = new Map<string, { storedAt: number; key: string }>();
+const HERO_TRAILER_CACHE_MAX = 64;
+const heroTrailerCache = createTtlLruCache<string>(
+  HERO_TRAILER_CACHE_MAX,
+  HERO_TRAILER_CACHE_TTL_MS,
+);
+const heroTrailerInFlight = new Map<string, Promise<string | null>>();
 
 function getCachedHeroTrailerKey(metaKey: string): string | null {
-  const entry = heroTrailerCache.get(metaKey);
-  if (!entry) return null;
-  if (Date.now() - entry.storedAt > HERO_TRAILER_CACHE_TTL_MS) {
-    heroTrailerCache.delete(metaKey);
-    return null;
-  }
-  return entry.key;
+  return heroTrailerCache.get(metaKey);
 }
 
 async function resolveHeroTrailerKey(item: HeroEnrichedItemDto): Promise<string | null> {
@@ -132,14 +132,24 @@ async function resolveHeroTrailerKey(item: HeroEnrichedItemDto): Promise<string 
   const cached = getCachedHeroTrailerKey(metaKey);
   if (cached) return cached;
 
-  const details = await discoveryIpc.detailsLoad(item.preview.type, item.preview.id);
-  const trailer =
-    details.meta.trailers.find((t) => t.type.toLowerCase() === "trailer" && (t.key || t.url)) ??
-    details.meta.trailers.find((t) => Boolean(t.key || t.url));
-  const key = trailer?.key?.trim() || trailer?.url?.trim() || "";
-  if (!key) return null;
-  heroTrailerCache.set(metaKey, { storedAt: Date.now(), key });
-  return key;
+  const existing = heroTrailerInFlight.get(metaKey);
+  if (existing) return existing;
+
+  const pending = (async () => {
+    const details = await discoveryIpc.detailsLoad(item.preview.type, item.preview.id);
+    const trailer =
+      details.meta.trailers.find((t) => t.type.toLowerCase() === "trailer" && (t.key || t.url)) ??
+      details.meta.trailers.find((t) => Boolean(t.key || t.url));
+    const key = trailer?.key?.trim() || trailer?.url?.trim() || "";
+    if (!key) return null;
+    heroTrailerCache.set(metaKey, key);
+    return key;
+  })().finally(() => {
+    heroTrailerInFlight.delete(metaKey);
+  });
+
+  heroTrailerInFlight.set(metaKey, pending);
+  return pending;
 }
 
 function clamp(value: number, min: number, max: number): number {

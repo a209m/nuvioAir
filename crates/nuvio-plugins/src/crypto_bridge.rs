@@ -35,39 +35,119 @@ const MAX_PBKDF2_INPUT_BYTES: usize = 64 * 1024;
 const MAX_RSA_MODULUS_BITS: usize = 4096;
 const MAX_RSA_PKCS8_DER_BYTES: usize = 8 * 1024;
 const MAX_RSA_SPKI_DER_BYTES: usize = 4 * 1024;
+const MAX_CRYPTO_DATA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CRYPTO_HEX_CHARS: usize = MAX_CRYPTO_DATA_BYTES * 2;
+const MAX_CODEC_ENCODED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HMAC_KEY_BYTES: usize = 64 * 1024;
+const MAX_AES_KEY_BYTES: usize = 32;
+const MAX_AES_KEY_HEX_CHARS: usize = 128;
+const MAX_AES_IV_BYTES: usize = 16;
+const MAX_AES_IV_HEX_CHARS: usize = 64;
+const MAX_SIGN_KEY_BYTES: usize = MAX_RSA_PKCS8_DER_BYTES;
+const MAX_SIGNATURE_BYTES: usize = 1024;
+const MAX_JWK_JSON_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AesMode {
+    Gcm,
+    Ecb,
+    Cbc,
+}
+
+fn ensure_bytes_within(len: usize, max: usize, label: &str) -> Result<(), String> {
+    if len > max {
+        return Err(format!("{label} length {len} exceeds maximum of {max} bytes"));
+    }
+    Ok(())
+}
+
+fn ensure_len_within(ctx: &Ctx<'_>, len: usize, max: usize, label: &str) -> JsResult<()> {
+    if len > max {
+        return Err(rquickjs::Exception::throw_range(
+            ctx,
+            &format!("{label} length {len} exceeds maximum of {max}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_aes_mode(mode: &str) -> Result<(AesMode, bool), String> {
+    let tok = norm_token(mode);
+    let rem = tok
+        .strip_prefix("AES128")
+        .or_else(|| tok.strip_prefix("AES192"))
+        .or_else(|| tok.strip_prefix("AES256"))
+        .or_else(|| tok.strip_prefix("AES"))
+        .unwrap_or(&tok);
+
+    let (aes_mode, pad_tok) = if let Some(rest) = rem.strip_prefix("GCM") {
+        (AesMode::Gcm, rest)
+    } else if let Some(rest) = rem.strip_prefix("ECB") {
+        (AesMode::Ecb, rest)
+    } else if let Some(rest) = rem.strip_prefix("CBC") {
+        (AesMode::Cbc, rest)
+    } else {
+        return Err(format!("unsupported AES mode: {mode}"));
+    };
+
+    let no_pad = match pad_tok {
+        "" => false,
+        "NOPADDING" => true,
+        "PKCS7" | "PKCS7PADDING" | "PKCS5" | "PKCS5PADDING" => {
+            if aes_mode == AesMode::Gcm {
+                return Err(format!("AES-GCM does not support padding: {mode}"));
+            }
+            false
+        }
+        _ => return Err(format!("unsupported AES padding in mode: {mode}")),
+    };
+    Ok((aes_mode, no_pad))
+}
 
 pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
     let globals = ctx.globals();
 
     globals.set(
         "__crypto_get_random_values_hex",
-        Func::from(|len: i64| -> String {
-            let n = len.clamp(0, MAX_RANDOM_BYTES as i64) as usize;
-            let mut buf = vec![0u8; n];
+        Func::from(|ctx: Ctx<'_>, len: i64| -> JsResult<String> {
+            if len < 0 || len > MAX_RANDOM_BYTES as i64 {
+                return Err(rquickjs::Exception::throw_range(
+                    &ctx,
+                    &format!(
+                        "getRandomValues byteLength out of bounds: {len} (max {MAX_RANDOM_BYTES})"
+                    ),
+                ));
+            }
+            let mut buf = vec![0u8; len as usize];
             OsRng.fill_bytes(&mut buf);
-            hex::encode(buf)
+            Ok(hex::encode(buf))
         }),
     )?;
 
     globals.set(
         "__crypto_digest_hex_raw",
-        Func::from(|alg: String, data_hex: String| -> String {
+        Func::from(|ctx: Ctx<'_>, alg: String, data_hex: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "digest data hex")?;
             let data = decode_hex_lenient(&data_hex);
-            crypto_digest(&alg, &data)
+            Ok(crypto_digest(&alg, &data)
                 .map(hex::encode)
-                .unwrap_or_default()
+                .unwrap_or_default())
         }),
     )?;
 
     globals.set(
         "__crypto_hmac_hex_raw",
-        Func::from(|alg: String, key_hex: String, data_hex: String| -> String {
-            let key = decode_hex_lenient(&key_hex);
-            let data = decode_hex_lenient(&data_hex);
-            crypto_hmac(&alg, &key, &data)
-                .map(hex::encode)
-                .unwrap_or_default()
-        }),
+        Func::from(
+            |ctx: Ctx<'_>, alg: String, key_hex: String, data_hex: String| -> JsResult<String> {
+                ensure_len_within(&ctx, key_hex.len(), MAX_HMAC_KEY_BYTES * 2, "HMAC key hex")?;
+                ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "HMAC data hex")?;
+                let key = decode_hex_lenient(&key_hex);
+                let data = decode_hex_lenient(&data_hex);
+                Ok(crypto_hmac(&alg, &key, &data)
+                    .map(hex::encode)
+                    .unwrap_or_default())
+            },
+        ),
     )?;
 
     globals.set(
@@ -92,14 +172,18 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
                         &format!("PBKDF2 key_bits invalid: {key_bits}"),
                     ));
                 }
-                if pass_hex.len() > MAX_PBKDF2_INPUT_BYTES * 2
-                    || salt_hex.len() > MAX_PBKDF2_INPUT_BYTES * 2
-                {
-                    return Err(rquickjs::Exception::throw_range(
-                        &ctx,
-                        "PBKDF2 input exceeds maximum length",
-                    ));
-                }
+                ensure_len_within(
+                    &ctx,
+                    pass_hex.len(),
+                    MAX_PBKDF2_INPUT_BYTES * 2,
+                    "PBKDF2 password hex",
+                )?;
+                ensure_len_within(
+                    &ctx,
+                    salt_hex.len(),
+                    MAX_PBKDF2_INPUT_BYTES * 2,
+                    "PBKDF2 salt hex",
+                )?;
                 let pass = decode_hex_lenient(&pass_hex);
                 let salt = decode_hex_lenient(&salt_hex);
                 crypto_pbkdf2(&pass, &salt, iter as u32, key_bits as usize, &alg)
@@ -118,6 +202,9 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
              iv_hex: String,
              data_hex: String|
              -> JsResult<String> {
+                ensure_len_within(&ctx, key_hex.len(), MAX_AES_KEY_HEX_CHARS, "AES key hex")?;
+                ensure_len_within(&ctx, iv_hex.len(), MAX_AES_IV_HEX_CHARS, "AES IV hex")?;
+                ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "AES data hex")?;
                 let key = decode_hex_lenient(&key_hex);
                 let iv = decode_hex_lenient(&iv_hex);
                 let data = decode_hex_lenient(&data_hex);
@@ -137,6 +224,9 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
              iv_hex: String,
              data_hex: String|
              -> JsResult<String> {
+                ensure_len_within(&ctx, key_hex.len(), MAX_AES_KEY_HEX_CHARS, "AES key hex")?;
+                ensure_len_within(&ctx, iv_hex.len(), MAX_AES_IV_HEX_CHARS, "AES IV hex")?;
+                ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "AES data hex")?;
                 let key = decode_hex_lenient(&key_hex);
                 let iv = decode_hex_lenient(&iv_hex);
                 let data = decode_hex_lenient(&data_hex);
@@ -153,6 +243,8 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
             |ctx: Ctx<'_>, alg: String, key_hex: String, data_hex: String| -> JsResult<String> {
                 ensure_supported_sign_algorithm(&alg)
                     .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))?;
+                ensure_len_within(&ctx, key_hex.len(), MAX_SIGN_KEY_BYTES * 2, "signing key hex")?;
+                ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "signing data hex")?;
                 let key = decode_hex_lenient(&key_hex);
                 let data = decode_hex_lenient(&data_hex);
                 Ok(crypto_sign(&alg, &key, &data)
@@ -173,6 +265,9 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
              -> JsResult<bool> {
                 ensure_supported_sign_algorithm(&alg)
                     .map_err(|e| rquickjs::Exception::throw_message(&ctx, &e))?;
+                ensure_len_within(&ctx, key_hex.len(), MAX_SIGN_KEY_BYTES * 2, "verify key hex")?;
+                ensure_len_within(&ctx, sig_hex.len(), MAX_SIGNATURE_BYTES * 2, "signature hex")?;
+                ensure_len_within(&ctx, data_hex.len(), MAX_CRYPTO_HEX_CHARS, "verify data hex")?;
                 let key = decode_hex_lenient(&key_hex);
                 let sig = decode_hex_lenient(&sig_hex);
                 let data = decode_hex_lenient(&data_hex);
@@ -183,63 +278,85 @@ pub fn register_crypto_bridge(ctx: &Ctx<'_>) -> JsResult<()> {
 
     globals.set(
         "__crypto_jwk_to_key_hex",
-        Func::from(|jwk_json: String, alg_name: String| -> String {
-            jwk_to_key_material(&jwk_json, &alg_name)
+        Func::from(|ctx: Ctx<'_>, jwk_json: String, alg_name: String| -> JsResult<String> {
+            ensure_len_within(&ctx, jwk_json.len(), MAX_JWK_JSON_BYTES, "JWK JSON")?;
+            Ok(jwk_to_key_material(&jwk_json, &alg_name)
                 .map(|(kind, bytes)| json!({ "type": kind, "hex": hex::encode(bytes) }).to_string())
-                .unwrap_or_default()
+                .unwrap_or_default())
         }),
     )?;
 
     globals.set(
         "__crypto_key_to_jwk_json",
-        Func::from(|key_type: String, alg_name: String, hash_name: String, key_hex: String| -> String {
-            let bytes = decode_hex_lenient(&key_hex);
-            key_material_to_jwk(&key_type, &alg_name, &hash_name, &bytes).unwrap_or_default()
-        }),
+        Func::from(
+            |ctx: Ctx<'_>,
+             key_type: String,
+             alg_name: String,
+             hash_name: String,
+             key_hex: String|
+             -> JsResult<String> {
+                ensure_len_within(&ctx, key_hex.len(), MAX_SIGN_KEY_BYTES * 2, "key material hex")?;
+                let bytes = decode_hex_lenient(&key_hex);
+                // Preserve empty-string sentinel for malformed non-oversized DER.
+                Ok(key_material_to_jwk(&key_type, &alg_name, &hash_name, &bytes)
+                    .unwrap_or_default())
+            },
+        ),
     )?;
 
     // Legacy string helpers (ref parity)
     globals.set(
         "__crypto_digest_hex",
-        Func::from(|alg: String, data: String| -> String {
-            crypto_digest(&alg, data.as_bytes())
+        Func::from(|ctx: Ctx<'_>, alg: String, data: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data.len(), MAX_CRYPTO_DATA_BYTES, "digest data")?;
+            Ok(crypto_digest(&alg, data.as_bytes())
                 .map(hex::encode)
-                .unwrap_or_default()
+                .unwrap_or_default())
         }),
     )?;
 
     globals.set(
         "__crypto_hmac_hex",
-        Func::from(|alg: String, key: String, data: String| -> String {
-            crypto_hmac(&alg, key.as_bytes(), data.as_bytes())
+        Func::from(|ctx: Ctx<'_>, alg: String, key: String, data: String| -> JsResult<String> {
+            ensure_len_within(&ctx, key.len(), MAX_HMAC_KEY_BYTES, "HMAC key")?;
+            ensure_len_within(&ctx, data.len(), MAX_CRYPTO_DATA_BYTES, "HMAC data")?;
+            Ok(crypto_hmac(&alg, key.as_bytes(), data.as_bytes())
                 .map(hex::encode)
-                .unwrap_or_default()
+                .unwrap_or_default())
         }),
     )?;
 
     globals.set(
         "__crypto_base64_encode",
-        Func::from(|data: String| -> String { BASE64_STD.encode(data.as_bytes()) }),
+        Func::from(|ctx: Ctx<'_>, data: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data.len(), MAX_CRYPTO_DATA_BYTES, "base64 encode data")?;
+            Ok(BASE64_STD.encode(data.as_bytes()))
+        }),
     )?;
 
     globals.set(
         "__crypto_base64_decode",
-        Func::from(|data: String| -> String {
+        Func::from(|ctx: Ctx<'_>, data: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data.len(), MAX_CODEC_ENCODED_BYTES, "base64 decode input")?;
             let bytes = decode_base64_lenient(&data).unwrap_or_default();
-            String::from_utf8_lossy(&bytes).into_owned()
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }),
     )?;
 
     globals.set(
         "__crypto_utf8_to_hex",
-        Func::from(|data: String| -> String { hex::encode(data.as_bytes()) }),
+        Func::from(|ctx: Ctx<'_>, data: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data.len(), MAX_CRYPTO_DATA_BYTES, "UTF-8 input")?;
+            Ok(hex::encode(data.as_bytes()))
+        }),
     )?;
 
     globals.set(
         "__crypto_hex_to_utf8",
-        Func::from(|data_hex: String| -> String {
+        Func::from(|ctx: Ctx<'_>, data_hex: String| -> JsResult<String> {
+            ensure_len_within(&ctx, data_hex.len(), MAX_CODEC_ENCODED_BYTES, "hex decode input")?;
             let bytes = decode_hex_lenient(&data_hex);
-            String::from_utf8_lossy(&bytes).into_owned()
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }),
     )?;
 
@@ -267,6 +384,7 @@ pub fn decode_hex_lenient(raw: &str) -> Vec<u8> {
 }
 
 pub fn decode_base64_lenient(raw: &str) -> Result<Vec<u8>, String> {
+    ensure_bytes_within(raw.len(), MAX_CODEC_ENCODED_BYTES, "base64 input")?;
     let mut s: String = raw
         .chars()
         .filter(|c| !matches!(c, '\n' | '\r' | ' ' | '\t'))
@@ -295,6 +413,7 @@ fn norm_token(raw: &str) -> String {
 }
 
 pub fn crypto_digest(alg: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "digest data")?;
     match norm_token(alg).as_str() {
         "MD5" => Ok(Md5::digest(data).to_vec()),
         "SHA1" => Ok(Sha1::digest(data).to_vec()),
@@ -306,6 +425,8 @@ pub fn crypto_digest(alg: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn crypto_hmac(alg: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    ensure_bytes_within(key.len(), MAX_HMAC_KEY_BYTES, "HMAC key")?;
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "HMAC data")?;
     let tok = norm_token(alg);
     let inner = tok.strip_prefix("HMAC").unwrap_or(&tok);
     macro_rules! do_hmac {
@@ -333,6 +454,8 @@ pub fn crypto_pbkdf2(
     key_bits: usize,
     alg: &str,
 ) -> Result<Vec<u8>, String> {
+    ensure_bytes_within(password.len(), MAX_PBKDF2_INPUT_BYTES, "PBKDF2 password")?;
+    ensure_bytes_within(salt.len(), MAX_PBKDF2_INPUT_BYTES, "PBKDF2 salt")?;
     if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
         return Err(format!("PBKDF2 iterations out of bounds: {iterations}"));
     }
@@ -371,174 +494,182 @@ pub fn evp_bytes_to_key_md5(password: &[u8], salt: &[u8], key_len: usize, iv_len
 }
 
 pub fn crypto_aes_encrypt(mode: &str, key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    let tok = norm_token(mode);
-    let no_pad = tok.contains("NOPADDING");
-    if tok.contains("GCM") {
-        if iv.len() != 12 {
-            return Err("AES-GCM requires a 12-byte IV".to_owned());
-        }
-        let nonce = Nonce::from_slice(iv);
-        return match key.len() {
-            16 => Aes128Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            24 => Aes192Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            32 => Aes256Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .encrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
-        };
-    }
-
-    if tok.contains("ECB") {
-        macro_rules! ecb_enc {
-            ($cipher:ty) => {{
-                let enc = ecb::Encryptor::<$cipher>::new_from_slice(key)
-                    .map_err(|e| e.to_string())?;
-                if no_pad {
-                    if data.len() % 16 != 0 {
-                        return Err("AES-ECB NoPadding input must be multiple of 16 bytes".to_owned());
-                    }
-                    let mut buf = data.to_vec();
-                    let out = enc
-                        .encrypt_padded_mut::<NoPadding>(&mut buf, data.len())
-                        .map_err(|e| e.to_string())?;
-                    Ok(out.to_vec())
-                } else {
-                    let mut buf = vec![0u8; data.len() + 16];
-                    buf[..data.len()].copy_from_slice(data);
-                    let out = enc
-                        .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
-                        .map_err(|e| e.to_string())?;
-                    Ok(out.to_vec())
-                }
-            }};
-        }
-        return match key.len() {
-            16 => ecb_enc!(Aes128),
-            24 => ecb_enc!(Aes192),
-            32 => ecb_enc!(Aes256),
-            _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
-        };
-    }
-
-    if iv.len() != 16 {
-        return Err("AES-CBC requires a 16-byte IV".to_owned());
-    }
-    macro_rules! cbc_enc {
-        ($cipher:ty) => {{
-            let enc = cbc::Encryptor::<$cipher>::new_from_slices(key, iv)
-                .map_err(|e| e.to_string())?;
-            if no_pad {
-                if data.len() % 16 != 0 {
-                    return Err("AES-CBC NoPadding input must be multiple of 16 bytes".to_owned());
-                }
-                let mut buf = data.to_vec();
-                let out = enc
-                    .encrypt_padded_mut::<NoPadding>(&mut buf, data.len())
-                    .map_err(|e| e.to_string())?;
-                Ok(out.to_vec())
-            } else {
-                let mut buf = vec![0u8; data.len() + 16];
-                buf[..data.len()].copy_from_slice(data);
-                let out = enc
-                    .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
-                    .map_err(|e| e.to_string())?;
-                Ok(out.to_vec())
+    ensure_bytes_within(key.len(), MAX_AES_KEY_BYTES, "AES key")?;
+    ensure_bytes_within(iv.len(), MAX_AES_IV_BYTES, "AES IV")?;
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "AES data")?;
+    let (aes_mode, no_pad) = parse_aes_mode(mode)?;
+    match aes_mode {
+        AesMode::Gcm => {
+            if iv.len() != 12 {
+                return Err("AES-GCM requires a 12-byte IV".to_owned());
             }
-        }};
-    }
-    match key.len() {
-        16 => cbc_enc!(Aes128),
-        24 => cbc_enc!(Aes192),
-        32 => cbc_enc!(Aes256),
-        _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            let nonce = Nonce::from_slice(iv);
+            match key.len() {
+                16 => Aes128Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .encrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                24 => Aes192Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .encrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                32 => Aes256Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .encrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
+        AesMode::Ecb => {
+            macro_rules! ecb_enc {
+                ($cipher:ty) => {{
+                    let enc = ecb::Encryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| e.to_string())?;
+                    if no_pad {
+                        if data.len() % 16 != 0 {
+                            return Err("AES-ECB NoPadding input must be multiple of 16 bytes".to_owned());
+                        }
+                        let mut buf = data.to_vec();
+                        let out = enc
+                            .encrypt_padded_mut::<NoPadding>(&mut buf, data.len())
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    } else {
+                        let mut buf = vec![0u8; data.len() + 16];
+                        buf[..data.len()].copy_from_slice(data);
+                        let out = enc
+                            .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    }
+                }};
+            }
+            match key.len() {
+                16 => ecb_enc!(Aes128),
+                24 => ecb_enc!(Aes192),
+                32 => ecb_enc!(Aes256),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
+        AesMode::Cbc => {
+            if iv.len() != 16 {
+                return Err("AES-CBC requires a 16-byte IV".to_owned());
+            }
+            macro_rules! cbc_enc {
+                ($cipher:ty) => {{
+                    let enc = cbc::Encryptor::<$cipher>::new_from_slices(key, iv)
+                        .map_err(|e| e.to_string())?;
+                    if no_pad {
+                        if data.len() % 16 != 0 {
+                            return Err("AES-CBC NoPadding input must be multiple of 16 bytes".to_owned());
+                        }
+                        let mut buf = data.to_vec();
+                        let out = enc
+                            .encrypt_padded_mut::<NoPadding>(&mut buf, data.len())
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    } else {
+                        let mut buf = vec![0u8; data.len() + 16];
+                        buf[..data.len()].copy_from_slice(data);
+                        let out = enc
+                            .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    }
+                }};
+            }
+            match key.len() {
+                16 => cbc_enc!(Aes128),
+                24 => cbc_enc!(Aes192),
+                32 => cbc_enc!(Aes256),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
     }
 }
 
 pub fn crypto_aes_decrypt(mode: &str, key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    let tok = norm_token(mode);
-    let no_pad = tok.contains("NOPADDING");
-    if tok.contains("GCM") {
-        if iv.len() != 12 {
-            return Err("AES-GCM requires a 12-byte IV".to_owned());
-        }
-        let nonce = Nonce::from_slice(iv);
-        return match key.len() {
-            16 => Aes128Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            24 => Aes192Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            32 => Aes256Gcm::new_from_slice(key)
-                .map_err(|e| e.to_string())?
-                .decrypt(nonce, data)
-                .map_err(|e| e.to_string()),
-            _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
-        };
-    }
-
-    if tok.contains("ECB") {
-        macro_rules! ecb_dec {
-            ($cipher:ty) => {{
-                let dec = ecb::Decryptor::<$cipher>::new_from_slice(key)
-                    .map_err(|e| e.to_string())?;
-                let mut buf = data.to_vec();
-                if no_pad {
-                    let out = dec
-                        .decrypt_padded_mut::<NoPadding>(&mut buf)
-                        .map_err(|e| e.to_string())?;
-                    Ok(out.to_vec())
-                } else {
-                    let out = dec
-                        .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                        .map_err(|e| e.to_string())?;
-                    Ok(out.to_vec())
-                }
-            }};
-        }
-        return match key.len() {
-            16 => ecb_dec!(Aes128),
-            24 => ecb_dec!(Aes192),
-            32 => ecb_dec!(Aes256),
-            _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
-        };
-    }
-
-    if iv.len() != 16 {
-        return Err("AES-CBC requires a 16-byte IV".to_owned());
-    }
-    macro_rules! cbc_dec {
-        ($cipher:ty) => {{
-            let dec = cbc::Decryptor::<$cipher>::new_from_slices(key, iv)
-                .map_err(|e| e.to_string())?;
-            let mut buf = data.to_vec();
-            if no_pad {
-                let out = dec
-                    .decrypt_padded_mut::<NoPadding>(&mut buf)
-                    .map_err(|e| e.to_string())?;
-                Ok(out.to_vec())
-            } else {
-                let out = dec
-                    .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                    .map_err(|e| e.to_string())?;
-                Ok(out.to_vec())
+    ensure_bytes_within(key.len(), MAX_AES_KEY_BYTES, "AES key")?;
+    ensure_bytes_within(iv.len(), MAX_AES_IV_BYTES, "AES IV")?;
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "AES data")?;
+    let (aes_mode, no_pad) = parse_aes_mode(mode)?;
+    match aes_mode {
+        AesMode::Gcm => {
+            if iv.len() != 12 {
+                return Err("AES-GCM requires a 12-byte IV".to_owned());
             }
-        }};
-    }
-    match key.len() {
-        16 => cbc_dec!(Aes128),
-        24 => cbc_dec!(Aes192),
-        32 => cbc_dec!(Aes256),
-        _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            let nonce = Nonce::from_slice(iv);
+            match key.len() {
+                16 => Aes128Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .decrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                24 => Aes192Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .decrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                32 => Aes256Gcm::new_from_slice(key)
+                    .map_err(|e| e.to_string())?
+                    .decrypt(nonce, data)
+                    .map_err(|e| e.to_string()),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
+        AesMode::Ecb => {
+            macro_rules! ecb_dec {
+                ($cipher:ty) => {{
+                    let dec = ecb::Decryptor::<$cipher>::new_from_slice(key)
+                        .map_err(|e| e.to_string())?;
+                    let mut buf = data.to_vec();
+                    if no_pad {
+                        let out = dec
+                            .decrypt_padded_mut::<NoPadding>(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    } else {
+                        let out = dec
+                            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    }
+                }};
+            }
+            match key.len() {
+                16 => ecb_dec!(Aes128),
+                24 => ecb_dec!(Aes192),
+                32 => ecb_dec!(Aes256),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
+        AesMode::Cbc => {
+            if iv.len() != 16 {
+                return Err("AES-CBC requires a 16-byte IV".to_owned());
+            }
+            macro_rules! cbc_dec {
+                ($cipher:ty) => {{
+                    let dec = cbc::Decryptor::<$cipher>::new_from_slices(key, iv)
+                        .map_err(|e| e.to_string())?;
+                    let mut buf = data.to_vec();
+                    if no_pad {
+                        let out = dec
+                            .decrypt_padded_mut::<NoPadding>(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    } else {
+                        let out = dec
+                            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        Ok(out.to_vec())
+                    }
+                }};
+            }
+            match key.len() {
+                16 => cbc_dec!(Aes128),
+                24 => cbc_dec!(Aes192),
+                32 => cbc_dec!(Aes256),
+                _ => Err("AES key must be 16, 24, or 32 bytes".to_owned()),
+            }
+        }
     }
 }
 
@@ -700,6 +831,8 @@ fn verify_rsa_with_hash(
 }
 
 pub fn crypto_sign(alg: &str, pkcs8_der: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    ensure_bytes_within(pkcs8_der.len(), MAX_SIGN_KEY_BYTES, "signing key")?;
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "signing data")?;
     let tok = norm_token(alg);
     if tok.contains("ECDSA") {
         ensure_ecdsa_sha256(alg)?;
@@ -724,6 +857,9 @@ pub fn crypto_sign(alg: &str, pkcs8_der: &[u8], data: &[u8]) -> Result<Vec<u8>, 
 }
 
 pub fn crypto_verify(alg: &str, spki_der: &[u8], sig: &[u8], data: &[u8]) -> Result<bool, String> {
+    ensure_bytes_within(spki_der.len(), MAX_SIGN_KEY_BYTES, "verify key")?;
+    ensure_bytes_within(sig.len(), MAX_SIGNATURE_BYTES, "signature")?;
+    ensure_bytes_within(data.len(), MAX_CRYPTO_DATA_BYTES, "verify data")?;
     let tok = norm_token(alg);
     if tok.contains("ECDSA") {
         ensure_ecdsa_sha256(alg)?;
@@ -759,6 +895,7 @@ fn jwk_b64_decode(v: &Value, field: &str) -> Result<Vec<u8>, String> {
 }
 
 fn jwk_to_key_material(jwk_json: &str, _alg_name: &str) -> Result<(&'static str, Vec<u8>), String> {
+    ensure_bytes_within(jwk_json.len(), MAX_JWK_JSON_BYTES, "JWK JSON")?;
     let jwk: Value =
         serde_json::from_str(jwk_json).map_err(|e| format!("invalid JWK JSON: {e}"))?;
     let kty = jwk
@@ -828,6 +965,7 @@ fn key_material_to_jwk(
     hash_name: &str,
     bytes: &[u8],
 ) -> Result<String, String> {
+    ensure_bytes_within(bytes.len(), MAX_SIGN_KEY_BYTES, "key material")?;
     let upper_alg = alg_name.to_ascii_uppercase();
     if key_type == "secret" {
         let mut obj = serde_json::Map::new();
@@ -1145,5 +1283,71 @@ mod tests {
         let oversized_spki = vec![0x30u8; MAX_RSA_SPKI_DER_BYTES + 1];
         assert!(crypto_verify("RSA-SHA-256", &oversized_spki, &[0u8; 128], b"msg").is_err());
         assert!(key_material_to_jwk("public", "RSA", "SHA256", &oversized_spki).is_err());
+    }
+
+    #[test]
+    fn parse_aes_mode_accepts_only_explicit_supported_modes_and_paddings() {
+        assert_eq!(parse_aes_mode("GCM").unwrap(), (AesMode::Gcm, false));
+        assert_eq!(parse_aes_mode("AES-GCM").unwrap(), (AesMode::Gcm, false));
+        assert_eq!(parse_aes_mode("AES-128-GCM").unwrap(), (AesMode::Gcm, false));
+        assert_eq!(parse_aes_mode("AES-192-GCM").unwrap(), (AesMode::Gcm, false));
+        assert_eq!(parse_aes_mode("AES-256-GCM").unwrap(), (AesMode::Gcm, false));
+        assert_eq!(parse_aes_mode("AES/GCM/NoPadding").unwrap(), (AesMode::Gcm, true));
+        assert_eq!(parse_aes_mode("ECB").unwrap(), (AesMode::Ecb, false));
+        assert_eq!(parse_aes_mode("AES-128-ECB-NoPadding").unwrap(), (AesMode::Ecb, true));
+        assert_eq!(parse_aes_mode("AES/ECB/PKCS7Padding").unwrap(), (AesMode::Ecb, false));
+        assert_eq!(parse_aes_mode("CBC").unwrap(), (AesMode::Cbc, false));
+        assert_eq!(parse_aes_mode("AES-192-CBC-PKCS5").unwrap(), (AesMode::Cbc, false));
+        assert_eq!(parse_aes_mode("AES-256-CBC-PKCS7").unwrap(), (AesMode::Cbc, false));
+        assert_eq!(parse_aes_mode("AES/CBC/PKCS5Padding").unwrap(), (AesMode::Cbc, false));
+        assert_eq!(parse_aes_mode("AES-CBC-NoPadding").unwrap(), (AesMode::Cbc, true));
+
+        for bad in [
+            "",
+            "AES",
+            "AES-CTR",
+            "AES-CFB",
+            "AES-OFB",
+            "AES-128-CTR",
+            "AES-GCM-PKCS5",
+            "AES-GCM-PKCS7",
+            "AES/GCM/PKCS5Padding",
+            "AES/GCM/PKCS7Padding",
+            "AES-CBC-ZeroPadding",
+            "AES-CBC-ISO10126",
+            "AES-512-CBC",
+            "FOO-CBC",
+            "CBC-GCM",
+        ] {
+            assert!(parse_aes_mode(bad).is_err(), "expected Err for AES mode {bad:?}");
+        }
+        assert!(crypto_aes_encrypt("AES-CTR", &[0u8; 16], &[0u8; 16], b"hi").is_err());
+        assert!(crypto_aes_decrypt("AES-CTR", &[0u8; 16], &[0u8; 16], b"hi").is_err());
+    }
+
+    #[test]
+    fn public_crypto_helpers_enforce_byte_caps() {
+        let big_data = vec![0u8; MAX_CRYPTO_DATA_BYTES + 1];
+        let big_b64 = "A".repeat(MAX_CODEC_ENCODED_BYTES + 1);
+        let big_hmac_key = vec![0u8; MAX_HMAC_KEY_BYTES + 1];
+        let big_pbkdf2 = vec![0u8; MAX_PBKDF2_INPUT_BYTES + 1];
+        let big_sig = vec![0u8; MAX_SIGNATURE_BYTES + 1];
+        let big_jwk = "{}".repeat(MAX_JWK_JSON_BYTES);
+
+        assert!(decode_base64_lenient(&big_b64).is_err());
+        assert!(crypto_digest("SHA-256", &big_data).is_err());
+        assert!(crypto_hmac("SHA-256", &big_hmac_key, b"x").is_err());
+        assert!(crypto_hmac("SHA-256", b"k", &big_data).is_err());
+        assert!(crypto_pbkdf2(&big_pbkdf2, b"s", 1, 256, "SHA-256").is_err());
+        assert!(crypto_pbkdf2(b"p", &big_pbkdf2, 1, 256, "SHA-256").is_err());
+        assert!(crypto_aes_encrypt("AES-CBC", &[0u8; 33], &[0u8; 16], b"x").is_err());
+        assert!(crypto_aes_encrypt("AES-CBC", &[0u8; 16], &[0u8; 17], b"x").is_err());
+        assert!(crypto_aes_encrypt("AES-CBC", &[0u8; 16], &[0u8; 16], &big_data).is_err());
+        assert!(crypto_aes_decrypt("AES-CBC", &[0u8; 16], &[0u8; 16], &big_data).is_err());
+        assert!(crypto_sign("RSA-SHA-256", &[0u8; 1], &big_data).is_err());
+        assert!(crypto_verify("RSA-SHA-256", &[0u8; 1], &big_sig, b"x").is_err());
+        assert!(crypto_verify("RSA-SHA-256", &[0u8; 1], &[0u8; 1], &big_data).is_err());
+        assert!(jwk_to_key_material(&big_jwk, "AES-GCM").is_err());
+        assert!(key_material_to_jwk("secret", "AES-GCM", "SHA-256", &vec![0u8; MAX_SIGN_KEY_BYTES + 1]).is_err());
     }
 }

@@ -3,7 +3,7 @@
 //! (`NonEmptyEpisodes`), and `pro`/`vip` Rewatch Mode (`48h` gap, `[3s, 10s, 25s]` settle,
 //! `SEMI_AUTOMATIC` `10s` prompt state).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -36,6 +36,7 @@ pub const SIMKL_SETTLE_DELAYS_SECS: [u64; 3] = [3, 10, 25];
 pub const SIMKL_SEMI_AUTO_PROMPT_TIMEOUT_SECS: i64 = 10;
 pub const SIMKL_MIN_PROGRESS_MIN_PERCENT: i32 = 50;
 pub const SIMKL_MIN_PROGRESS_MAX_PERCENT: i32 = 100;
+pub const SIMKL_RUNNING_SESSION_TTL_MS: i64 = 6 * 60 * 60 * 1_000;
 
 const MAX_ATTEMPTS: usize = 5;
 const SYNC_WRITE_LOCK_RETRY_MS: u64 = 3_000;
@@ -369,7 +370,13 @@ struct RewatchRuntime {
     account_type: Option<String>,
     watched_threshold_percent: i32,
     consent: SimklRewatchConsentState,
-    running_sessions: HashSet<(i64, String)>,
+    running_sessions: HashMap<(i64, String), i64>,
+}
+
+fn prune_running_sessions(sessions: &mut HashMap<(i64, String), i64>, now_ms: i64) {
+    sessions.retain(|_, &mut started_ms| {
+        (0..SIMKL_RUNNING_SESSION_TTL_MS).contains(&now_ms.saturating_sub(started_ms))
+    });
 }
 
 pub struct SimklClient {
@@ -871,12 +878,12 @@ impl SimklClient {
             .clamp(SIMKL_MIN_PROGRESS_MIN_PERCENT, SIMKL_MIN_PROGRESS_MAX_PERCENT)
             .to_string();
         let session_key = (profile_id, event.item.item_key());
-        let has_running_session = self
-            .rewatch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .running_sessions
-            .contains(&session_key);
+        let now_ms = (self.clock)();
+        let has_running_session = {
+            let mut guard = self.rewatch.lock().unwrap_or_else(|e| e.into_inner());
+            prune_running_sessions(&mut guard.running_sessions, now_ms);
+            guard.running_sessions.contains_key(&session_key)
+        };
         let allow_rewatch = self.should_send_allow_rewatch(
             action,
             event.progress_percent,
@@ -904,9 +911,11 @@ impl SimklClient {
             .await?;
         {
             let mut guard = self.rewatch.lock().unwrap_or_else(|e| e.into_inner());
+            let stamp_ms = (self.clock)();
+            prune_running_sessions(&mut guard.running_sessions, stamp_ms);
             match action {
                 ScrobbleAction::Start => {
-                    guard.running_sessions.insert(session_key);
+                    guard.running_sessions.insert(session_key, stamp_ms);
                 }
                 ScrobbleAction::Stop => {
                     guard.running_sessions.remove(&session_key);
@@ -1180,5 +1189,18 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn running_sessions_prune_expired_and_future_skewed_entries() {
+        let mut sessions = HashMap::new();
+        let now = 10_000_000i64;
+        sessions.insert((1, "expired".to_owned()), now - SIMKL_RUNNING_SESSION_TTL_MS);
+        sessions.insert((1, "future".to_owned()), now + 5_000);
+        sessions.insert((1, "active".to_owned()), now - 1_000);
+        prune_running_sessions(&mut sessions, now);
+        assert!(!sessions.contains_key(&(1, "expired".to_owned())));
+        assert!(!sessions.contains_key(&(1, "future".to_owned())));
+        assert!(sessions.contains_key(&(1, "active".to_owned())));
     }
 }

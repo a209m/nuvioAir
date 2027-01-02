@@ -588,6 +588,60 @@ impl fmt::Debug for RunningSidecar {
     }
 }
 
+async fn exchange_bootstrap_and_ready<W, R>(
+    stdin: &mut W,
+    stdout: R,
+    bootstrap_line: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(BufReader<R>, String), UsenetPreparationError>
+where
+    W: AsyncWriteExt + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    match tokio::time::timeout_at(deadline, stdin.write_all(bootstrap_line.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(UsenetPreparationError::engine(
+                "Failed to send bootstrap payload to Usenet engine.",
+            ));
+        }
+        Err(_) => {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine timed out while receiving bootstrap payload.",
+            ));
+        }
+    }
+    match tokio::time::timeout_at(deadline, stdin.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(UsenetPreparationError::engine(
+                "Failed to flush bootstrap payload to Usenet engine.",
+            ));
+        }
+        Err(_) => {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine timed out while flushing bootstrap payload.",
+            ));
+        }
+    }
+    let mut reader = BufReader::new(stdout);
+    let ready_line = match tokio::time::timeout_at(
+        deadline,
+        read_bounded_ready_line(&mut reader, MAX_READY_LINE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(line)) => line,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(UsenetPreparationError::engine(
+                "Usenet engine exited or timed out before startup.",
+            ));
+        }
+    };
+    Ok((reader, ready_line))
+}
+
 impl RunningSidecar {
     pub async fn spawn(
         proc_cfg: &SidecarProcessConfig,
@@ -595,6 +649,7 @@ impl RunningSidecar {
         providers: Vec<String>,
         redact_secrets: Vec<String>,
     ) -> Result<Self, UsenetPreparationError> {
+        let deadline = tokio::time::Instant::now() + proc_cfg.startup_timeout;
         let token = generate_bearer_token();
         let mut cmd = Command::new(&proc_cfg.binary_path);
         // Keep `stdin` piped and owned by `RunningSidecar` for the full child lifetime so both
@@ -619,7 +674,11 @@ impl RunningSidecar {
             Ok(j) => Some(j),
             Err(err) => {
                 warn!("failed to assign Usenet sidecar to Job Object: {err}");
-                None
+                let stdin = child.stdin.take();
+                cleanup_failed_spawn(&mut child, stdin, None).await;
+                return Err(UsenetPreparationError::engine(
+                    "Failed to secure Usenet engine process lifetime.",
+                ));
             }
         };
 
@@ -665,43 +724,19 @@ impl RunningSidecar {
             }
         };
         let bootstrap_line = format!("{bootstrap_json}\n");
-        if stdin.write_all(bootstrap_line.as_bytes()).await.is_err() {
-            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
-            return Err(UsenetPreparationError::engine(
-                "Failed to send bootstrap payload to Usenet engine.",
-            ));
-        }
-        if stdin.flush().await.is_err() {
-            cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
-            return Err(UsenetPreparationError::engine(
-                "Failed to flush bootstrap payload to Usenet engine.",
-            ));
-        }
-
         let Some(stdout) = child.stdout.take() else {
             cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
             return Err(UsenetPreparationError::engine("Usenet sidecar stdout unavailable."));
         };
-        let mut reader = BufReader::new(stdout);
-        let read_res = tokio::time::timeout(
-            proc_cfg.startup_timeout,
-            read_bounded_ready_line(&mut reader, MAX_READY_LINE_BYTES),
-        )
-        .await;
-
-        let ready_line = match read_res {
-            Ok(Ok(line)) => line,
-            Ok(Err(err)) => {
-                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
-                return Err(err);
-            }
-            Err(_) => {
-                cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
-                return Err(UsenetPreparationError::engine(
-                    "Usenet engine exited or timed out before startup.",
-                ));
-            }
-        };
+        let (mut reader, ready_line) =
+            match exchange_bootstrap_and_ready(&mut stdin, stdout, &bootstrap_line, deadline).await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    cleanup_failed_spawn(&mut child, Some(stdin), stderr_task.take()).await;
+                    return Err(err);
+                }
+            };
         let ready: SidecarReadyRecord = match serde_json::from_str(ready_line.trim()) {
             Ok(r) => r,
             Err(_) => {
@@ -803,11 +838,11 @@ async fn cleanup_failed_spawn(
 struct SidecarState {
     running: Option<RunningSidecar>,
     generation: u64,
+    open_seq: u64,
     pending_leases: usize,
     session_id: Option<String>,
     playback_url: Option<String>,
     idle_reaper: Option<JoinHandle<()>>,
-    retired_sessions: Vec<String>,
     last_failure_code: Option<UsenetFailureCode>,
 }
 
@@ -877,11 +912,11 @@ impl UsenetSidecar {
             state: Arc::new(Mutex::new(SidecarState {
                 running: None,
                 generation: 0,
+                open_seq: 0,
                 pending_leases: 0,
                 session_id: None,
                 playback_url: None,
                 idle_reaper: None,
-                retired_sessions: Vec::new(),
                 last_failure_code: None,
             })),
         }
@@ -949,7 +984,7 @@ impl UsenetSidecar {
         redact_secrets: Vec<String>,
     ) -> Result<UsenetStreamItem, UsenetPreparationError> {
         let cfg = (self.settings)().sanitized();
-        let (client, generation, previous_id) = {
+        let (client, generation, my_seq, previous_id) = {
             let mut guard = self.state.lock().await;
             if let Some(reaper) = guard.idle_reaper.take() {
                 reaper.abort();
@@ -962,13 +997,15 @@ impl UsenetSidecar {
             )
             .await?;
             guard.pending_leases += 1;
+            guard.open_seq = guard.open_seq.wrapping_add(1);
+            let my_seq = guard.open_seq;
             let client = guard
                 .running
                 .as_ref()
                 .expect("started above")
                 .client
                 .clone();
-            (client, guard.generation, guard.session_id.clone())
+            (client, guard.generation, my_seq, guard.session_id.clone())
         };
         let mut lease = PendingLeaseGuard {
             state: Arc::clone(&self.state),
@@ -999,42 +1036,65 @@ impl UsenetSidecar {
         // Perform the potentially 150s HTTP request WITHOUT holding `self.state`.
         let open_result = client.open_session(&req).await;
 
-        let (outcome, to_stop, orphan_session) = {
+        let (outcome, to_stop, sessions_to_delete) = {
             let mut guard = self.state.lock().await;
             lease.disarm();
             guard.pending_leases = guard.pending_leases.saturating_sub(1);
             match open_result {
                 Ok(resp) => {
-                    if guard.generation != generation || guard.running.is_none() {
+                    if guard.generation != generation
+                        || guard.running.is_none()
+                        || guard.open_seq != my_seq
+                    {
+                        if guard.running.is_some()
+                            && guard.session_id.is_none()
+                            && guard.pending_leases == 0
+                            && !cfg.prewarm_on_launch
+                        {
+                            self.schedule_idle_reaper_locked(&mut guard, self.idle_after_session);
+                        }
                         (
                             Err(UsenetPreparationError::engine(
-                                "Usenet engine restarted while opening session.",
+                                "Usenet engine restarted or session superseded while opening.",
                             )),
                             None,
-                            Some(resp.id),
+                            vec![resp.id],
                         )
                     } else {
                         match client.resolve_stream_item(stream, &resp) {
                             Ok(resolved) => {
-                                guard.retired_sessions.clear();
-                                guard.session_id = Some(resp.id);
+                                let new_id = resp.id;
+                                let displaced = guard
+                                    .session_id
+                                    .replace(new_id.clone())
+                                    .filter(|old| old != &new_id);
                                 guard.playback_url = resolved.url.clone();
                                 guard.last_failure_code = None;
-                                if let Some(prev) = previous_id {
-                                    guard.retired_sessions.push(prev);
-                                }
-                                (Ok(resolved), None, None)
+                                let cleanup = displaced.into_iter().collect();
+                                (Ok(resolved), None, cleanup)
                             }
                             Err(err) => {
                                 guard.last_failure_code = err.failure;
-                                (Err(err), None, Some(resp.id))
+                                if guard.session_id.is_none()
+                                    && guard.pending_leases == 0
+                                    && !cfg.prewarm_on_launch
+                                {
+                                    self.schedule_idle_reaper_locked(
+                                        &mut guard,
+                                        self.idle_after_session,
+                                    );
+                                }
+                                (Err(err), None, vec![resp.id])
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    guard.last_failure_code = err.failure;
-                    let stop_running = if guard.generation == generation
+                    let is_current = guard.generation == generation && guard.open_seq == my_seq;
+                    if is_current {
+                        guard.last_failure_code = err.failure;
+                    }
+                    let stop_running = if is_current
                         && previous_id.is_none()
                         && guard.session_id.is_none()
                         && guard.pending_leases == 0
@@ -1042,15 +1102,22 @@ impl UsenetSidecar {
                         guard.generation = guard.generation.wrapping_add(1);
                         guard.running.take()
                     } else {
+                        if guard.running.is_some()
+                            && guard.session_id.is_none()
+                            && guard.pending_leases == 0
+                            && !cfg.prewarm_on_launch
+                        {
+                            self.schedule_idle_reaper_locked(&mut guard, self.idle_after_session);
+                        }
                         None
                     };
-                    (Err(err), stop_running, None)
+                    (Err(err), stop_running, Vec::new())
                 }
             }
         };
 
-        if let Some(orphan_id) = orphan_session {
-            let _ = client.delete_session(&orphan_id).await;
+        for session_id in sessions_to_delete {
+            let _ = client.delete_session(&session_id).await;
         }
         if let Some(running) = to_stop {
             running.stop().await;
@@ -1122,9 +1189,9 @@ impl UsenetSidecar {
                 reaper.abort();
             }
             guard.generation = guard.generation.wrapping_add(1);
+            guard.open_seq = guard.open_seq.wrapping_add(1);
             guard.session_id = None;
             guard.playback_url = None;
-            guard.retired_sessions.clear();
             guard.running.take()
         };
         if let Some(r) = running {
@@ -1203,10 +1270,17 @@ mod tests {
     use tokio::io::BufReader;
 
     use super::{
-        MAX_READY_LINE_BYTES, SidecarHttpClient, append_unique_secrets, read_bounded_log_line,
+        MAX_READY_LINE_BYTES, SidecarHttpClient, SidecarProcessConfig, UsenetSidecar,
+        append_unique_secrets, exchange_bootstrap_and_ready, read_bounded_log_line,
         read_bounded_ready_line, redact_sidecar_line,
     };
+    use crate::models::{UsenetConfiguration, UsenetStreamItem};
+    use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex as AsyncMutex, Notify};
 
     #[test]
     fn dynamic_redact_secrets_updates_shared_list() {
@@ -1274,5 +1348,201 @@ mod tests {
                 .as_deref(),
             Some("next-line")
         );
+    }
+
+    #[tokio::test]
+    async fn exchange_bootstrap_and_ready_times_out_on_stalled_stdin_write() {
+        struct PendingStdin;
+        impl AsyncWrite for PendingStdin {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut stdin = PendingStdin;
+        let stdout = Cursor::new(Vec::<u8>::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        let start = tokio::time::Instant::now();
+        let err = exchange_bootstrap_and_ready(&mut stdin, stdout, "{}\n", deadline)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("timed out"), "unexpected err: {}", err.message);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    fn test_sidecar_cfg(mock_port: u16, cache_dir: PathBuf) -> SidecarProcessConfig {
+        if cfg!(target_os = "windows") {
+            let script = format!(
+                "$line = [Console]::In.ReadLine(); \
+                 [Console]::Out.WriteLine('{{\"protocol\":1,\"port\":{mock_port},\"version\":\"test-2\"}}'); \
+                 [Console]::Out.Flush(); \
+                 while ($null -ne [Console]::In.ReadLine()) {{ }}"
+            );
+            SidecarProcessConfig {
+                binary_path: PathBuf::from("powershell.exe"),
+                args: vec!["-NoProfile".to_owned(), "-Command".to_owned(), script],
+                nzb_cache_dir: cache_dir,
+                startup_timeout: Duration::from_secs(10),
+            }
+        } else {
+            let script = format!(
+                "read -r _; printf '{{\"protocol\":1,\"port\":{mock_port},\"version\":\"test-2\"}}\\n'; cat >/dev/null"
+            );
+            SidecarProcessConfig {
+                binary_path: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script],
+                nzb_cache_dir: cache_dir,
+                startup_timeout: Duration::from_secs(10),
+            }
+        }
+    }
+
+    fn test_stream_item(tag: &str) -> UsenetStreamItem {
+        UsenetStreamItem {
+            name: format!("movie-{tag}.mkv"),
+            nzb_url: Some(format!("https://example.test/{tag}.nzb")),
+            nzb_servers: vec!["news.example.test:563".to_owned()],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_open_session_supersedes_older_and_deletes_displaced_sessions() {
+        let id1 = "1".repeat(48);
+        let id2 = "2".repeat(48);
+        let id3 = "3".repeat(48);
+        let first_entered = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let deleted = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+        let req_count = Arc::new(AsyncMutex::new(0usize));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let first_entered_srv = Arc::clone(&first_entered);
+        let release_first_srv = Arc::clone(&release_first);
+        let deleted_srv = Arc::clone(&deleted);
+        let req_count_srv = Arc::clone(&req_count);
+        let ids = [id1.clone(), id2.clone(), id3.clone()];
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let ent = Arc::clone(&first_entered_srv);
+                let rel = Arc::clone(&release_first_srv);
+                let del = Arc::clone(&deleted_srv);
+                let cnt = Arc::clone(&req_count_srv);
+                let ids = ids.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("DELETE /sessions/") {
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        if let Some(sid) = path.strip_prefix("/sessions/") {
+                            del.lock().await.push(sid.to_owned());
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let idx = {
+                        let mut g = cnt.lock().await;
+                        let cur = *g;
+                        *g += 1;
+                        cur
+                    };
+                    if idx == 0 {
+                        ent.notify_one();
+                        rel.notified().await;
+                    }
+                    let sid = ids[idx.min(ids.len() - 1)].clone();
+                    let body = format!(
+                        r#"{{"id":"{sid}","path":"/stream/{sid}/movie.mkv","filename":"movie.mkv","size":1024}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "nuvio-sidecar-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let sidecar = Arc::new(UsenetSidecar::new(
+            test_sidecar_cfg(mock_port, cache_dir.clone()),
+            Arc::new(UsenetConfiguration::default),
+        ));
+
+        let s1 = Arc::clone(&sidecar);
+        let t1 = tokio::spawn(async move {
+            s1.open_session(&test_stream_item("one"), None, None, 1, Vec::new())
+                .await
+        });
+        first_entered.notified().await;
+
+        let res2 = sidecar
+            .open_session(&test_stream_item("two"), None, None, 1, Vec::new())
+            .await
+            .expect("second open should succeed");
+        assert!(res2.url.as_deref().unwrap().contains(&id2));
+
+        release_first.notify_one();
+        let err1 = t1.await.unwrap().expect_err("first open must be superseded");
+        assert!(
+            err1.message.contains("superseded") || err1.message.contains("restarted"),
+            "unexpected err: {}",
+            err1.message
+        );
+        assert!(
+            deleted.lock().await.contains(&id1),
+            "superseded session id1 must be deleted: {:?}",
+            *deleted.lock().await
+        );
+        assert!(
+            sidecar
+                .active_playback_context()
+                .await
+                .unwrap()
+                .0
+                .contains(&id2)
+        );
+        assert_eq!(sidecar.last_failure_code().await, None);
+
+        // Sequential open displaces id2 with id3 and deletes id2 outside the lock.
+        let res3 = sidecar
+            .open_session(&test_stream_item("three"), None, None, 1, Vec::new())
+            .await
+            .expect("third open should succeed");
+        assert!(res3.url.as_deref().unwrap().contains(&id3));
+        assert!(
+            deleted.lock().await.contains(&id2),
+            "displaced session id2 must be deleted: {:?}",
+            *deleted.lock().await
+        );
+
+        sidecar.stop().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

@@ -9,6 +9,7 @@ use scraper::{ElementRef, Html, Selector};
 
 pub const MAX_CACHED_DOCUMENTS: usize = 3;
 pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_HAS_DEPTH: usize = 8;
 
 pub fn max_cached_documents_for_tier(tier: RamTier) -> usize {
     match tier {
@@ -569,7 +570,7 @@ fn new_doc_slab(html: &str) -> DocSlab {
 #[derive(Debug, Clone)]
 enum JqFilter {
     Contains(String),
-    Has(String),
+    Has(Vec<ParsedBranch>),
     First,
     Last,
     Eq(isize),
@@ -581,11 +582,12 @@ struct ParsedBranch {
     filters: Vec<JqFilter>,
 }
 
-/// Splits a comma-separated selector list respecting parentheses and quotes.
+/// Splits a comma-separated selector list respecting parentheses, brackets, quotes, and escapes.
 fn split_selector_branches(selector: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
 
@@ -594,10 +596,12 @@ fn split_selector_branches(selector: &str) -> Vec<&str> {
             escaped = false;
             continue;
         }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
         if let Some(q) = quote {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
+            if ch == q {
                 quote = None;
             }
             continue;
@@ -606,7 +610,9 @@ fn split_selector_branches(selector: &str) -> Vec<&str> {
             '"' | '\'' => quote = Some(ch),
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
-            ',' if paren_depth == 0 => {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
                 let part = selector[start..i].trim();
                 if !part.is_empty() {
                     parts.push(part);
@@ -623,16 +629,72 @@ fn split_selector_branches(selector: &str) -> Vec<&str> {
     parts
 }
 
+enum BranchParse {
+    Ok(ParsedBranch),
+    Invalid,
+    DepthExceeded,
+}
+
+fn parse_selector_branches_with_depth(selector: &str, depth: usize) -> Option<Vec<ParsedBranch>> {
+    if depth > MAX_HAS_DEPTH {
+        return None;
+    }
+    let mut branches = Vec::new();
+    for raw_branch in split_selector_branches(selector) {
+        match parse_branch_with_depth(raw_branch, depth) {
+            BranchParse::Ok(branch) => branches.push(branch),
+            BranchParse::Invalid => continue,
+            BranchParse::DepthExceeded => return None,
+        }
+    }
+    Some(branches)
+}
+
 /// Extracts jQuery-only pseudo selectors (`:contains(...)`, `:has(...)`, `:first`, `:last`, `:eq(n)`)
 /// while degrading unsupported pseudo-selectors gracefully instead of panicking.
+#[cfg(test)]
 fn parse_branch(raw: &str) -> Option<ParsedBranch> {
+    match parse_branch_with_depth(raw, 0) {
+        BranchParse::Ok(branch) => Some(branch),
+        BranchParse::Invalid | BranchParse::DepthExceeded => None,
+    }
+}
+
+fn parse_branch_with_depth(raw: &str, depth: usize) -> BranchParse {
     let mut css = String::with_capacity(raw.len());
     let mut filters = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] == b':' {
+        let Some(ch) = raw[i..].chars().next() else {
+            return BranchParse::Invalid;
+        };
+        if escaped {
+            css.push(ch);
+            escaped = false;
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '\\' {
+            css.push(ch);
+            escaped = true;
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(q) = quote {
+            css.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == ':' && paren_depth == 0 && bracket_depth == 0 && !css.ends_with(':') {
             let rest = &raw[i..];
             if let Some((arg, consumed)) = parse_pseudo_call(rest, ":contains(") {
                 filters.push(JqFilter::Contains(unquote(&arg)));
@@ -640,12 +702,20 @@ fn parse_branch(raw: &str) -> Option<ParsedBranch> {
                 continue;
             }
             if let Some((arg, consumed)) = parse_pseudo_call(rest, ":has(") {
-                filters.push(JqFilter::Has(arg.trim().to_owned()));
+                if depth >= MAX_HAS_DEPTH {
+                    return BranchParse::DepthExceeded;
+                }
+                let Some(inner) = parse_selector_branches_with_depth(arg.trim(), depth + 1) else {
+                    return BranchParse::DepthExceeded;
+                };
+                filters.push(JqFilter::Has(inner));
                 i += consumed;
                 continue;
             }
             if let Some((arg, consumed)) = parse_pseudo_call(rest, ":eq(") {
-                let n = arg.trim().parse::<isize>().ok()?;
+                let Ok(n) = arg.trim().parse::<isize>() else {
+                    return BranchParse::Invalid;
+                };
                 filters.push(JqFilter::Eq(n));
                 i += consumed;
                 continue;
@@ -661,14 +731,21 @@ fn parse_branch(raw: &str) -> Option<ParsedBranch> {
                 continue;
             }
         }
-        let ch = raw[i..].chars().next()?;
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
         css.push(ch);
         i += ch.len_utf8();
     }
 
     let trimmed = css.trim();
     let base_css = if trimmed.is_empty() { "*" } else { trimmed };
-    Some(ParsedBranch {
+    BranchParse::Ok(ParsedBranch {
         css: base_css.to_owned(),
         filters,
     })
@@ -684,6 +761,7 @@ fn parse_pseudo_call(input: &str, prefix: &str) -> Option<(String, usize)> {
     }
     let after = &input[prefix.len()..];
     let mut depth = 1usize;
+    let mut bracket_depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (offset, ch) in after.char_indices() {
@@ -691,18 +769,22 @@ fn parse_pseudo_call(input: &str, prefix: &str) -> Option<(String, usize)> {
             escaped = false;
             continue;
         }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
         if let Some(q) = quote {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
+            if ch == q {
                 quote = None;
             }
             continue;
         }
         match ch {
             '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '(' if bracket_depth == 0 => depth += 1,
+            ')' if bracket_depth == 0 => {
                 depth -= 1;
                 if depth == 0 {
                     return Some((after[..offset].to_owned(), prefix.len() + offset + 1));
@@ -737,7 +819,11 @@ fn unquote(raw: &str) -> String {
     }
 }
 
-fn apply_filters<'a>(mut items: Vec<ElementRef<'a>>, filters: &[JqFilter]) -> Vec<ElementRef<'a>> {
+fn apply_filters<'a>(
+    mut items: Vec<ElementRef<'a>>,
+    filters: &[JqFilter],
+    depth: usize,
+) -> Vec<ElementRef<'a>> {
     for f in filters {
         match f {
             JqFilter::Contains(needle) => {
@@ -746,8 +832,14 @@ fn apply_filters<'a>(mut items: Vec<ElementRef<'a>>, filters: &[JqFilter]) -> Ve
                     text.contains(needle.as_str())
                 });
             }
-            JqFilter::Has(inner_sel) => {
-                items.retain(|el| !select_descendants(*el, inner_sel).is_empty());
+            JqFilter::Has(inner_branches) => {
+                if depth >= MAX_HAS_DEPTH {
+                    items.clear();
+                    return items;
+                }
+                items.retain(|el| {
+                    !select_descendants_parsed(*el, inner_branches, depth + 1).is_empty()
+                });
             }
             JqFilter::First => {
                 items.truncate(1);
@@ -773,17 +865,17 @@ fn apply_filters<'a>(mut items: Vec<ElementRef<'a>>, filters: &[JqFilter]) -> Ve
 }
 
 fn select_in_doc<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
+    let Some(branches) = parse_selector_branches_with_depth(selector, 0) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut seen = HashMap::new();
-    for raw_branch in split_selector_branches(selector) {
-        let Some(branch) = parse_branch(raw_branch) else {
-            continue;
-        };
+    for branch in &branches {
         let Ok(sel) = Selector::parse(&branch.css) else {
             // Gracefully degrade unsupported pseudo-selectors instead of panicking.
             continue;
         };
-        let matched = apply_filters(doc.select(&sel).collect(), &branch.filters);
+        let matched = apply_filters(doc.select(&sel).collect(), &branch.filters, 0);
         for el in matched {
             if seen.insert(el.id(), ()).is_none() {
                 out.push(el);
@@ -794,16 +886,27 @@ fn select_in_doc<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
 }
 
 fn select_descendants<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
+    let Some(branches) = parse_selector_branches_with_depth(selector, 0) else {
+        return Vec::new();
+    };
+    select_descendants_parsed(root, &branches, 0)
+}
+
+fn select_descendants_parsed<'a>(
+    root: ElementRef<'a>,
+    branches: &[ParsedBranch],
+    depth: usize,
+) -> Vec<ElementRef<'a>> {
+    if depth > MAX_HAS_DEPTH {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen = HashMap::new();
-    for raw_branch in split_selector_branches(selector) {
-        let Some(branch) = parse_branch(raw_branch) else {
-            continue;
-        };
+    for branch in branches {
         let Ok(sel) = Selector::parse(&branch.css) else {
             continue;
         };
-        let matched = apply_filters(root.select(&sel).collect(), &branch.filters);
+        let matched = apply_filters(root.select(&sel).collect(), &branch.filters, depth);
         for el in matched {
             if seen.insert(el.id(), ()).is_none() {
                 out.push(el);
@@ -814,10 +917,10 @@ fn select_descendants<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRe
 }
 
 fn matches_jquery_selector(el: ElementRef<'_>, selector: &str) -> bool {
-    for raw_branch in split_selector_branches(selector) {
-        let Some(branch) = parse_branch(raw_branch) else {
-            continue;
-        };
+    let Some(branches) = parse_selector_branches_with_depth(selector, 0) else {
+        return false;
+    };
+    for branch in branches {
         let Ok(sel) = Selector::parse(&branch.css) else {
             continue;
         };
@@ -829,7 +932,7 @@ fn matches_jquery_selector(el: ElementRef<'_>, selector: &str) -> bool {
             .into_iter()
             .filter(|f| matches!(f, JqFilter::Contains(_) | JqFilter::Has(_)))
             .collect();
-        if !apply_filters(vec![el], &non_positional).is_empty() {
+        if !apply_filters(vec![el], &non_positional, 0).is_empty() {
             return true;
         }
     }
@@ -837,12 +940,12 @@ fn matches_jquery_selector(el: ElementRef<'_>, selector: &str) -> bool {
 }
 
 fn filter_elements<'a>(elements: &[ElementRef<'a>], selector: &str) -> Vec<ElementRef<'a>> {
+    let Some(branches) = parse_selector_branches_with_depth(selector, 0) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut seen = HashMap::new();
-    for raw_branch in split_selector_branches(selector) {
-        let Some(branch) = parse_branch(raw_branch) else {
-            continue;
-        };
+    for branch in &branches {
         let Ok(sel) = Selector::parse(&branch.css) else {
             continue;
         };
@@ -851,7 +954,7 @@ fn filter_elements<'a>(elements: &[ElementRef<'a>], selector: &str) -> Vec<Eleme
             .copied()
             .filter(|el| sel.matches(el))
             .collect();
-        for el in apply_filters(base, &branch.filters) {
+        for el in apply_filters(base, &branch.filters, 0) {
             if seen.insert(el.id(), ()).is_none() {
                 out.push(el);
             }
@@ -904,5 +1007,118 @@ mod tests {
         assert!(std_state.call(&s1, DocOp::Select("p")).is_some());
         assert!(std_state.call(&s2, DocOp::Select("p")).is_some());
         assert!(std_state.call(&s3, DocOp::Select("p")).is_some());
+    }
+
+    fn build_nested_has(depth: usize, leaf: &str) -> String {
+        let mut s = leaf.to_owned();
+        for i in (0..depth).rev() {
+            s = format!(r#"div[data-d="{i}"]:has({s})"#);
+        }
+        s
+    }
+
+    fn build_nested_divs(depth: usize, inner: &str) -> String {
+        let mut s = inner.to_owned();
+        for i in (0..depth).rev() {
+            s = format!("<div data-d=\"{i}\">{s}</div>");
+        }
+        s
+    }
+
+    #[test]
+    fn has_depth_limit_allows_max_and_rejects_deeper_without_overflow() {
+        let html_8 = build_nested_divs(MAX_HAS_DEPTH + 1, "<span>leaf</span>");
+        let doc_8 = Html::parse_document(&html_8);
+        let sel_8 = build_nested_has(MAX_HAS_DEPTH, "span");
+        assert!(parse_branch(&sel_8).is_some());
+        let matches_8 = select_in_doc(&doc_8, &sel_8);
+        assert_eq!(matches_8.len(), 1);
+        assert_eq!(matches_8[0].attr("data-d"), Some("0"));
+
+        let sel_9 = build_nested_has(MAX_HAS_DEPTH + 1, "span");
+        assert!(parse_branch(&sel_9).is_none());
+        assert!(select_in_doc(&doc_8, &sel_9).is_empty());
+
+        let html_empty = "";
+        let doc_empty = Html::parse_document(html_empty);
+        let sel_2000 = build_nested_has(2000, "span");
+        assert!(parse_branch(&sel_2000).is_none());
+        assert!(select_in_doc(&doc_empty, &sel_2000).is_empty());
+
+        let deep_html = build_nested_divs(64, "<span>leaf</span>");
+        let doc_deep = Html::parse_document(&deep_html);
+        assert!(select_in_doc(&doc_deep, &sel_2000).is_empty());
+
+        // Defense-in-depth in apply_filters / select_descendants_parsed.
+        let dummy = vec![doc_8.select(&Selector::parse("div").unwrap()).next().unwrap()];
+        let leaf_branch = vec![ParsedBranch {
+            css: "span".to_owned(),
+            filters: Vec::new(),
+        }];
+        let filter = vec![JqFilter::Has(leaf_branch.clone())];
+        assert!(apply_filters(dummy, &filter, MAX_HAS_DEPTH).is_empty());
+        let root_el = doc_8.select(&Selector::parse("div").unwrap()).next().unwrap();
+        assert!(select_descendants_parsed(root_el, &leaf_branch, MAX_HAS_DEPTH + 1).is_empty());
+    }
+
+    #[test]
+    fn selector_parser_respects_quotes_escapes_brackets_parens_and_double_colons() {
+        // split_selector_branches respects quotes, escapes, parens, and brackets.
+        assert_eq!(
+            split_selector_branches(r#"a[data-k="x,y"], b[data-v=1,2], c:not(.m, .n), d[x="z\\"], #id\,1"#),
+            vec![
+                r#"a[data-k="x,y"]"#,
+                r#"b[data-v=1,2]"#,
+                r#"c:not(.m, .n)"#,
+                r#"d[x="z\\"]"#,
+                r#"#id\,1"#,
+            ]
+        );
+
+        // Quoted colon, escaped quote, trailing backslash before quote.
+        let b_quoted = parse_branch(r#"a[href="x:first"]"#).unwrap();
+        assert_eq!(b_quoted.css, r#"a[href="x:first"]"#);
+        assert!(b_quoted.filters.is_empty());
+
+        let b_esc_quote = parse_branch(r#"a[data-k="foo\"bar:last"]:first"#).unwrap();
+        assert_eq!(b_esc_quote.css, r#"a[data-k="foo\"bar:last"]"#);
+        assert_eq!(b_esc_quote.filters.len(), 1);
+        assert!(matches!(b_esc_quote.filters[0], JqFilter::First));
+
+        let b_trailing_bs = parse_branch(r#"a[data-k="foo\\"]:last"#).unwrap();
+        assert_eq!(b_trailing_bs.css, r#"a[data-k="foo\\"]"#);
+        assert_eq!(b_trailing_bs.filters.len(), 1);
+        assert!(matches!(b_trailing_bs.filters[0], JqFilter::Last));
+
+        // Attribute bracket with pseudo-like text does not fail or split.
+        let b_attr_eq = parse_branch("[data-k=foo:eq(bad)]").unwrap();
+        assert_eq!(b_attr_eq.css, "[data-k=foo:eq(bad)]");
+        assert!(b_attr_eq.filters.is_empty());
+
+        // Inside :not(...) parens.
+        let b_not = parse_branch(":not(.a:first)").unwrap();
+        assert_eq!(b_not.css, ":not(.a:first)");
+        assert!(b_not.filters.is_empty());
+
+        // Escaped colon in identifier.
+        let b_esc_colon = parse_branch(r#"#id\:last"#).unwrap();
+        assert_eq!(b_esc_colon.css, r#"#id\:last"#);
+        assert!(b_esc_colon.filters.is_empty());
+
+        // Double-colon pseudo-element.
+        let b_pseudo_el = parse_branch("p::first").unwrap();
+        assert_eq!(b_pseudo_el.css, "p::first");
+        assert!(b_pseudo_el.filters.is_empty());
+
+        // parse_pseudo_call respects brackets and trailing backslash before quote.
+        let (arg, _) = parse_pseudo_call(r#":has(a[href="x\\"][data-p=a)b]):last"#, ":has(").unwrap();
+        assert_eq!(arg, r#"a[href="x\\"][data-p=a)b]"#);
+
+        // Nested :has(a[href="x:first"]):last matches end-to-end.
+        let html = r#"<div id="d1"><a href="x:first">1</a></div><div id="d2"><a href="x:first">2</a></div><div id="d3"><a href="other">3</a></div>"#;
+        let doc = Html::parse_document(html);
+        let found = select_in_doc(&doc, r#"div:has(a[href="x:first"]):last"#);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].attr("id"), Some("d2"));
     }
 }

@@ -51,7 +51,8 @@ const OPENING_MS: i64 = 8_000;
 const OPENING_SLACK_MS: i64 = 20_000;
 const START_HALF_WIDTH_MS: i64 = 80;
 const MAX_CUE_DURATION_MS: i64 = 20_000;
-const MAX_TIMELINE_FRAMES: usize = (6 * 3_600_000_000i64 / FRAME_DURATION_US) as usize;
+pub(crate) const MAX_TIMELINE_FRAMES: usize = (6 * 3_600_000_000i64 / FRAME_DURATION_US) as usize;
+const MAX_ESTIMATE_FFT_SIZE: usize = 1 << 21;
 const DEFAULT_JOIN_GAP_FRAMES: usize = (120_000.0 / FRAME_DURATION_MS) as usize;
 
 /// Desktop sampling modes (`Off` is hidden; AudioSync itself is off via `fallback_enabled = false`).
@@ -382,7 +383,7 @@ fn spread_order(spots: &[i64]) -> Vec<i64> {
 }
 
 /// Request parameters for reading mono 16 kHz float32 PCM spots.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AudioSyncSpotRequest {
     pub url: String,
     pub headers: HashMap<String, String>,
@@ -392,6 +393,28 @@ pub struct AudioSyncSpotRequest {
     pub max_bytes: u64,
     pub min_spot_ms: i64,
     pub audio_language: Option<String>,
+    pub allow_private_network: bool,
+}
+
+impl std::fmt::Debug for AudioSyncSpotRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("AudioSyncSpotRequest")
+            .field("url", &self.url)
+            .field("headers", &redacted_headers)
+            .field("spots_ms", &self.spots_ms)
+            .field("spot_ms", &self.spot_ms)
+            .field("target_bytes", &self.target_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .field("min_spot_ms", &self.min_spot_ms)
+            .field("audio_language", &self.audio_language)
+            .field("allow_private_network", &self.allow_private_network)
+            .finish()
+    }
 }
 
 /// One decoded 16 kHz mono f32 PCM chunk.
@@ -470,7 +493,23 @@ impl HeadlessMpvPcmReader {
         }
     }
 
-    pub fn build_mpv_args(&self, request: &AudioSyncSpotRequest, spot_ms: i64, pcm_path: &std::path::Path) -> Vec<String> {
+    pub fn build_mpv_args(
+        &self,
+        request: &AudioSyncSpotRequest,
+        spot_ms: i64,
+        pcm_path: &std::path::Path,
+    ) -> Vec<String> {
+        self.build_mpv_args_inner(request, spot_ms, pcm_path, None, &request.url)
+    }
+
+    fn build_mpv_args_inner(
+        &self,
+        request: &AudioSyncSpotRequest,
+        spot_ms: i64,
+        pcm_path: &std::path::Path,
+        header_conf_path: Option<&std::path::Path>,
+        target: &str,
+    ) -> Vec<String> {
         let mut args = vec![
             "--no-config".to_owned(),
             "--no-terminal".to_owned(),
@@ -494,20 +533,19 @@ impl HeadlessMpvPcmReader {
             format!("--start={:.3}", spot_ms as f64 / 1_000.0),
             format!("--end={:.3}", spot_ms.saturating_add(request.spot_ms) as f64 / 1_000.0),
         ];
-        if let Some(lang) = request.audio_language.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(lang) = request
+            .audio_language
+            .as_deref()
+            .and_then(sanitize_audio_language)
+        {
             args.push(format!("--alang={lang}"));
         }
-        for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("user-agent") {
-                args.push(format!("--user-agent={value}"));
-            } else if name.eq_ignore_ascii_case("referer") {
-                args.push(format!("--referrer={value}"));
-            } else {
-                args.push(format!("--http-header-fields-append={name}: {value}"));
-            }
+        // Headers are never placed on argv; they are passed via a private 0600 --include file.
+        if let Some(conf_path) = header_conf_path {
+            args.push(format!("--include={}", conf_path.display()));
         }
         args.push("--".to_owned());
-        args.push(request.url.clone());
+        args.push(target.to_owned());
         args
     }
 }
@@ -519,36 +557,275 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn allocate_unique_pcm_temp(temp_dir: &std::path::Path, idx: usize) -> std::io::Result<PathBuf> {
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || c == '\0' || c == '\r' || c == '\n')
+}
+
+fn sanitize_audio_language(raw: &str) -> Option<String> {
+    if has_control_chars(raw) {
+        return None;
+    }
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ','))
+        .collect();
+    let trimmed = cleaned.trim_start_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_valid_rfc7230_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_hop_by_hop_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("proxy-")
+        || matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "range"
+                | "upgrade"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+        )
+}
+
+fn mpv_conf_quote(value: &str) -> String {
+    format!("%{}%{value}", value.len())
+}
+
+fn format_validated_mpv_header_config(
+    headers: &HashMap<String, String>,
+) -> Result<String, AutoSyncError> {
+    let mut entries: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+
+    let mut out = String::new();
+    for (raw_name, raw_value) in entries {
+        if has_control_chars(raw_name) || has_control_chars(raw_value) {
+            return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+                "AudioSync header contains forbidden control characters".to_owned(),
+            )));
+        }
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if !is_valid_rfc7230_header_name(name) {
+            return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+                "AudioSync header name is not a valid RFC 7230 token".to_owned(),
+            )));
+        }
+        if is_hop_by_hop_header(name) {
+            return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(format!(
+                "AudioSync refuses hop-by-hop header '{name}'"
+            ))));
+        }
+        if name.eq_ignore_ascii_case("user-agent") {
+            out.push_str(&format!("user-agent={}\n", mpv_conf_quote(value)));
+        } else if name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("referrer") {
+            out.push_str(&format!("referrer={}\n", mpv_conf_quote(value)));
+        } else {
+            let field = format!("{name}: {value}");
+            out.push_str(&format!(
+                "http-header-fields-append={}\n",
+                mpv_conf_quote(&field)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn is_windows_drive_path(trimmed: &str, scheme: &str) -> bool {
+    cfg!(target_os = "windows")
+        && scheme.len() == 1
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes().get(1) == Some(&b':')
+}
+
+async fn validate_spot_target(
+    raw_url: &str,
+    allow_private_network: bool,
+) -> Result<String, AutoSyncError> {
+    if has_control_chars(raw_url) {
+        return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+            "AudioSync target contains forbidden control characters".to_owned(),
+        )));
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+            "AudioSync target is empty or starts with '-'".to_owned(),
+        )));
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && !is_windows_drive_path(trimmed, parsed.scheme())
+    {
+        let validated = nuvio_core::validate_url_for_ssrf(trimmed, allow_private_network)
+            .map_err(AutoSyncError::Core)?;
+        if is_playlist_url(validated.as_str()) || is_playlist_url(trimmed) {
+            return Err(AutoSyncError::UnseekableStream(
+                "playlist streams (.m3u8/.mpd) are refused by AudioSync spot reader".to_owned(),
+            ));
+        }
+        if !allow_private_network {
+            let host = validated
+                .host_str()
+                .ok_or_else(|| {
+                    AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+                        "AudioSync URL is missing host".to_owned(),
+                    ))
+                })?
+                .trim_matches(|c| c == '[' || c == ']');
+            let port = validated.port_or_known_default().unwrap_or(80);
+            let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| AutoSyncError::Timeout(Duration::from_secs(5)))?
+            .map_err(|e| {
+                AutoSyncError::Core(nuvio_core::AppError::Network(format!(
+                    "AudioSync DNS lookup failed: {e}"
+                )))
+            })?
+            .collect();
+            if addrs.is_empty() {
+                return Err(AutoSyncError::Core(nuvio_core::AppError::Network(
+                    "AudioSync DNS returned no addresses".to_owned(),
+                )));
+            }
+            for addr in addrs {
+                if nuvio_core::is_blocked_ip(addr.ip()) {
+                    return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+                        format!("SSRF blocked resolved IP {} for AudioSync target", addr.ip()),
+                    )));
+                }
+            }
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    let path = std::path::Path::new(trimmed);
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext_lower.as_deref(), Some("m3u8" | "mpd")) || is_playlist_url(trimmed) {
+        return Err(AutoSyncError::UnseekableStream(
+            "playlist streams (.m3u8/.mpd) are refused by AudioSync spot reader".to_owned(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(format!(
+            "AudioSync local target is not an existing file: {e}"
+        )))
+    })?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(format!(
+            "failed to stat AudioSync local target: {e}"
+        )))
+    })?;
+    if !meta.is_file() {
+        return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+            "AudioSync local target must be a regular file".to_owned(),
+        )));
+    }
+    let rendered = canonical.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let rendered = match rendered.strip_prefix(r"\\?\") {
+        Some(stripped) if stripped.as_bytes().get(1) == Some(&b':') => stripped.to_owned(),
+        _ => rendered,
+    };
+    if rendered.is_empty() || rendered.starts_with('-') || has_control_chars(&rendered) {
+        return Err(AutoSyncError::Core(nuvio_core::AppError::InvalidArgument(
+            "canonical local AudioSync target is unsafe".to_owned(),
+        )));
+    }
+    Ok(rendered)
+}
+
+fn create_unique_private_file(
+    temp_dir: &std::path::Path,
+    prefix: &str,
+    suffix: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    static SPOT_NONCE: AtomicU64 = AtomicU64::new(0);
+    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     for _ in 0..16 {
-        let seq = SPOT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let seq = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let candidate = temp_dir.join(format!("nuvio_spot_{pid}_{nanos}_{seq}_{idx}.pcm"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let candidate = temp_dir.join(format!("{prefix}_{pid}_{nanos}_{seq}_{suffix}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            Ok(file) => {
-                drop(file);
-                return Ok(candidate);
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique PCM temp file",
+        "failed to allocate unique temp file",
     ))
+}
+
+fn allocate_unique_pcm_temp(temp_dir: &std::path::Path, idx: usize) -> std::io::Result<PathBuf> {
+    let (path, file) = create_unique_private_file(temp_dir, "nuvio_spot", &format!("{idx}.pcm"))?;
+    drop(file);
+    Ok(path)
+}
+
+fn write_header_config_temp(
+    temp_dir: &std::path::Path,
+    content: &str,
+) -> std::io::Result<TempFileGuard> {
+    use std::io::Write;
+
+    let (path, mut file) = create_unique_private_file(temp_dir, "nuvio_spot_hdr", "mpv.conf")?;
+    if let Err(err) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(TempFileGuard(path))
 }
 
 impl PcmSpotReader for HeadlessMpvPcmReader {
@@ -556,12 +833,15 @@ impl PcmSpotReader for HeadlessMpvPcmReader {
         &self,
         request: &AudioSyncSpotRequest,
     ) -> Result<AudioSyncSpotResult, AutoSyncError> {
-        if is_playlist_url(&request.url) {
-            return Err(AutoSyncError::UnseekableStream(
-                "playlist streams (.m3u8/.mpd) are refused by AudioSync spot reader".to_owned(),
-            ));
-        }
+        let validated_target =
+            validate_spot_target(&request.url, request.allow_private_network).await?;
+        let header_conf_content = format_validated_mpv_header_config(&request.headers)?;
         tokio::fs::create_dir_all(&self.temp_dir).await?;
+        let header_conf_guard = if header_conf_content.is_empty() {
+            None
+        } else {
+            Some(write_header_config_temp(&self.temp_dir, &header_conf_content)?)
+        };
         let mut chunks = Vec::new();
         let mut sampled = 0usize;
         let mut total_bytes = 0u64;
@@ -573,7 +853,13 @@ impl PcmSpotReader for HeadlessMpvPcmReader {
             let pcm_path = allocate_unique_pcm_temp(&self.temp_dir, idx)?;
             let _guard = TempFileGuard(pcm_path.clone());
             let mut cmd = Command::new(&self.mpv_binary);
-            cmd.args(self.build_mpv_args(request, spot_ms, &pcm_path))
+            cmd.args(self.build_mpv_args_inner(
+                request,
+                spot_ms,
+                &pcm_path,
+                header_conf_guard.as_ref().map(|g| g.0.as_path()),
+                &validated_target,
+            ))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -829,15 +1115,40 @@ impl SubtitleAudioAligner {
         if track.is_empty() || scales.is_empty() || segments.is_empty() {
             return None;
         }
-        let min_lag = ((min_shift_ms + detector_bias_ms).round() as i32)
-            .div_euclid(FRAME_DURATION_MS as i32);
-        let max_lag = ((max_shift_ms + detector_bias_ms).round() as i32)
-            .div_euclid(FRAME_DURATION_MS as i32)
-            + 1;
+        if !min_shift_ms.is_finite() || !max_shift_ms.is_finite() || !detector_bias_ms.is_finite() {
+            return None;
+        }
+        let min_lag_f = (min_shift_ms + detector_bias_ms).round() / FRAME_DURATION_MS;
+        let max_lag_f = (max_shift_ms + detector_bias_ms).round() / FRAME_DURATION_MS;
+        if !min_lag_f.is_finite()
+            || !max_lag_f.is_finite()
+            || min_lag_f < i32::MIN as f64
+            || max_lag_f > (i32::MAX - 1) as f64
+        {
+            return None;
+        }
+        let min_lag = min_lag_f.floor() as i32;
+        let max_lag = (max_lag_f.floor() as i32) + 1;
         if min_lag > max_lag {
             return None;
         }
-        let lag_count = (i64::from(max_lag) - i64::from(min_lag) + 1).max(0) as usize;
+        let lag_count_i64 = i64::from(max_lag) - i64::from(min_lag) + 1;
+        if lag_count_i64 <= 0 || lag_count_i64 > MAX_TIMELINE_FRAMES as i64 {
+            return None;
+        }
+        let lag_count = lag_count_i64 as usize;
+        let mut total_prob_frames = 0usize;
+        for seg in segments {
+            total_prob_frames = total_prob_frames.checked_add(seg.probabilities.len())?;
+            if total_prob_frames > MAX_TIMELINE_FRAMES {
+                return None;
+            }
+            let g_len = seg.probabilities.len().checked_add(lag_count.saturating_sub(1))?;
+            let fft_size = g_len.checked_next_power_of_two()?;
+            if fft_size > MAX_ESTIMATE_FFT_SIZE {
+                return None;
+            }
+        }
 
         let mut total_known = 0usize;
         let mut total_sum = 0.0f64;
@@ -876,6 +1187,9 @@ impl SubtitleAudioAligner {
         let mut unit_est: Option<AudioAlignEstimate> = None;
 
         for &scale in scales {
+            if !scale.is_finite() || scale <= 0.0 {
+                continue;
+            }
             let mut c1 = vec![0.0f64; lag_count];
             let mut cm = vec![0.0f64; lag_count];
             let mut cm2 = vec![0.0f64; lag_count];
@@ -1385,5 +1699,93 @@ mod tests {
         };
         let bounded_spots = DialogueSpotPlanner::plan(&[track], i64::MAX, 4, 20_000, 0);
         assert_eq!(bounded_spots.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn spot_reader_validates_targets_redacts_debug_and_keeps_headers_off_argv() {
+        use super::{
+            AudioSyncSpotRequest, HeadlessMpvPcmReader, PcmSpotReader,
+            format_validated_mpv_header_config, sanitize_audio_language,
+        };
+        use std::collections::HashMap;
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer top-secret-123".to_owned());
+        headers.insert("User-Agent".to_owned(), "Nuvio/1.0".to_owned());
+
+        let req = AudioSyncSpotRequest {
+            url: "http://127.0.0.1/video.mkv".to_owned(),
+            headers,
+            spots_ms: vec![1_000],
+            spot_ms: 5_000,
+            target_bytes: 1_000_000,
+            max_bytes: 1_000_000,
+            min_spot_ms: 1_000,
+            audio_language: Some("--eng!".to_owned()),
+            allow_private_network: false,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("top-secret-123"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let reader = HeadlessMpvPcmReader::new("mpv", std::env::temp_dir());
+        let args = reader.build_mpv_args(&req, 1_000, std::path::Path::new("out.pcm"));
+        assert!(!args.iter().any(|a| a.contains("top-secret-123")));
+        assert!(!args.iter().any(|a| a.contains("http-header-fields")));
+        assert!(!args.iter().any(|a| a.contains("user-agent")));
+        assert!(args.iter().any(|a| a == "--alang=eng"));
+        assert_eq!(sanitize_audio_language("--eng\n"), None);
+
+        // Private loopback target rejected when allow_private_network == false.
+        assert!(reader.read_spots(&req).await.is_err());
+
+        // Leading '-', control chars, and playlists rejected.
+        for bad_url in [
+            "--script=evil.lua",
+            "https://example.com/a\nb.mkv",
+            "https://example.com/stream.m3u8",
+        ] {
+            let mut bad = req.clone();
+            bad.url = bad_url.to_owned();
+            bad.allow_private_network = true;
+            assert!(reader.read_spots(&bad).await.is_err(), "accepted {bad_url}");
+        }
+
+        // Hop-by-hop, bad RFC7230 name, and CRLF headers rejected; valid headers use %<len>% quoting.
+        for (k, v) in [
+            ("Host", "evil.test"),
+            ("Proxy-Authorization", "Bearer x"),
+            ("Range", "bytes=0-1"),
+            ("Bad Name", "val"),
+            ("X-Ok", "a\r\nb"),
+        ] {
+            let mut h = HashMap::new();
+            h.insert(k.to_owned(), v.to_owned());
+            assert!(format_validated_mpv_header_config(&h).is_err(), "accepted {k}={v}");
+        }
+        let conf = format_validated_mpv_header_config(&req.headers).unwrap();
+        assert!(conf.contains("http-header-fields-append=%36%Authorization: Bearer top-secret-123\n"));
+        assert!(conf.contains("user-agent=%9%Nuvio/1.0\n"));
+
+        // Oversized lag/probabilities return None cleanly.
+        let track = super::SubtitleSpeechTrack {
+            starts_ms: vec![0, 1000],
+            ends_ms: vec![500, 1500],
+        };
+        let seg = super::SpeechSegment {
+            from_frame: 0,
+            probabilities: vec![0.5; 10],
+        };
+        assert!(
+            super::SubtitleAudioAligner::estimate(
+                &[seg],
+                &track,
+                &[1.0],
+                -1e12,
+                1e12,
+                0.0
+            )
+            .is_none()
+        );
     }
 }

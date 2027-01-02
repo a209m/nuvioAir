@@ -12,9 +12,9 @@ pub use engine::{
     WatchActionReport, WatchProgressEngine,
 };
 pub use mdblist::{
-    MDBLIST_DEFAULT_BASE_URL, MDBLIST_JOURNAL_CACHE_NS, MDBLIST_JOURNAL_RETENTION_DAYS,
-    MDBLIST_JOURNAL_RETENTION_MS, MdbListAuthTokens, MdbListClient, MdbListConfig,
-    MdbListJournalEntry, mdblist_auth_vault_key,
+    MAX_MDBLIST_JOURNAL_ENTRIES, MDBLIST_DEFAULT_BASE_URL, MDBLIST_JOURNAL_CACHE_NS,
+    MDBLIST_JOURNAL_RETENTION_DAYS, MDBLIST_JOURNAL_RETENTION_MS, MdbListAuthTokens, MdbListClient,
+    MdbListConfig, MdbListJournalEntry, mdblist_auth_vault_key,
 };
 pub use policies::{
     CONFLICT_TOLERANCE_MS, CompletedEpisodeMarker, DEFAULT_CONTINUE_WATCHING_LIMIT,

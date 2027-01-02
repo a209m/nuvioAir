@@ -63,6 +63,7 @@ import {
   partySetHostOnly,
   partySetSharing,
   partyUpdateMedia,
+  restorePartyChatDraftOnError,
   validatePartyChatMessage,
   watchingCheckResume,
   type PartyChatMessageDto,
@@ -2002,20 +2003,21 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   };
 
   const sendQuickPartyChat = async () => {
+    if (!partyState()?.active) return;
     const check = validatePartyChatMessage(partyChatDraft());
     if (!check.ok) return;
     setPartyChatDraft("");
     try {
       const sent = await partySendChat(check.text);
-      if (!disposed) {
+      if (!disposed && partyState()?.active) {
         setPartyMessages((prev) => {
           const exists = prev.some((m) => m.client_id === sent.client_id);
           return (exists ? prev : [...prev, sent]).slice(-PARTY_CHAT_HISTORY_CAP);
         });
       }
     } catch (err) {
-      if (!disposed) {
-        setPartyChatDraft(check.text);
+      if (!disposed && partyState()?.active) {
+        setPartyChatDraft((cur) => restorePartyChatDraftOnError(cur, check.text));
         showToastMsg(normalizeError(err));
       }
     }

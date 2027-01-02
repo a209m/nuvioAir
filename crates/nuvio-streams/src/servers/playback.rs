@@ -69,6 +69,9 @@ impl PlaybackEventQueue {
 
     pub fn enqueue(&self, event: ServerPlaybackEvent) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return guard.sequence;
+        }
         let seq = guard.sequence;
         guard.sequence += 1;
         let queued = QueuedPlaybackEvent {
@@ -127,6 +130,13 @@ impl PlaybackEventQueue {
         out
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
     pub fn close(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
@@ -171,6 +181,9 @@ impl ActivePlaybackTracker {
         is_ended: bool,
         now_ms: i64,
     ) -> Option<ServerPlaybackEventType> {
+        if self.queue.is_closed() {
+            return None;
+        }
         self.last_position_ms = position_ms;
         if is_ended {
             self.emit(ServerPlaybackEventType::Stop, position_ms, true, now_ms);
@@ -189,8 +202,12 @@ impl ActivePlaybackTracker {
         if is_loading {
             return None;
         }
-        let elapsed = now_ms - self.last_report_at_ms;
-        let expected = self.last_report_position_ms + if self.paused { 0 } else { elapsed };
+        let elapsed = now_ms.saturating_sub(self.last_report_at_ms).max(0);
+        let expected = if self.paused {
+            self.last_report_position_ms
+        } else {
+            self.last_report_position_ms.saturating_add(elapsed)
+        };
         if self.paused == is_playing {
             self.paused = !is_playing;
             let ev = if self.paused {
@@ -200,7 +217,7 @@ impl ActivePlaybackTracker {
             };
             self.emit(ev, position_ms, self.paused, now_ms);
             Some(ev)
-        } else if (position_ms - expected).abs() > SEEK_THRESHOLD_MS
+        } else if position_ms.abs_diff(expected) > SEEK_THRESHOLD_MS as u64
             || (is_playing && elapsed >= PROGRESS_INTERVAL_MS)
         {
             self.emit(
@@ -707,5 +724,51 @@ mod tests {
         let orphans = playback.take_orphaned_sessions();
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].media_source_id, "orphan-ms-2");
+    }
+
+    #[test]
+    fn closed_queue_ignores_post_close_events_and_preserves_pre_close_stop() {
+        let mut tracker = ActivePlaybackTracker::new(test_session("http://s/closed", "a"));
+        assert_eq!(
+            tracker.on_snapshot(0, true, false, false, 1_000),
+            Some(ServerPlaybackEventType::Start)
+        );
+        assert_eq!(
+            tracker.on_snapshot(12_000, false, false, true, 13_000),
+            Some(ServerPlaybackEventType::Stop)
+        );
+        assert!(tracker.queue.is_closed());
+        let seq_after_close = tracker.queue.enqueue(ServerPlaybackEvent {
+            event_type: ServerPlaybackEventType::Progress,
+            position_ms: 20_000,
+            is_paused: false,
+        });
+        let seq_after_close_2 = tracker.queue.enqueue(ServerPlaybackEvent {
+            event_type: ServerPlaybackEventType::Pause,
+            position_ms: 20_000,
+            is_paused: true,
+        });
+        assert_eq!(seq_after_close, seq_after_close_2);
+        assert_eq!(tracker.on_snapshot(20_000, true, false, false, 25_000), None);
+        let events = tracker.queue.drain_ready();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.event_type, ServerPlaybackEventType::Start);
+        assert_eq!(events[1].event.event_type, ServerPlaybackEventType::Stop);
+    }
+
+    #[test]
+    fn tracker_handles_backward_clock_skew_and_extreme_positions() {
+        let mut tracker = ActivePlaybackTracker::new(test_session("http://s/skew", "a"));
+        assert_eq!(
+            tracker.on_snapshot(1_000, true, false, false, 10_000),
+            Some(ServerPlaybackEventType::Start)
+        );
+        // Backward skew with same position must not trigger a bogus progress/seek event.
+        assert_eq!(tracker.on_snapshot(1_000, true, false, false, 1_000), None);
+        // Extreme jump uses abs_diff without overflowing.
+        assert_eq!(
+            tracker.on_snapshot(i64::MAX, true, false, false, 10_500),
+            Some(ServerPlaybackEventType::Progress)
+        );
     }
 }

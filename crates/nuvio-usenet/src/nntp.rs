@@ -138,13 +138,34 @@ fn parse_reply_code(line: Option<String>) -> Option<u16> {
     prefix.parse::<u16>().ok()
 }
 
-async fn write_command<W>(stream: &mut W, line: &str) -> io::Result<()>
+fn remaining_timeout(deadline: Instant) -> Option<Duration> {
+    let now = Instant::now();
+    (deadline > now).then(|| deadline - now)
+}
+
+async fn write_command<W>(stream: &mut W, line: &str, timeout: Duration) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    stream.write_all(line.as_bytes()).await?;
-    stream.write_all(b"\r\n").await?;
-    stream.flush().await
+    if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NNTP command contains forbidden control characters",
+        ));
+    }
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "NNTP deadline exceeded",
+        ));
+    }
+    tokio::time::timeout(timeout, async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(b"\r\n").await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "NNTP write timed out"))?
 }
 
 /// Reads a dot-terminated multi-line NNTP body directly from `stream`, returning byte count.
@@ -249,6 +270,7 @@ impl NntpTester {
         use_starttls: bool,
     ) -> NntpTestReport {
         let total_start = Instant::now();
+        let deadline = total_start + self.timeout;
         if provider.validate().is_err() {
             return NntpTestReport {
                 result: NntpTestResult::Invalid,
@@ -263,9 +285,15 @@ impl NntpTester {
             .trim()
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((host, provider.port)).await {
-            Ok(iter) => sort_ipv4_first(iter.collect()),
-            Err(_) => {
+        let dns_timeout = remaining_timeout(deadline).unwrap_or(Duration::ZERO);
+        let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+            dns_timeout,
+            tokio::net::lookup_host((host, provider.port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => sort_ipv4_first(iter.collect()),
+            Ok(Err(_)) | Err(_) => {
                 return NntpTestReport {
                     result: NntpTestResult::Unreachable,
                     connect_ms: 0,
@@ -297,7 +325,7 @@ impl NntpTester {
                 used_starttls: false,
             };
         }
-        let Some(tcp) = self.connect_any(&usable).await else {
+        let Some(tcp) = self.connect_any(&usable, deadline).await else {
             return NntpTestReport {
                 result: NntpTestResult::Unreachable,
                 connect_ms: total_start.elapsed().as_millis() as u64,
@@ -307,18 +335,21 @@ impl NntpTester {
             };
         };
         let connect_ms = total_start.elapsed().as_millis() as u64;
-        self.run_handshake(tcp, provider, host, use_starttls, connect_ms, total_start)
-            .await
+        self.run_handshake(
+            tcp,
+            provider,
+            host,
+            use_starttls,
+            connect_ms,
+            total_start,
+            deadline,
+        )
+        .await
     }
 
-    async fn connect_any(&self, addrs: &[SocketAddr]) -> Option<TcpStream> {
-        let deadline = Instant::now() + self.timeout;
+    async fn connect_any(&self, addrs: &[SocketAddr], deadline: Instant) -> Option<TcpStream> {
         for (i, addr) in addrs.iter().enumerate() {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let left = deadline - now;
+            let left = remaining_timeout(deadline)?;
             let remaining_count = (addrs.len() - i) as u32;
             let per_addr = (left / remaining_count).max(left.min(NNTP_MIN_ATTEMPT));
             if let Ok(Ok(stream)) = tokio::time::timeout(per_addr, TcpStream::connect(addr)).await {
@@ -328,6 +359,7 @@ impl NntpTester {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_handshake(
         &self,
         mut tcp: TcpStream,
@@ -336,6 +368,7 @@ impl NntpTester {
         use_starttls: bool,
         connect_ms: u64,
         total_start: Instant,
+        deadline: Instant,
     ) -> NntpTestReport {
         if provider.tls {
             let server_name = match ServerName::try_from(host.to_owned()) {
@@ -350,9 +383,18 @@ impl NntpTester {
                     };
                 }
             };
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestReport {
+                    result: NntpTestResult::Tls,
+                    connect_ms,
+                    auth_ms: 0,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    used_starttls: false,
+                };
+            };
             let connector = TlsConnector::from(Arc::clone(&self.tls_config));
             let Ok(Ok(mut tls)) =
-                tokio::time::timeout(self.timeout, connector.connect(server_name, tcp)).await
+                tokio::time::timeout(rem, connector.connect(server_name, tcp)).await
             else {
                 return NntpTestReport {
                     result: NntpTestResult::Tls,
@@ -363,7 +405,7 @@ impl NntpTester {
                 };
             };
             let auth_start = Instant::now();
-            let result = nntp_auth_and_quit(&mut tls, provider, self.timeout).await;
+            let result = nntp_auth_and_quit(&mut tls, provider, deadline).await;
             return NntpTestReport {
                 result,
                 connect_ms,
@@ -374,7 +416,16 @@ impl NntpTester {
         }
 
         if use_starttls {
-            let greeting = tokio::time::timeout(self.timeout, read_line_unbuffered(&mut tcp)).await;
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestReport {
+                    result: NntpTestResult::Unreachable,
+                    connect_ms,
+                    auth_ms: 0,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    used_starttls: false,
+                };
+            };
+            let greeting = tokio::time::timeout(rem, read_line_unbuffered(&mut tcp)).await;
             let Some(code) = greeting.ok().and_then(Result::ok).and_then(parse_reply_code) else {
                 return NntpTestReport {
                     result: NntpTestResult::Unreachable,
@@ -393,7 +444,16 @@ impl NntpTester {
                     used_starttls: false,
                 };
             }
-            if write_command(&mut tcp, "STARTTLS").await.is_err() {
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestReport {
+                    result: NntpTestResult::Unreachable,
+                    connect_ms,
+                    auth_ms: 0,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    used_starttls: false,
+                };
+            };
+            if write_command(&mut tcp, "STARTTLS", rem).await.is_err() {
                 return NntpTestReport {
                     result: NntpTestResult::Unreachable,
                     connect_ms,
@@ -402,9 +462,18 @@ impl NntpTester {
                     used_starttls: false,
                 };
             }
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestReport {
+                    result: NntpTestResult::Tls,
+                    connect_ms,
+                    auth_ms: 0,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    used_starttls: true,
+                };
+            };
             // Read 382 line byte-by-byte directly from TcpStream before TLS handshake!
             let starttls_reply =
-                tokio::time::timeout(self.timeout, read_line_unbuffered(&mut tcp)).await;
+                tokio::time::timeout(rem, read_line_unbuffered(&mut tcp)).await;
             if starttls_reply
                 .ok()
                 .and_then(Result::ok)
@@ -431,9 +500,18 @@ impl NntpTester {
                     };
                 }
             };
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestReport {
+                    result: NntpTestResult::Tls,
+                    connect_ms,
+                    auth_ms: 0,
+                    total_ms: total_start.elapsed().as_millis() as u64,
+                    used_starttls: true,
+                };
+            };
             let connector = TlsConnector::from(Arc::clone(&self.tls_config));
             let Ok(Ok(mut tls)) =
-                tokio::time::timeout(self.timeout, connector.connect(server_name, tcp)).await
+                tokio::time::timeout(rem, connector.connect(server_name, tcp)).await
             else {
                 return NntpTestReport {
                     result: NntpTestResult::Tls,
@@ -445,7 +523,7 @@ impl NntpTester {
             };
             let auth_start = Instant::now();
             // After STARTTLS upgrade, re-verify greeting is optional; proceed straight to AUTHINFO.
-            let result = nntp_auth_only_and_quit(&mut tls, provider, self.timeout).await;
+            let result = nntp_auth_only_and_quit(&mut tls, provider, deadline).await;
             return NntpTestReport {
                 result,
                 connect_ms,
@@ -456,7 +534,7 @@ impl NntpTester {
         }
 
         let auth_start = Instant::now();
-        let result = nntp_auth_and_quit(&mut tcp, provider, self.timeout).await;
+        let result = nntp_auth_and_quit(&mut tcp, provider, deadline).await;
         NntpTestReport {
             result,
             connect_ms,
@@ -470,35 +548,44 @@ impl NntpTester {
 async fn nntp_auth_and_quit<S>(
     stream: &mut S,
     provider: &UsenetProvider,
-    timeout: Duration,
+    deadline: Instant,
 ) -> NntpTestResult
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let greeting = tokio::time::timeout(timeout, read_line_unbuffered(stream)).await;
+    let Some(rem) = remaining_timeout(deadline) else {
+        return NntpTestResult::Unreachable;
+    };
+    let greeting = tokio::time::timeout(rem, read_line_unbuffered(stream)).await;
     let Some(code) = greeting.ok().and_then(Result::ok).and_then(parse_reply_code) else {
         return NntpTestResult::Unreachable;
     };
     if !(200..=201).contains(&code) {
         return NntpTestResult::Refused;
     }
-    nntp_auth_only_and_quit(stream, provider, timeout).await
+    nntp_auth_only_and_quit(stream, provider, deadline).await
 }
 
 async fn nntp_auth_only_and_quit<S>(
     stream: &mut S,
     provider: &UsenetProvider,
-    timeout: Duration,
+    deadline: Instant,
 ) -> NntpTestResult
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if !provider.username.is_empty() || !provider.password.is_empty() {
         let user_cmd = format!("AUTHINFO USER {}", provider.username);
-        if write_command(stream, &user_cmd).await.is_err() {
+        let Some(rem) = remaining_timeout(deadline) else {
+            return NntpTestResult::Unreachable;
+        };
+        if write_command(stream, &user_cmd, rem).await.is_err() {
             return NntpTestResult::Unreachable;
         }
-        let Ok(Ok(line)) = tokio::time::timeout(timeout, read_line_unbuffered(stream)).await else {
+        let Some(rem) = remaining_timeout(deadline) else {
+            return NntpTestResult::Unreachable;
+        };
+        let Ok(Ok(line)) = tokio::time::timeout(rem, read_line_unbuffered(stream)).await else {
             return NntpTestResult::Unreachable;
         };
         let Some(mut reply) = parse_reply_code(line) else {
@@ -506,11 +593,16 @@ where
         };
         if reply == 381 {
             let pass_cmd = format!("AUTHINFO PASS {}", provider.password);
-            if write_command(stream, &pass_cmd).await.is_err() {
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestResult::Unreachable;
+            };
+            if write_command(stream, &pass_cmd, rem).await.is_err() {
                 return NntpTestResult::Unreachable;
             }
-            let Ok(Ok(line)) = tokio::time::timeout(timeout, read_line_unbuffered(stream)).await
-            else {
+            let Some(rem) = remaining_timeout(deadline) else {
+                return NntpTestResult::Unreachable;
+            };
+            let Ok(Ok(line)) = tokio::time::timeout(rem, read_line_unbuffered(stream)).await else {
                 return NntpTestResult::Unreachable;
             };
             let Some(pass_reply) = parse_reply_code(line) else {
@@ -524,7 +616,9 @@ where
             _ => return NntpTestResult::Auth,
         }
     }
-    let _ = write_command(stream, "QUIT").await;
+    if let Some(rem) = remaining_timeout(deadline) {
+        let _ = write_command(stream, "QUIT", rem.min(Duration::from_secs(2))).await;
+    }
     NntpTestResult::Success
 }
 
@@ -693,11 +787,16 @@ mod tests {
     use std::io;
     use std::net::IpAddr;
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll};
+    use std::time::{Duration, Instant};
 
-    use tokio::io::{AsyncRead, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-    use super::{MAX_NNTP_LINE, is_nntp_ip_allowed, parse_reply_code, read_line_unbuffered};
+    use super::{
+        MAX_NNTP_LINE, NntpTestResult, NntpTester, UsenetProvider, build_webpki_tls_config,
+        is_nntp_ip_allowed, parse_reply_code, read_line_unbuffered, write_command,
+    };
 
     struct EndlessByteReader {
         byte: u8,
@@ -808,5 +907,91 @@ mod tests {
 
         let public_v4_mapped: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
         assert!(is_nntp_ip_allowed(public_v4_mapped, false));
+    }
+
+    #[tokio::test]
+    async fn write_command_rejects_control_chars_and_times_out_when_stalled() {
+        struct PendingWriter;
+        impl AsyncWrite for PendingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut sink = Vec::new();
+        for bad in ["AUTHINFO USER a\r\nb", "QUIT\n", "CMD\0"] {
+            let err = write_command(&mut sink, bad, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(sink.is_empty());
+
+        let mut stalled = PendingWriter;
+        let start = Instant::now();
+        let err = write_command(&mut stalled, "QUIT", Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn starttls_uses_single_shared_deadline_across_stages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = sock.write_all(b"200 ready\r\n").await;
+            let _ = read_line_unbuffered(&mut sock).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = sock.write_all(b"382 begin tls\r\n").await;
+            // Stall during TLS handshake.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let provider = UsenetProvider {
+            id: "test".to_owned(),
+            name: "test".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            connections: 1,
+            priority: 1,
+            enabled: true,
+        };
+        let tester = NntpTester::with_tls_config(
+            Arc::new(build_webpki_tls_config()),
+            Duration::from_millis(320),
+        );
+        let start = Instant::now();
+        let report = tester.test(&provider, true, true).await;
+        let elapsed = start.elapsed();
+        assert_eq!(report.result, NntpTestResult::Tls);
+        assert!(report.used_starttls);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "STARTTLS exceeded shared deadline: {elapsed:?}"
+        );
+        server.abort();
     }
 }

@@ -221,48 +221,7 @@ impl LibraryStore {
                  WHERE profile_index = ?1
                  ORDER BY added_at DESC, LOWER(name) ASC, content_id ASC",
             )?;
-            let rows = stmt.query_map([profile_index], |row| {
-                let id: String = row.get(0)?;
-                let content_type: String = row.get(1)?;
-                let name: String = row.get(2)?;
-                let poster: Option<String> = row.get(3)?;
-                let poster_shape_raw: String = row.get(4)?;
-                let banner: Option<String> = row.get(5)?;
-                let logo: Option<String> = row.get(6)?;
-                let description: Option<String> = row.get(7)?;
-                let release_info: Option<String> = row.get(8)?;
-                let imdb_rating_num: Option<f64> = row.get(9)?;
-                let genres_json: String = row.get(10)?;
-                let addon_base_url: Option<String> = row.get(11)?;
-                let saved_at_epoch_ms: i64 = row.get(12)?;
-                let status_raw: Option<String> = row.get(13)?;
-                let status_updated_at: Option<i64> = row.get(14)?;
-
-                let genres: Vec<String> = serde_json::from_str(&genres_json).unwrap_or_default();
-                let status = status_raw.as_deref().and_then(TrackingListStatus::from_wire_value);
-                let imdb_id = id.starts_with("tt").then(|| id.clone());
-                let imdb_rating = imdb_rating_num.map(format_rating);
-
-                Ok(LibraryItem {
-                    id,
-                    content_type,
-                    name,
-                    poster,
-                    banner,
-                    logo,
-                    description,
-                    release_info,
-                    imdb_rating,
-                    genres,
-                    poster_shape: parse_poster_shape(&poster_shape_raw),
-                    addon_base_url,
-                    imdb_id,
-                    saved_at_epoch_ms,
-                    status,
-                    status_updated_at: status_updated_at.unwrap_or(0),
-                    ..LibraryItem::default()
-                })
-            })?;
+            let rows = stmt.query_map([profile_index], |row| map_library_item_row!(row))?;
             let mut items = Vec::new();
             for row in rows {
                 items.push(row?);
@@ -277,11 +236,25 @@ impl LibraryStore {
         content_id: &str,
         content_type: &str,
     ) -> Result<Option<LibraryItem>, AppError> {
+        let id = content_id.trim();
         let norm_type = normalize_content_type(content_type);
-        let items = self.load_items(profile_index)?;
-        Ok(items
-            .into_iter()
-            .find(|item| item.id == content_id.trim() && normalize_content_type(&item.content_type) == norm_type))
+        self.storage.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT content_id, content_type, name, poster, poster_shape, background, logo,
+                        description, release_info, imdb_rating, genres_json, addon_base_url,
+                        added_at, status, status_updated_at
+                 FROM library_items
+                 WHERE profile_index = ?1 AND content_id = ?2 AND LOWER(TRIM(content_type)) = ?3
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map((profile_index, id, &norm_type), |row| {
+                map_library_item_row!(row)
+            })?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Inserts or updates a library item. `srv1:*` media-server items are always saved with `dirty = 0`.
@@ -290,28 +263,10 @@ impl LibraryStore {
         self.storage.ensure_profile_exists(profile_index)?;
         let content_id = item.id.trim().to_owned();
         let content_type = normalize_content_type(&item.content_type);
-        let existing = self.find_item(profile_index, &content_id, &content_type)?;
 
         let mut stored = item.clone();
         stored.id = content_id.clone();
         stored.content_type = content_type.clone();
-        match (stored.status, existing.as_ref()) {
-            (None, Some(prev)) => {
-                stored.status = prev.status;
-                stored.status_updated_at = prev.status_updated_at;
-            }
-            (None, None) => {
-                stored.status = Some(TrackingListStatus::PlanToWatch);
-                if stored.status_updated_at == 0 {
-                    stored.status_updated_at = stored.saved_at_epoch_ms;
-                }
-            }
-            (Some(_), _) if stored.status_updated_at == 0 => {
-                stored.status_updated_at = stored.saved_at_epoch_ms;
-            }
-            _ => {}
-        }
-
         let genres_json = serde_json::to_string(&stored.genres)?;
         let imdb_rating_num = stored
             .imdb_rating
@@ -319,7 +274,6 @@ impl LibraryStore {
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite());
         let poster_shape_str = poster_shape_to_db(stored.poster_shape);
-        let status_wire = stored.status.map(|s| s.wire_value().to_owned());
         // Strict `srv1:*` isolation: server items are NEVER marked dirty for cloud/tracker sync.
         // Inlined integer literal keeps the bind tuple at arity 16 (`rusqlite::Params` max tuple size).
         let upsert_sql = if is_server_id(&stored.id) {
@@ -370,6 +324,43 @@ impl LibraryStore {
         self.storage.with_conn(|conn| {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let res: Result<(), AppError> = (|| {
+                let existing: Option<(Option<String>, Option<i64>)> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT status, status_updated_at FROM library_items
+                         WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
+                    )?;
+                    let mut rows = stmt.query_map(
+                        (profile_index, &stored.id, &stored.content_type),
+                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                    )?;
+                    let first = match rows.next() {
+                        Some(row) => Some(row?),
+                        None => None,
+                    };
+                    drop(rows);
+                    drop(stmt);
+                    first
+                };
+                match (stored.status, existing) {
+                    (None, Some((prev_status_raw, prev_updated_at))) => {
+                        let parsed = prev_status_raw
+                            .as_deref()
+                            .and_then(TrackingListStatus::from_wire_value);
+                        stored.status = Some(parsed.unwrap_or(TrackingListStatus::PlanToWatch));
+                        stored.status_updated_at = prev_updated_at.unwrap_or(stored.saved_at_epoch_ms);
+                    }
+                    (None, None) => {
+                        stored.status = Some(TrackingListStatus::PlanToWatch);
+                        if stored.status_updated_at == 0 {
+                            stored.status_updated_at = stored.saved_at_epoch_ms;
+                        }
+                    }
+                    (Some(_), _) if stored.status_updated_at == 0 => {
+                        stored.status_updated_at = stored.saved_at_epoch_ms;
+                    }
+                    _ => {}
+                }
+                let status_wire = stored.status.map(|s| s.wire_value().to_owned());
                 conn.execute(
                     upsert_sql,
                     (
@@ -539,30 +530,43 @@ impl LibraryStore {
         if changes.is_empty() {
             return Ok(0);
         }
-        let mut applied = 0usize;
-        self.storage.with_conn(|conn| {
-            for change in changes {
-                let id = change.content_id.trim();
-                let norm_type = normalize_content_type(&change.content_type);
-                let dirty: i64 = if is_server_id(id) { 0 } else { 1 };
-                let changed = conn.execute(
-                    "UPDATE library_items
-                     SET status = ?1, status_updated_at = ?2, dirty = ?3
-                     WHERE profile_index = ?4 AND content_id = ?5 AND content_type = ?6
-                       AND COALESCE(status, '') != ?1
-                       AND COALESCE(status_updated_at, 0) < ?2",
-                    (
-                        change.status.wire_value(),
-                        change.status_updated_at,
-                        dirty,
-                        profile_index,
-                        id,
-                        &norm_type,
-                    ),
-                )?;
-                applied += changed;
+        let applied = self.storage.with_conn(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res: Result<usize, AppError> = (|| {
+                let mut total = 0usize;
+                for change in changes {
+                    let id = change.content_id.trim();
+                    let norm_type = normalize_content_type(&change.content_type);
+                    let dirty: i64 = if is_server_id(id) { 0 } else { 1 };
+                    let changed = conn.execute(
+                        "UPDATE library_items
+                         SET status = ?1, status_updated_at = ?2, dirty = ?3
+                         WHERE profile_index = ?4 AND content_id = ?5 AND content_type = ?6
+                           AND COALESCE(status, '') != ?1
+                           AND COALESCE(status_updated_at, 0) < ?2",
+                        (
+                            change.status.wire_value(),
+                            change.status_updated_at,
+                            dirty,
+                            profile_index,
+                            id,
+                            &norm_type,
+                        ),
+                    )?;
+                    total += changed;
+                }
+                Ok(total)
+            })();
+            match res {
+                Ok(total) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(total)
+                }
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(err)
+                }
             }
-            Ok(())
         })?;
         Ok(applied)
     }
@@ -907,11 +911,159 @@ fn parse_poster_shape(raw: &str) -> PosterShape {
     }
 }
 
+macro_rules! map_library_item_row {
+    ($row:expr) => {{
+        let row = $row;
+        let id: String = row.get(0)?;
+        let content_type: String = row.get(1)?;
+        let name: String = row.get(2)?;
+        let poster: Option<String> = row.get(3)?;
+        let poster_shape_raw: String = row.get(4)?;
+        let banner: Option<String> = row.get(5)?;
+        let logo: Option<String> = row.get(6)?;
+        let description: Option<String> = row.get(7)?;
+        let release_info: Option<String> = row.get(8)?;
+        let imdb_rating_num: Option<f64> = row.get(9)?;
+        let genres_json: String = row.get(10)?;
+        let addon_base_url: Option<String> = row.get(11)?;
+        let saved_at_epoch_ms: i64 = row.get(12)?;
+        let status_raw: Option<String> = row.get(13)?;
+        let status_updated_at: Option<i64> = row.get(14)?;
+
+        let genres: Vec<String> = serde_json::from_str(&genres_json).unwrap_or_default();
+        let status = status_raw.as_deref().and_then(TrackingListStatus::from_wire_value);
+        let imdb_id = id.starts_with("tt").then(|| id.clone());
+        let imdb_rating = imdb_rating_num.map(format_rating);
+
+        Ok(LibraryItem {
+            id,
+            content_type,
+            name,
+            poster,
+            banner,
+            logo,
+            description,
+            release_info,
+            imdb_rating,
+            genres,
+            poster_shape: parse_poster_shape(&poster_shape_raw),
+            addon_base_url,
+            imdb_id,
+            saved_at_epoch_ms,
+            status,
+            status_updated_at: status_updated_at.unwrap_or(0),
+            ..LibraryItem::default()
+        })
+    }};
+}
+use map_library_item_row;
+
 fn format_rating(value: f64) -> String {
     let rounded = (value * 10.0).round() / 10.0;
     if (rounded.fract()).abs() < f64::EPSILON {
         format!("{rounded:.1}")
     } else {
         rounded.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MemKey(Mutex<Option<[u8; 32]>>);
+    impl nuvio_core::MasterKeyProvider for MemKey {
+        fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+            Ok(*self.0.lock().unwrap())
+        }
+        fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+            *self.0.lock().unwrap() = Some(*key);
+            Ok(())
+        }
+        fn delete_key(&self) -> Result<(), AppError> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn upsert_normalizes_legacy_null_status_and_apply_status_changes_is_atomic() {
+        let tmp = std::env::temp_dir().join(format!("nuvio_lib_store_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(Mutex::new(Some([7u8; 32])))))
+                .unwrap(),
+        );
+        let store = LibraryStore::new(storage.clone());
+        storage.ensure_profile_exists(1).unwrap();
+        storage
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO library_items (profile_index, content_id, content_type, name, poster_shape, genres_json, added_at, status, status_updated_at, dirty)
+                     VALUES (1, 'tt1', 'movie', 'Legacy', 'POSTER', '[]', 100, NULL, NULL, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let item = LibraryItem {
+            id: "tt1".to_owned(),
+            content_type: "MOVIE".to_owned(),
+            name: "Legacy Updated".to_owned(),
+            saved_at_epoch_ms: 200,
+            status: None,
+            ..LibraryItem::default()
+        };
+        let saved = store.upsert_item(1, &item).unwrap();
+        assert_eq!(saved.status, Some(TrackingListStatus::PlanToWatch));
+        assert_eq!(saved.status_updated_at, 200);
+        assert!(store.find_item(1, "tt1", "Movie").unwrap().is_some());
+
+        // Atomic rollback check on apply_status_changes via SQLite trigger.
+        let item2 = LibraryItem {
+            id: "tt2".to_owned(),
+            content_type: "movie".to_owned(),
+            name: "Second".to_owned(),
+            saved_at_epoch_ms: 200,
+            status: Some(TrackingListStatus::PlanToWatch),
+            status_updated_at: 200,
+            ..LibraryItem::default()
+        };
+        store.upsert_item(1, &item2).unwrap();
+        storage
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER fail_tt2 BEFORE UPDATE ON library_items
+                     WHEN NEW.content_id = 'tt2'
+                     BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let changes = vec![
+            LibraryStatusChange {
+                content_id: "tt1".to_owned(),
+                content_type: "movie".to_owned(),
+                status: TrackingListStatus::Completed,
+                status_updated_at: 500,
+            },
+            LibraryStatusChange {
+                content_id: "tt2".to_owned(),
+                content_type: "movie".to_owned(),
+                status: TrackingListStatus::Completed,
+                status_updated_at: 500,
+            },
+        ];
+        assert!(store.apply_status_changes(1, &changes).is_err());
+        // First row update must have rolled back.
+        assert_eq!(
+            store.find_item(1, "tt1", "movie").unwrap().unwrap().status,
+            Some(TrackingListStatus::PlanToWatch)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

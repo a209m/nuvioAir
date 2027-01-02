@@ -63,6 +63,42 @@ struct StoredScraperMetadata {
     allow_tmdb_key: bool,
 }
 
+fn validate_scraper_id(id: &str) -> Result<(), AppError> {
+    if id.is_empty() {
+        return Err(AppError::InvalidArgument(
+            "scraper id must not be empty".to_owned(),
+        ));
+    }
+    if id.trim() != id {
+        return Err(AppError::InvalidArgument(format!(
+            "scraper id must not have leading or trailing whitespace: '{id}'"
+        )));
+    }
+    if id
+        .chars()
+        .any(|c| matches!(c, ':' | '/' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return Err(AppError::InvalidArgument(format!(
+            "scraper id contains forbidden character: '{id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_manifest_scraper_ids(manifest: &PluginManifest) -> Result<(), AppError> {
+    let mut seen = BTreeSet::new();
+    for info in &manifest.scrapers {
+        validate_scraper_id(&info.id)?;
+        if !seen.insert(info.id.as_str()) {
+            return Err(AppError::InvalidArgument(format!(
+                "plugin manifest contains duplicate scraper id: '{}'",
+                info.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Parses and validates a plugin repository `manifest.json`.
 pub fn parse_manifest(payload: &str) -> Result<PluginManifest, AppError> {
     let manifest: PluginManifest = serde_json::from_str(payload)
@@ -82,6 +118,7 @@ pub fn parse_manifest(payload: &str) -> Result<PluginManifest, AppError> {
             "plugin manifest contains no scrapers".to_owned(),
         ));
     }
+    validate_manifest_scraper_ids(&manifest)?;
     Ok(manifest)
 }
 
@@ -153,13 +190,28 @@ pub fn compute_code_sha256(code: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn encode_vault_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Canonical `SecretVault` key format for plugin `isPassword: true` settings (`P0-06`).
 pub fn scraper_secret_vault_key(profile_index: i64, scraper_id: &str, setting_key: &str) -> String {
-    format!("p{profile_index}:plugin:{scraper_id}:{setting_key}")
+    format!(
+        "p{profile_index}:plugin:{}:{setting_key}",
+        encode_vault_segment(scraper_id)
+    )
 }
 
 pub fn scraper_secret_vault_prefix(profile_index: i64, scraper_id: &str) -> String {
-    format!("p{profile_index}:plugin:{scraper_id}:")
+    format!("p{profile_index}:plugin:{}:", encode_vault_segment(scraper_id))
 }
 
 struct UpsertRepoManifest<'a> {
@@ -460,6 +512,7 @@ impl PluginRepository {
         } = args;
         let eff = self.effective_profile_index(profile_index)?;
         self.storage.ensure_profile_exists(eff)?;
+        validate_manifest_scraper_ids(manifest)?;
         let normalized_url = normalize_manifest_url(manifest_url)?;
         let url_lower = normalized_url.to_ascii_lowercase();
         let platform_tags = current_platform_tags();
@@ -858,6 +911,7 @@ impl PluginRepository {
         let vault = self.storage.vault();
         for key in vault.list_keys()? {
             if let Some(setting_key) = key.strip_prefix(&prefix)
+                && !setting_key.is_empty()
                 && let Some(secret_val) = vault.get_secret(&key)?
             {
                 map.insert(setting_key.to_owned(), Value::String(secret_val));
@@ -1040,7 +1094,7 @@ async fn fetch_text_ssrf_guarded(
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&format!("HTTP GET failed: {e}"))))?;
         let status = resp.status();
-        if status.is_redirection() {
+        if nuvio_core::is_followable_redirect(status) {
             let loc = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
@@ -1082,4 +1136,79 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest_with_ids(ids: &[&str]) -> String {
+        let scrapers: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "name": "Test Scraper",
+                    "version": "1.0.0",
+                    "filename": "s.js"
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "name": "Repo",
+            "version": "1.0.0",
+            "scrapers": scrapers
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parse_manifest_rejects_invalid_and_duplicate_scraper_ids() {
+        for bad_id in [
+            "",
+            " lead",
+            "trail ",
+            "a:b",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            "a\x1fb",
+        ] {
+            let err = parse_manifest(&manifest_with_ids(&[bad_id]));
+            assert!(
+                matches!(err, Err(AppError::InvalidArgument(_))),
+                "expected InvalidArgument for scraper id {bad_id:?}, got {err:?}"
+            );
+        }
+
+        let dup = parse_manifest(&manifest_with_ids(&["alpha", "beta", "alpha"]));
+        assert!(matches!(dup, Err(AppError::InvalidArgument(_))));
+
+        assert!(parse_manifest(&manifest_with_ids(&["alpha-1", "beta_2.0"])).is_ok());
+    }
+
+    #[test]
+    fn vault_keys_percent_encode_colons_and_percents_without_prefix_collision() {
+        let id_a = "https://h.test/a:b";
+        let id_b = "https://h.test/a:b:c";
+        let prefix_a = scraper_secret_vault_prefix(1, id_a);
+        let key_a = scraper_secret_vault_key(1, id_a, "token");
+        let key_b = scraper_secret_vault_key(1, id_b, "token");
+
+        assert_eq!(prefix_a, "p1:plugin:https%3A//h.test/a%3Ab:");
+        assert_eq!(key_a, "p1:plugin:https%3A//h.test/a%3Ab:token");
+        assert_eq!(key_b, "p1:plugin:https%3A//h.test/a%3Ab%3Ac:token");
+        assert!(!key_b.starts_with(&prefix_a));
+        assert!(key_a.starts_with(&prefix_a));
+
+        // Encoding `%` prevents crafted `%3A` collisions with literal `:`.
+        let id_pct = "https://h.test/a%3Ab";
+        assert_ne!(
+            scraper_secret_vault_key(1, id_a, "k"),
+            scraper_secret_vault_key(1, id_pct, "k")
+        );
+    }
 }

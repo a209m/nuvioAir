@@ -491,16 +491,18 @@ pub fn align_subtitles_v2(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(AutoSyncError::Cancelled);
     }
-    if reference.len() < MIN_FULL_DIALOGUE_CUES || target.len() < MIN_FULL_DIALOGUE_CUES {
+    let ref_norm = normalize_timeline(reference);
+    let tgt_norm = normalize_timeline(target);
+    if ref_norm.len() < MIN_FULL_DIALOGUE_CUES || tgt_norm.len() < MIN_FULL_DIALOGUE_CUES {
         return Ok(None);
     }
-    let ref_span = reference.last().unwrap().start_ms - reference.first().unwrap().start_ms;
+    let (Some(ref_first), Some(ref_last)) = (ref_norm.first(), ref_norm.last()) else {
+        return Ok(None);
+    };
+    let ref_span = ref_last.start_ms.saturating_sub(ref_first.start_ms);
     if ref_span < MIN_CLASSIFICATION_SPAN_MS {
         return Ok(None);
     }
-
-    let ref_norm = normalize_timeline(reference);
-    let tgt_norm = normalize_timeline(target);
     let (Some(ref_act), Some(tgt_act)) = (
         PreparedActivity::build(&ref_norm),
         PreparedActivity::build(&tgt_norm),
@@ -581,7 +583,10 @@ pub fn align_subtitles_v2(
     }
 
     if let Some(aligned) = discovery {
-        let tgt_span = (tgt_norm.last().unwrap().start_ms - tgt_norm.first().unwrap().start_ms).max(0) as f64;
+        let tgt_span = match (tgt_norm.first(), tgt_norm.last()) {
+            (Some(first), Some(last)) => last.start_ms.saturating_sub(first.start_ms).max(0) as f64,
+            _ => 0.0,
+        };
         let use_delay_only = if (aligned.scale - 1.0).abs() <= DELAY_ONLY_SCALE_TOLERANCE {
             let drift = (aligned.scale - 1.0).abs() * tgt_span;
             if drift <= DELAY_ONLY_MAX_DRIFT_MS {
@@ -1954,7 +1959,10 @@ fn find_sparse_target_alignment(
     if let Some(res) = search_sparse(reference, target, ref_starts, ACTIVITY_MAX_OFFSET_MS, cancel)? {
         return Ok(Some(res));
     }
-    let ref_span = reference.last().unwrap().start_ms - reference.first().unwrap().start_ms;
+    let (Some(first), Some(last)) = (reference.first(), reference.last()) else {
+        return Ok(None);
+    };
+    let ref_span = last.start_ms.saturating_sub(first.start_ms);
     if ref_span < ACTIVITY_WIDE_MAX_OFFSET_MS {
         return Ok(None);
     }
@@ -2158,10 +2166,15 @@ fn eval_sparse_peak(
     let mut signed = vec![0.0f64; target.len()];
     let mut last_ref: Option<usize> = None;
     for (t, &ts) in scaled.iter().enumerate() {
-        if let Some(idx) = nearest_ref_idx(ref_starts, ts + rounded, last_ref, SPARSE_TARGET_MATCH_TOLERANCE_MS) {
+        if let Some(idx) = nearest_ref_idx(
+            ref_starts,
+            ts.saturating_add(rounded),
+            last_ref,
+            SPARSE_TARGET_MATCH_TOLERANCE_MS,
+        ) {
             last_ref = Some(idx);
             matched[t] = true;
-            let diff = (ref_starts[idx] - ts) as f64;
+            let diff = ref_starts[idx].saturating_sub(ts) as f64;
             signed[t] = diff;
             abs_res.push((diff - refined).abs());
         }
@@ -2174,21 +2187,26 @@ fn eval_sparse_peak(
     let mut total_dur = 0i64;
     let mut overlapped = 0i64;
     for (t, c) in target.iter().enumerate() {
-        let ts = scaled[t] + rounded;
-        let te = ((c.end_ms as f64 * scale).round() as i64 + rounded)
-            .max(ts + 1)
-            .min(ts + ACTIVITY_MAX_CUE_DURATION_MS);
-        total_dur += te - ts;
-        let mut r = ref_starts.partition_point(|&rs| rs < ts - ACTIVITY_MAX_CUE_DURATION_MS);
+        let ts = scaled[t].saturating_add(rounded);
+        let te = ((c.end_ms as f64 * scale).round() as i64)
+            .saturating_add(rounded)
+            .max(ts.saturating_add(1))
+            .min(ts.saturating_add(ACTIVITY_MAX_CUE_DURATION_MS));
+        total_dur = total_dur.saturating_add(te.saturating_sub(ts));
+        let min_rs = ts.saturating_sub(ACTIVITY_MAX_CUE_DURATION_MS);
+        let mut r = reference.partition_point(|rc| rc.start_ms < min_rs);
         let mut cov_until = ts;
-        while r < ref_starts.len() && ref_starts[r] < te {
+        while r < reference.len() && reference[r].start_ms < te {
             let rs = reference[r].start_ms;
-            let re = reference[r].end_ms.max(rs + 1).min(rs + ACTIVITY_MAX_CUE_DURATION_MS);
+            let re = reference[r]
+                .end_ms
+                .max(rs.saturating_add(1))
+                .min(rs.saturating_add(ACTIVITY_MAX_CUE_DURATION_MS));
             if re > cov_until {
                 let s = cov_until.max(rs);
                 let e = te.min(re);
                 if e > s {
-                    overlapped += e - s;
+                    overlapped = overlapped.saturating_add(e.saturating_sub(s));
                     cov_until = e;
                     if cov_until >= te {
                         break;
@@ -2550,5 +2568,68 @@ impl SubtitleDelayState {
 
     pub fn is_active_cancelled(&self) -> bool {
         self.active_token.is_cancelled()
+    }
+}
+
+#[cfg(test)]
+mod v2_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn align_subtitles_v2_handles_unsorted_duplicates_and_extreme_timestamps() {
+        let mut cues = Vec::new();
+        for i in 0..30 {
+            let s = if i == 0 {
+                i64::MIN / 2
+            } else if i == 29 {
+                i64::MAX / 2
+            } else {
+                1000 * (30 - i)
+            };
+            cues.push(CueInterval {
+                start_ms: s,
+                end_ms: s.saturating_add(500),
+                text: "line".to_owned(),
+            });
+        }
+        // Duplicate-only input after normalization drops below MIN_FULL_DIALOGUE_CUES.
+        let dups: Vec<CueInterval> = (0..30)
+            .map(|_| CueInterval {
+                start_ms: 5_000,
+                end_ms: 5_500,
+                text: "dup".to_owned(),
+            })
+            .collect();
+        let empty_set = HashSet::new();
+        let _ = align_subtitles_v2(&cues, &cues, &empty_set, false, None).unwrap();
+        assert!(align_subtitles_v2(&dups, &dups, &empty_set, false, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn eval_sparse_peak_handles_mismatched_ref_starts_and_extreme_timestamps() {
+        let reference = vec![
+            CueInterval {
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "a".to_owned(),
+            },
+            CueInterval {
+                start_ms: 3_000,
+                end_ms: 4_000,
+                text: "b".to_owned(),
+            },
+        ];
+        // Intentionally longer than `reference` to ensure we never index `reference` via `ref_starts` index.
+        let ref_starts = vec![1_000, 3_000, 5_000, 7_000, i64::MAX];
+        let target: Vec<CueInterval> = [1_000, 3_000, 5_000, 7_000, i64::MAX]
+            .into_iter()
+            .map(|s| CueInterval {
+                start_ms: s,
+                end_ms: s.saturating_add(500),
+                text: "t".to_owned(),
+            })
+            .collect();
+        let scaled: Vec<i64> = target.iter().map(|c| c.start_ms).collect();
+        let _ = eval_sparse_peak(&reference, &target, &ref_starts, &scaled, 1.0, 0);
     }
 }

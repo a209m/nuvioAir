@@ -17,7 +17,8 @@ Checks enforced:
      via objdump/llvm-objdump when available, and checks LZMA compressed core size (<= 12 MB) or
      installer size (e.g. <= 34 MB Windows lazy installer via --installer-platform)
   9. `THIRD_PARTY_LICENSES.md` and `NOTICE` exist and cover required GPLv3/MIT/Apache notices (P0-12)
- 10. `--self-test` verifies every gate catches injected violations
+ 10. `apps/desktop-tauri/tauri.conf.json` `additionalBrowserArgs` does not disable SmartScreen or crash reporter
+ 11. `--self-test` verifies every gate catches injected violations
 """
 
 from __future__ import annotations
@@ -74,6 +75,10 @@ FORBIDDEN_WIX_PATTERNS = (
     "WixRemoveFoldersEx",
     "WixRemoveFolderEx",
     "RM_RF48431AECBD69377EA800D62616352F20",
+)
+FORBIDDEN_BROWSER_ARGS = (
+    "msSmartScreenProtection",
+    "--disable-crash-reporter",
 )
 BANNED_PE_IMPORT_SUBSTRINGS = (
     "msvcrt.dll",
@@ -358,6 +363,32 @@ def check_windows_packaging(win_dir: Path) -> list[str]:
     return errors
 
 
+def check_tauri_browser_args(tauri_conf: Path) -> list[str]:
+    if not tauri_conf.is_file():
+        return [f"tauri.conf.json not found: {tauri_conf}"]
+    try:
+        data = json.loads(tauri_conf.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"Invalid tauri.conf.json ({tauri_conf}): {exc}"]
+    errors: list[str] = []
+    windows = (data.get("app") or {}).get("windows") or []
+    for idx, win in enumerate(windows):
+        if not isinstance(win, dict):
+            continue
+        label = win.get("label") or f"index-{idx}"
+        browser_args = win.get("additionalBrowserArgs") or ""
+        if not isinstance(browser_args, str):
+            errors.append(f"Window '{label}' additionalBrowserArgs must be a string in {tauri_conf}")
+            continue
+        lowered = browser_args.lower()
+        for needle in FORBIDDEN_BROWSER_ARGS:
+            if needle.lower() in lowered:
+                errors.append(
+                    f"L-04 forbidden browser arg '{needle}' in {tauri_conf} window '{label}'"
+                )
+    return errors
+
+
 def check_cargo_lock_banned(
     cargo_lock: Path,
     workspace_manifests: list[Path] | None = None,
@@ -621,6 +652,28 @@ def run_self_test() -> int:
         lic_md.write_text("missing tokens", encoding="utf-8")
         expect(bool(check_licenses_files(lic_md, notice)), "incomplete licenses rejected")
 
+        # 10. tauri.conf.json browser args (L-04)
+        conf_ok = base / "tauri.ok.conf.json"
+        conf_ok.write_text(
+            json.dumps({"app": {"windows": [{"label": "main", "additionalBrowserArgs": "--disable-features=Translate --no-pings"}]}}),
+            encoding="utf-8",
+        )
+        expect(not check_tauri_browser_args(conf_ok), "clean tauri.conf.json browser args pass")
+
+        conf_smartscreen = base / "tauri.smartscreen.conf.json"
+        conf_smartscreen.write_text(
+            json.dumps({"app": {"windows": [{"label": "main", "additionalBrowserArgs": "--disable-features=msSmartScreenProtection,Translate"}]}}),
+            encoding="utf-8",
+        )
+        expect(bool(check_tauri_browser_args(conf_smartscreen)), "msSmartScreenProtection rejected")
+
+        conf_crash = base / "tauri.crash.conf.json"
+        conf_crash.write_text(
+            json.dumps({"app": {"windows": [{"label": "main", "additionalBrowserArgs": "--disable-crash-reporter --no-pings"}]}}),
+            encoding="utf-8",
+        )
+        expect(bool(check_tauri_browser_args(conf_crash)), "--disable-crash-reporter rejected")
+
     print(f"SELF-TEST OK: {passed} assertions passed.")
     return 0
 
@@ -662,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     errors.extend(check_windows_packaging(root / "packaging" / "windows"))
+    errors.extend(check_tauri_browser_args(root / "apps" / "desktop-tauri" / "tauri.conf.json"))
 
     ws_manifests = [
         root / "Cargo.toml",

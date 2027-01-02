@@ -1221,9 +1221,14 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         log_level="error",
         mpv_version=mpv_version,
     )
-    record_check("dash_mpd_libxml2", bool(dash_res["file_loaded"] and dash_res["end_reason"] != MPV_END_FILE_REASON_ERROR), dash_res)
+    record_check("dash_mpd_libxml2", is_dash_mpd_check_ok(dash_res), dash_res)
 
     return report
+
+
+def is_dash_mpd_check_ok(res: dict[str, Any]) -> bool:
+    """Return True only when DASH playback loaded cleanly with a decoded video frame."""
+    return bool(res.get("ok") and (res.get("width") or 0) > 0)
 
 
 def run_self_test() -> int:
@@ -1448,6 +1453,31 @@ def run_self_test() -> int:
             expect(False, "load_existing_gen_info must reject manifest missing fixtures dict")
         except ValueError:
             expect(True, "load_existing_gen_info rejects manifest missing fixtures dict")
+
+    expect(
+        is_dash_mpd_check_ok({"ok": True, "width": 320, "timed_out": False, "option_errors": []}),
+        "is_dash_mpd_check_ok accepts clean load with positive video width",
+    )
+    expect(
+        not is_dash_mpd_check_ok({"ok": False, "width": 320, "timed_out": True, "option_errors": []}),
+        "is_dash_mpd_check_ok rejects timed_out result (ok=False)",
+    )
+    expect(
+        not is_dash_mpd_check_ok({"ok": False, "width": 320, "timed_out": False, "option_errors": ["bad opt"]}),
+        "is_dash_mpd_check_ok rejects option error result (ok=False)",
+    )
+    expect(
+        not is_dash_mpd_check_ok({"ok": False, "error": "loadfile failed"}),
+        "is_dash_mpd_check_ok rejects loadfile failure without width",
+    )
+    expect(
+        not is_dash_mpd_check_ok({"ok": True, "width": 0, "timed_out": False, "option_errors": []}),
+        "is_dash_mpd_check_ok rejects zero video width",
+    )
+    expect(
+        not is_dash_mpd_check_ok({"ok": True, "width": None, "timed_out": False, "option_errors": []}),
+        "is_dash_mpd_check_ok rejects None video width",
+    )
 
     print(f"SELF-TEST OK: {passed} assertions passed.")
     return 0

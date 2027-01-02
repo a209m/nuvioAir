@@ -76,13 +76,28 @@ pub fn verified_title_matches(
             let Some(entry) = by_item.get(item_id.as_str()) else {
                 return false;
             };
-            (entry.ids.imdb.is_some() && query.ids.imdb.is_some())
+            let imdb_match = query
+                .ids
+                .imdb
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .zip(
+                    entry
+                        .ids
+                        .imdb
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                )
+                .is_some_and(|(q, e)| q.eq_ignore_ascii_case(e));
+            imdb_match
                 || query.year.is_none()
                 || entry.year.is_none()
                 || query
                     .year
                     .zip(entry.year)
-                    .is_some_and(|(a, b)| (a - b).abs() <= 1)
+                    .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
         })
         .collect()
 }
@@ -165,6 +180,101 @@ impl ServerMatcher {
                     format!("batch library index timed out after {:?}", self.index_timeout),
                 )
             })??;
-        Ok(LibraryIndex::build(&entries).lookup(&query.ids))
+        Ok(verified_title_matches(&entries, query))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_index_fallback_runs_verified_title_matches() {
+        let query = ServerTitleQuery {
+            ids: ExternalIds {
+                tmdb: Some(42),
+                imdb: Some("  ".to_owned()),
+                ..ExternalIds::default()
+            },
+            name: None,
+            year: Some(2024),
+            original_name: None,
+        };
+        let entries = vec![
+            ServerIndexEntry {
+                item_id: "wrong-year".to_owned(),
+                ids: ExternalIds {
+                    tmdb: Some(42),
+                    imdb: Some("".to_owned()),
+                    ..ExternalIds::default()
+                },
+                year: Some(1999),
+            },
+            ServerIndexEntry {
+                item_id: "right-year".to_owned(),
+                ids: ExternalIds {
+                    tmdb: Some(42),
+                    ..ExternalIds::default()
+                },
+                year: Some(2025),
+            },
+        ];
+        let matcher = ServerMatcher::default();
+        let matched = matcher
+            .match_title(&query, || async { Ok(None) }, || async { Ok(entries) })
+            .await
+            .expect("match_title");
+        assert_eq!(matched, vec!["right-year"]);
+    }
+
+    #[test]
+    fn verified_title_matches_requires_ci_imdb_and_avoids_year_overflow() {
+        let query_imdb = ServerTitleQuery {
+            ids: ExternalIds {
+                imdb: Some(" TT1234567 ".to_owned()),
+                ..ExternalIds::default()
+            },
+            name: None,
+            year: Some(i32::MIN),
+            original_name: None,
+        };
+        let entries = vec![
+            ServerIndexEntry {
+                item_id: "imdb-hit".to_owned(),
+                ids: ExternalIds {
+                    imdb: Some("tt1234567".to_owned()),
+                    ..ExternalIds::default()
+                },
+                year: Some(i32::MAX),
+            },
+            ServerIndexEntry {
+                item_id: "imdb-miss".to_owned(),
+                ids: ExternalIds {
+                    imdb: Some("tt9999999".to_owned()),
+                    ..ExternalIds::default()
+                },
+                year: Some(i32::MAX),
+            },
+        ];
+        assert_eq!(verified_title_matches(&entries, &query_imdb), vec!["imdb-hit"]);
+
+        let query_tmdb = ServerTitleQuery {
+            ids: ExternalIds {
+                tmdb: Some(7),
+                ..ExternalIds::default()
+            },
+            name: None,
+            year: Some(i32::MIN),
+            original_name: None,
+        };
+        let extreme = vec![ServerIndexEntry {
+            item_id: "overflow-check".to_owned(),
+            ids: ExternalIds {
+                tmdb: Some(7),
+                ..ExternalIds::default()
+            },
+            year: Some(i32::MAX),
+        }];
+        assert!(verified_title_matches(&extreme, &query_tmdb).is_empty());
     }
 }

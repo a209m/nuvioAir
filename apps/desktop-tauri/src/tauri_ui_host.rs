@@ -147,14 +147,21 @@ impl UiHost for TauriUiHost {
     fn push_telemetry(&self, _frame: PlayerTelemetry) {}
 
     fn push_trailer_frame(&self, frame: TrailerFrame) {
-        let mut guard = self
+        let ch = self
             .trailer_frame_channel
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(ch) = guard.as_ref() {
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ch) = ch {
             let bytes = encode_trailer_frame(frame.seq, frame.width, frame.height, &frame.bgra);
             if ch.send(bytes).is_err() {
-                *guard = None;
+                let mut guard = self
+                    .trailer_frame_channel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|cur| cur.id() == ch.id()) {
+                    *guard = None;
+                }
             }
         }
     }

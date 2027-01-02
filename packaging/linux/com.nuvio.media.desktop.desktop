@@ -9,5 +9,5 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=nuvio-desktop-tauri
 Categories=AudioVideo;Video;Player;
-MimeType=x-scheme-handler/nuvio;x-scheme-handler/stremio;
+MimeType=x-scheme-handler/nuvio;x-scheme-handler/nuvioair;x-scheme-handler/stremio;
 Keywords=media;video;streaming;player;movies;shows;

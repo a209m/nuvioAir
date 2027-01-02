@@ -103,6 +103,7 @@ export function MediaServersScreen(props: {
   const [libraryTarget, setLibraryTarget] = createSignal<ServerConnectionDto | null>(null);
   const [selectedLibIds, setSelectedLibIds] = createSignal<Set<string>>(new Set());
   const [savingLibs, setSavingLibs] = createSignal(false);
+  const [libraryError, setLibraryError] = createSignal<string | null>(null);
 
   // Remove confirm dialog state
   const [removeTarget, setRemoveTarget] = createSignal<ServerConnectionDto | null>(null);
@@ -393,7 +394,14 @@ export function MediaServersScreen(props: {
       if (lib.selected) preselected.add(lib.id);
     }
     setSelectedLibIds(preselected);
+    setLibraryError(null);
     setLibraryTarget(conn);
+  };
+
+  const closeLibraryPicker = () => {
+    if (savingLibs()) return;
+    setLibraryError(null);
+    setLibraryTarget(null);
   };
 
   const toggleLibraryChoice = (libId: string) => {
@@ -407,9 +415,9 @@ export function MediaServersScreen(props: {
 
   const handleSaveLibraries = async () => {
     const target = libraryTarget();
-    if (!target) return;
+    if (!target || savingLibs()) return;
     setSavingLibs(true);
-    setError(null);
+    setLibraryError(null);
     try {
       const updated = await mediaEnginesIpc.serversSelectLibraries(
         target.id,
@@ -417,10 +425,11 @@ export function MediaServersScreen(props: {
       );
       if (disposed) return;
       upsertServer(updated);
+      setLibraryError(null);
       setLibraryTarget(null);
       showToast(`Updated libraries for ${updated.name}`);
     } catch (err) {
-      if (!disposed) setError(normalizeError(err));
+      if (!disposed) setLibraryError(normalizeError(err));
     } finally {
       if (!disposed) setSavingLibs(false);
     }
@@ -814,14 +823,14 @@ export function MediaServersScreen(props: {
       <NuvioDialog
         open={libraryTarget() != null}
         title={`Libraries — ${libraryTarget()?.name ?? ""}`}
-        onClose={() => setLibraryTarget(null)}
+        onClose={closeLibraryPicker}
         actions={
           <>
             <button
               type="button"
               class={primitiveStyles.btnSecondary}
               disabled={savingLibs()}
-              onClick={() => setLibraryTarget(null)}
+              onClick={closeLibraryPicker}
             >
               Cancel
             </button>
@@ -837,6 +846,13 @@ export function MediaServersScreen(props: {
           </>
         }
       >
+        <Show when={libraryError()}>
+          {(msg) => (
+            <div class={styles.errorBox} role="alert">
+              {msg()}
+            </div>
+          )}
+        </Show>
         <div class={styles.actionsRow} style={{ "justify-content": "space-between" }}>
           <span class="nuvio-body-sm" style={{ color: "var(--text-secondary)" }}>
             Choose which libraries appear in Home, Library, and Search.

@@ -1926,3 +1926,169 @@ async fn publish_playback_and_disable_sharing_succeed_while_ws_disconnected() {
     assert_eq!(persisted["p_playback"]["paused"], json!(true));
     srv.abort();
 }
+
+#[tokio::test]
+async fn guest_spoofed_control_media_member_left_and_ended_are_rejected() {
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = srv.local_addr().unwrap();
+    let media_json = serde_json::to_value(sample_media()).unwrap();
+    let http_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = srv.accept().await else {
+                break;
+            };
+            let media_json = media_json.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let body = json!({
+                    "party": {
+                        "id": "party-sec",
+                        "code": "NUV234",
+                        "host_member_id": "m-host",
+                        "host_only": true,
+                        "media": media_json,
+                        "max_members": 4
+                    },
+                    "members": [
+                        { "id": "m-host", "display_name": "Host" },
+                        { "id": "m-guest", "display_name": "Guest" },
+                        { "id": "m-other", "display_name": "Other" }
+                    ],
+                    "member_id": "m-guest",
+                    "server_time_ms": 1_000_000
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TestDir::new("party_spoof_guards");
+    let client = SupabaseClient::new(
+        ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+        dir.open_storage(),
+        Arc::new(BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    let rt = Arc::new(PhoenixRealtimeClient::with_url(
+        "ws://127.0.0.1:1/unused",
+        Duration::from_millis(50),
+    ));
+    let svc = WatchPartyService::new(client, rt);
+    svc.join("NUV234", &sample_identity("dev-g", "Guest"))
+        .await
+        .unwrap();
+
+    // Guest cannot call update_media while host_only is active.
+    let mut alt_media = sample_media();
+    alt_media.meta_id = "tt9999999".to_owned();
+    assert_eq!(
+        svc.update_media(&alt_media, None).await.unwrap_err(),
+        PartyError::Removed
+    );
+
+    let topic = "realtime:watch-party:party-sec".to_owned();
+    // Spoofed control from non-host ignored.
+    let spoof_control = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({ "event": "control", "payload": { "host_only": false, "member_id": "m-other" } }),
+        ref_id: None,
+    };
+    assert!(svc.handle_realtime_message(&spoof_control).await.unwrap().is_empty());
+    assert!(svc.active_party().await.unwrap().host_only);
+
+    // Spoofed media from non-host ignored under host_only.
+    let spoof_media = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({ "event": "media", "payload": { "member_id": "m-other", "media": alt_media } }),
+        ref_id: None,
+    };
+    assert!(svc.handle_realtime_message(&spoof_media).await.unwrap().is_empty());
+    assert_eq!(svc.active_party().await.unwrap().media.meta_id, "tt1234567");
+
+    // Spoofed media with host member_id but guest playback.member_id ignored under host_only.
+    let spoof_media_pb = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({
+            "event": "media",
+            "payload": {
+                "member_id": "m-host",
+                "media": alt_media,
+                "playback": {
+                    "seq": 5, "member_id": "m-other", "paused": false,
+                    "position_ms": 1000, "rate": 1.0, "at": 1000,
+                    "media_key": "movie|tt9999999||", "waiting": false
+                }
+            }
+        }),
+        ref_id: None,
+    };
+    assert!(svc.handle_realtime_message(&spoof_media_pb).await.unwrap().is_empty());
+    assert_eq!(svc.active_party().await.unwrap().media.meta_id, "tt1234567");
+
+    // Spoofed self-kick by non-host ignored.
+    let spoof_kick = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({
+            "event": "member_left",
+            "payload": { "member_id": "m-guest", "reason": "removed", "by_member_id": "m-other" }
+        }),
+        ref_id: None,
+    };
+    assert!(svc.handle_realtime_message(&spoof_kick).await.unwrap().is_empty());
+    assert!(svc.active_party().await.is_some());
+
+    // Spoofed non-host member_left attempting host hijack ignored.
+    let hijack = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({
+            "event": "member_left",
+            "payload": { "member_id": "m-other", "host_member_id": "m-guest" }
+        }),
+        ref_id: None,
+    };
+    assert_eq!(
+        svc.handle_realtime_message(&hijack).await.unwrap(),
+        vec![PartyEvent::MemberLeft { name: "Other".to_owned() }]
+    );
+    assert_eq!(
+        svc.active_party().await.unwrap().host_member_id.as_deref(),
+        Some("m-host")
+    );
+
+    // Spoofed ended from non-host ignored.
+    let spoof_ended = RealtimeMessage {
+        topic: topic.clone(),
+        event: "broadcast".to_owned(),
+        payload: json!({ "event": "ended", "payload": { "member_id": "m-guest" } }),
+        ref_id: None,
+    };
+    assert!(svc.handle_realtime_message(&spoof_ended).await.unwrap().is_empty());
+    assert!(svc.active_party().await.is_some());
+
+    // Legitimate host ended succeeds.
+    let real_ended = RealtimeMessage {
+        topic,
+        event: "broadcast".to_owned(),
+        payload: json!({ "event": "ended", "payload": { "member_id": "m-host" } }),
+        ref_id: None,
+    };
+    assert_eq!(svc.handle_realtime_message(&real_ended).await.unwrap(), vec![PartyEvent::Ended]);
+    assert!(svc.active_party().await.is_none());
+
+    http_task.abort();
+}

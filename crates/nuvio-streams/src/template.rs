@@ -468,11 +468,26 @@ fn parse_quoted(raw: &str) -> String {
     } else {
         trimmed
     };
-    unquoted
-        .replace("\\n", "\n")
-        .replace("\\\"", "\"")
-        .replace("\\'", "'")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(unquoted.len());
+    let mut chars = unquoted.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn is_field_path(token: &str) -> bool {
@@ -546,7 +561,10 @@ pub fn format_bytes(value: f64) -> String {
 }
 
 pub fn format_time(value: f64) -> String {
-    let seconds = value as i64;
+    if !value.is_finite() || value <= 0.0 {
+        return "0s".to_owned();
+    }
+    let seconds = value.clamp(0.0, i64::MAX as f64) as i64;
     let hours = seconds / 3600;
     let minutes = (seconds % 3600) / 60;
     let rem = seconds % 60;
@@ -556,5 +574,31 @@ pub fn format_time(value: f64) -> String {
         format!("{minutes}m {rem}s")
     } else {
         format!("{rem}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_quoted_unescapes_single_pass() {
+        assert_eq!(parse_quoted(r#""\\n""#), r"\n");
+        assert_eq!(parse_quoted(r#""a\nb""#), "a\nb");
+        assert_eq!(parse_quoted(r#""say \"hi\"""#), "say \"hi\"");
+        assert_eq!(parse_quoted(r"'it\'s'"), "it's");
+        assert_eq!(parse_quoted(r#""\\\\""#), r"\\");
+    }
+
+    #[test]
+    fn format_time_guards_non_finite_and_negative_values() {
+        assert_eq!(format_time(f64::NAN), "0s");
+        assert_eq!(format_time(f64::INFINITY), "0s");
+        assert_eq!(format_time(f64::NEG_INFINITY), "0s");
+        assert_eq!(format_time(-42.0), "0s");
+        assert_eq!(format_time(0.0), "0s");
+        assert_eq!(format_time(65.0), "1m 5s");
+        assert_eq!(format_time(3660.0), "1h 1m");
+        assert!(!format_time(1e30).is_empty());
     }
 }

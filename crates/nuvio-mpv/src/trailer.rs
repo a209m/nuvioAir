@@ -153,16 +153,42 @@ fn is_valid_video_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+const MAX_MN_ALTERNATES: usize = 8;
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn has_valid_dns_labels(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    !trimmed.is_empty() && trimmed.split('.').all(is_valid_dns_label)
+}
+
+fn is_googlevideo_host(host: &str, allow_apex: bool) -> bool {
+    if !has_valid_dns_labels(host) {
+        return false;
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.ends_with(".googlevideo.com") || (allow_apex && lower == "googlevideo.com")
+}
+
 /// Builds alternate `googlevideo.com` CDN host URLs using the `mn` query parameter, matching
 /// `TrailerExtractionPlatform.desktop.kt`.
 pub fn build_mn_alternate_urls(raw_url: &str) -> Vec<String> {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return Vec::new();
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Vec::new();
+    }
     let Some(host) = parsed.host_str().map(str::to_owned) else {
         return Vec::new();
     };
-    if !host.contains("googlevideo.com") {
+    if !is_googlevideo_host(&host, true) {
         return vec![raw_url.trim().to_owned()];
     }
     let servers: Vec<String> = parsed
@@ -171,7 +197,8 @@ pub fn build_mn_alternate_urls(raw_url: &str) -> Vec<String> {
         .map(|(_, v)| {
             v.split(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .filter(|s| is_valid_dns_label(s))
+                .take(MAX_MN_ALTERNATES)
                 .map(str::to_owned)
                 .collect()
         })
@@ -181,7 +208,7 @@ pub fn build_mn_alternate_urls(raw_url: &str) -> Vec<String> {
     for (idx, server) in servers.iter().enumerate() {
         let mut alt = replace_rr_prefix(&host, idx + 1);
         alt = replace_sn_segment(&alt, server);
-        if alt != host {
+        if alt != host && is_googlevideo_host(&alt, false) {
             let mut cloned = parsed.clone();
             if cloned.set_host(Some(&alt)).is_ok() {
                 let s = cloned.to_string();
@@ -393,9 +420,9 @@ impl TrailerExtractor {
             let (api_key, visitor_data) = parse_watch_config(&html)
                 .ok_or_else(|| AppError::NotFound("INNERTUBE_API_KEY not found".to_owned()))?;
 
-            let mut best_video: Option<(i64, String, String)> = None;
-            let mut best_audio: Option<(i64, String)> = None;
-            let mut best_prog: Option<(i64, String, String)> = None;
+            let mut best_video: Option<((i64, i64), String, String)> = None;
+            let mut best_audio: Option<((bool, i64), String)> = None;
+            let mut best_prog: Option<((i64, i64), String, String)> = None;
             let mut best_hls: Option<String> = None;
             let mut last_err: Option<AppError> = None;
 
@@ -429,9 +456,7 @@ impl TrailerExtractor {
                             f.get("url").and_then(|v| v.as_str()),
                             f.get("mimeType").and_then(|v| v.as_str()).unwrap_or(""),
                         ) {
-                            let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let score = h * 1_000_000_000 + br;
+                            let score = video_format_score(f);
                             if best_prog.as_ref().is_none_or(|(s, _, _)| score > *s) {
                                 best_prog = Some((score, url.to_owned(), mime.to_owned()));
                             }
@@ -444,20 +469,13 @@ impl TrailerExtractor {
                             continue;
                         };
                         let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-                        let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
                         if mime.contains("video/") {
-                            let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let score = h * 1_000_000_000 + br;
+                            let score = video_format_score(f);
                             if best_video.as_ref().is_none_or(|(s, _, _)| score > *s) {
                                 best_video = Some((score, url.to_owned(), mime.to_owned()));
                             }
                         } else if mime.contains("audio/") {
-                            let is_default = f
-                                .get("audioTrack")
-                                .and_then(|t| t.get("audioIsDefault"))
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(true);
-                            let score = if is_default { 1_000_000_000_000 + br } else { br };
+                            let score = audio_format_score(f);
                             if best_audio.as_ref().is_none_or(|(s, _)| score > *s) {
                                 best_audio = Some((score, url.to_owned()));
                             }
@@ -1347,5 +1365,68 @@ mod tests {
             other => panic!("expected AppError::Network, got {other:?}"),
         }
         srv_status.abort();
+    }
+}
+
+fn video_format_score(f: &serde_json::Value) -> (i64, i64) {
+    let h = f.get("height").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+    let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+    (h, br)
+}
+
+fn audio_format_score(f: &serde_json::Value) -> (bool, i64) {
+    let is_default = f
+        .get("audioTrack")
+        .and_then(|t| t.get("audioIsDefault"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    let br = f.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+    (is_default, br)
+}
+
+#[cfg(test)]
+mod trailer_tests_guard {
+    use super::*;
+
+    #[test]
+    fn build_mn_alternate_urls_rejects_spoofed_hosts_schemes_and_caps_alternates() {
+        // Non-http(s) rejected.
+        assert!(build_mn_alternate_urls("ftp://rr1---sn-a-b.googlevideo.com/v?mn=sn-c-d").is_empty());
+
+        // Spoofed hosts are not mutated with alternate URLs.
+        let spoof1 = "https://googlevideo.com.evil.example/v?mn=sn-c-d";
+        assert_eq!(build_mn_alternate_urls(spoof1), vec![spoof1.to_owned()]);
+        let spoof2 = "https://rr1---sn-a-b.evil-googlevideo.com/v?mn=sn-c-d";
+        assert_eq!(build_mn_alternate_urls(spoof2), vec![spoof2.to_owned()]);
+
+        // Invalid DNS label (>63 chars or leading '-') does not trigger mutation.
+        let long_label = format!("https://rr1---sn-{}-b.googlevideo.com/v?mn=sn-c-d", "a".repeat(64));
+        assert_eq!(build_mn_alternate_urls(&long_label), vec![long_label]);
+        let bad_dash = "https://rr1---sn-a-b.googlevideo.com/v?mn=-sn-c-d";
+        assert_eq!(build_mn_alternate_urls(bad_dash), vec![bad_dash.to_owned()]);
+
+        // Valid googlevideo URL caps mn alternates to 8 (original + up to 8 = 9 max).
+        let many_mn = (1..=12).map(|i| format!("sn-alt{i}-ab")).collect::<Vec<_>>().join(",");
+        let valid = format!("https://rr1---sn-orig-xy.googlevideo.com/videoplayback?mn={many_mn}");
+        let alts = build_mn_alternate_urls(&valid);
+        assert_eq!(alts.len(), 1 + MAX_MN_ALTERNATES);
+        for url in &alts {
+            let parsed = Url::parse(url).unwrap();
+            assert!(parsed.host_str().unwrap().ends_with(".googlevideo.com"));
+        }
+    }
+
+    #[test]
+    fn format_scores_handle_i64_max_without_overflow() {
+        let v_hi = serde_json::json!({"height": i64::MAX, "bitrate": i64::MAX});
+        let v_lo = serde_json::json!({"height": 2160, "bitrate": i64::MAX});
+        assert!(video_format_score(&v_hi) > video_format_score(&v_lo));
+
+        let v_neg = serde_json::json!({"height": -1080, "bitrate": -500});
+        assert_eq!(video_format_score(&v_neg), (0, 0));
+
+        let a_default = serde_json::json!({"audioTrack": {"audioIsDefault": true}, "bitrate": 128_000});
+        let a_other = serde_json::json!({"audioTrack": {"audioIsDefault": false}, "bitrate": i64::MAX});
+        assert!(audio_format_score(&a_default) > audio_format_score(&a_other));
     }
 }

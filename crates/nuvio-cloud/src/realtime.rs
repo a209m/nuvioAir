@@ -1,7 +1,7 @@
 //! Supabase Phoenix Realtime WebSocket client with unanswered heartbeat replay.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -22,6 +22,9 @@ pub const PHOENIX_TOPIC: &str = "phoenix";
 pub const HEARTBEAT_EVENT: &str = "heartbeat";
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RECONNECT_JITTER_MS: u64 = 1_000;
 
 /// Exponential reconnect backoff with jitter (3s base, capped at 60s).
@@ -222,12 +225,16 @@ type WsStreamHalf = SplitStream<WsStream>;
 pub struct PhoenixRealtimeClient {
     url: tokio::sync::RwLock<String>,
     reconnect_delay: Duration,
+    connect_timeout: Duration,
+    send_timeout: Duration,
+    close_timeout: Duration,
     reconnect_attempt: AtomicU32,
+    next_conn_gen: AtomicU64,
     tracker: Arc<Mutex<PhoenixHeartbeatTracker>>,
     connect_mutex: Mutex<()>,
-    sink: Mutex<Option<WsSink>>,
-    stream: Mutex<Option<WsStreamHalf>>,
-    disconnect_token: std::sync::Mutex<CancellationToken>,
+    sink: Mutex<Option<(u64, WsSink)>>,
+    stream: Mutex<Option<(u64, WsStreamHalf)>>,
+    disconnect_token: std::sync::Mutex<(u64, CancellationToken)>,
 }
 
 impl PhoenixRealtimeClient {
@@ -239,13 +246,27 @@ impl PhoenixRealtimeClient {
         Self {
             url: tokio::sync::RwLock::new(url.into()),
             reconnect_delay,
+            connect_timeout: WS_CONNECT_TIMEOUT,
+            send_timeout: WS_SEND_TIMEOUT,
+            close_timeout: WS_CLOSE_TIMEOUT,
             reconnect_attempt: AtomicU32::new(0),
+            next_conn_gen: AtomicU64::new(1),
             tracker: Arc::new(Mutex::new(PhoenixHeartbeatTracker::default())),
             connect_mutex: Mutex::new(()),
             sink: Mutex::new(None),
             stream: Mutex::new(None),
-            disconnect_token: std::sync::Mutex::new(CancellationToken::new()),
+            disconnect_token: std::sync::Mutex::new((0, CancellationToken::new())),
         }
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = timeout;
+        self
     }
 
     // tovmek-ignore: public-api-changed — url moved behind tokio::sync::RwLock for runtime server switching; zero external callers.
@@ -274,25 +295,41 @@ impl PhoenixRealtimeClient {
     async fn connect_locked(&self) -> Result<(), AppError> {
         ensure_rustls_ring_provider();
         let url = self.url.read().await.clone();
-        let (mut ws, _resp) = connect_async(&url)
+        let (mut ws, _resp) = tokio::time::timeout(self.connect_timeout, connect_async(&url))
             .await
-            .map_err(|e| AppError::Network(format!("realtime WS connect failed: {}", scrub_url_secrets(&e.to_string()))))?;
+            .map_err(|_| AppError::Network("realtime WS connect timed out".to_owned()))?
+            .map_err(|e| {
+                AppError::Network(format!(
+                    "realtime WS connect failed: {}",
+                    scrub_url_secrets(&e.to_string())
+                ))
+            })?;
 
         let replay = { self.tracker.lock().await.pending_replay() };
         if let Some(msg) = replay {
             let text = serde_json::to_string(&msg)?;
-            ws.send(Message::Text(text.into()))
+            tokio::time::timeout(self.send_timeout, ws.send(Message::Text(text.into())))
                 .await
+                .map_err(|_| AppError::Network("realtime heartbeat replay timed out".to_owned()))?
                 .map_err(|e| AppError::Network(format!("realtime heartbeat replay failed: {e}")))?;
         }
 
-        let (ws_sink, ws_stream) = ws.split();
-        if let Ok(mut tok) = self.disconnect_token.lock() {
-            tok.cancel();
-            *tok = CancellationToken::new();
+        // Cancel and close any prior live connection before installing the new generation.
+        if let Ok(tok) = self.disconnect_token.lock() {
+            tok.1.cancel();
         }
-        *self.sink.lock().await = Some(ws_sink);
-        *self.stream.lock().await = Some(ws_stream);
+        *self.stream.lock().await = None;
+        if let Some((_, mut old_sink)) = self.sink.lock().await.take() {
+            let _ = tokio::time::timeout(self.close_timeout, old_sink.close()).await;
+        }
+
+        let (ws_sink, ws_stream) = ws.split();
+        let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut tok) = self.disconnect_token.lock() {
+            *tok = (conn_gen, CancellationToken::new());
+        }
+        *self.sink.lock().await = Some((conn_gen, ws_sink));
+        *self.stream.lock().await = Some((conn_gen, ws_stream));
         self.reconnect_attempt.store(0, Ordering::Release);
         Ok(())
     }
@@ -319,12 +356,12 @@ impl PhoenixRealtimeClient {
         let text = serde_json::to_string(msg)?;
         {
             let mut guard = self.sink.lock().await;
-            let ws_sink = guard
+            let (_, ws_sink) = guard
                 .as_mut()
                 .ok_or_else(|| AppError::Network("realtime WebSocket not connected".to_owned()))?;
-            ws_sink
-                .send(Message::Text(text.into()))
+            tokio::time::timeout(self.send_timeout, ws_sink.send(Message::Text(text.into())))
                 .await
+                .map_err(|_| AppError::Network("realtime WS send timed out".to_owned()))?
                 .map_err(|e| AppError::Network(format!("realtime WS send failed: {e}")))?;
         }
         self.tracker.lock().await.on_send(msg);
@@ -336,24 +373,32 @@ impl PhoenixRealtimeClient {
     }
 
     pub async fn recv(&self) -> Result<Option<RealtimeMessage>, AppError> {
-        let cancel = self
-            .disconnect_token
-            .lock()
-            .map(|t| t.clone())
-            .unwrap_or_default();
         loop {
-            let frame = {
+            let (my_gen, frame) = {
                 let mut guard = self.stream.lock().await;
-                let ws_stream = guard
+                let (my_gen, ws_stream) = guard
                     .as_mut()
                     .ok_or_else(|| AppError::Network("realtime WebSocket not connected".to_owned()))?;
-                tokio::select! {
+                let conn_gen = *my_gen;
+                let cancel = self
+                    .disconnect_token
+                    .lock()
+                    .ok()
+                    .filter(|g| g.0 == conn_gen)
+                    .map(|g| g.1.clone());
+                let Some(cancel) = cancel else {
+                    return Ok(None);
+                };
+                let frame = tokio::select! {
                     _ = cancel.cancelled() => {
-                        *guard = None;
+                        if guard.as_ref().is_some_and(|(g, _)| *g == conn_gen) {
+                            *guard = None;
+                        }
                         return Ok(None);
                     }
                     next = ws_stream.next() => next,
-                }
+                };
+                (conn_gen, frame)
             };
             match frame {
                 Some(Ok(Message::Text(text))) => {
@@ -363,31 +408,48 @@ impl PhoenixRealtimeClient {
                 }
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => {
-                    if !cancel.is_cancelled() {
-                        *self.stream.lock().await = None;
-                        *self.sink.lock().await = None;
-                    }
+                    self.clear_conn_if_gen(my_gen).await;
                     return Ok(None);
                 }
                 Some(Ok(Message::Binary(_))) | Some(Ok(Message::Frame(_))) => continue,
                 Some(Err(e)) => {
-                    if !cancel.is_cancelled() {
-                        *self.stream.lock().await = None;
-                        *self.sink.lock().await = None;
-                    }
+                    self.clear_conn_if_gen(my_gen).await;
                     return Err(AppError::Network(format!("realtime WS receive failed: {e}")));
                 }
             }
         }
     }
 
+    async fn clear_conn_if_gen(&self, expected_gen: u64) {
+        let is_current = self
+            .disconnect_token
+            .lock()
+            .ok()
+            .is_some_and(|g| g.0 == expected_gen && !g.1.is_cancelled());
+        if !is_current {
+            return;
+        }
+        {
+            let mut s_guard = self.stream.lock().await;
+            if s_guard.as_ref().is_some_and(|(g, _)| *g == expected_gen) {
+                *s_guard = None;
+            }
+        }
+        {
+            let mut k_guard = self.sink.lock().await;
+            if k_guard.as_ref().is_some_and(|(g, _)| *g == expected_gen) {
+                *k_guard = None;
+            }
+        }
+    }
+
     pub async fn disconnect(&self) {
         if let Ok(tok) = self.disconnect_token.lock() {
-            tok.cancel();
+            tok.1.cancel();
         }
         *self.stream.lock().await = None;
-        if let Some(mut ws_sink) = self.sink.lock().await.take() {
-            let _ = ws_sink.close().await;
+        if let Some((_, mut ws_sink)) = self.sink.lock().await.take() {
+            let _ = tokio::time::timeout(self.close_timeout, ws_sink.close()).await;
         }
     }
 
@@ -459,5 +521,77 @@ mod tests {
             realtime_url("HTTP://example.supabase.co", "k"),
             "ws://example.supabase.co/realtime/v1/websocket?nuvio_realtime=1&apikey=k&vsn=1.0.0"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_on_stalled_accept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept TCP socket and hold open without sending HTTP 101 WS upgrade.
+        let srv = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let client = PhoenixRealtimeClient::with_url(
+            format!("ws://{addr}/realtime/v1/websocket"),
+            Duration::from_millis(10),
+        )
+        .with_connect_timeout(Duration::from_millis(150));
+        let start = std::time::Instant::now();
+        let err = client.connect().await.expect_err("expected connect timeout");
+        assert!(err.to_string().contains("timed out"), "err={err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_times_out_on_stalled_close_and_reconnect_does_not_clobber_new_gen() {
+        use tokio_tungstenite::accept_async;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Conn 1: accept and send nothing, ignore Close frame.
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(tcp1).await.unwrap();
+            // Conn 2: accept and send one text message.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(tcp2).await.unwrap();
+            let msg = json!({"topic":"t","event":"ping","payload":{}});
+            ws2.send(Message::Text(msg.to_string().into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(ws1);
+            drop(ws2);
+        });
+
+        let client = Arc::new(
+            PhoenixRealtimeClient::with_url(
+                format!("ws://{addr}/realtime/v1/websocket"),
+                Duration::from_millis(10),
+            )
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_close_timeout(Duration::from_millis(150)),
+        );
+        client.connect().await.unwrap();
+        // Start recv on gen 1, reconnect to gen 2 while recv is running, confirm gen 2 receives.
+        let recv_client = Arc::clone(&client);
+        let recv_task = tokio::spawn(async move { recv_client.recv().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let start = std::time::Instant::now();
+        client.connect().await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let _ = recv_task.await.unwrap();
+
+        let msg = client.recv().await.unwrap().expect("expected message on gen 2");
+        assert_eq!(msg.topic, "t");
+        assert_eq!(msg.event, "ping");
+
+        let disc_start = std::time::Instant::now();
+        client.disconnect().await;
+        assert!(disc_start.elapsed() < Duration::from_secs(2));
+        srv.abort();
     }
 }

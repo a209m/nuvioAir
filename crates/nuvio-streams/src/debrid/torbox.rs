@@ -25,6 +25,8 @@ use crate::servers::models::scrub_url_tokens;
 
 pub const TORBOX_DEFAULT_BASE_URL: &str = "https://api.torbox.app";
 pub const CLOUD_LIST_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLOUD_LIST_PAGES: usize = 100;
+const TORBOX_ALIAS_MAX_CONCURRENCY: usize = 6;
 
 #[derive(Clone)]
 pub struct TorboxClient {
@@ -424,8 +426,10 @@ impl TorboxClient {
         item_type: CloudLibraryItemType,
     ) -> Result<Vec<CloudLibraryItem>, AppError> {
         let mut items = Vec::new();
+        let mut seen_ids = HashSet::new();
         let mut offset: usize = 0;
         let mut limit: usize = 100;
+        let mut pages: usize = 0;
 
         loop {
             let url = format!(
@@ -471,15 +475,23 @@ impl TorboxClient {
             }
             let page = env.data.unwrap_or_default();
             let page_len = page.len();
-            for dto in page {
-                if let Some(mapped) = dto.into_cloud_item(item_type) {
-                    items.push(mapped);
-                }
-            }
-            if page_len < limit {
+            if page_len == 0 {
                 break;
             }
-            offset += page_len;
+            let mut added_unique = 0usize;
+            for dto in page {
+                if let Some(mapped) = dto.into_cloud_item(item_type)
+                    && seen_ids.insert(mapped.id.clone())
+                {
+                    items.push(mapped);
+                    added_unique += 1;
+                }
+            }
+            pages += 1;
+            if pages >= MAX_CLOUD_LIST_PAGES || page_len < limit || added_unique == 0 {
+                break;
+            }
+            offset = offset.saturating_add(page_len);
         }
         Ok(items)
     }
@@ -588,11 +600,16 @@ where
         .cloned()
         .collect();
 
+    let semaphore = tokio::sync::Semaphore::new(TORBOX_ALIAS_MAX_CONCURRENCY);
     let mut handles = Vec::with_capacity(missing.len());
     for hash in missing {
-        let fut = fetch_single(hash.clone());
+        let sem = &semaphore;
+        let fetch = &fetch_single;
         handles.push(async move {
-            let item = fut.await.and_then(|m| m.into_values().next());
+            let Ok(_permit) = sem.acquire().await else {
+                return (hash, None);
+            };
+            let item = fetch(hash.clone()).await.and_then(|m| m.into_values().next());
             (hash, item)
         });
     }
@@ -813,5 +830,129 @@ fn scalar_string(value: Option<&Value>) -> Option<String> {
         Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn resolve_torbox_alias_matches_bounds_concurrency() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut initial = HashMap::new();
+        initial.insert(
+            "canonical".to_owned(),
+            LocalDebridCachedItem {
+                name: Some("Show".to_owned()),
+                size: Some(1),
+            },
+        );
+        let requested: Vec<String> = (0..18).map(|i| format!("h{i}")).collect();
+        let active_ref = Arc::clone(&active);
+        let peak_ref = Arc::clone(&peak);
+        let resolved = resolve_torbox_alias_matches(initial, &requested, |h| {
+            let active = Arc::clone(&active_ref);
+            let peak = Arc::clone(&peak_ref);
+            async move {
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+                let mut m = HashMap::new();
+                m.insert(
+                    h,
+                    LocalDebridCachedItem {
+                        name: Some("Ok".to_owned()),
+                        size: Some(2),
+                    },
+                );
+                Some(m)
+            }
+        })
+        .await;
+        assert_eq!(resolved.len(), 19);
+        let max_seen = peak.load(Ordering::Acquire);
+        assert!(
+            (2..=TORBOX_ALIAS_MAX_CONCURRENCY).contains(&max_seen),
+            "expected peak concurrency in 2..={TORBOX_ALIAS_MAX_CONCURRENCY}, got {max_seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_cloud_kind_dedups_and_caps_pages() {
+        // Test 1: repeated duplicate full page stops immediately after 2nd page (0 new unique IDs).
+        let dup_hits = Arc::new(AtomicUsize::new(0));
+        let dup_hits_srv = Arc::clone(&dup_hits);
+        let dup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dup_addr = dup_listener.local_addr().unwrap();
+        let dup_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = dup_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                dup_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let page: Vec<Value> = (0..100)
+                    .map(|i| serde_json::json!({ "id": i, "name": format!("item-{i}"), "files": [] }))
+                    .collect();
+                let body = serde_json::json!({ "success": true, "data": page }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        nuvio_core::ensure_rustls_ring_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = TorboxClient::with_base_url(http.clone(), format!("http://{dup_addr}"));
+        let items = client
+            .list_cloud_kind("tok", "torrents", CloudLibraryItemType::Torrent)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 100);
+        assert_eq!(dup_hits.load(Ordering::SeqCst), 2);
+        dup_srv.abort();
+
+        // Test 2: unique endless pages stop at MAX_CLOUD_LIST_PAGES.
+        let cap_hits = Arc::new(AtomicUsize::new(0));
+        let cap_hits_srv = Arc::clone(&cap_hits);
+        let cap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = cap_listener.local_addr().unwrap();
+        let cap_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cap_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let page_no = cap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let base = page_no * 100;
+                let page: Vec<Value> = (0..100)
+                    .map(|i| serde_json::json!({ "id": base + i, "name": format!("item-{}", base + i), "files": [] }))
+                    .collect();
+                let body = serde_json::json!({ "success": true, "data": page }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let cap_client = TorboxClient::with_base_url(http, format!("http://{cap_addr}"));
+        let capped = cap_client
+            .list_cloud_kind("tok", "torrents", CloudLibraryItemType::Torrent)
+            .await
+            .unwrap();
+        assert_eq!(cap_hits.load(Ordering::SeqCst), MAX_CLOUD_LIST_PAGES);
+        assert_eq!(capped.len(), MAX_CLOUD_LIST_PAGES * 100);
+        cap_srv.abort();
     }
 }

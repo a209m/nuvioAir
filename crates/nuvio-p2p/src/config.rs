@@ -335,11 +335,56 @@ pub fn migrate_nested_payload_directory(cache_dir: &Path) -> Result<(), P2pError
     Ok(())
 }
 
+fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            if fs::remove_file(path).is_err() {
+                fs::remove_dir(path)?;
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            return fs::remove_file(path);
+        }
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 fn migrate_entry_with<F>(src: &Path, target: &Path, rename_fn: F) -> Result<bool, P2pError>
 where
     F: FnOnce(&Path, &Path) -> std::io::Result<()>,
 {
-    if target.exists() {
+    let src_meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            warn!(
+                src = %src.display(),
+                error = %err,
+                "Skipping nested payload migration entry because source metadata failed"
+            );
+            return Ok(false);
+        }
+    };
+    if src_meta.file_type().is_symlink() {
+        warn!(
+            src = %src.display(),
+            "Skipping nested payload migration entry because source is a symlink"
+        );
+        return Ok(false);
+    }
+    if fs::symlink_metadata(target).is_ok() {
         warn!(
             src = %src.display(),
             target = %target.display(),
@@ -350,7 +395,7 @@ where
 
     match rename_fn(src, target) {
         Ok(()) => {
-            if !target.exists() {
+            if fs::symlink_metadata(target).is_err() {
                 warn!(
                     src = %src.display(),
                     target = %target.display(),
@@ -374,12 +419,15 @@ where
                     error = %copy_err,
                     "Copy fallback failed; preserving source entry"
                 );
-                if copy_err.kind() != std::io::ErrorKind::AlreadyExists && target.exists() {
-                    if target.is_dir() {
-                        let _ = fs::remove_dir_all(target);
-                    } else {
-                        let _ = fs::remove_file(target);
-                    }
+                if copy_err.kind() != std::io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(target).is_ok()
+                    && let Err(rm_err) = remove_path_no_follow(target)
+                {
+                    warn!(
+                        target = %target.display(),
+                        error = %rm_err,
+                        "Failed to clean partial target after copy fallback error"
+                    );
                 }
                 return Ok(false);
             }
@@ -389,19 +437,23 @@ where
                     target = %target.display(),
                     "Copy fallback verification failed; preserving source entry"
                 );
-                if target.exists() {
-                    if target.is_dir() {
-                        let _ = fs::remove_dir_all(target);
-                    } else {
-                        let _ = fs::remove_file(target);
-                    }
+                if fs::symlink_metadata(target).is_ok()
+                    && let Err(rm_err) = remove_path_no_follow(target)
+                {
+                    warn!(
+                        target = %target.display(),
+                        error = %rm_err,
+                        "Failed to clean unverified target after copy fallback"
+                    );
                 }
                 return Ok(false);
             }
-            if src.is_dir() {
-                let _ = fs::remove_dir_all(src);
-            } else {
-                let _ = fs::remove_file(src);
+            if let Err(rm_err) = remove_path_no_follow(src) {
+                warn!(
+                    src = %src.display(),
+                    error = %rm_err,
+                    "Failed to remove migrated source entry after verified copy"
+                );
             }
             Ok(true)
         }
@@ -424,8 +476,10 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else if meta.is_file() {
-        let copied = fs::copy(src, dst)?;
-        let dst_len = fs::metadata(dst)?.len();
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        let copied = std::io::copy(&mut reader, &mut writer)?;
+        let dst_len = writer.metadata()?.len();
         if copied != meta.len() || dst_len != meta.len() {
             return Err(std::io::Error::other(format!(
                 "short copy migrating {} -> {}",
@@ -614,6 +668,48 @@ mod tests {
         let migrated_fake = migrate_entry_with(&fake_src, &fake_dst, |_, _| Ok(())).unwrap();
         assert!(!migrated_fake);
         assert_eq!(fs::read(&fake_src).unwrap(), b"keep-me");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_path_recursive_refuses_overwrite_and_skips_missing_source() {
+        let root = temp_dir("copy-no-overwrite");
+        let src = root.join("src.bin");
+        let dst = root.join("dst.bin");
+        fs::write(&src, b"new-data").unwrap();
+        fs::write(&dst, b"existing-data").unwrap();
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"existing-data");
+
+        let missing = root.join("does-not-exist");
+        let migrated = migrate_entry_with(&missing, &root.join("out"), |_, _| Ok(())).unwrap();
+        assert!(!migrated);
+
+        // Symlink check (runs unconditionally on Unix; skipped on Windows if unprivileged).
+        let target_real = root.join("real.bin");
+        fs::write(&target_real, b"real").unwrap();
+        let link_src = root.join("link-src");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&target_real, &link_src).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_file(&target_real, &link_src).is_ok();
+        if link_created {
+            let link_dst = root.join("link-dst");
+            let migrated_link = migrate_entry_with(&link_src, &link_dst, |_, _| {
+                panic!("rename_fn must not be called for symlink source")
+            })
+            .unwrap();
+            assert!(!migrated_link);
+            assert!(fs::symlink_metadata(&link_src).is_ok());
+            assert!(fs::symlink_metadata(&link_dst).is_err());
+
+            // remove_path_no_follow removes symlink itself without deleting target_real.
+            remove_path_no_follow(&link_src).unwrap();
+            assert!(fs::symlink_metadata(&link_src).is_err());
+            assert_eq!(fs::read(&target_real).unwrap(), b"real");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -107,6 +107,118 @@ pub fn validate_storage_path(path: &str) -> Result<String, SupabaseError> {
     Ok(trimmed.to_owned())
 }
 
+fn signed_url_origin_key(url: &Url) -> Option<(String, String, u16)> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()?
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+fn validate_and_resolve_signed_url(
+    raw_signed: &str,
+    cfg: &ServerConfiguration,
+) -> Result<String, SupabaseError> {
+    let trimmed = raw_signed.trim();
+    if trimmed.is_empty() {
+        return Err(SupabaseError::InvalidInput(
+            "signed URL missing in response".to_owned(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(SupabaseError::InvalidInput(
+            "signed URL contains control characters or whitespace".to_owned(),
+        ));
+    }
+    let endpoints = cfg.endpoint_config();
+    let primary_base = endpoints.primary_base_url();
+    let primary_url = Url::parse(primary_base)
+        .map_err(|e| SupabaseError::InvalidInput(format!("invalid configured backend URL: {e}")))?;
+    let primary_origin = signed_url_origin_key(&primary_url)
+        .ok_or_else(|| SupabaseError::InvalidInput("invalid configured backend origin".to_owned()))?;
+    let fallback_origin = endpoints
+        .fallback_base_url()
+        .and_then(|fb| Url::parse(fb).ok())
+        .and_then(|u| signed_url_origin_key(&u));
+
+    let is_abs_http = trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+
+    if is_abs_http {
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| SupabaseError::InvalidInput(format!("invalid signed URL: {e}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(SupabaseError::InvalidInput(
+                "signed URL must not contain userinfo".to_owned(),
+            ));
+        }
+        let origin = signed_url_origin_key(&parsed)
+            .ok_or_else(|| SupabaseError::InvalidInput("signed URL origin is invalid".to_owned()))?;
+        let matches_https_host = |allowed: &(String, String, u16)| {
+            allowed.0 == "https" && origin.0 == "http" && allowed.1 == origin.1
+        };
+        if matches_https_host(&primary_origin)
+            || fallback_origin.as_ref().is_some_and(matches_https_host)
+        {
+            return Err(SupabaseError::InvalidInput(
+                "signed URL downgraded from https to http".to_owned(),
+            ));
+        }
+        let allowed = origin == primary_origin
+            || fallback_origin.as_ref().is_some_and(|fb| origin == *fb);
+        if !allowed {
+            return Err(SupabaseError::InvalidInput(
+                "signed URL origin does not match configured backend".to_owned(),
+            ));
+        }
+        return Ok(parsed.to_string());
+    }
+
+    if trimmed.starts_with("//") || trimmed.contains('\\') {
+        return Err(SupabaseError::InvalidInput(
+            "relative signed URL contains disallowed prefix or backslash".to_owned(),
+        ));
+    }
+    let joined = if trimmed.starts_with("/storage/v1/") {
+        format!("{primary_base}{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("{primary_base}/storage/v1{trimmed}")
+    } else {
+        format!("{primary_base}/storage/v1/{trimmed}")
+    };
+    let parsed = Url::parse(&joined)
+        .map_err(|e| SupabaseError::InvalidInput(format!("invalid resolved signed URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SupabaseError::InvalidInput(
+            "resolved signed URL must not contain userinfo".to_owned(),
+        ));
+    }
+    let origin = signed_url_origin_key(&parsed)
+        .ok_or_else(|| SupabaseError::InvalidInput("resolved signed URL origin is invalid".to_owned()))?;
+    if origin != primary_origin || !parsed.path().starts_with("/storage/v1/") {
+        return Err(SupabaseError::InvalidInput(
+            "resolved signed URL escaped configured storage origin or path".to_owned(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthUser {
     pub id: String,
@@ -722,6 +834,11 @@ impl SupabaseClient {
         object_path: &str,
         expires_in_seconds: u64,
     ) -> Result<String, SupabaseError> {
+        if expires_in_seconds == 0 {
+            return Err(SupabaseError::InvalidInput(
+                "signed URL expires_in_seconds must be positive".to_owned(),
+            ));
+        }
         let safe_path = validate_storage_path(object_path)?;
         let path = format!("/storage/v1/object/sign/{}/{safe_path}", bucket.as_str());
         let body = json!({ "expiresIn": expires_in_seconds });
@@ -733,21 +850,11 @@ impl SupabaseClient {
             .get("signedURL")
             .or_else(|| v.get("signedUrl"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| SupabaseError::InvalidInput("signed URL missing in response".to_owned()))?;
-
-        if raw_signed.starts_with("https://") || raw_signed.starts_with("http://") {
-            return Ok(raw_signed.to_owned());
-        }
-        let cfg = self.config.read().await;
-        let base = normalize_base_url(&cfg.backend_url);
-        if raw_signed.starts_with("/storage/v1/") {
-            Ok(format!("{base}{raw_signed}"))
-        } else if raw_signed.starts_with('/') {
-            Ok(format!("{base}/storage/v1{raw_signed}"))
-        } else {
-            Ok(format!("{base}/storage/v1/{raw_signed}"))
-        }
+        let cfg = self.config.read().await.clone();
+        validate_and_resolve_signed_url(raw_signed, &cfg)
     }
 
     // ---- Low-level RPC & HTTP pipeline ----
@@ -1213,5 +1320,45 @@ mod tests {
         assert_eq!(apikeys[1].as_deref(), Some("sb_publishable_abc123"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn signed_url_validator_rejects_origin_mismatch_downgrade_userinfo_and_escapes() {
+        let mut cfg = ServerConfiguration::custom_for_test("https://api.example.com", "pk");
+        cfg.fallback_backend_url = Some("https://fb.example.com".to_owned());
+
+        // Valid relative & absolute primary/fallback URLs.
+        assert_eq!(
+            validate_and_resolve_signed_url("/storage/v1/object/sign/avatars/u1.png?token=abc", &cfg).unwrap(),
+            "https://api.example.com/storage/v1/object/sign/avatars/u1.png?token=abc"
+        );
+        assert_eq!(
+            validate_and_resolve_signed_url("/object/sign/avatars/u1.png?token=abc", &cfg).unwrap(),
+            "https://api.example.com/storage/v1/object/sign/avatars/u1.png?token=abc"
+        );
+        assert_eq!(
+            validate_and_resolve_signed_url("https://fb.example.com/storage/v1/object/sign/a?t=1", &cfg).unwrap(),
+            "https://fb.example.com/storage/v1/object/sign/a?t=1"
+        );
+
+        // Rejected cases.
+        for bad in [
+            "",
+            "   ",
+            "/storage/v1/bad url",
+            "/storage/v1/bad\nurl",
+            "https://evil.example.com/storage/v1/a",
+            "https://user:pass@api.example.com/storage/v1/a",
+            "http://api.example.com/storage/v1/a",
+            "http://api.example.com:443/storage/v1/a",
+            "//evil.example.com/storage/v1/a",
+            "/storage/v1/foo\\bar",
+            "/storage/v1/../../rest/v1/secret",
+        ] {
+            assert!(
+                validate_and_resolve_signed_url(bad, &cfg).is_err(),
+                "expected rejection for signed URL {bad:?}"
+            );
+        }
     }
 }

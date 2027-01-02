@@ -319,18 +319,29 @@ export function AddonsScreen(props: {
   };
 
   const handleRefreshAll = async () => {
+    if (busy()) return;
     setBusy(true);
     setError(null);
+    const snapshot = [...addons()];
+    const failures: string[] = [];
     try {
-      for (const a of addons()) {
-        const next = await librarySourcesIpc.addonsRefresh(a.manifest_url);
+      for (const a of snapshot) {
         if (!mounted) return;
-        setAddons(next);
+        try {
+          const next = await librarySourcesIpc.addonsRefresh(a.manifest_url);
+          if (!mounted) return;
+          setAddons(next);
+        } catch (err) {
+          if (!mounted) return;
+          failures.push(`${a.name}: ${normalizeError(err)}`);
+        }
       }
-      showToast("All addons refreshed");
-    } catch (err) {
       if (!mounted) return;
-      setError(normalizeError(err));
+      if (failures.length > 0) {
+        setError(`Failed to refresh ${failures.length} addon(s): ${failures.join("; ")}`);
+      } else {
+        showToast("All addons refreshed");
+      }
     } finally {
       if (mounted) setBusy(false);
     }

@@ -14,6 +14,7 @@ use nuvio_mpv::{
     DiscoveredPlayer, DispatchOutcome, ExternalLaunchPlan, ExternalLaunchRequest,
     ExternalPlayerKind, PipCapability, PipResizeEdge, PipState, PlayerAction, SubtitleStyle,
     TrailerMode, build_launch_plan, discover_players, extract_youtube_video_id,
+    is_disallowed_script_executable,
 };
 use nuvio_streams::downloads::is_safe_opaque_id;
 use nuvio_streams::skip::{
@@ -624,14 +625,6 @@ fn introdb_vault_key(profile_index: i64) -> String {
     format!("p{profile_index}:introdb:api_key")
 }
 
-fn is_disallowed_script_executable(path: &Path) -> bool {
-    let Some(ext_raw) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let ext = ext_raw.trim_end_matches([' ', '.']).to_ascii_lowercase();
-    matches!(ext.as_str(), "bat" | "cmd")
-}
-
 pub fn validate_custom_executable_path(raw: &str) -> Result<PathBuf, AppError> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AppError::InvalidArgument(
@@ -647,7 +640,7 @@ pub fn validate_custom_executable_path(raw: &str) -> Result<PathBuf, AppError> {
     let path = PathBuf::from(trimmed);
     if is_disallowed_script_executable(&path) {
         return Err(AppError::InvalidArgument(
-            "batch/command scripts (.bat/.cmd) are not allowed as custom external players"
+            "script executables and alternate data streams are not allowed as custom external players"
                 .to_owned(),
         ));
     }
@@ -2083,5 +2076,40 @@ mod tests {
 
         redirector_srv.abort();
         target_srv.abort();
+    }
+
+    #[test]
+    fn validate_custom_executable_path_rejects_scripts_trailing_dots_spaces_and_ads() {
+        let root = std::env::temp_dir().join(format!("nuvio-p5-scripts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        for ext in [
+            "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+        ] {
+            let p = root.join(format!("launch.{ext}"));
+            fs::write(&p, b"echo test").unwrap();
+            let err = validate_custom_executable_path(&p.to_string_lossy()).unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(_)),
+                "expected InvalidArgument for .{ext}, got {err:?}"
+            );
+        }
+
+        for tricky in [
+            format!("{}\\launch.ps1.", root.display()),
+            format!("{}\\launch.bat ", root.display()),
+            format!("{}\\launch.cmd. .", root.display()),
+            format!("{}\\player.exe:stream.exe", root.display()),
+            format!("{}\\player.exe:ads", root.display()),
+        ] {
+            let err = validate_custom_executable_path(&tricky).unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(_)),
+                "expected InvalidArgument for '{tricky}', got {err:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

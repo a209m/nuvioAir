@@ -321,7 +321,7 @@ impl PremiumizeClient {
 
     /// Folder-grouped cloud library querying BOTH `/api/folder/list` and `/api/item/listall`.
     pub async fn list_cloud_items(&self, api_key: &str) -> Result<Vec<CloudLibraryItem>, AppError> {
-        let folder_names = self.list_folder_names(api_key).await.unwrap_or_default();
+        let folder_names = self.list_folder_names(api_key).await?;
 
         let resp = self
             .http
@@ -440,8 +440,12 @@ impl PremiumizeClient {
             .send()
             .await
             .map_err(|e| AppError::Network(redact_sensitive(&e.to_string())))?;
-        if !resp.status().is_success() {
-            return Ok(Vec::new());
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::Http {
+                status: status.as_u16(),
+                message: format!("Premiumize folder/list failed (HTTP {status})"),
+            });
         }
         let (raw, truncated) = read_response_capped(resp, API_RESPONSE_MAX_BYTES).await?;
         if truncated {
@@ -449,10 +453,18 @@ impl PremiumizeClient {
                 "Premiumize folder/list response exceeded size limit".to_owned(),
             ));
         }
-        let dto: PremiumizeFolderListDto = match serde_json::from_str(&raw) {
-            Ok(d) => d,
-            Err(_) => return Ok(Vec::new()),
-        };
+        let dto: PremiumizeFolderListDto = serde_json::from_str(&raw)?;
+        if dto
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        {
+            return Err(AppError::Network(
+                dto.message
+                    .or(dto.code)
+                    .unwrap_or_else(|| "Premiumize folder/list error".to_owned()),
+            ));
+        }
         Ok(dto
             .content
             .unwrap_or_default()
@@ -612,6 +624,9 @@ struct PremiumizeCloudFileDto {
 
 #[derive(Debug, Deserialize)]
 struct PremiumizeFolderListDto {
+    status: Option<String>,
+    message: Option<String>,
+    code: Option<String>,
     content: Option<Vec<PremiumizeFolderEntryDto>>,
 }
 
@@ -630,4 +645,68 @@ struct PremiumizeItemDetailsDto {
     name: Option<String>,
     size: Option<u64>,
     link: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_pm_mock(folder_status: &'static str, folder_body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("/api/folder/list") {
+                    (folder_status, folder_body)
+                } else {
+                    ("200 OK", r#"{"status":"success","files":[]}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn list_cloud_items_propagates_folder_list_failures() {
+        nuvio_core::ensure_rustls_ring_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let base_500 = spawn_pm_mock("500 Internal Server Error", "{}").await;
+        let err_500 = PremiumizeClient::with_base_url(http.clone(), &base_500, "cid")
+            .list_cloud_items("key")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_500, AppError::Http { status: 500, .. }));
+
+        let base_bad_json = spawn_pm_mock("200 OK", "not-json").await;
+        assert!(
+            PremiumizeClient::with_base_url(http.clone(), &base_bad_json, "cid")
+                .list_cloud_items("key")
+                .await
+                .is_err()
+        );
+
+        let base_api_err =
+            spawn_pm_mock("200 OK", r#"{"status":"error","message":"boom"}"#).await;
+        let err_api = PremiumizeClient::with_base_url(http, &base_api_err, "cid")
+            .list_cloud_items("key")
+            .await
+            .unwrap_err();
+        assert!(err_api.to_string().contains("boom"));
+    }
 }

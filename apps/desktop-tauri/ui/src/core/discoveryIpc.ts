@@ -1919,3 +1919,90 @@ export function evalCriticallyDampedSpring(
   const settled = t >= 1.2 || (Math.abs(x) < 0.0005 && Math.abs(v) < 0.005);
   return { x, v, settled };
 }
+
+export interface ScopedActionToken {
+  loadSeq: number;
+  actionSeq: number;
+}
+
+export interface ScopedActionGuard {
+  begin: (key: string, loadSeq: number) => ScopedActionToken;
+  isCurrent: (
+    key: string,
+    token: ScopedActionToken,
+    activeLoadSeq: number,
+    alive: boolean,
+  ) => boolean;
+  resetPrefix: (prefix: string) => void;
+  reset: () => void;
+}
+
+/** Coordinates per-action sequence counters against a screen's active load sequence. */
+export function createScopedActionGuard(): ScopedActionGuard {
+  const seqs = new Map<string, number>();
+  return {
+    begin(key, loadSeq) {
+      const actionSeq = (seqs.get(key) ?? 0) + 1;
+      seqs.set(key, actionSeq);
+      return { loadSeq, actionSeq };
+    },
+    isCurrent(key, token, activeLoadSeq, alive) {
+      return alive && token.loadSeq === activeLoadSeq && (seqs.get(key) ?? 0) === token.actionSeq;
+    },
+    resetPrefix(prefix) {
+      for (const key of Array.from(seqs.keys())) {
+        if (key.startsWith(prefix)) seqs.delete(key);
+      }
+    },
+    reset() {
+      seqs.clear();
+    },
+  };
+}
+
+export interface TtlLruCache<V> {
+  get: (key: string, nowMs?: number) => V | null;
+  set: (key: string, value: V, nowMs?: number) => void;
+  size: () => number;
+  clear: () => void;
+}
+
+/** Bounded TTL + LRU cache that evicts expired entries before falling back to the oldest entry. */
+export function createTtlLruCache<V>(maxSize: number, ttlMs: number): TtlLruCache<V> {
+  const cap = Math.max(1, Math.floor(maxSize));
+  const entries = new Map<string, { storedAt: number; value: V }>();
+  const evictExpired = (nowMs: number) => {
+    for (const [k, entry] of entries) {
+      if (nowMs - entry.storedAt > ttlMs) entries.delete(k);
+    }
+  };
+  return {
+    get(key, nowMs = Date.now()) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (nowMs - entry.storedAt > ttlMs) {
+        entries.delete(key);
+        return null;
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.value;
+    },
+    set(key, value, nowMs = Date.now()) {
+      entries.delete(key);
+      evictExpired(nowMs);
+      while (entries.size >= cap) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      entries.set(key, { storedAt: nowMs, value });
+    },
+    size() {
+      return entries.size;
+    },
+    clear() {
+      entries.clear();
+    },
+  };
+}

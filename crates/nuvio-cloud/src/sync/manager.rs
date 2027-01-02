@@ -421,6 +421,7 @@ impl SyncManager {
         self.services.plugins.clear_account_state();
         self.services.library.clear_account_state();
         self.services.watch_progress.clear_account_state();
+        self.services.watched.clear_account_state();
         self.services.collections.clear_account_state();
         self.services.home_catalog_settings.clear_account_state();
         self.services.media_servers.clear_account_state();

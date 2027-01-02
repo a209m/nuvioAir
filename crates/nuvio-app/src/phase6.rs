@@ -389,6 +389,8 @@ pub struct DownloadEnqueueInput {
     pub info_hash: Option<String>,
     #[serde(default)]
     pub file_idx: Option<usize>,
+    /// Kept for serde wire compatibility; IPC values are ignored and derived server-side
+    /// in `AppFacade::downloads_enqueue`.
     #[serde(default)]
     pub is_media_server_download: bool,
     #[serde(default)]
@@ -2045,6 +2047,8 @@ impl AppFacade {
             })
             .collect();
 
+        let is_media_server_download =
+            self.is_authorized_media_server_download(profile_index, stream.url.as_deref());
         let core_req = DownloadEnqueueRequest {
             profile_index,
             content_type: content_type.clone(),
@@ -2056,7 +2060,7 @@ impl AppFacade {
             episode_number: req.episode,
             episode_title: req.episode_title,
             stream,
-            is_media_server_download: req.is_media_server_download,
+            is_media_server_download,
             p2p_enabled,
         };
         let outcome = self.download_engine.enqueue(core_req).await?;
@@ -2065,6 +2069,34 @@ impl AppFacade {
             replaced: outcome.replaced,
             local_path: outcome.local_path,
         })
+    }
+
+    fn is_authorized_media_server_download(
+        &self,
+        profile_index: i64,
+        source_url: Option<&str>,
+    ) -> bool {
+        let Some(u) = source_url else {
+            return false;
+        };
+        if !nuvio_streams::downloads::is_media_server_download_url(u) {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(u.trim()) else {
+            return false;
+        };
+        let target_origin = parsed.origin().ascii_serialization();
+        self.media_server_store
+            .list(profile_index)
+            .ok()
+            .is_some_and(|servers| {
+                servers.into_iter().any(|c| {
+                    c.enabled
+                        && url::Url::parse(c.address.trim())
+                            .ok()
+                            .is_some_and(|s| s.origin().ascii_serialization() == target_origin)
+                })
+            })
     }
 
     fn ensure_download_owned_by_active_profile(&self, id: &str) -> Result<(), AppError> {
@@ -2902,6 +2934,110 @@ mod tests {
             );
         }
         drop(pending);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn downloads_enqueue_derives_media_server_download_server_side() {
+        let (root, facade) = setup("downloads-ms-ssrf");
+
+        // Spoofed IPC flag must NOT unlock private/loopback media-server downloads.
+        for url in [
+            "http://127.0.0.1:8096/Items/abc/Download",
+            "http://127.0.0.1:8080/secret?download=1",
+        ] {
+            let err = facade
+                .downloads_enqueue(DownloadEnqueueInput {
+                    content_id: "tt9000001".to_owned(),
+                    content_type: "movie".to_owned(),
+                    title: "Spoofed MS".to_owned(),
+                    source_url: Some(url.to_owned()),
+                    is_media_server_download: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(_)),
+                "expected rejection without configured server for {url}, got {err:?}"
+            );
+        }
+
+        // Configure an enabled media server at http://127.0.0.1:8096.
+        let conn = ServerConnection {
+            id: "jellyfin_local_1".to_owned(),
+            provider_id: JELLYFIN_ID.to_owned(),
+            name: "Local Jellyfin".to_owned(),
+            address: "http://127.0.0.1:8096".to_owned(),
+            remote_server_id: "local".to_owned(),
+            remote_user_id: "u1".to_owned(),
+            user_name: "alice".to_owned(),
+            credential_ref: String::new(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: false,
+            import_watch_state: false,
+        };
+        facade
+            .media_server_store
+            .save(facade.active_profile_index(), &conn, "tok", None)
+            .unwrap();
+
+        // Matching enabled server + valid media-server download endpoint succeeds even when IPC sends false.
+        let outcome = facade
+            .downloads_enqueue(DownloadEnqueueInput {
+                content_id: "tt9000002".to_owned(),
+                content_type: "movie".to_owned(),
+                title: "Allowed MS".to_owned(),
+                source_url: Some("http://127.0.0.1:8096/Items/abc/Download".to_owned()),
+                is_media_server_download: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let items = facade.downloads_list().unwrap();
+        let saved = items.iter().find(|i| i.id == outcome.id).unwrap();
+        assert!(
+            saved.meta.is_media_server_download,
+            "server-side derivation must set is_media_server_download = true"
+        );
+        let _ = facade.downloads_remove(&outcome.id).await;
+
+        // Same origin with arbitrary ?download=1 URL MUST still be rejected even if IPC sends true.
+        let err = facade
+            .downloads_enqueue(DownloadEnqueueInput {
+                content_id: "tt9000003".to_owned(),
+                content_type: "movie".to_owned(),
+                title: "Arbitrary Query".to_owned(),
+                source_url: Some("http://127.0.0.1:8096/secret?download=1".to_owned()),
+                is_media_server_download: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::InvalidArgument(_)),
+            "expected arbitrary ?download=1 on media server origin to be rejected, got {err:?}"
+        );
+
+        // Disabled media server must NOT authorize private download.
+        facade.servers_toggle(&conn.id, false).unwrap();
+        let err = facade
+            .downloads_enqueue(DownloadEnqueueInput {
+                content_id: "tt9000004".to_owned(),
+                content_type: "movie".to_owned(),
+                title: "Disabled MS".to_owned(),
+                source_url: Some("http://127.0.0.1:8096/Items/def/Download".to_owned()),
+                is_media_server_download: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::InvalidArgument(_)),
+            "expected disabled media server to reject private download, got {err:?}"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

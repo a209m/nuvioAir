@@ -814,6 +814,7 @@ async fn mdblist_scrobble_v2_and_30_day_journal_pruning() {
             &MdbListAuthTokens {
                 access_token: "MDB_TOK".to_owned(),
                 refresh_token: None,
+                expires_at_epoch_ms: None,
             },
         )
         .await
@@ -1021,5 +1022,339 @@ async fn watch_progress_engine_resume_prompt_and_mirror_cascade() {
     assert_eq!(
         mirror_calls,
         vec![(1, "tt1234567".to_owned(), true), (1, "tt1234567".to_owned(), false)]
+    );
+}
+
+#[tokio::test]
+async fn engine_m19_and_a01_tombstones_clock_skew_dedup_and_uncreated_profile() {
+    use nuvio_cloud::rpc::WatchedDeleteKey;
+    use nuvio_cloud::sync::{WATCHED_PENDING_DELETES_NAMESPACE, load_watched_pending_deletes_sync};
+    use nuvio_cloud::sync::entities::watched_item_key;
+
+    let dir = TestDir::new("engine_m19_a01");
+    let storage = dir.open_storage();
+    let clock_ms = Arc::new(AtomicI64::new(500_000));
+    let clock_ref = clock_ms.clone();
+
+    let engine = WatchProgressEngine::new(storage.clone())
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+
+    // Profile index 2 does not exist yet -> save_local_progress & mark_watched must succeed.
+    let item = sample_episode_item();
+    let ctx = PlaybackContext {
+        profile_index: 2,
+        playback_id: 99,
+        item: &item,
+        duration_ms: 1_000_000,
+        outro_start_ms: None,
+    };
+    let r1 = engine.on_playback_tick(&ctx, 100_000, false).await.unwrap();
+    assert!(r1.local_progress_saved);
+
+    // Move clock backward -> backward clock skew must still persist (not suppressed by WRITE_DEDUP_MS).
+    clock_ms.store(498_000, Ordering::Relaxed);
+    let r2 = engine.on_playback_tick(&ctx, 110_000, false).await.unwrap();
+    assert!(r2.local_progress_saved);
+
+    // Seed a fresher local watched item so save_local_progress returns Ok(false) (CONFLICT_TOLERANCE_MS).
+    // That deduped/suppressed write must NOT advance session.last_persisted_ms by 60s.
+    clock_ms.store(600_000, Ordering::Relaxed);
+    engine.mark_watched(2, &item, 700_000).await.unwrap();
+    let r_suppressed = engine.on_playback_tick(&ctx, 120_000, false).await.unwrap();
+    assert!(!r_suppressed.local_progress_saved);
+    // Clear watched row and advance only 10s (< 60s interval) -> MUST persist immediately!
+    storage
+        .with_conn(|c| {
+            c.execute("DELETE FROM watched_items WHERE profile_index = 2", [])?;
+            Ok(())
+        })
+        .unwrap();
+    clock_ms.store(610_000, Ordering::Relaxed);
+    let r_retry = engine.on_playback_tick(&ctx, 130_000, false).await.unwrap();
+    assert!(r_retry.local_progress_saved);
+
+    // A-01: mark_unwatched writes tombstone (deduplicated, deletes legacy key too), never for srv1:*.
+    storage
+        .with_conn(|c| {
+            c.execute(
+                "INSERT INTO watched_items (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                 VALUES (2, 'tt1234567:1:4', 'tt1234567', 'series', 'Ep', 1, 4, 100, 'local', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    engine.mark_unwatched(2, &item).await.unwrap();
+    engine.mark_unwatched(2, &item).await.unwrap();
+    let pending: Vec<WatchedDeleteKey> = load_watched_pending_deletes_sync(&storage, 2).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].content_id, "tt1234567");
+    assert_eq!(pending[0].season, Some(1));
+    assert_eq!(pending[0].episode, Some(4));
+    // Legacy row deleted as well.
+    let remaining: i64 = storage
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM watched_items WHERE profile_index = 2 AND watch_key IN (?1, 'tt1234567:1:4')",
+                [watched_item_key(&item.content_type, &item.content_id, item.season, item.episode)],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    // srv1:* item never writes a tombstone.
+    let mut srv_item = item.clone();
+    srv_item.content_id = "srv1:abc:123".to_owned();
+    engine.mark_unwatched(2, &srv_item).await.unwrap();
+    let pending_after_srv: Vec<WatchedDeleteKey> = storage
+        .get_profile_setting(2, WATCHED_PENDING_DELETES_NAMESPACE)
+        .unwrap()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    assert_eq!(pending_after_srv.len(), 1);
+    assert_eq!(pending_after_srv[0].content_id, "tt1234567");
+
+    // Re-marking watched clears the tombstone.
+    engine.mark_watched(2, &item, 800_000).await.unwrap();
+    assert!(load_watched_pending_deletes_sync(&storage, 2).unwrap().is_empty());
+
+    // WatchedSync::pull does not resurrect an unwatched item while tombstone is present.
+    engine.mark_unwatched(2, &item).await.unwrap();
+    let srv = MockHttpServer::start(move |req| {
+        if req.target == "/rest/v1/rpc/sync_get_watched_items_delta_cursor" {
+            return MockResp::json(200, json!(1));
+        }
+        if req.target == "/rest/v1/rpc/sync_pull_watched_items" {
+            return MockResp::json(
+                200,
+                json!([{
+                    "content_id": "tt1234567",
+                    "content_type": "series",
+                    "title": "Ep",
+                    "season": 1,
+                    "episode": 4,
+                    "watched_at": 900_000
+                }]),
+            );
+        }
+        if req.target == "/rest/v1/rpc/sync_delete_watched_items" {
+            // Simulate temporary failure so tombstone stays queued during pull test.
+            return MockResp::json(500, json!({"message": "err"}));
+        }
+        MockResp::json(200, json!([]))
+    })
+    .await;
+    let runtime = nuvio_core::RuntimeConfig::default();
+    let store = Arc::new(nuvio_cloud::ServerConfigurationStore::new(storage.clone(), &runtime));
+    let client = nuvio_cloud::SupabaseClient::new(
+        nuvio_cloud::ServerConfiguration::custom_for_test(&srv.base_url, "anon"),
+        storage.clone(),
+        Arc::new(nuvio_cloud::BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    let auth = nuvio_cloud::AuthRepository::new(client.clone(), storage.clone(), store);
+    auth.import_session(nuvio_cloud::AuthSession {
+        access_token: "tok".to_owned(),
+        refresh_token: "ref".to_owned(),
+        token_type: "bearer".to_owned(),
+        expires_in: 3600,
+        expires_at: None,
+        user: nuvio_cloud::AuthUser {
+            id: "u1".to_owned(),
+            email: None,
+            role: None,
+        },
+    })
+    .await
+    .unwrap();
+    let profiles = nuvio_cloud::ProfileRepository::new(client.clone(), auth.clone(), storage.clone());
+    storage
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE profiles SET user_id = 'u1', updated_at = 'v1' WHERE profile_index = 2",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let _ = profiles.load_cached().await.unwrap();
+    profiles.switch_to_profile(2).await.unwrap();
+    let watched_sync = nuvio_cloud::sync::WatchedSync::new(client, auth, profiles, storage.clone());
+    // Pull attempts delete first (500) or if we use a separate mock that succeeds on empty cursor,
+    // verify the tombstone blocks resurrection during snapshot apply when delete is a no-op!
+    assert!(watched_sync.pull(2).await.is_err());
+    // Verify WatchedSync::pull sees tombstone (did not insert row) even when delete returns 200 after snapshot apply.
+    let count: i64 = storage
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM watched_items WHERE profile_index = 2",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn trakt_and_mdblist_proactive_and_401_refresh_and_invalid_grant_wipe() {
+    let dir = TestDir::new("m20_refresh");
+    let storage = dir.open_storage();
+    let clock_ms = Arc::new(AtomicI64::new(1_000_000_000)); // 1_000_000 secs
+    let trakt_refresh_calls = Arc::new(AtomicUsize::new(0));
+    let trakt_401_once = Arc::new(AtomicUsize::new(0));
+    let mdb_refresh_calls = Arc::new(AtomicUsize::new(0));
+    let mdb_401_once = Arc::new(AtomicUsize::new(0));
+    let mdb_invalid_grant = Arc::new(AtomicUsize::new(0));
+
+    let tr_c = trakt_refresh_calls.clone();
+    let tr_401 = trakt_401_once.clone();
+    let mdb_c = mdb_refresh_calls.clone();
+    let mdb_401 = mdb_401_once.clone();
+    let mdb_bad = mdb_invalid_grant.clone();
+
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.target.as_str()) {
+        ("POST", "/oauth/token") => {
+            tr_c.fetch_add(1, Ordering::SeqCst);
+            MockResp::json(
+                200,
+                json!({
+                    "access_token": "trakt-fresh",
+                    "refresh_token": "trakt-ref-2",
+                    "expires_in": 3600,
+                    "created_at": 1_000_000
+                }),
+            )
+        }
+        ("GET", "/sync/last_activities") => {
+            if tr_401.load(Ordering::SeqCst) == 1 {
+                tr_401.store(2, Ordering::SeqCst);
+                return MockResp::json(401, json!({"error": "expired"}));
+            }
+            MockResp::json(200, json!({"all": "2026-01-01T00:00:00Z"}))
+        }
+        ("POST", "/oauth/token/") => {
+            mdb_c.fetch_add(1, Ordering::SeqCst);
+            if mdb_bad.load(Ordering::SeqCst) == 1 {
+                return MockResp::json(400, json!({"error": "invalid_grant"}));
+            }
+            MockResp::json(
+                200,
+                json!({
+                    "access_token": "mdb-fresh",
+                    "refresh_token": "mdb-ref-2",
+                    "expires_in": 3600
+                }),
+            )
+        }
+        ("GET", "/sync/watched?append_to_response=poster") => {
+            if mdb_401.load(Ordering::SeqCst) == 1 {
+                mdb_401.store(2, Ordering::SeqCst);
+                return MockResp::json(401, json!({"error": "expired"}));
+            }
+            MockResp::json(200, json!({"movies": []}))
+        }
+        _ => MockResp::json(404, json!({})),
+    })
+    .await;
+
+    // 1. Trakt proactive refresh (expires soon according to fake clock).
+    let clock_t = clock_ms.clone();
+    let trakt = TraktClient::new(
+        TraktConfig::new("cid", "csec").with_base_url(&server.base_url),
+        storage.clone(),
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || clock_t.load(Ordering::Relaxed)));
+    trakt
+        .save_tokens(
+            1,
+            &TraktAuthTokens {
+                access_token: "trakt-expiring".to_owned(),
+                refresh_token: "trakt-ref-1".to_owned(),
+                expires_in: 100,
+                created_at: 999_950, // expires at 1_000_050 (<= 60s from 1_000_000)
+                token_type: "bearer".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    trakt.fetch_last_activities(1).await.unwrap();
+    assert_eq!(trakt_refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(trakt.load_tokens(1).await.unwrap().unwrap().access_token, "trakt-fresh");
+
+    // 2. Trakt reactive 401 refresh-and-retry once.
+    trakt_401_once.store(1, Ordering::SeqCst);
+    trakt.fetch_last_activities(1).await.unwrap();
+    assert_eq!(trakt_refresh_calls.load(Ordering::SeqCst), 2);
+
+    // 3. MDBList proactive refresh.
+    let clock_m = clock_ms.clone();
+    let mdb = MdbListClient::new(
+        MdbListConfig::new()
+            .with_base_url(&server.base_url)
+            .with_client_id("mdb-cid"),
+        storage.clone(),
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || clock_m.load(Ordering::Relaxed)));
+    mdb.save_tokens(
+        1,
+        &MdbListAuthTokens {
+            access_token: "mdb-expiring".to_owned(),
+            refresh_token: Some("mdb-ref-1".to_owned()),
+            expires_at_epoch_ms: Some(1_000_030_000), // within 60s margin
+        },
+    )
+    .await
+    .unwrap();
+    mdb.fetch_watched(1).await.unwrap();
+    assert_eq!(mdb_refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mdb.load_tokens(1).await.unwrap().unwrap().access_token, "mdb-fresh");
+
+    // 4. MDBList reactive 401 refresh-and-retry once.
+    mdb_401_once.store(1, Ordering::SeqCst);
+    mdb.fetch_watched(1).await.unwrap();
+    assert_eq!(mdb_refresh_calls.load(Ordering::SeqCst), 2);
+
+    // 5. MDBList invalid_grant wipes vault tokens.
+    mdb_invalid_grant.store(1, Ordering::SeqCst);
+    let err = mdb.refresh_token(1).await.expect_err("expected Unauthorized");
+    assert!(matches!(err, TrackerError::Unauthorized));
+    assert!(mdb.load_tokens(1).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mdblist_journal_capped_at_max_entries() {
+    let dir = TestDir::new("mdb_cap");
+    let storage = dir.open_storage();
+    let client = MdbListClient::new(MdbListConfig::new(), storage)
+        .unwrap()
+        .with_clock(Arc::new(|| 1_000_000_000));
+    for i in 0..(MAX_MDBLIST_JOURNAL_ENTRIES + 25) {
+        client
+            .append_journal_entry(
+                1,
+                MdbListJournalEntry {
+                    item_key: format!("k{i}"),
+                    content_id: format!("tt{i}"),
+                    action: ScrobbleAction::Start,
+                    progress_percent: 10.0,
+                    season: None,
+                    episode: None,
+                    server_action: None,
+                    timestamp_ms: 1_000_000_000,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let loaded = client.load_journal(1).await.unwrap();
+    assert_eq!(loaded.len(), MAX_MDBLIST_JOURNAL_ENTRIES);
+    assert_eq!(loaded.first().unwrap().item_key, "k25");
+    assert_eq!(
+        loaded.last().unwrap().item_key,
+        format!("k{}", MAX_MDBLIST_JOURNAL_ENTRIES + 24)
     );
 }

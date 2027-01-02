@@ -384,9 +384,27 @@ impl WatchPartyService {
         };
         match self.rpc_set_host_only(&party_id, &device_id, host_only).await {
             Ok(snapshot) if snapshot.party.is_some() => {
-                let mut inner = self.inner.lock().await;
-                self.apply_snapshot_locked(&mut inner, snapshot);
-                inner.active.clone().ok_or(PartyError::Ended)
+                let (broadcast_info, updated) = {
+                    let mut inner = self.inner.lock().await;
+                    self.apply_snapshot_locked(&mut inner, snapshot);
+                    let updated = inner.active.clone().ok_or(PartyError::Ended)?;
+                    let info = (watch_party_topic(&updated.id), updated.member_id.clone());
+                    (info, updated)
+                };
+                if let Err(err) = self
+                    .broadcast_event(
+                        &broadcast_info.0,
+                        "control",
+                        json!({
+                            "host_only": updated.host_only,
+                            "member_id": broadcast_info.1,
+                        }),
+                    )
+                    .await
+                {
+                    tracing::debug!(%err, "watch party control broadcast deferred while WS disconnected");
+                }
+                Ok(updated)
             }
             Ok(snapshot) => {
                 let err = PartyError::from_code(snapshot.error.as_deref())
@@ -679,6 +697,9 @@ impl WatchPartyService {
             let Some(active) = inner.active.as_ref() else {
                 return Err(PartyError::NotFound);
             };
+            if !active.can_control() {
+                return Err(PartyError::Removed);
+            }
             (
                 inner.session_gen,
                 active.id.clone(),
@@ -692,7 +713,7 @@ impl WatchPartyService {
         if let Some(err) = PartyError::from_code(snapshot.error.as_deref()) {
             return Err(err);
         }
-        let (topic, updated, effective_playback) = {
+        let (topic, member_id, updated, effective_playback) = {
             let mut inner_guard = self.inner.lock().await;
             if inner_guard.session_gen != session_gen {
                 return Err(PartyError::Ended);
@@ -721,6 +742,7 @@ impl WatchPartyService {
             }
             (
                 watch_party_topic(&active.id),
+                active.member_id.clone(),
                 active.clone(),
                 playback.cloned().or_else(|| inner.drift.current_playback().cloned()),
             )
@@ -730,6 +752,7 @@ impl WatchPartyService {
                 &topic,
                 "media",
                 json!({
+                    "member_id": member_id,
                     "media": media,
                     "playback": effective_playback,
                 }),
@@ -1172,14 +1195,23 @@ impl WatchPartyService {
                     }
                 }
                 "control" => {
+                    let Some(active) = inner.active.as_mut() else {
+                        return Ok(events);
+                    };
+                    if active.is_host() {
+                        return Ok(events);
+                    }
+                    if active.host_member_id.is_none()
+                        || payload.get("member_id").and_then(Value::as_str)
+                            != active.host_member_id.as_deref()
+                    {
+                        return Ok(events);
+                    }
                     if let Some(host_only) = payload.get("host_only").and_then(Value::as_bool)
-                        && let Some(active) = inner.active.as_mut()
                         && active.host_only != host_only
                     {
                         active.host_only = host_only;
-                        if !active.is_host() {
-                            events.push(PartyEvent::ControlChanged { host_only });
-                        }
+                        events.push(PartyEvent::ControlChanged { host_only });
                     }
                 }
                 "member_joined" => {
@@ -1221,6 +1253,24 @@ impl WatchPartyService {
                             .as_ref()
                             .is_some_and(|a| a.member_id == member_id);
                         if is_self {
+                            if reason == Some("removed") {
+                                let Some(active) = inner.active.as_ref() else {
+                                    return Ok(events);
+                                };
+                                if active.is_host() {
+                                    return Ok(events);
+                                }
+                                let actor = payload
+                                    .get("by_member_id")
+                                    .or_else(|| payload.get("actor_id"))
+                                    .or_else(|| payload.get("host_member_id"))
+                                    .and_then(Value::as_str);
+                                if let Some(actor_id) = actor
+                                    && Some(actor_id) != active.host_member_id.as_deref()
+                                {
+                                    return Ok(events);
+                                }
+                            }
                             inner.clear_session();
                             events.push(if reason == Some("removed") {
                                 PartyEvent::Removed
@@ -1228,23 +1278,37 @@ impl WatchPartyService {
                                 PartyEvent::Ended
                             });
                         } else if let Some(active) = inner.active.as_mut() {
-                            let name = active.member(member_id).map(|m| m.display_name.clone());
-                            if active.host_member_id.as_deref() == Some(member_id) {
+                            let Some(name) =
+                                active.member(member_id).map(|m| m.display_name.clone())
+                            else {
+                                return Ok(events);
+                            };
+                            let was_host = active.host_member_id.as_deref() == Some(member_id);
+                            if was_host {
                                 inner.shared_stream = None;
                             }
                             active.members.retain(|m| m.id != member_id);
                             active.presence.remove(member_id);
                             inner.buffering.remove_member(member_id);
-                            if let Some(new_host) = host_member_id {
+                            if was_host
+                                && let Some(new_host) = host_member_id
+                                && active.members.iter().any(|m| m.id == new_host)
+                            {
                                 active.host_member_id = Some(new_host.to_owned());
                             }
-                            if let Some(name) = name {
-                                events.push(PartyEvent::MemberLeft { name });
-                            }
+                            events.push(PartyEvent::MemberLeft { name });
                         }
                     }
                 }
                 "ended" => {
+                    let Some(active) = inner.active.as_ref() else {
+                        return Ok(events);
+                    };
+                    if let Some(sender_id) = payload.get("member_id").and_then(Value::as_str)
+                        && Some(sender_id) != active.host_member_id.as_deref()
+                    {
+                        return Ok(events);
+                    }
                     inner.clear_session();
                     events.push(PartyEvent::Ended);
                 }
@@ -1256,25 +1320,40 @@ impl WatchPartyService {
                             .get("playback")
                             .filter(|v| !v.is_null())
                             .and_then(|v| serde_json::from_value::<PartyPlayback>(v.clone()).ok());
-                        if let Some(active) = inner.active.as_mut() {
-                            let old_key = active.media_key();
-                            active.media = media.clone();
-                            let new_key = active.media_key();
-                            if new_key != old_key {
-                                inner.buffering.on_media_changed();
-                                if let Some(cmd) = inner.drift.clear_nudge() {
-                                    inner.pending_nudge_reset = Some(cmd);
-                                }
-                                inner.drift.reset_for_media_change(playback);
-                                if inner
-                                    .shared_stream
-                                    .as_ref()
-                                    .is_some_and(|s| s.media_key() != new_key)
-                                {
-                                    inner.shared_stream = None;
-                                }
-                                events.push(PartyEvent::MediaChanged { media });
+                        let Some(active) = inner.active.as_mut() else {
+                            return Ok(events);
+                        };
+                        if active.host_only {
+                            let host_id = active.host_member_id.as_deref();
+                            if host_id.is_none()
+                                || payload.get("member_id").and_then(Value::as_str) != host_id
+                            {
+                                return Ok(events);
                             }
+                            if playback
+                                .as_ref()
+                                .is_some_and(|pb| pb.member_id.as_deref() != host_id)
+                            {
+                                return Ok(events);
+                            }
+                        }
+                        let old_key = active.media_key();
+                        active.media = media.clone();
+                        let new_key = active.media_key();
+                        if new_key != old_key {
+                            inner.buffering.on_media_changed();
+                            if let Some(cmd) = inner.drift.clear_nudge() {
+                                inner.pending_nudge_reset = Some(cmd);
+                            }
+                            inner.drift.reset_for_media_change(playback);
+                            if inner
+                                .shared_stream
+                                .as_ref()
+                                .is_some_and(|s| s.media_key() != new_key)
+                            {
+                                inner.shared_stream = None;
+                            }
+                            events.push(PartyEvent::MediaChanged { media });
                         }
                     }
                 }

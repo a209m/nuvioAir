@@ -258,10 +258,12 @@ impl DownloadEngine {
             torrent_source.is_some(),
         )?;
 
+        let effective_media_server_download = req.is_media_server_download
+            && direct_url
+                .as_deref()
+                .is_some_and(is_media_server_download_url);
         if let Some(url) = direct_url.as_deref() {
-            let allow_private =
-                req.is_media_server_download && is_media_server_download_url(url);
-            validate_url_for_ssrf(url, allow_private)?;
+            validate_url_for_ssrf(url, effective_media_server_download)?;
         }
 
         let source_url = direct_url.unwrap_or_else(|| {
@@ -323,7 +325,7 @@ impl DownloadEngine {
             provider_name: req.stream.addon_name,
             source_url,
             source_headers: public_headers,
-            is_media_server_download: req.is_media_server_download,
+            is_media_server_download: effective_media_server_download,
             extension: ext,
             torrent_source,
             source_subtitles: public_subtitles,

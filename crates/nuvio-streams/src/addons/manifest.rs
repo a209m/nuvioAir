@@ -375,8 +375,14 @@ fn parse_behavior_hints(value: Option<&Value>) -> AddonBehaviorHints {
 
 /// Resolves relative logo/background paths against `manifest_url` matching `AddonManifestParser.kt`.
 pub fn resolve_against_manifest(target: &str, manifest_url: &str) -> String {
-    if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("data:") {
-        return target.to_owned();
+    if let Some(rest) = strip_prefix_ignore_ascii_case(target, "http://") {
+        return format!("http://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(target, "https://") {
+        return format!("https://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(target, "data:") {
+        return format!("data:{rest}");
     }
     if target.starts_with("//") {
         return format!("https:{target}");
@@ -411,9 +417,11 @@ pub fn normalize_manifest_url(raw_url: &str) -> Result<String, AppError> {
     if trimmed.is_empty() {
         return Err(AppError::InvalidArgument("addon manifest URL must not be empty".to_owned()));
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_owned()
-    } else if let Some(rest) = trimmed.strip_prefix("stremio://") {
+    let with_scheme = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+        format!("http://{rest}")
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "stremio://") {
         format!("https://{rest}")
     } else {
         format!("https://{trimmed}")
@@ -548,6 +556,15 @@ fn primitive_non_bool_string(value: &Value) -> Option<String> {
     }
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = input.as_bytes().get(..prefix.len())?;
+    if bytes.eq_ignore_ascii_case(prefix.as_bytes()) {
+        input.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn json_string_list(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
@@ -558,4 +575,42 @@ fn json_string_list(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_urls_canonicalize_uppercase_schemes_safely() {
+        assert_eq!(
+            resolve_against_manifest("HTTP://cdn.example/logo.png", "https://a.example/manifest.json"),
+            "http://cdn.example/logo.png"
+        );
+        assert_eq!(
+            resolve_against_manifest("HTTPS://cdn.example/bg.png", "https://a.example/manifest.json"),
+            "https://cdn.example/bg.png"
+        );
+        assert_eq!(
+            resolve_against_manifest("DATA:image/png;base64,AAAA", "https://a.example/manifest.json"),
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(
+            normalize_manifest_url("HTTP://addon.example").unwrap(),
+            "http://addon.example/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("HTTPS://addon.example/").unwrap(),
+            "https://addon.example/manifest.json"
+        );
+        assert_eq!(
+            normalize_manifest_url("STREMIO://addon.example/path").unwrap(),
+            "https://addon.example/path/manifest.json"
+        );
+        // UTF-8 prefix must never panic during ASCII scheme check.
+        assert_eq!(
+            normalize_manifest_url("日本語.example").unwrap(),
+            "https://日本語.example/manifest.json"
+        );
+    }
 }

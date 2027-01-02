@@ -98,6 +98,71 @@ export function formatDriftBadge(driftMs: number): DriftBadgeInfo {
   return { label: "Resyncing", state: "resyncing" };
 }
 
+/** Restores a failed party chat message only when the user has not typed a newer draft. */
+export function restorePartyChatDraftOnError(currentDraft: string, failedText: string): string {
+  return currentDraft.length === 0 ? failedText : currentDraft;
+}
+
+export interface OptimisticPatchTracker<T extends object> {
+  begin: (prev: T, patch: Partial<T>) => Partial<Record<keyof T, number>>;
+  resolve: (cur: T, seqs: Partial<Record<keyof T, number>>, saved: T) => T;
+  reject: (
+    cur: T,
+    prev: T,
+    seqs: Partial<Record<keyof T, number>>,
+  ) => { next: T; rolledBackKeys: Array<keyof T> };
+}
+
+/** Per-key sequence tracker for optimistic settings patches with safe out-of-order rollback. */
+export function createOptimisticPatchTracker<T extends object>(): OptimisticPatchTracker<T> {
+  const latestSeq = new Map<keyof T, number>();
+  const ackedSeq = new Map<keyof T, number>();
+  const rollback = new Map<keyof T, T[keyof T]>();
+
+  return {
+    begin(prev, patch) {
+      const seqs: Partial<Record<keyof T, number>> = {};
+      for (const key of Object.keys(patch) as Array<keyof T>) {
+        const next = (latestSeq.get(key) ?? 0) + 1;
+        latestSeq.set(key, next);
+        seqs[key] = next;
+        if (!rollback.has(key)) rollback.set(key, prev[key]);
+      }
+      return seqs;
+    },
+    resolve(cur, seqs, saved) {
+      const merged = { ...cur };
+      for (const key of Object.keys(seqs) as Array<keyof T>) {
+        const seq = seqs[key];
+        if (seq === undefined) continue;
+        if (seq > (ackedSeq.get(key) ?? 0)) {
+          ackedSeq.set(key, seq);
+          rollback.set(key, saved[key]);
+        }
+        if (latestSeq.get(key) === seq) {
+          merged[key] = saved[key];
+          rollback.delete(key);
+        }
+      }
+      return merged;
+    },
+    reject(cur, prev, seqs) {
+      const restored = { ...cur };
+      const rolledBackKeys: Array<keyof T> = [];
+      for (const key of Object.keys(seqs) as Array<keyof T>) {
+        const seq = seqs[key];
+        if (seq === undefined) continue;
+        if (latestSeq.get(key) === seq) {
+          restored[key] = rollback.has(key) ? (rollback.get(key) as T[keyof T]) : prev[key];
+          rollback.delete(key);
+          rolledBackKeys.push(key);
+        }
+      }
+      return { next: restored, rolledBackKeys };
+    },
+  };
+}
+
 /* ==========================================================================
  * 5-Root Settings Navigation & Inline Search Index
  * (Strictly hides `Buffer` and `Notifications` for 1:1 desktop parity)

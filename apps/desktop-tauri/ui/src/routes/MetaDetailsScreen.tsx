@@ -24,6 +24,7 @@ import { safeHexColor } from "../core/customTheme";
 import {
   BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
   computeHexRelativeLuminance,
+  createScopedActionGuard,
   detailScrolledBackgroundAlpha,
   discoveryIpc,
   formatEpisodeCode,
@@ -313,6 +314,11 @@ export function MetaDetailsScreen(props: {
 }) {
   let reqSeq = 0;
   let alive = true;
+  const actionGuard = createScopedActionGuard();
+  let libraryActionSeq = 0;
+  let watchedActionSeq = 0;
+  let shuffleActionSeq = 0;
+  const epActionSeqs = new Map<string, number>();
   let streamSeq = 400;
   let heroEl: HTMLElement | undefined;
   let heroRo: ResizeObserver | undefined;
@@ -396,6 +402,8 @@ export function MetaDetailsScreen(props: {
 
   const loadDetails = async () => {
     const seq = ++reqSeq;
+    epActionSeqs.clear();
+    actionGuard.resetPrefix("ep:");
     const reqProfileId = activeProfileId();
     setLoading(true);
     setError(null);
@@ -630,6 +638,9 @@ export function MetaDetailsScreen(props: {
       setConfirmRemoveOpen(true);
       return;
     }
+    const loadSeq = reqSeq;
+    const mySeq = ++libraryActionSeq;
+    const token = actionGuard.begin("library", loadSeq);
     const next = !inLibrary();
     try {
       if (next) {
@@ -641,13 +652,22 @@ export function MetaDetailsScreen(props: {
           release_info: m.release_info,
           imdb_rating: m.imdb_rating,
         });
+        if (!actionGuard.isCurrent("library", token, reqSeq, alive) || mySeq !== libraryActionSeq) {
+          return;
+        }
         showToast(`Added ${m.name} to Library`);
       } else {
         await discoveryIpc.libraryRemoveItem(m.type, m.id);
+        if (!actionGuard.isCurrent("library", token, reqSeq, alive) || mySeq !== libraryActionSeq) {
+          return;
+        }
         showToast(`Removed ${m.name} from Library`);
       }
       setInLibrary(next);
     } catch (err) {
+      if (!actionGuard.isCurrent("library", token, reqSeq, alive) || mySeq !== libraryActionSeq) {
+        return;
+      }
       showToast(normalizeDiscoveryError(err));
     }
   };
@@ -655,6 +675,9 @@ export function MetaDetailsScreen(props: {
   const toggleWatched = async () => {
     const m = meta();
     if (!m) return;
+    const loadSeq = reqSeq;
+    const mySeq = ++watchedActionSeq;
+    const token = actionGuard.begin("watched", loadSeq);
     const next = !isWatched();
     try {
       await discoveryIpc.libraryToggleWatched({
@@ -662,9 +685,15 @@ export function MetaDetailsScreen(props: {
         content_type: m.type,
         watched: next,
       });
+      if (!actionGuard.isCurrent("watched", token, reqSeq, alive) || mySeq !== watchedActionSeq) {
+        return;
+      }
       setIsWatched(next);
       showToast(next ? "Marked watched" : "Marked unwatched");
     } catch (err) {
+      if (!actionGuard.isCurrent("watched", token, reqSeq, alive) || mySeq !== watchedActionSeq) {
+        return;
+      }
       showToast(normalizeDiscoveryError(err));
     }
   };
@@ -672,6 +701,12 @@ export function MetaDetailsScreen(props: {
   const toggleEpisodeWatched = async (ep: MetaVideoDto) => {
     const m = meta();
     if (!m) return;
+    const loadSeq = reqSeq;
+    const key = `${m.type}:${m.id}:${ep.season ?? 0}:${ep.episode ?? 0}`;
+    const actionKey = `ep:${key}`;
+    const mySeq = (epActionSeqs.get(key) ?? 0) + 1;
+    epActionSeqs.set(key, mySeq);
+    const token = actionGuard.begin(actionKey, loadSeq);
     const next = !episodeWatched(ep);
     try {
       await discoveryIpc.libraryToggleWatched({
@@ -682,7 +717,12 @@ export function MetaDetailsScreen(props: {
         episode: ep.episode,
         watched: next,
       });
-      const key = `${m.type}:${m.id}:${ep.season ?? 0}:${ep.episode ?? 0}`;
+      if (
+        !actionGuard.isCurrent(actionKey, token, reqSeq, alive) ||
+        epActionSeqs.get(key) !== mySeq
+      ) {
+        return;
+      }
       setWatchedEpKeys((prev) => {
         const set = new Set(prev);
         if (next) set.add(key);
@@ -691,6 +731,12 @@ export function MetaDetailsScreen(props: {
       });
       showToast(`${formatEpisodeCode(ep.season, ep.episode)} marked ${next ? "watched" : "unwatched"}`);
     } catch (err) {
+      if (
+        !actionGuard.isCurrent(actionKey, token, reqSeq, alive) ||
+        epActionSeqs.get(key) !== mySeq
+      ) {
+        return;
+      }
       showToast(normalizeDiscoveryError(err));
     }
   };
@@ -698,6 +744,9 @@ export function MetaDetailsScreen(props: {
   const runShuffle = async (includeWatched: boolean) => {
     const m = meta();
     if (!m) return;
+    const loadSeq = reqSeq;
+    const mySeq = ++shuffleActionSeq;
+    const token = actionGuard.begin("shuffle", loadSeq);
     try {
       const pick = await discoveryIpc.shufflePick(
         m.id,
@@ -705,9 +754,15 @@ export function MetaDetailsScreen(props: {
         includeWatched,
         shufflePick()?.video_id,
       );
+      if (!actionGuard.isCurrent("shuffle", token, reqSeq, alive) || mySeq !== shuffleActionSeq) {
+        return;
+      }
       setShufflePick(pick);
       setShuffleOpen(true);
     } catch (err) {
+      if (!actionGuard.isCurrent("shuffle", token, reqSeq, alive) || mySeq !== shuffleActionSeq) {
+        return;
+      }
       showToast(normalizeDiscoveryError(err));
     }
   };

@@ -51,7 +51,7 @@ impl Default for AutoPlayTimeout {
 impl AutoPlayTimeout {
     pub fn effective_duration(self) -> Duration {
         match self {
-            Self::Seconds(0) => Duration::from_secs(DEFAULT_AUTOPLAY_TIMEOUT_SECS as u64),
+            Self::Seconds(0) => Duration::ZERO,
             Self::Seconds(s) => Duration::from_secs(s.min(MAX_BOUNDED_AUTOPLAY_TIMEOUT_SECS) as u64),
             Self::Unlimited => Duration::from_secs(UNLIMITED_AUTOPLAY_HARD_FALLBACK_SECS as u64),
         }
@@ -420,5 +420,26 @@ fn matches_resolver(stream_provider: Option<&str>, active_resolver: Option<&str>
     match stream_provider {
         None => true,
         Some(p) => p.eq_ignore_ascii_case(active),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autoplay_timeout_effective_duration_handles_zero_bounded_default_and_unlimited() {
+        assert_eq!(AutoPlayTimeout::Seconds(0).effective_duration(), Duration::ZERO);
+        assert_eq!(AutoPlayTimeout::Seconds(1).effective_duration(), Duration::from_secs(1));
+        assert_eq!(AutoPlayTimeout::Seconds(30).effective_duration(), Duration::from_secs(30));
+        assert_eq!(AutoPlayTimeout::Seconds(99).effective_duration(), Duration::from_secs(30));
+        assert_eq!(
+            AutoPlayTimeout::default().effective_duration(),
+            Duration::from_secs(DEFAULT_AUTOPLAY_TIMEOUT_SECS as u64)
+        );
+        assert_eq!(
+            AutoPlayTimeout::Unlimited.effective_duration(),
+            Duration::from_secs(UNLIMITED_AUTOPLAY_HARD_FALLBACK_SECS as u64)
+        );
     }
 }

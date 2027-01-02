@@ -394,7 +394,7 @@ async fn fetch_remote_image_response(
             .send()
             .await
             .map_err(|e| RemoteImageError::Upstream(e.to_string()))?;
-        if r.status().is_redirection() {
+        if nuvio_core::is_followable_redirect(r.status()) {
             if hop == MAX_REMOTE_IMAGE_REDIRECTS {
                 return Err(RemoteImageError::Upstream("too many redirects".to_owned()));
             }

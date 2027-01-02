@@ -951,7 +951,7 @@ mod platform {
             if handle.is_null() {
                 return GetLastError() == ERROR_INVALID_PARAMETER;
             }
-            let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let wait_ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
             let res = WaitForSingleObject(handle, wait_ms);
             CloseHandle(handle);
             res == WAIT_OBJECT_0
@@ -1113,15 +1113,18 @@ mod platform {
     }
 
     pub fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
-        if pid == 0 {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        if raw_pid <= 0 {
             return true;
         }
         let deadline = Instant::now() + timeout;
         loop {
-            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            let rc = unsafe { libc::kill(raw_pid, 0) };
             if rc != 0 {
                 let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ESRCH) {
+                if matches!(err.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) {
                     return true;
                 }
             }
@@ -1746,5 +1749,24 @@ mod windows_tests {
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wait_for_pid_exit_handles_zero_and_self() {
+        assert!(wait_for_pid_exit(0, Duration::from_millis(50)));
+        assert!(!wait_for_pid_exit(
+            std::process::id(),
+            Duration::from_millis(60)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_pid_exit_rejects_out_of_range_unix_pid_immediately() {
+        for bad in [0, (i32::MAX as u32) + 1, u32::MAX] {
+            let start = Instant::now();
+            assert!(wait_for_pid_exit(bad, Duration::from_millis(200)));
+            assert!(start.elapsed() < Duration::from_millis(50));
+        }
     }
 }

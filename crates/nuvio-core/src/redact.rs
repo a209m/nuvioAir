@@ -14,8 +14,11 @@ const SENSITIVE_KEYS: &[&str] = &[
     "api_key",
     "x-api-key",
     "x-plex-token",
+    "x-emby-authorization",
     "x-emby-token",
     "x-mediabrowser-token",
+    "x-profile-token",
+    "x-profile-id",
     "access_token",
     "refresh_token",
     "password",
@@ -63,14 +66,9 @@ fn scrub_header_lines(input: &str) -> String {
     for line in input.split('\n') {
         if let Some((name, _val)) = line.split_once(':') {
             let trimmed = name.trim().to_ascii_lowercase();
-            if trimmed == "authorization"
-                || trimmed == "proxy-authorization"
-                || trimmed == "x-api-key"
-                || trimmed == "x-plex-token"
-                || trimmed == "x-emby-token"
-                || trimmed == "x-mediabrowser-token"
-                || trimmed == "cookie"
+            if crate::ssrf::is_sensitive_redirect_header(&trimmed)
                 || trimmed == "set-cookie"
+                || trimmed == "apikey"
             {
                 result.push(format!("{}: {}", name, REDACTED));
                 continue;
@@ -270,7 +268,9 @@ fn consume_unquoted_value(input: &str, val_start: usize, key: &str) -> usize {
     // For Authorization/Proxy-Authorization headers inline in logs (e.g. `[ffmpeg] Authorization: Bearer <jwt>`),
     // consume both the auth scheme and its credential token rather than stopping after `Bearer`.
     let key_lower = key.to_ascii_lowercase();
-    if (key_lower == "authorization" || key_lower == "proxy-authorization")
+    if (key_lower == "authorization"
+        || key_lower == "proxy-authorization"
+        || key_lower == "x-emby-authorization")
         && first_end < input.len()
         && input.as_bytes()[first_end] == b' '
     {
@@ -415,5 +415,35 @@ mod tests {
         assert!(is_loopback_url("http://[::1]:9000/c"));
         assert!(is_loopback_url("http://0.0.0.0:8080/d"));
         assert!(!is_loopback_url("https://example.com/e"));
+    }
+
+    #[test]
+    fn scrubs_all_sensitive_redirect_headers_and_apikey() {
+        let raw = concat!(
+            "X-Emby-Authorization: MediaBrowser Token=\"emby_auth_secret\"\n",
+            "X-Profile-Token: prof_tok_secret_1\n",
+            "X-Profile-Id: prof_id_secret_2\n",
+            "ApiKey: raw_api_key_secret_3\n",
+            "[log] X-Emby-Authorization: Bearer emby_inline_bearer_4\n",
+            r#"{"x-emby-authorization":"emby_json_5","x-profile-token":"pt_json_6","x-profile-id":"pi_json_7"}"#,
+            "\n",
+            "q=https://srv.example.com/s?x-profile-token=qs_pt_8&x-profile-id=qs_pi_9&ok=1"
+        );
+        let cleaned = redact_sensitive(raw);
+        for leak in [
+            "emby_auth_secret",
+            "prof_tok_secret_1",
+            "prof_id_secret_2",
+            "raw_api_key_secret_3",
+            "emby_inline_bearer_4",
+            "emby_json_5",
+            "pt_json_6",
+            "pi_json_7",
+            "qs_pt_8",
+            "qs_pi_9",
+        ] {
+            assert!(!cleaned.contains(leak), "leaked {leak} in: {cleaned}");
+        }
+        assert!(cleaned.contains("ok=1"));
     }
 }

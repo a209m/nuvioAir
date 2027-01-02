@@ -994,9 +994,12 @@ export function formatBytesCompact(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
+const HEX8_RE = /^[0-9a-fA-F]{8}$/;
+const HEX6_RE = /^[0-9a-fA-F]{6}$/;
+
 export function extractArgbAlphaPct(argbHex: string): number {
   const raw = argbHex.trim().replace(/^#/, "");
-  if (raw.length === 8) {
+  if (HEX8_RE.test(raw)) {
     const a = Number.parseInt(raw.slice(0, 2), 16);
     if (Number.isFinite(a)) return Math.round((a / 255) * 100);
   }
@@ -1010,13 +1013,13 @@ export function applyArgbAlpha(argbHex: string, opacityPct: number): string {
     .toUpperCase()
     .padStart(2, "0");
   const raw = argbHex.trim().replace(/^#/, "").toUpperCase();
-  const rgb = raw.length === 8 ? raw.slice(2) : raw.length === 6 ? raw : "FFFFFF";
+  const rgb = HEX8_RE.test(raw) ? raw.slice(2) : HEX6_RE.test(raw) ? raw : "FFFFFF";
   return `#${alpha}${rgb}`;
 }
 
 export function argbToCssColor(argbHex: string): string {
   const raw = argbHex.trim().replace(/^#/, "");
-  if (raw.length === 8) {
+  if (HEX8_RE.test(raw)) {
     const a = Number.parseInt(raw.slice(0, 2), 16) / 255;
     const r = Number.parseInt(raw.slice(2, 4), 16);
     const g = Number.parseInt(raw.slice(4, 6), 16);
@@ -1025,7 +1028,7 @@ export function argbToCssColor(argbHex: string): string {
       return `rgba(${r}, ${g}, ${b}, ${a.toFixed(2)})`;
     }
   }
-  if (raw.length === 6) return `#${raw}`;
+  if (HEX6_RE.test(raw)) return `#${raw}`;
   return "#FFFFFF";
 }
 

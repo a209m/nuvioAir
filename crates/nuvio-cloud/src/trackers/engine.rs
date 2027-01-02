@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use nuvio_core::AppStorage;
 use serde::{Deserialize, Serialize};
 
-use crate::sync::watched_item_key;
+use crate::rpc::WatchedDeleteKey;
+use crate::sync::{WATCHED_PENDING_DELETES_NAMESPACE, is_server_item_id, watched_item_key};
 use crate::trackers::policies::{
     EXTERNAL_PERSIST_INTERVAL_MS, INTERNAL_PERSIST_INTERVAL_MS, PlaybackSessionState,
     WRITE_DEDUP_MS, in_progress_beats_completed, is_local_progress_complete, progress_percent,
@@ -341,6 +342,7 @@ impl WatchProgressEngine {
             session.last_position_ms = position_ms;
             let persist = should_store_progress(position_ms, ctx.duration_ms)
                 && (session.last_persisted_ms == 0
+                    || now_ms < session.last_persisted_ms
                     || now_ms.saturating_sub(session.last_persisted_ms) >= persist_interval);
             let local_watch = session.should_mark_local_watched(position_ms, false);
             let already_all = session.remote_scrobbled_watched;
@@ -358,9 +360,6 @@ impl WatchProgressEngine {
                         due.push(Arc::clone(tracker));
                     }
                 }
-            }
-            if persist {
-                session.last_persisted_ms = now_ms;
             }
             if local_watch {
                 session.local_marked_watched = true;
@@ -389,7 +388,10 @@ impl WatchProgressEngine {
                         }
                         outcomes.push(outcome);
                     }
-                    Err(_) => failed_ids.push(tracker.provider_id()),
+                    Err(err) => {
+                        tracing::warn!(%err, provider = %tracker.provider_id(), "tracker completion scrobble failed");
+                        failed_ids.push(tracker.provider_id());
+                    }
                 }
             }
             report.remote_scrobble_sent = outcomes.iter().any(|o| o.sent);
@@ -456,7 +458,7 @@ impl WatchProgressEngine {
                 )
                 .await?;
         } else if should_persist {
-            report.local_progress_saved = self
+            let saved = self
                 .save_local_progress(
                     ctx.profile_index,
                     ctx.item,
@@ -466,6 +468,17 @@ impl WatchProgressEngine {
                     false,
                 )
                 .await?;
+            if saved
+                && let Some(sess) = self
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get_mut(&ctx.playback_id)
+            {
+                sess.last_persisted_ms = now_ms;
+            }
+            report.local_progress_saved = saved;
         }
         Ok(report)
     }
@@ -506,20 +519,31 @@ impl WatchProgressEngine {
         };
         for tracker in &self.trackers {
             if tracker.seek_policy() == SeekScrobblePolicy::StopAndRestart {
-                if let Ok(stop_out) = tracker
+                match tracker
                     .scrobble(ctx.profile_index, ScrobbleAction::Stop, &stop_event)
                     .await
                 {
-                    report.remote_scrobble_sent |= stop_out.sent;
-                    report.tracker_outcomes.push(stop_out);
+                    Ok(stop_out) => {
+                        report.remote_scrobble_sent |= stop_out.sent;
+                        report.tracker_outcomes.push(stop_out);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, provider = %tracker.provider_id(), "tracker seek stop scrobble failed");
+                    }
                 }
-                if should_scrobble_start(ctx.duration_ms)
-                    && let Ok(start_out) = tracker
+                if should_scrobble_start(ctx.duration_ms) {
+                    match tracker
                         .scrobble(ctx.profile_index, ScrobbleAction::Start, &start_event)
                         .await
-                {
-                    report.remote_scrobble_sent |= start_out.sent;
-                    report.tracker_outcomes.push(start_out);
+                    {
+                        Ok(start_out) => {
+                            report.remote_scrobble_sent |= start_out.sent;
+                            report.tracker_outcomes.push(start_out);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, provider = %tracker.provider_id(), "tracker seek start scrobble failed");
+                        }
+                    }
                 }
             }
         }
@@ -564,11 +588,14 @@ impl WatchProgressEngine {
                 if already_completed_trackers.contains(&tracker.provider_id()) {
                     continue;
                 }
-                if let Ok(outcome) = tracker
+                match tracker
                     .scrobble(ctx.profile_index, ScrobbleAction::Stop, &event)
                     .await
                 {
-                    outcomes.push(outcome);
+                    Ok(outcome) => outcomes.push(outcome),
+                    Err(err) => {
+                        tracing::warn!(%err, provider = %tracker.provider_id(), "tracker stop scrobble failed");
+                    }
                 }
             }
             report.remote_scrobble_sent = outcomes.iter().any(|o| o.sent);
@@ -633,8 +660,11 @@ impl WatchProgressEngine {
     ) -> Vec<ScrobbleOutcome> {
         let mut outcomes = Vec::with_capacity(self.trackers.len());
         for tracker in &self.trackers {
-            if let Ok(outcome) = tracker.scrobble(profile_index, action, event).await {
-                outcomes.push(outcome);
+            match tracker.scrobble(profile_index, action, event).await {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(err) => {
+                    tracing::warn!(%err, provider = %tracker.provider_id(), ?action, "tracker scrobble failed");
+                }
             }
         }
         outcomes
@@ -670,10 +700,10 @@ impl WatchProgressEngine {
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.last_write_ms
-                .retain(|_, &mut ts| now_ms.saturating_sub(ts) < WRITE_DEDUP_MS);
+                .retain(|_, &mut ts| (0..WRITE_DEDUP_MS).contains(&now_ms.saturating_sub(ts)));
             if !force
                 && let Some(&prev_ms) = rt.last_write_ms.get(&dedup_key)
-                && now_ms.saturating_sub(prev_ms) < WRITE_DEDUP_MS
+                && (0..WRITE_DEDUP_MS).contains(&now_ms.saturating_sub(prev_ms))
             {
                 return Ok(false);
             }
@@ -691,6 +721,7 @@ impl WatchProgressEngine {
         };
         let storage = Arc::clone(&self.storage);
         let saved = tokio::task::spawn_blocking(move || {
+            storage.ensure_profile_exists(profile_index)?;
             storage.with_conn(|conn| {
                 let completed_ts: Option<i64> = conn
                     .prepare(
@@ -756,28 +787,84 @@ impl WatchProgressEngine {
         let episode = item.episode;
         let storage = Arc::clone(&self.storage);
         tokio::task::spawn_blocking(move || {
+            storage.ensure_profile_exists(profile_index)?;
             storage.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO watched_items (
-                        profile_index, watch_key, content_id, content_type, title,
-                        season, episode, watched_at, provider, dirty
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local', 1)
-                    ON CONFLICT(profile_index, watch_key, provider) DO UPDATE SET
-                        watched_at = excluded.watched_at,
-                        title = excluded.title,
-                        dirty = 1",
-                    (
-                        profile_index,
-                        watch_key.as_str(),
-                        content_id.as_str(),
-                        content_type.as_str(),
-                        title.as_deref(),
-                        season,
-                        episode,
-                        watched_at_ms,
-                    ),
-                )?;
-                Ok(())
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<(), nuvio_core::AppError> = (|| {
+                    conn.execute(
+                        "INSERT INTO watched_items (
+                            profile_index, watch_key, content_id, content_type, title,
+                            season, episode, watched_at, provider, dirty
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local', 1)
+                        ON CONFLICT(profile_index, watch_key, provider) DO UPDATE SET
+                            watched_at = excluded.watched_at,
+                            title = excluded.title,
+                            dirty = 1",
+                        (
+                            profile_index,
+                            watch_key.as_str(),
+                            content_id.as_str(),
+                            content_type.as_str(),
+                            title.as_deref(),
+                            season,
+                            episode,
+                            watched_at_ms,
+                        ),
+                    )?;
+                    let trimmed_id = content_id.trim();
+                    let raw: Option<String> = {
+                        let mut stmt = conn.prepare(
+                            "SELECT payload_json FROM profile_settings
+                             WHERE profile_index = ?1 AND namespace = ?2",
+                        )?;
+                        let mut rows = stmt.query_map(
+                            (profile_index, WATCHED_PENDING_DELETES_NAMESPACE),
+                            |r| r.get::<_, String>(0),
+                        )?;
+                        let first = match rows.next() {
+                            Some(x) => Some(x?),
+                            None => None,
+                        };
+                        drop(rows);
+                        drop(stmt);
+                        first
+                    };
+                    if let Some(raw_json) = raw {
+                        let mut keys: Vec<WatchedDeleteKey> =
+                            serde_json::from_str(&raw_json).unwrap_or_default();
+                        let before = keys.len();
+                        keys.retain(|k| {
+                            !is_server_item_id(&k.content_id)
+                                && !(k.content_id.trim() == trimmed_id
+                                    && k.season == season
+                                    && k.episode == episode)
+                        });
+                        if keys.len() != before {
+                            let json = serde_json::to_string(&keys)?;
+                            conn.execute(
+                                "UPDATE profile_settings SET payload_json = ?1, updated_at = ?2
+                                 WHERE profile_index = ?3 AND namespace = ?4",
+                                (
+                                    json.as_str(),
+                                    watched_at_ms,
+                                    profile_index,
+                                    WATCHED_PENDING_DELETES_NAMESPACE,
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
             })
         })
         .await
@@ -791,14 +878,98 @@ impl WatchProgressEngine {
         item: &TrackerMediaItem,
     ) -> Result<(), TrackerError> {
         let watch_key = watched_item_key(&item.content_type, &item.content_id, item.season, item.episode);
+        let content_id = item.content_id.clone();
+        let season = item.season;
+        let episode = item.episode;
+        let legacy_key = match (season, episode) {
+            (Some(s), Some(e)) => format!("{content_id}:{s}:{e}"),
+            _ => watch_key.clone(),
+        };
+        let now_ms = (self.clock)();
         let storage = Arc::clone(&self.storage);
         tokio::task::spawn_blocking(move || {
+            storage.ensure_profile_exists(profile_index)?;
             storage.with_conn(|conn| {
-                conn.execute(
-                    "DELETE FROM watched_items WHERE profile_index = ?1 AND watch_key = ?2 AND provider = 'local'",
-                    (profile_index, watch_key.as_str()),
-                )?;
-                Ok(())
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<(), nuvio_core::AppError> = (|| {
+                    conn.execute(
+                        "DELETE FROM watched_items
+                         WHERE profile_index = ?1 AND provider = 'local'
+                           AND (watch_key = ?2 OR watch_key = ?6 OR (content_id = ?3 AND season IS ?4 AND episode IS ?5))",
+                        (
+                            profile_index,
+                            watch_key.as_str(),
+                            content_id.as_str(),
+                            season,
+                            episode,
+                            legacy_key.as_str(),
+                        ),
+                    )?;
+                    let trimmed_id = content_id.trim();
+                    if !is_server_item_id(trimmed_id) && !trimmed_id.is_empty() {
+                        let raw: Option<String> = {
+                            let mut stmt = conn.prepare(
+                                "SELECT payload_json FROM profile_settings
+                                 WHERE profile_index = ?1 AND namespace = ?2",
+                            )?;
+                            let mut rows = stmt.query_map(
+                                (profile_index, WATCHED_PENDING_DELETES_NAMESPACE),
+                                |r| r.get::<_, String>(0),
+                            )?;
+                            let first = match rows.next() {
+                                Some(x) => Some(x?),
+                                None => None,
+                            };
+                            drop(rows);
+                            drop(stmt);
+                            first
+                        };
+                        let mut keys: Vec<WatchedDeleteKey> = raw
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_default();
+                        let before = keys.len();
+                        keys.retain(|k| !is_server_item_id(&k.content_id));
+                        let exists = keys.iter().any(|k| {
+                            k.content_id.trim() == trimmed_id
+                                && k.season == season
+                                && k.episode == episode
+                        });
+                        if !exists {
+                            keys.push(WatchedDeleteKey {
+                                content_id: trimmed_id.to_owned(),
+                                season,
+                                episode,
+                            });
+                        }
+                        if !exists || keys.len() != before {
+                            let json = serde_json::to_string(&keys)?;
+                            conn.execute(
+                                "INSERT INTO profile_settings (profile_index, namespace, payload_json, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(profile_index, namespace)
+                                 DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                                (
+                                    profile_index,
+                                    WATCHED_PENDING_DELETES_NAMESPACE,
+                                    json.as_str(),
+                                    now_ms,
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
             })
         })
         .await

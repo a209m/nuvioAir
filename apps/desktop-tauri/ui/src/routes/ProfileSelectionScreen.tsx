@@ -18,6 +18,7 @@ import {
 } from "../core/icons";
 import { ipc, isTauriRuntime, normalizeError, protocolUrl } from "../core/ipc";
 import {
+  createPinSessionGuard,
   formatLockoutRemaining,
   getPinLockoutSeconds,
   MAX_PROFILES,
@@ -67,6 +68,7 @@ function MemberBrandWordmark(props: {
 /* ---- Exported 4-digit PIN Modal (exact PinEntryDialog.kt — DialogSurface, no title header/Cancel) ---- */
 export function PinEntryModal(props: {
   open: boolean;
+  sessionKey?: string | number | null;
   title: string;
   profileName: string;
   initialLockoutSeconds?: number;
@@ -82,6 +84,7 @@ export function PinEntryModal(props: {
   const [lockoutSec, setLockoutSec] = createSignal(0);
   const [resetMode, setResetMode] = createSignal(false);
   const [accountPassword, setAccountPassword] = createSignal("");
+  const pinGuard = createPinSessionGuard();
   let containerRef: HTMLDivElement | undefined;
   let lockoutInterval: number | undefined;
 
@@ -91,6 +94,11 @@ export function PinEntryModal(props: {
       lockoutInterval = undefined;
     }
   };
+
+  onCleanup(() => {
+    pinGuard.dispose();
+    stopLockoutTimer();
+  });
 
   const startLockout = (seconds: number) => {
     stopLockoutTimer();
@@ -109,12 +117,18 @@ export function PinEntryModal(props: {
   };
 
   createEffect(() => {
-    if (!props.open) {
+    const isOpen = props.open;
+    void props.sessionKey;
+    if (!isOpen) {
+      pinGuard.invalidate();
+      setVerifying(false);
       stopLockoutTimer();
       return;
     }
+    pinGuard.begin();
     setPin("");
     setError(null);
+    setVerifying(false);
     setResetMode(false);
     setAccountPassword("");
     startLockout(props.initialLockoutSeconds ?? 0);
@@ -125,6 +139,8 @@ export function PinEntryModal(props: {
     });
     const tid = window.setTimeout(() => containerRef?.focus(), 20);
     onCleanup(() => {
+      pinGuard.invalidate();
+      setVerifying(false);
       window.clearTimeout(tid);
       unregister();
       setOverlayActive(false);
@@ -135,11 +151,13 @@ export function PinEntryModal(props: {
   const locked = createMemo(() => lockoutSec() > 0);
 
   const submitPin = async (code: string) => {
-    if (verifying() || locked()) return;
+    if (verifying() || locked() || !props.open) return;
+    const seq = pinGuard.begin();
     setVerifying(true);
     setError(null);
     try {
       const res = await props.onVerify(code);
+      if (!pinGuard.isCurrent(seq) || !props.open) return;
       if (res.unlocked) {
         props.onVerified(code, res);
       } else {
@@ -153,10 +171,11 @@ export function PinEntryModal(props: {
         setPin("");
       }
     } catch (err) {
+      if (!pinGuard.isCurrent(seq) || !props.open) return;
       setError(normalizeError(err));
       setPin("");
     } finally {
-      setVerifying(false);
+      if (pinGuard.isCurrent(seq)) setVerifying(false);
     }
   };
 
@@ -194,11 +213,15 @@ export function PinEntryModal(props: {
 
   const handlePasswordReset = async (e: Event) => {
     e.preventDefault();
-    if (!props.onResetWithPassword || !accountPassword().trim() || verifying()) return;
+    if (!props.onResetWithPassword || !accountPassword().trim() || verifying() || !props.open) {
+      return;
+    }
+    const seq = pinGuard.begin();
     setVerifying(true);
     setError(null);
     try {
       const res = await props.onResetWithPassword(accountPassword());
+      if (!pinGuard.isCurrent(seq) || !props.open) return;
       if (res.unlocked) {
         showToast("PIN lock removed");
         props.onVerified("", res);
@@ -206,9 +229,10 @@ export function PinEntryModal(props: {
         setError(res.message || "Could not verify account password.");
       }
     } catch (err) {
+      if (!pinGuard.isCurrent(seq) || !props.open) return;
       setError(normalizeError(err));
     } finally {
-      setVerifying(false);
+      if (pinGuard.isCurrent(seq)) setVerifying(false);
     }
   };
 
@@ -386,6 +410,7 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
   const [manageMode, setManageMode] = createSignal(false);
   const [pinTarget, setPinTarget] = createSignal<ProfileSummary | null>(null);
   const [pinIntent, setPinIntent] = createSignal<"select" | "edit">("select");
+  let verifySnapshot: { profile: ProfileSummary; intent: "select" | "edit" } | null = null;
   const [fetchedMemberAccess, setFetchedMemberAccess] = createSignal<MemberAccessDto | null>(null);
   const [hoveredProfileIndex, setHoveredProfileIndex] = createSignal<number | null>(null);
   const preloadedSet = new Set<number>();
@@ -716,15 +741,27 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
 
       <PinEntryModal
         open={pinTarget() !== null}
+        sessionKey={
+          pinTarget() ? `${pinTarget()?.profile_index ?? ""}:${pinIntent()}` : null
+        }
         title={t("profile_enter_pin")}
         profileName={pinTarget()?.name ?? ""}
         initialLockoutSeconds={getPinLockoutSeconds(pinTarget()?.pin_locked_until)}
         allowPasswordReset={canResetWithPassword()}
-        onVerify={(pin) =>
-          ipc.profileVerifyPin(pinTarget()!.profile_index, pin)
-        }
+        onVerify={(pin) => {
+          const target = pinTarget();
+          if (!target) {
+            return Promise.reject(new Error("No profile selected."));
+          }
+          verifySnapshot = { profile: target, intent: pinIntent() };
+          return ipc.profileVerifyPin(target.profile_index, pin);
+        }}
         onResetWithPassword={async (password) => {
-          const target = pinTarget()!;
+          const target = pinTarget();
+          if (!target) {
+            throw new Error("No profile selected.");
+          }
+          verifySnapshot = { profile: target, intent: pinIntent() };
           const res = await ipc.profileClearPinWithPassword(target.profile_index, password);
           if (res.unlocked) {
             const refreshed = await ipc.profileList();
@@ -735,17 +772,29 @@ export function ProfileSelectionScreen(props: ProfileSelectionScreenProps) {
         onVerified={(_, res) => {
           const target = pinTarget();
           const intent = pinIntent();
+          const snap = verifySnapshot;
+          verifySnapshot = null;
+          if (
+            !target ||
+            !snap ||
+            snap.profile.profile_index !== target.profile_index ||
+            snap.intent !== intent
+          ) {
+            return;
+          }
           setPinTarget(null);
           setPinIntent("select");
-          if (!target) return;
           if (res.verified_offline) showToast("Unlocked offline");
-          if (intent === "edit") {
-            props.onEditProfile(target.profile_index);
+          if (snap.intent === "edit") {
+            props.onEditProfile(snap.profile.profile_index);
           } else {
-            props.onSelectProfile(target);
+            props.onSelectProfile(snap.profile);
           }
         }}
-        onClose={() => setPinTarget(null)}
+        onClose={() => {
+          verifySnapshot = null;
+          setPinTarget(null);
+        }}
       />
     </div>
   );

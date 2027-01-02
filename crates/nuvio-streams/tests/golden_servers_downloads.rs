@@ -722,6 +722,9 @@ async fn plex_v2_pin_resources_real_os_header_and_direct_play_fallback() {
                 }),
             );
         }
+        if req.method == "PUT" && req.target.starts_with("/library/parts/1001") {
+            return MockResp::json(200, json!({}));
+        }
         if req.target == "/library/parts/1001/file.mkv" {
             return MockResp::bytes(206, vec![0], vec![("Content-Range", "bytes 0-0/100".to_owned())]);
         }
@@ -851,7 +854,17 @@ async fn plex_v2_pin_resources_real_os_header_and_direct_play_fallback() {
     let dl = plex.download_for_target(&session, &target).await.unwrap();
     assert!(dl.url.contains("download=1"));
 
-    for req in server.recorded() {
+    let recorded = server.recorded();
+    assert!(
+        recorded.iter().any(|req| {
+            req.method == "PUT"
+                && req.target.starts_with("/library/parts/1001")
+                && req.target.contains("allParts=1")
+                && req.target.contains("subtitleStreamID=20")
+        }),
+        "expected PUT /library/parts/1001 with subtitleStreamID=20 before transcode decide"
+    );
+    for req in recorded {
         assert_eq!(
             req.headers.get("x-plex-platform").map(String::as_str),
             Some(desktop_client_platform())

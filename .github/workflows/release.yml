@@ -39,9 +39,9 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       libmpv_run_id: ${{ steps.libmpv_run.outputs.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -86,17 +86,17 @@ jobs:
       WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
       WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
 
@@ -105,16 +105,16 @@ jobs:
         shell: bash
         run: echo "STORE_PATH=$(pnpm store path --silent)" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('apps/desktop-tauri/ui/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Compute libmpv cache key (matches libmpv-build.yml)
         id: cache-key
@@ -126,14 +126,14 @@ jobs:
       - name: Restore cached libmpv artifact
         id: libmpv-cache
         if: inputs.libmpv_run_id == ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: dist/libmpv/windows-x86_64-${{ env.SHADER_COMPILER }}
           key: libmpv-win-x64-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download libmpv artifact from libmpv-build.yml run
         if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: libmpv-windows-x86_64-${{ env.SHADER_COMPILER }}
           path: dist/libmpv/windows-x86_64-${{ env.SHADER_COMPILER }}
@@ -257,7 +257,7 @@ jobs:
           }
 
       - name: Install Tauri CLI
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: tauri-cli
 
@@ -397,21 +397,17 @@ jobs:
             python scripts/size-budget-check.py --installer $f --platform win-x64 --p2p lazy
             $budgetExit = $LASTEXITCODE
             if ($budgetExit -ne 0) {
-              if ($env:LIBMPV_SOURCE -eq "trimmed") {
-                exit $budgetExit
-              }
-              Write-Warning "Size budget exceeded on $(Split-Path -Leaf $f) because full upstream shinchiro libmpv-2.dll (~123 MB raw) fallback was bundled; run libmpv-build.yml for the trimmed DLL."
-              $global:LASTEXITCODE = 0
+              exit $budgetExit
             }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows-x64
           path: dist/release/windows/*
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows-manifests
           path: dist/release/manifests/*
@@ -446,17 +442,17 @@ jobs:
       APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
       APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
 
@@ -465,18 +461,18 @@ jobs:
         shell: bash
         run: echo "STORE_PATH=$(pnpm store path --silent)" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('apps/desktop-tauri/ui/pnpm-lock.yaml') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "macos-${{ matrix.arch }}"
 
@@ -489,14 +485,14 @@ jobs:
       - name: Restore cached libmpv artifact
         id: libmpv-cache
         if: inputs.libmpv_run_id == ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
           key: libmpv-mac-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download libmpv artifact from libmpv-build.yml run
         if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: libmpv-macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
           path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
@@ -564,7 +560,7 @@ jobs:
           fi
 
       - name: Install Tauri CLI
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: tauri-cli
 
@@ -703,7 +699,7 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/cert.p12" "${RUNNER_TEMP}/AuthKey.p8"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos-${{ matrix.arch }}
           path: dist/release/macos/*.dmg
@@ -717,17 +713,17 @@ jobs:
       SHADER_COMPILER: glslang
       APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11
 
@@ -736,7 +732,7 @@ jobs:
         shell: bash
         run: echo "STORE_PATH=$(pnpm store path --silent)" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('apps/desktop-tauri/ui/pnpm-lock.yaml') }}
@@ -751,9 +747,9 @@ jobs:
             librsvg2-dev libxdo-dev libx11-dev libxcomposite-dev libdbus-1-dev libsecret-1-dev \
             libudev-dev libasound2-dev libmpv-dev libmpv2 libssl-dev rpm zsync desktop-file-utils appstream
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Compute libmpv cache key (matches libmpv-build.yml)
         id: cache-key
@@ -764,14 +760,14 @@ jobs:
       - name: Restore cached bundled libmpv artifact
         id: libmpv-cache
         if: inputs.libmpv_run_id == ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: dist/libmpv/linux-x86_64-bundle
           key: libmpv-linux-x86_64-bundle-${{ env.SHADER_COMPILER }}-${{ steps.cache-key.outputs.hash }}
 
       - name: Download bundled libmpv artifact from libmpv-build.yml run
         if: inputs.libmpv_run_id != '' || (steps.libmpv-cache.outputs.cache-hit != 'true' && needs.precheck.outputs.libmpv_run_id != '')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: libmpv-linux-x86_64-bundle
           path: dist/libmpv/linux-x86_64-bundle
@@ -821,7 +817,7 @@ jobs:
           appstreamcli validate --no-net packaging/linux/com.nuvio.media.desktop.metainfo.xml
 
       - name: Install Tauri CLI
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2
         with:
           tool: tauri-cli
 
@@ -917,11 +913,10 @@ jobs:
             python3 scripts/size-budget-check.py --installer "${f}" --platform linux-rpm --p2p lazy
           done
           for f in dist/release/linux/*.AppImage; do
-            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-appimage --p2p lazy \
-              || echo "WARNING: AppImage exceeded lazy size budget (expected when NO_STRIP=true)." >&2
+            python3 scripts/size-budget-check.py --installer "${f}" --platform linux-appimage --p2p lazy
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-x64
           path: dist/release/linux/*
@@ -938,9 +933,9 @@ jobs:
       UPDATER_ED25519_PRIVATE_KEY_HEX: ${{ secrets.UPDATER_ED25519_PRIVATE_KEY_HEX }}
       UPDATER_ED25519_PUBLIC_KEY_HEX: ${{ secrets.UPDATER_ED25519_PUBLIC_KEY_HEX }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -948,14 +943,14 @@ jobs:
         run: python3 -m pip install --quiet cryptography==48.0.1
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist/all
           pattern: release-*
           merge-multiple: true
 
       - name: Download optional lazy pack artifacts (nuvio_engine, nuvio-usenet, sherpa-onnx)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist/packs
           pattern: pack-*
@@ -1046,7 +1041,7 @@ jobs:
             echo "signed=false" >> "${GITHUB_OUTPUT}"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signed-release-bundle
           path: dist/publish/*
@@ -1054,7 +1049,7 @@ jobs:
 
       - name: Upload draft GitHub Release (publish atomically after verification)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           draft: ${{ steps.sign_manifests.outputs.signed != 'true' }}
           files: dist/publish/*

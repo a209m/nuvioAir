@@ -480,6 +480,10 @@ function stopAutoscroll() {
 
 function tickAutoscroll(now: number) {
   if (!autoscrollActive) return;
+  if (autoscrollTarget instanceof Element && !autoscrollTarget.isConnected) {
+    stopAutoscroll();
+    return;
+  }
   const dt = autoscrollLastTs > 0 ? Math.min(0.05, Math.max(0, (now - autoscrollLastTs) / 1000)) : 0;
   autoscrollLastTs = now;
   const dx = autoscrollCurX - autoscrollOriginX;
@@ -625,10 +629,18 @@ export function installFocusSystem(): () => void {
       }
       return;
     }
-    if (e.button === 1 && !isEditable(e.target as Element | null)) {
+    if (e.button === 1) {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (isEditable(targetEl)) return;
+      if (gateBlocked || router.getSnapshot().current.route.name === "Player") return;
+      e.preventDefault();
       if (autoscrollSticky) {
         stopAutoscroll();
         return;
+      }
+      if (autoscrollRaf) {
+        cancelAnimationFrame(autoscrollRaf);
+        autoscrollRaf = 0;
       }
       autoscrollActive = true;
       autoscrollSticky = true;
@@ -637,7 +649,7 @@ export function installFocusSystem(): () => void {
       autoscrollCurX = e.clientX;
       autoscrollCurY = e.clientY;
       autoscrollLastTs = 0;
-      autoscrollTarget = findScrollContainer(e.target as Element | null);
+      autoscrollTarget = findScrollContainer(targetEl);
       document.documentElement.style.cursor = "all-scroll";
       autoscrollRaf = requestAnimationFrame(tickAutoscroll);
       return;
@@ -658,6 +670,11 @@ export function installFocusSystem(): () => void {
   };
 
   const onWheel = (e: WheelEvent) => deactivatePointerMode(e);
+  const onBlur = () => stopAutoscroll();
+  const onPointerCancel = () => stopAutoscroll();
+  const onVisibilityChange = () => {
+    if (document.hidden) stopAutoscroll();
+  };
 
   let recoveryRaf = 0;
   const observer =
@@ -678,6 +695,9 @@ export function installFocusSystem(): () => void {
   window.addEventListener("pointermove", onPointerMove, { passive: true });
   window.addEventListener("pointerdown", onPointerDown);
   window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerCancel);
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("wheel", onWheel, { passive: true });
 
   return () => {
@@ -688,6 +708,9 @@ export function installFocusSystem(): () => void {
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerdown", onPointerDown);
     window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerCancel);
+    window.removeEventListener("blur", onBlur);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("wheel", onWheel);
   };
 }

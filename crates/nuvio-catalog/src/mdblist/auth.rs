@@ -234,6 +234,24 @@ impl MdbListAuthClient {
             .map_err(|e| AppError::Platform(format!("MDBList vault clear task failed: {e}")))?
     }
 
+    pub async fn clear_if_token_matches_async(
+        &self,
+        profile_id: i64,
+        expected_access_token: &str,
+    ) -> Result<bool, AppError> {
+        let _guard = self.refresh_mutex.lock().await;
+        let stored = self.load_async(profile_id).await?;
+        let matches = stored
+            .tokens
+            .as_ref()
+            .is_some_and(|t| t.access_token == expected_access_token);
+        if matches {
+            self.clear_async(profile_id).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn limit_key_async(&self, scope: MdbListAuthScope) -> String {
         if let Ok(stored) = self.load_async(scope.profile_id).await {
             if let Some(id) = stored.user.and_then(|u| u.id) {
@@ -421,7 +439,9 @@ impl MdbListAuthClient {
             let resp = self.http.execute(&req).await?;
             if resp.status == 401 {
                 if attempt == 1 {
-                    let _ = self.clear_async(scope.profile_id).await;
+                    let _ = self
+                        .clear_if_token_matches_async(scope.profile_id, &tokens.access_token)
+                        .await;
                     return Err(AppError::Auth("MDBList authorization revoked".to_owned()));
                 }
                 tokens = self
@@ -638,5 +658,56 @@ mod tests {
         assert!(expires_at_ms(None, now).is_err());
         assert!(expires_at_ms(Some(0), now).is_err());
         assert!(expires_at_ms(Some(-1), now).is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_if_token_matches_does_not_wipe_fresh_token() {
+        let tmp = std::env::temp_dir().join(format!("nuvio_mdb_clear_match_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*key);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = nuvio_core::AppStorage::open_with_key_provider(
+            paths,
+            Arc::new(MemKey(std::sync::Mutex::new(Some([9u8; 32])))),
+        )
+        .unwrap();
+        let vault = storage.vault_arc();
+        let http = Arc::new(MdbListHttpClient::new("http://127.0.0.1:1").unwrap());
+        let auth = MdbListAuthClient::new(http, "cid", Some(vault));
+        auth.save(
+            1,
+            &MdbListStoredAuth {
+                tokens: Some(MdbListTokens {
+                    access_token: "fresh-tok".to_owned(),
+                    refresh_token: "ref".to_owned(),
+                    expires_at_epoch_ms: 9_999_999_999_999,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!auth.clear_if_token_matches_async(1, "stale-tok").await.unwrap());
+        assert_eq!(
+            auth.load(1).unwrap().tokens.unwrap().access_token,
+            "fresh-tok"
+        );
+        assert!(auth.clear_if_token_matches_async(1, "fresh-tok").await.unwrap());
+        assert!(auth.load(1).unwrap().tokens.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

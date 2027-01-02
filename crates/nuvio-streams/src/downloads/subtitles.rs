@@ -84,6 +84,11 @@ impl DownloadSubtitles {
         } else {
             None
         };
+        let allow_media_server_lan = if media_server_source_url.is_some() && pinned_media_origin.is_none() {
+            false
+        } else {
+            allow_media_server_lan
+        };
         ensure_safe_within_root(downloads_root, item_dir)?;
         let subs_dir = Self::subtitles_dir(item_dir);
         if path_exists_no_follow(&subs_dir) {
@@ -137,7 +142,8 @@ impl DownloadSubtitles {
                         continue;
                     }
                 };
-                let text = String::from_utf8_lossy(&body);
+                let lang_hint = (!track.language.trim().is_empty()).then_some(track.language.as_str());
+                let text = crate::subtitles::SubtitleCharsetDetector::decode(&body, lang_hint);
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -759,6 +765,122 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_for_source_decodes_legacy_and_utf16_charsets() {
+        // Windows-1256 Arabic "السلام", Windows-1251 Cyrillic "Привет", UTF-16LE BOM WEBVTT, UTF-8 SRT.
+        let win1256 = b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\xC7\xE1\xD3\xE1\xC7\xE3\r\n".to_vec();
+        let win1251 = b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\xCF\xF0\xE8\xE2\xE5\xF2\r\n".to_vec();
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf8_srt = "1\n00:00:01,000 --> 00:00:02,000\nHello UTF-8\n".as_bytes().to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.starts_with("GET /ar ") {
+                    win1256.clone()
+                } else if line.starts_with("GET /ru ") {
+                    win1251.clone()
+                } else if line.starts_with("GET /u16 ") {
+                    utf16le.clone()
+                } else if line.starts_with("GET /en ") {
+                    utf8_srt.clone()
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            }
+        });
+
+        let root = make_temp_dir("decode_root");
+        let item_dir = root.join("item-1");
+        fs::create_dir_all(&item_dir).expect("create item dir");
+        let tracks = vec![
+            StreamSubtitle {
+                url: format!("http://{addr}/ar"),
+                language: "ar".to_owned(),
+                name: Some("Arabic".to_owned()),
+                headers: None,
+            },
+            StreamSubtitle {
+                url: format!("http://{addr}/ru"),
+                language: "ru".to_owned(),
+                name: Some("Russian".to_owned()),
+                headers: None,
+            },
+            StreamSubtitle {
+                url: format!("http://{addr}/u16"),
+                language: "en".to_owned(),
+                name: Some("UTF16".to_owned()),
+                headers: None,
+            },
+            StreamSubtitle {
+                url: format!("http://{addr}/en"),
+                language: "en".to_owned(),
+                name: Some("English".to_owned()),
+                headers: None,
+            },
+        ];
+
+        // Non-media-server source URL must force allow_media_server_lan = false.
+        let unpinned = DownloadSubtitles::prepare_for_source(
+            &root,
+            &item_dir,
+            &tracks,
+            true,
+            Some(&format!("http://{addr}/not-a-media-server-endpoint")),
+        )
+        .await
+        .expect("unpinned prepare");
+        assert!(unpinned.tracks.is_empty());
+
+        // Valid Jellyfin/Emby media-server URL pins origin and decodes all four tracks properly.
+        let media_src = format!("http://{addr}/Items/42/Download");
+        let manifest = DownloadSubtitles::prepare_for_source(
+            &root,
+            &item_dir,
+            &tracks,
+            true,
+            Some(&media_src),
+        )
+        .await
+        .expect("pinned prepare");
+        assert_eq!(manifest.tracks.len(), 4);
+
+        let subs_dir = DownloadSubtitles::subtitles_dir(&item_dir);
+        let ar_text = fs::read_to_string(subs_dir.join(&manifest.tracks[0].file_name)).unwrap();
+        let ru_text = fs::read_to_string(subs_dir.join(&manifest.tracks[1].file_name)).unwrap();
+        let u16_text = fs::read_to_string(subs_dir.join(&manifest.tracks[2].file_name)).unwrap();
+        let en_text = fs::read_to_string(subs_dir.join(&manifest.tracks[3].file_name)).unwrap();
+
+        assert!(ar_text.contains("السلام"), "got: {ar_text}");
+        assert!(ru_text.contains("Привет"), "got: {ru_text}");
+        assert!(manifest.tracks[2].file_name.ends_with(".vtt"));
+        assert!(u16_text.starts_with("WEBVTT") && u16_text.contains("Hello"));
+        assert!(en_text.contains("Hello UTF-8"));
+
+        let _ = fs::remove_dir_all(&root);
         srv.abort();
     }
 }

@@ -659,7 +659,10 @@ impl MdbListApiClient {
             let resp = self.http.execute(&req).await?;
             if resp.status == 401 {
                 if attempt == 1 {
-                    let _ = self.auth.clear_async(scope.profile_id).await;
+                    let _ = self
+                        .auth
+                        .clear_if_token_matches_async(scope.profile_id, &tokens.access_token)
+                        .await;
                     return Err(AppError::Auth("MDBList authorization revoked".to_owned()));
                 }
                 tokens = self

@@ -787,6 +787,25 @@ export interface DebridDevicePollDto {
   error_message: string | null;
 }
 
+export type DebridPollOutcome =
+  | { kind: "authorized"; provider: DebridProviderStatusDto }
+  | { kind: "terminal"; message: string }
+  | { kind: "pending" };
+
+/** Reduces a debrid device-code poll response without non-null assertions. */
+export function reduceDebridPollOutcome(poll: DebridDevicePollDto): DebridPollOutcome {
+  if (poll.status === "authorized" && poll.provider) {
+    return { kind: "authorized", provider: poll.provider };
+  }
+  if (poll.status === "expired" || poll.status === "failed" || poll.status === "unsupported") {
+    return {
+      kind: "terminal",
+      message: poll.error_message ?? `Device authorization ${poll.status}.`,
+    };
+  }
+  return { kind: "pending" };
+}
+
 export type CloudLibraryItemTypeDto = "Torrent" | "Usenet" | "WebDownload" | "File" | "ALL";
 
 export interface CloudLibraryFileDto {

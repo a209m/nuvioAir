@@ -20,7 +20,7 @@
         "resizable": true,
         "center": true,
         "visible": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,msEdgeSidebar,msEdgeCollections,BackForwardCache,Prerender2,AutofillServerCommunication,ElasticOverscroll,OverscrollHistoryNavigation,TouchpadOverscrollHistoryNavigation --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --disable-crash-reporter --renderer-process-limit=1 --js-flags=\"--max-old-space-size=192 --optimize-for-size\" --disk-cache-size=33554432 --media-cache-size=8388608 --no-pings --autoplay-policy=no-user-gesture-required --force-color-profile=srgb"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,Translate,MediaRouter,OptimizationHints,msEdgeSidebar,msEdgeCollections,BackForwardCache,Prerender2,AutofillServerCommunication,ElasticOverscroll,OverscrollHistoryNavigation,TouchpadOverscrollHistoryNavigation --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-default-apps --renderer-process-limit=1 --js-flags=\"--max-old-space-size=192 --optimize-for-size\" --disk-cache-size=33554432 --media-cache-size=8388608 --no-pings --autoplay-policy=no-user-gesture-required --force-color-profile=srgb"
       }
     ],
     "security": {

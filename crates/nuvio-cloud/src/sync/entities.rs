@@ -1305,6 +1305,10 @@ fn server_token_vault_key(profile_id: i32, conn_id: &str) -> String {
     format!("p{profile_id}:server:{conn_id}:token")
 }
 
+fn server_refresh_token_vault_key(profile_id: i32, conn_id: &str) -> String {
+    format!("p{profile_id}:server:{conn_id}:refresh_token")
+}
+
 fn load_server_meta_sync(
     storage: &AppStorage,
     profile_id: i32,
@@ -1414,16 +1418,28 @@ fn save_media_servers_sync(
 ) -> Result<(), AppError> {
     storage.ensure_profile_exists(profile_id as i64)?;
     let mut meta = load_server_meta_sync(storage, profile_id)?;
+    let prior_rows: Vec<(String, String)> = storage.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT connection_id, credential_ref FROM media_servers WHERE profile_index = ?1",
+        )?;
+        let mapped = stmt.query_map([profile_id as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped {
+            out.push(row?);
+        }
+        Ok(out)
+    })?;
+    let prior_meta_ids: HashSet<String> = meta.identities.keys().cloned().collect();
+    let new_ids: HashSet<&str> = servers.iter().map(|s| s.id.as_str()).collect();
     let mut new_identities = HashMap::with_capacity(servers.len());
     for s in servers {
-        let cred_ref = server_token_vault_key(profile_id, &s.id);
-        if s.token.is_empty() {
-            storage.vault().delete_secret(&cred_ref)?;
-        } else {
-            storage.vault().set_secret(&cred_ref, &s.token)?;
-        }
         new_identities.insert(s.id.clone(), (s.remote_server_id.clone(), s.remote_user_id.clone()));
     }
+
+    // Commit the SQLite replacement BEFORE mutating or deleting vault secrets so a DB failure
+    // never leaves live media server rows pointing at deleted credentials.
     storage.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         tx.execute("DELETE FROM media_servers WHERE profile_index = ?1", [profile_id as i64])?;
@@ -1453,6 +1469,37 @@ fn save_media_servers_sync(
         tx.commit()?;
         Ok(())
     })?;
+
+    let mut keys_to_delete: HashSet<String> = HashSet::new();
+    for (old_id, old_cred_ref) in prior_rows {
+        if !new_ids.contains(old_id.as_str()) {
+            if !old_cred_ref.trim().is_empty() {
+                keys_to_delete.insert(old_cred_ref);
+            }
+            keys_to_delete.insert(server_token_vault_key(profile_id, &old_id));
+            keys_to_delete.insert(server_refresh_token_vault_key(profile_id, &old_id));
+        }
+    }
+    for old_id in prior_meta_ids {
+        if !new_ids.contains(old_id.as_str()) {
+            keys_to_delete.insert(server_token_vault_key(profile_id, &old_id));
+            keys_to_delete.insert(server_refresh_token_vault_key(profile_id, &old_id));
+        }
+    }
+
+    for s in servers {
+        let cred_ref = server_token_vault_key(profile_id, &s.id);
+        if s.token.is_empty() {
+            keys_to_delete.insert(cred_ref);
+            keys_to_delete.insert(server_refresh_token_vault_key(profile_id, &s.id));
+        } else {
+            storage.vault().set_secret(&cred_ref, &s.token)?;
+        }
+    }
+    for key in keys_to_delete {
+        storage.vault().delete_secret(&key)?;
+    }
+
     meta.pending_push = pending_push;
     meta.identities = new_identities;
     if let Some(keys) = synced_keys_override {
@@ -4355,4 +4402,99 @@ fn save_sync_cursor_sync(
         )?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct MemKey(StdMutex<Option<[u8; 32]>>);
+    impl nuvio_core::MasterKeyProvider for MemKey {
+        fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+            Ok(*self.0.lock().unwrap())
+        }
+        fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+            *self.0.lock().unwrap() = Some(*key);
+            Ok(())
+        }
+        fn delete_key(&self) -> Result<(), AppError> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn save_media_servers_commits_before_clearing_removed_and_empty_vault_keys() {
+        let tmp = std::env::temp_dir().join(format!("nuvio_srv_vault_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(StdMutex::new(Some([3u8; 32])))))
+                .unwrap(),
+        );
+        let vault = storage.vault();
+        storage.ensure_profile_exists(1).unwrap();
+
+        // Seed two servers: s1 (to be removed, with custom cred_ref + refresh token) and s2 (kept with empty token).
+        vault.set_secret("custom:old:s1", "tok1").unwrap();
+        vault.set_secret(&server_token_vault_key(1, "s1"), "tok1b").unwrap();
+        vault.set_secret(&server_refresh_token_vault_key(1, "s1"), "ref1").unwrap();
+        vault.set_secret(&server_token_vault_key(1, "s2"), "tok2").unwrap();
+        vault.set_secret(&server_refresh_token_vault_key(1, "s2"), "ref2").unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO media_servers (
+                        profile_index, connection_id, provider_id, name, address, user_name,
+                        enabled, use_catalog_metadata, import_watch_state, libraries_json, credential_ref
+                    ) VALUES (1, 's1', 'jellyfin', 'S1', 'http://example.com', 'u', 1, 1, 0, '[]', 'custom:old:s1')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let kept = SyncedServer {
+            id: "s2".to_owned(),
+            provider_id: "jellyfin".to_owned(),
+            name: "S2".to_owned(),
+            address: "https://media.example.com".to_owned(),
+            remote_server_id: "rs2".to_owned(),
+            remote_user_id: "ru2".to_owned(),
+            user_name: "u2".to_owned(),
+            token: String::new(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: true,
+            import_watch_state: Some(false),
+        };
+        let added = SyncedServer {
+            id: "s3".to_owned(),
+            provider_id: "plex".to_owned(),
+            name: "S3".to_owned(),
+            address: "https://plex.example.com".to_owned(),
+            remote_server_id: "rs3".to_owned(),
+            remote_user_id: "ru3".to_owned(),
+            user_name: "u3".to_owned(),
+            token: "tok3".to_owned(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: true,
+            import_watch_state: Some(false),
+        };
+
+        save_media_servers_sync(&storage, 1, &[kept, added], false, None).unwrap();
+        assert!(vault.get_secret("custom:old:s1").unwrap().is_none());
+        assert!(vault.get_secret(&server_token_vault_key(1, "s1")).unwrap().is_none());
+        assert!(vault.get_secret(&server_refresh_token_vault_key(1, "s1")).unwrap().is_none());
+        assert!(vault.get_secret(&server_token_vault_key(1, "s2")).unwrap().is_none());
+        assert!(vault.get_secret(&server_refresh_token_vault_key(1, "s2")).unwrap().is_none());
+        assert_eq!(
+            vault.get_secret(&server_token_vault_key(1, "s3")).unwrap().as_deref(),
+            Some("tok3")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

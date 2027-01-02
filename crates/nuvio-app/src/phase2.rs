@@ -881,6 +881,9 @@ impl AppFacade {
                 "custom server connections are disabled by policy".to_owned(),
             ));
         }
+        let discovery_url =
+            build_discovery_url(url).map_err(|e| AppError::InvalidArgument(e.message))?;
+        nuvio_core::validate_url_for_ssrf(&discovery_url, false)?;
         let service = ServerDiscoveryService::new(&self.server_store.official().backend_url);
         let cfg = service
             .discover(url)
@@ -928,6 +931,7 @@ impl AppFacade {
         // Re-validate URL cleanliness & prevent overriding official backend as custom.
         let _ = build_discovery_url(&normalized_url)
             .map_err(|e| AppError::InvalidArgument(e.message))?;
+        nuvio_core::validate_url_for_ssrf(&normalized_url, false)?;
         if is_official_url(&normalized_url, &self.server_store.official().backend_url) {
             return Err(AppError::InvalidArgument(
                 "Official Nuvio server cannot be saved as a custom server.".to_owned(),
@@ -971,6 +975,7 @@ impl AppFacade {
             }
             let _ = build_discovery_url(&cfg.backend_url)
                 .map_err(|e| AppError::InvalidArgument(e.message))?;
+            nuvio_core::validate_url_for_ssrf(&cfg.backend_url, false)?;
             if is_official_url(&cfg.backend_url, &self.server_store.official().backend_url) {
                 return Err(AppError::InvalidArgument(
                     "Official Nuvio server cannot be saved as a custom server.".to_owned(),
@@ -3764,5 +3769,83 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].profile_index, 1);
         assert_eq!(facade.active_profile_index(), 1);
+    }
+
+    #[tokio::test]
+    async fn server_discover_and_use_custom_block_ssrf_before_connecting() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let srv = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    accepted_srv.fetch_add(1, Ordering::Release);
+                }
+            }
+        });
+
+        let (_dir, _host, facade) = setup_facade("server_ssrf", "http://127.0.0.1:9");
+
+        let blocked_discover_urls = [
+            format!("http://{addr}"),
+            "http://10.0.0.1".to_owned(),
+            "http://192.168.1.1".to_owned(),
+            "http://169.254.169.254".to_owned(),
+            format!("http://localhost:{}", addr.port()),
+        ];
+        for url in &blocked_discover_urls {
+            let err = facade.server_discover(url).await.unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(_)),
+                "expected InvalidArgument for {url}, got {err:?}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            0,
+            "server_discover must reject private/loopback hosts before connecting"
+        );
+
+        for bad_custom in [
+            "http://127.0.0.1:54321",
+            "http://169.254.169.254",
+            "http://localhost:8080",
+            "http://10.0.0.1",
+            "http://192.168.1.1",
+            "http://box.local",
+            "http://box.internal",
+            "ftp://selfhosted.example.com",
+            "https://user:pass@selfhosted.example.com",
+        ] {
+            let err = facade
+                .server_use_custom(DiscoveredServerDto {
+                    version: 1,
+                    service: "nuvio".to_owned(),
+                    self_hosted: true,
+                    backend_url: bad_custom.to_owned(),
+                    publishable_key: "pub-key-1234".to_owned(),
+                    publishable_key_hint: "••••1234".to_owned(),
+                    capabilities: ServerCapabilitiesDto {
+                        email_password_auth: true,
+                        tv_login: false,
+                        watch_party: false,
+                    },
+                    discovery_url: String::new(),
+                    is_public_host: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidArgument(_)),
+                "expected InvalidArgument for custom server {bad_custom}, got {err:?}"
+            );
+        }
+
+        srv.abort();
     }
 }

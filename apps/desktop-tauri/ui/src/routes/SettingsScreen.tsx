@@ -62,6 +62,7 @@ import {
   IconPeople,
   IconPerson,
   IconPlayArrow,
+  IconRefresh,
   IconSearch,
   IconSettings,
   IconSync,
@@ -74,6 +75,7 @@ import {
   autosyncInstallAsr,
   autosyncRemoveAsr,
   autosyncSetSettings,
+  createOptimisticPatchTracker,
   filterSettingsSearch,
   membershipGetOverview,
   resolveSettingsDestination,
@@ -645,9 +647,12 @@ export function SettingsScreen(props: SettingsScreenProps) {
   // Membership
   const [membership, setMembership] = createSignal<MembershipOverviewDto | null>(null);
   const [membershipLoading, setMembershipLoading] = createSignal(false);
+  const [membershipError, setMembershipError] = createSignal<string | null>(null);
 
   // AutoSync V2 + AudioSync / ASR
   const [autoSync, setAutoSync] = createSignal<AutoSyncSettingsDto | null>(null);
+  const [autoSyncLoading, setAutoSyncLoading] = createSignal(false);
+  const [autoSyncError, setAutoSyncError] = createSignal<string | null>(null);
   const [asrProgress, setAsrProgress] = createSignal<PackProgressEvent | null>(null);
   const [asrBusy, setAsrBusy] = createSignal(false);
 
@@ -695,13 +700,13 @@ export function SettingsScreen(props: SettingsScreenProps) {
   let membershipReqSeq = 0;
   let autoSyncLoadSeq = 0;
   let homeLoadSeq = 0;
-  let homePatchSeq = 0;
-  let metaPatchSeq = 0;
-  let layoutPatchSeq = 0;
   let cwFurthestSeq = 0;
-  let playbackPatchSeq = 0;
-  let systemPatchSeq = 0;
-  let autoSyncPatchSeq = 0;
+  const homeTracker = createOptimisticPatchTracker<Partial<HomeSettingsDto>>();
+  const metaTracker = createOptimisticPatchTracker<Partial<MetaScreenSettingsDto>>();
+  const layoutTracker = createOptimisticPatchTracker<LayoutSettingsDto>();
+  const playbackTracker = createOptimisticPatchTracker<PlaybackSettingsDto>();
+  const systemTracker = createOptimisticPatchTracker<SystemSettingsDto>();
+  const autoSyncTracker = createOptimisticPatchTracker<AutoSyncSettingsDto>();
 
   const isWindows = createMemo(() => {
     const os = props.runtime?.os?.toLowerCase() ?? "";
@@ -1016,31 +1021,45 @@ export function SettingsScreen(props: SettingsScreenProps) {
     });
   });
 
+  const loadMembership = () => {
+    const seq = ++membershipReqSeq;
+    setMembershipLoading(true);
+    setMembershipError(null);
+    void membershipGetOverview()
+      .then((ov) => {
+        if (!disposed && seq === membershipReqSeq) setMembership(ov);
+      })
+      .catch((err) => {
+        if (!disposed && seq === membershipReqSeq) setMembershipError(normalizeError(err));
+      })
+      .finally(() => {
+        if (!disposed && seq === membershipReqSeq) setMembershipLoading(false);
+      });
+  };
+
+  const loadAutoSync = () => {
+    const seq = ++autoSyncLoadSeq;
+    setAutoSyncLoading(true);
+    setAutoSyncError(null);
+    void autosyncGetSettings()
+      .then((st) => {
+        if (!disposed && seq === autoSyncLoadSeq) setAutoSync(st);
+      })
+      .catch((err) => {
+        if (!disposed && seq === autoSyncLoadSeq) setAutoSyncError(normalizeError(err));
+      })
+      .finally(() => {
+        if (!disposed && seq === autoSyncLoadSeq) setAutoSyncLoading(false);
+      });
+  };
+
   // Lazy-load page-specific state only when opened
   createEffect(() => {
     const page = activePage();
     if (page === "membership") {
-      const seq = ++membershipReqSeq;
-      setMembershipLoading(true);
-      void membershipGetOverview()
-        .then((ov) => {
-          if (!disposed && seq === membershipReqSeq) setMembership(ov);
-        })
-        .catch((err) => {
-          if (!disposed && seq === membershipReqSeq) setSettingsError(normalizeError(err));
-        })
-        .finally(() => {
-          if (!disposed && seq === membershipReqSeq) setMembershipLoading(false);
-        });
-    } else if (page === "playback_subtitles" && !autoSync()) {
-      const seq = ++autoSyncLoadSeq;
-      void autosyncGetSettings()
-        .then((st) => {
-          if (!disposed && seq === autoSyncLoadSeq) setAutoSync(st);
-        })
-        .catch((err) => {
-          if (!disposed && seq === autoSyncLoadSeq) setSettingsError(normalizeError(err));
-        });
+      loadMembership();
+    } else if (page === "playback_subtitles" && !autoSync() && !autoSyncLoading()) {
+      loadAutoSync();
     } else if (page === "homescreen" && Object.keys(homeCatalogTitles()).length === 0) {
       const seq = ++homeLoadSeq;
       void discoveryIpc
@@ -1060,41 +1079,136 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
   });
 
+  const readHomeSnapshot = (): Partial<HomeSettingsDto> => ({
+    hero_enabled: showHeroSection(),
+    home_background_mode: toRustBgMode(homeBgMode()),
+    show_catalog_type: showCatalogType(),
+    hide_unreleased_content: hideUnreleased(),
+    continue_watching_style: cwStyle(),
+    hover_preview_trailer_enabled: hoverTrailers(),
+    preferences: homePrefs(),
+  });
+
+  const applyHomeFields = (
+    keys: ReadonlyArray<keyof Partial<HomeSettingsDto>>,
+    source: Partial<HomeSettingsDto>,
+  ) => {
+    for (const key of keys) {
+      if (key === "hero_enabled" && typeof source.hero_enabled === "boolean") {
+        setShowHeroSection(source.hero_enabled);
+        writePref("nuvio_show_hero_section", String(source.hero_enabled));
+      } else if (key === "home_background_mode" && typeof source.home_background_mode === "string") {
+        const ui = toUiBgMode(source.home_background_mode);
+        setHomeBgMode(ui);
+        writePref("nuvio_home_bg_mode", ui);
+      } else if (key === "show_catalog_type" && typeof source.show_catalog_type === "boolean") {
+        setShowCatalogType(source.show_catalog_type);
+        writePref("nuvio_show_catalog_type", String(source.show_catalog_type));
+      } else if (
+        key === "hide_unreleased_content" &&
+        typeof source.hide_unreleased_content === "boolean"
+      ) {
+        setHideUnreleased(source.hide_unreleased_content);
+        writePref("nuvio_hide_unreleased", String(source.hide_unreleased_content));
+      } else if (key === "continue_watching_style" && source.continue_watching_style) {
+        setCwStyle(source.continue_watching_style);
+        writePref("nuvio_cw_style", source.continue_watching_style);
+      } else if (
+        key === "hover_preview_trailer_enabled" &&
+        typeof source.hover_preview_trailer_enabled === "boolean"
+      ) {
+        setHoverTrailers(source.hover_preview_trailer_enabled);
+        writePref("nuvio_hover_trailers", String(source.hover_preview_trailer_enabled));
+      } else if (key === "preferences" && source.preferences) {
+        setHomePrefs(source.preferences);
+      }
+    }
+  };
+
   const patchHome = async (patch: Partial<HomeSettingsDto>) => {
-    const seq = ++homePatchSeq;
+    const prev = readHomeSnapshot();
+    const seqs = homeTracker.begin(prev, patch);
+    applyHomeFields(Object.keys(patch) as Array<keyof Partial<HomeSettingsDto>>, patch);
     setSettingsError(null);
     try {
       const saved = await discoveryIpc.homeSettingsPatch(patch);
-      if (disposed || seq !== homePatchSeq || !saved) return;
-      setShowHeroSection(saved.hero_enabled);
-      setHomeBgMode(toUiBgMode(saved.home_background_mode));
-      setShowCatalogType(saved.show_catalog_type);
-      setHideUnreleased(saved.hide_unreleased_content);
-      if (saved.continue_watching_style) setCwStyle(saved.continue_watching_style);
-      if (typeof saved.hover_preview_trailer_enabled === "boolean") {
-        setHoverTrailers(saved.hover_preview_trailer_enabled);
-      }
-      if (saved.preferences) setHomePrefs(saved.preferences);
+      if (disposed || !saved) return;
+      const merged = homeTracker.resolve(readHomeSnapshot(), seqs, saved);
+      applyHomeFields(Object.keys(seqs) as Array<keyof Partial<HomeSettingsDto>>, merged);
     } catch (err) {
-      if (!disposed && seq === homePatchSeq) setSettingsError(normalizeError(err));
+      if (disposed) return;
+      const { next, rolledBackKeys } = homeTracker.reject(readHomeSnapshot(), prev, seqs);
+      if (rolledBackKeys.length > 0) applyHomeFields(rolledBackKeys, next);
+      setSettingsError(normalizeError(err));
+    }
+  };
+
+  const readMetaSnapshot = (): Partial<MetaScreenSettingsDto> => ({
+    background_mode: toRustBgMode(detailBgMode()),
+    hero_trailer_playback: detailHeroTrailer(),
+    tab_layout: detailTabLayout(),
+    show_overall_ratings: detailOverallRatings(),
+    episode_ratings_visibility: toRustEpRatings(detailEpRatings()),
+  });
+
+  const applyMetaFields = (
+    keys: ReadonlyArray<keyof Partial<MetaScreenSettingsDto>>,
+    source: Partial<MetaScreenSettingsDto>,
+  ) => {
+    for (const key of keys) {
+      if (key === "background_mode" && typeof source.background_mode === "string") {
+        const ui = toUiBgMode(source.background_mode);
+        setDetailBgMode(ui);
+        writePref("nuvio_detail_bg_mode", ui);
+      } else if (
+        key === "hero_trailer_playback" &&
+        typeof source.hero_trailer_playback === "boolean"
+      ) {
+        setDetailHeroTrailer(source.hero_trailer_playback);
+        writePref("nuvio_detail_hero_trailer", String(source.hero_trailer_playback));
+      } else if (key === "tab_layout" && typeof source.tab_layout === "boolean") {
+        setDetailTabLayout(source.tab_layout);
+        writePref("nuvio_detail_tab_layout", String(source.tab_layout));
+      } else if (
+        key === "show_overall_ratings" &&
+        typeof source.show_overall_ratings === "boolean"
+      ) {
+        setDetailOverallRatings(source.show_overall_ratings);
+        writePref("nuvio_detail_overall_ratings", String(source.show_overall_ratings));
+      } else if (
+        key === "episode_ratings_visibility" &&
+        typeof source.episode_ratings_visibility === "string"
+      ) {
+        const ui = toUiEpRatings(source.episode_ratings_visibility);
+        setDetailEpRatings(ui);
+        writePref("nuvio_detail_ep_ratings", ui);
+      }
     }
   };
 
   const patchMeta = async (patch: Partial<MetaScreenSettingsDto>) => {
-    const seq = ++metaPatchSeq;
+    const prev = readMetaSnapshot();
+    const seqs = metaTracker.begin(prev, patch);
+    applyMetaFields(Object.keys(patch) as Array<keyof Partial<MetaScreenSettingsDto>>, patch);
     setSettingsError(null);
     try {
-      await discoveryIpc.detailsSettingsPatch(patch);
+      const saved = await discoveryIpc.detailsSettingsPatch(patch);
+      if (disposed || !saved) return;
+      const merged = metaTracker.resolve(readMetaSnapshot(), seqs, saved);
+      applyMetaFields(Object.keys(seqs) as Array<keyof Partial<MetaScreenSettingsDto>>, merged);
     } catch (err) {
-      if (!disposed && seq === metaPatchSeq) setSettingsError(normalizeError(err));
+      if (disposed) return;
+      const { next, rolledBackKeys } = metaTracker.reject(readMetaSnapshot(), prev, seqs);
+      if (rolledBackKeys.length > 0) applyMetaFields(rolledBackKeys, next);
+      setSettingsError(normalizeError(err));
     }
   };
 
   const patchLayout = async (patch: Partial<LayoutSettingsDto>) => {
-    const seq = ++layoutPatchSeq;
-    const prevMuted = settings().layout.hover_preview_muted;
+    const prev = settings().layout;
+    const seqs = layoutTracker.begin(prev, patch);
     setSettingsError(null);
-    setSettings((prev) => ({ ...prev, layout: { ...prev.layout, ...patch } }));
+    setSettings((cur) => ({ ...cur, layout: { ...cur.layout, ...patch } }));
     if (patch.hover_preview_muted !== undefined) {
       setHoverPreviewMuted(patch.hover_preview_muted);
     }
@@ -1131,40 +1245,58 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     try {
       const saved = await settingsUpdateLayout(patch);
-      if (!disposed && seq === layoutPatchSeq) {
-        setSettings((prev) => ({ ...prev, layout: saved }));
-        setHoverPreviewMuted(saved.hover_preview_muted);
-      }
+      if (disposed) return;
+      const merged = layoutTracker.resolve(settings().layout, seqs, saved);
+      setSettings((cur) => ({ ...cur, layout: merged }));
+      setHoverPreviewMuted(merged.hover_preview_muted);
     } catch (err) {
-      if (!disposed && seq === layoutPatchSeq) {
-        if (patch.hover_preview_muted !== undefined) {
-          setHoverPreviewMuted(prevMuted);
-          setSettings((prev) => ({
-            ...prev,
-            layout: { ...prev.layout, hover_preview_muted: prevMuted },
-          }));
+      if (disposed) return;
+      const { next, rolledBackKeys } = layoutTracker.reject(settings().layout, prev, seqs);
+      if (rolledBackKeys.length > 0) {
+        setSettings((cur) => ({ ...cur, layout: next }));
+        if (rolledBackKeys.includes("hover_preview_muted")) {
+          setHoverPreviewMuted(next.hover_preview_muted);
         }
-        setSettingsError(normalizeError(err));
+        const shellRollback: Partial<ShellPrefs> = {};
+        if (rolledBackKeys.includes("layout_mode")) {
+          shellRollback.layout_mode = next.layout_mode as DesktopNavLayout;
+        }
+        if (rolledBackKeys.includes("nav_bar_style")) {
+          shellRollback.nav_bar_style = next.nav_bar_style as NavBarStyle;
+        }
+        if (Object.keys(shellRollback).length > 0) {
+          props.onUpdateShellPrefs(shellRollback);
+        }
       }
+      setSettingsError(normalizeError(err));
     }
   };
 
   const patchPlayback = async (patch: Partial<PlaybackSettingsDto>) => {
-    const seq = ++playbackPatchSeq;
+    const prev = settings().playback;
+    const seqs = playbackTracker.begin(prev, patch);
     setSettingsError(null);
-    setSettings((prev) => ({ ...prev, playback: { ...prev.playback, ...patch } }));
+    setSettings((cur) => ({ ...cur, playback: { ...cur.playback, ...patch } }));
     try {
       const saved = await settingsUpdatePlayback(patch);
-      if (!disposed && seq === playbackPatchSeq) setSettings((prev) => ({ ...prev, playback: saved }));
+      if (disposed) return;
+      const merged = playbackTracker.resolve(settings().playback, seqs, saved);
+      setSettings((cur) => ({ ...cur, playback: merged }));
     } catch (err) {
-      if (!disposed && seq === playbackPatchSeq) setSettingsError(normalizeError(err));
+      if (disposed) return;
+      const { next, rolledBackKeys } = playbackTracker.reject(settings().playback, prev, seqs);
+      if (rolledBackKeys.length > 0) {
+        setSettings((cur) => ({ ...cur, playback: next }));
+      }
+      setSettingsError(normalizeError(err));
     }
   };
 
   const patchSystem = async (patch: Partial<SystemSettingsDto>) => {
-    const seq = ++systemPatchSeq;
+    const prev = settings().system;
+    const seqs = systemTracker.begin(prev, patch);
     setSettingsError(null);
-    setSettings((prev) => ({ ...prev, system: { ...prev.system, ...patch } }));
+    setSettings((cur) => ({ ...cur, system: { ...cur.system, ...patch } }));
     if (
       patch.minimize_to_tray !== undefined ||
       patch.controller_enabled !== undefined ||
@@ -1182,25 +1314,52 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     try {
       const saved = await settingsUpdateSystem(patch);
-      if (!disposed && seq === systemPatchSeq) setSettings((prev) => ({ ...prev, system: saved }));
+      if (disposed) return;
+      const merged = systemTracker.resolve(settings().system, seqs, saved);
+      setSettings((cur) => ({ ...cur, system: merged }));
     } catch (err) {
-      if (!disposed && seq === systemPatchSeq) setSettingsError(normalizeError(err));
+      if (disposed) return;
+      const { next, rolledBackKeys } = systemTracker.reject(settings().system, prev, seqs);
+      if (rolledBackKeys.length > 0) {
+        setSettings((cur) => ({ ...cur, system: next }));
+        const shellRollback: Partial<ShellPrefs> = {};
+        if (rolledBackKeys.includes("minimize_to_tray")) {
+          shellRollback.close_to_tray = next.minimize_to_tray;
+        }
+        if (rolledBackKeys.includes("controller_enabled")) {
+          shellRollback.controller_enabled = next.controller_enabled;
+        }
+        if (rolledBackKeys.includes("controller_sfx_enabled")) {
+          shellRollback.controller_sound = next.controller_sfx_enabled;
+        }
+        if (Object.keys(shellRollback).length > 0) {
+          props.onUpdateShellPrefs(shellRollback);
+        }
+      }
+      setSettingsError(normalizeError(err));
     }
   };
 
   const patchAutoSync = async (patch: AutoSyncSettingsPatch) => {
-    const seq = ++autoSyncPatchSeq;
+    const prev = autoSync();
+    if (!prev) return;
+    const seqs = autoSyncTracker.begin(prev, patch);
     setSettingsError(null);
-    setAutoSync((prev) => (prev ? { ...prev, ...patch } : prev));
+    setAutoSync((cur) => (cur ? { ...cur, ...patch } : cur));
     try {
       const saved = await autosyncSetSettings(patch);
-      if (!disposed && seq === autoSyncPatchSeq) setAutoSync(saved);
+      if (disposed) return;
+      setAutoSync((cur) => autoSyncTracker.resolve(cur ?? prev, seqs, saved));
     } catch (err) {
-      if (!disposed && seq === autoSyncPatchSeq) setSettingsError(normalizeError(err));
+      if (disposed) return;
+      const { next, rolledBackKeys } = autoSyncTracker.reject(autoSync() ?? prev, prev, seqs);
+      if (rolledBackKeys.length > 0) setAutoSync(next);
+      setSettingsError(normalizeError(err));
     }
   };
 
   const handleInstallAsr = async () => {
+    if (asrBusy()) return;
     setAsrBusy(true);
     setSettingsError(null);
     setAsrProgress({ pack_id: "sherpa-onnx", bytes: 0, total_bytes: null, phase: "download" });
@@ -1211,13 +1370,20 @@ export function SettingsScreen(props: SettingsScreenProps) {
         showToast("sherpa-onnx ASR pack installed");
       }
     } catch (err) {
-      if (!disposed) setSettingsError(normalizeError(err));
+      if (!disposed) {
+        setAsrProgress(null);
+        setSettingsError(normalizeError(err));
+      }
     } finally {
-      if (!disposed) setAsrBusy(false);
+      if (!disposed) {
+        setAsrProgress(null);
+        setAsrBusy(false);
+      }
     }
   };
 
   const handleRemoveAsr = async () => {
+    if (asrBusy()) return;
     setAsrBusy(true);
     setSettingsError(null);
     try {
@@ -1235,6 +1401,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   };
 
   const handleClearCwCache = async () => {
+    if (cwClearing()) return;
     setCwClearing(true);
     setSettingsError(null);
     try {
@@ -1662,11 +1829,34 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 <Show
                   when={!membershipLoading() && membership()}
                   fallback={
-                    <section class={`${panelStyles.card} nuvio-card-depth`}>
-                      <div style={{ display: "flex", "justify-content": "center", padding: "32px" }}>
-                        <LoadingArc size={26} />
-                      </div>
-                    </section>
+                    <Show
+                      when={membershipError()}
+                      fallback={
+                        <section class={`${panelStyles.card} nuvio-card-depth`}>
+                          <div style={{ display: "flex", "justify-content": "center", padding: "32px" }}>
+                            <LoadingArc size={26} />
+                          </div>
+                        </section>
+                      }
+                    >
+                      {(msg) => (
+                        <section class={`${panelStyles.card} nuvio-card-depth`}>
+                          <div class={panelStyles.errorBox} role="alert">
+                            {msg()}
+                          </div>
+                          <div>
+                            <button
+                              type="button"
+                              class={primitiveStyles.btnSecondary}
+                              onClick={() => loadMembership()}
+                            >
+                              <IconRefresh size={15} />
+                              Retry
+                            </button>
+                          </div>
+                        </section>
+                      )}
+                    </Show>
                   }
                 >
                   {(ov) => (
@@ -2084,10 +2274,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         description="Display hero carousel at top of home."
                         checked={showHeroSection()}
                         onToggle={() => {
-                          const next = !showHeroSection();
-                          setShowHeroSection(next);
-                          writePref("nuvio_show_hero_section", String(next));
-                          void patchHome({ hero_enabled: next });
+                          void patchHome({ hero_enabled: !showHeroSection() });
                         }}
                       />
                     </div>
@@ -2103,8 +2290,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={homeBgMode() === "normal"}
                           onClick={() => {
-                            setHomeBgMode("normal");
-                            writePref("nuvio_home_bg_mode", "normal");
                             void patchHome({ home_background_mode: "normal" });
                           }}
                         >
@@ -2113,8 +2298,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={homeBgMode() === "cinematic"}
                           onClick={() => {
-                            setHomeBgMode("cinematic");
-                            writePref("nuvio_home_bg_mode", "cinematic");
                             void patchHome({ home_background_mode: "cinematic" });
                           }}
                         >
@@ -2123,8 +2306,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={homeBgMode() === "dominant"}
                           onClick={() => {
-                            setHomeBgMode("dominant");
-                            writePref("nuvio_home_bg_mode", "dominant");
                             void patchHome({ home_background_mode: "dominant_color" });
                           }}
                         >
@@ -2146,10 +2327,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         description="Show type suffix next to catalog name (Movie/Series)."
                         checked={showCatalogType()}
                         onToggle={() => {
-                          const next = !showCatalogType();
-                          setShowCatalogType(next);
-                          writePref("nuvio_show_catalog_type", String(next));
-                          void patchHome({ show_catalog_type: next });
+                          void patchHome({ show_catalog_type: !showCatalogType() });
                         }}
                       />
                     </div>
@@ -2160,10 +2338,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         description="Hide movies and shows that haven't been released yet."
                         checked={hideUnreleased()}
                         onToggle={() => {
-                          const next = !hideUnreleased();
-                          setHideUnreleased(next);
-                          writePref("nuvio_hide_unreleased", String(next));
-                          void patchHome({ hide_unreleased_content: next });
+                          void patchHome({ hide_unreleased_content: !hideUnreleased() });
                         }}
                       />
                     </div>
@@ -2219,7 +2394,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                                       hero_source_enabled: !entry.pref.hero_source_enabled,
                                     },
                                   };
-                                  setHomePrefs(nextPrefs);
                                   void patchHome({ preferences: nextPrefs });
                                 }}
                               />
@@ -2263,8 +2437,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       aria-checked={cwStyle() === "card"}
                       class={`${styles.cwStyleCard} ${cwStyle() === "card" ? styles.cwStyleCardActive : ""}`}
                       onClick={() => {
-                        setCwStyle("card");
-                        writePref("nuvio_cw_style", "card");
                         void patchHome({ continue_watching_style: "card" });
                       }}
                     >
@@ -2297,8 +2469,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       aria-checked={cwStyle() === "wide"}
                       class={`${styles.cwStyleCard} ${cwStyle() === "wide" ? styles.cwStyleCardActive : ""}`}
                       onClick={() => {
-                        setCwStyle("wide");
-                        writePref("nuvio_cw_style", "wide");
                         void patchHome({ continue_watching_style: "wide" });
                       }}
                     >
@@ -2331,8 +2501,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                       aria-checked={cwStyle() === "poster"}
                       class={`${styles.cwStyleCard} ${cwStyle() === "poster" ? styles.cwStyleCardActive : ""}`}
                       onClick={() => {
-                        setCwStyle("poster");
-                        writePref("nuvio_cw_style", "poster");
                         void patchHome({ continue_watching_style: "poster" });
                       }}
                     >
@@ -2634,10 +2802,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         checked={hoverTrailers()}
                         disabled={!settings().layout.hover_preview_enabled}
                         onToggle={() => {
-                          const next = !hoverTrailers();
-                          setHoverTrailers(next);
-                          writePref("nuvio_hover_trailers", String(next));
-                          void patchHome({ hover_preview_trailer_enabled: next });
+                          void patchHome({ hover_preview_trailer_enabled: !hoverTrailers() });
                         }}
                       />
                     </div>
@@ -2710,8 +2875,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailBgMode() === "normal"}
                           onClick={() => {
-                            setDetailBgMode("normal");
-                            writePref("nuvio_detail_bg_mode", "normal");
                             void patchMeta({ background_mode: toRustBgMode("normal") });
                           }}
                         >
@@ -2720,8 +2883,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailBgMode() === "cinematic"}
                           onClick={() => {
-                            setDetailBgMode("cinematic");
-                            writePref("nuvio_detail_bg_mode", "cinematic");
                             void patchMeta({ background_mode: toRustBgMode("cinematic") });
                           }}
                         >
@@ -2730,8 +2891,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailBgMode() === "dominant"}
                           onClick={() => {
-                            setDetailBgMode("dominant");
-                            writePref("nuvio_detail_bg_mode", "dominant");
                             void patchMeta({ background_mode: toRustBgMode("dominant") });
                           }}
                         >
@@ -2754,10 +2913,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         rowClass={styles.detailSwitchRow}
                         checked={detailHeroTrailer()}
                         onToggle={() => {
-                          const next = !detailHeroTrailer();
-                          setDetailHeroTrailer(next);
-                          writePref("nuvio_detail_hero_trailer", String(next));
-                          void patchMeta({ hero_trailer_playback: next });
+                          void patchMeta({ hero_trailer_playback: !detailHeroTrailer() });
                         }}
                       />
                     </div>
@@ -2769,10 +2925,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         rowClass={styles.detailSwitchRow}
                         checked={detailTabLayout()}
                         onToggle={() => {
-                          const next = !detailTabLayout();
-                          setDetailTabLayout(next);
-                          writePref("nuvio_detail_tab_layout", String(next));
-                          void patchMeta({ tab_layout: next });
+                          void patchMeta({ tab_layout: !detailTabLayout() });
                         }}
                       />
                     </div>
@@ -2788,10 +2941,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         rowClass={styles.detailSwitchRow}
                         checked={detailOverallRatings()}
                         onToggle={() => {
-                          const next = !detailOverallRatings();
-                          setDetailOverallRatings(next);
-                          writePref("nuvio_detail_overall_ratings", String(next));
-                          void patchMeta({ show_overall_ratings: next });
+                          void patchMeta({ show_overall_ratings: !detailOverallRatings() });
                         }}
                       />
                     </div>
@@ -2807,8 +2957,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailEpRatings() === "show"}
                           onClick={() => {
-                            setDetailEpRatings("show");
-                            writePref("nuvio_detail_ep_ratings", "show");
                             void patchMeta({ episode_ratings_visibility: toRustEpRatings("show") });
                           }}
                         >
@@ -2817,8 +2965,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailEpRatings() === "hide"}
                           onClick={() => {
-                            setDetailEpRatings("hide");
-                            writePref("nuvio_detail_ep_ratings", "hide");
                             void patchMeta({ episode_ratings_visibility: toRustEpRatings("hide") });
                           }}
                         >
@@ -2827,8 +2973,6 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         <NuvioChip
                           active={detailEpRatings() === "hide_unwatched"}
                           onClick={() => {
-                            setDetailEpRatings("hide_unwatched");
-                            writePref("nuvio_detail_ep_ratings", "hide_unwatched");
                             void patchMeta({
                               episode_ratings_visibility: toRustEpRatings("hide_unwatched"),
                             });
@@ -3307,11 +3451,34 @@ export function SettingsScreen(props: SettingsScreenProps) {
                 </div>
 
                 <Show
-                  when={autoSync()}
+                  when={!autoSyncLoading() && autoSync()}
                   fallback={
-                    <section class={`${panelStyles.card} nuvio-card-depth`} style={{ "align-items": "center" }}>
-                      <LoadingArc size={22} />
-                    </section>
+                    <Show
+                      when={autoSyncError()}
+                      fallback={
+                        <section class={`${panelStyles.card} nuvio-card-depth`} style={{ "align-items": "center" }}>
+                          <LoadingArc size={22} />
+                        </section>
+                      }
+                    >
+                      {(msg) => (
+                        <section class={`${panelStyles.card} nuvio-card-depth`}>
+                          <div class={panelStyles.errorBox} role="alert">
+                            {msg()}
+                          </div>
+                          <div>
+                            <button
+                              type="button"
+                              class={primitiveStyles.btnSecondary}
+                              onClick={() => loadAutoSync()}
+                            >
+                              <IconRefresh size={15} />
+                              Retry
+                            </button>
+                          </div>
+                        </section>
+                      )}
+                    </Show>
                   }
                 >
                   {(as) => (

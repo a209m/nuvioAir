@@ -125,7 +125,7 @@ impl RefusedServerTypes {
         let mut guard = self.refused_at.lock().unwrap_or_else(|e| e.into_inner());
         match guard.get(provider_id).copied() {
             None => false,
-            Some(at) if now - at < REFUSED_PROVIDER_BACKOFF_MS => true,
+            Some(at) if now >= at && now.saturating_sub(at) < REFUSED_PROVIDER_BACKOFF_MS => true,
             Some(_) => {
                 guard.remove(provider_id);
                 false
@@ -186,5 +186,27 @@ impl RefusedServerTypes {
             pending_push: snapshot.pending_push,
             synced_keys: snapshot.synced_keys.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[test]
+    fn refused_server_types_expires_on_backward_clock_skew() {
+        let clock = Arc::new(AtomicI64::new(10_000));
+        let clock_ref = Arc::clone(&clock);
+        let tracker = RefusedServerTypes::new(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+        tracker
+            .refused_at
+            .lock()
+            .unwrap()
+            .insert("plex".to_owned(), 10_000);
+        assert!(tracker.is_refused("plex"));
+        // Clock jumps backwards -> entry expires immediately rather than sticking indefinitely.
+        clock.store(5_000, Ordering::Relaxed);
+        assert!(!tracker.is_refused("plex"));
     }
 }

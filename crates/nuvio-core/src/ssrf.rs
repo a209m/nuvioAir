@@ -248,6 +248,19 @@ pub fn shared_ssrf_http_client(allow_private_network: bool) -> Result<Client, Ap
     Ok(slot.get_or_init(|| built).clone())
 }
 
+/// Returns `true` only for followable HTTP redirect status codes (`301`, `302`, `303`, `307`, `308`).
+/// Excludes `300 Multiple Choices`, `304 Not Modified`, `305 Use Proxy`, and `306`.
+pub fn is_followable_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
+}
+
 /// Returns true for authentication, cookie, and profile headers that must be stripped on cross-origin redirects.
 pub fn is_sensitive_redirect_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
@@ -382,5 +395,29 @@ mod tests {
         assert!(shared_ssrf_http_client(true).is_ok());
         assert!(SHARED_SSRF_PUBLIC.get().is_some());
         assert!(SHARED_SSRF_PRIVATE.get().is_some());
+    }
+
+    #[test]
+    fn followable_redirect_only_accepts_301_302_303_307_308() {
+        use reqwest::StatusCode;
+        for code in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::FOUND,
+            StatusCode::SEE_OTHER,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            assert!(is_followable_redirect(code), "expected {code} to be followable");
+        }
+        for code in [
+            StatusCode::OK,
+            StatusCode::MULTIPLE_CHOICES,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::USE_PROXY,
+            StatusCode::from_u16(306).unwrap(),
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(!is_followable_redirect(code), "expected {code} not to be followable");
+        }
     }
 }

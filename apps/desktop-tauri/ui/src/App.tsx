@@ -83,6 +83,7 @@ import {
   DEFAULT_SERVER_STATUS,
   hasEntitlement,
 } from "./core/phase2Helpers";
+import { safeHttpsUrl } from "./core/updateDialogHelpers";
 import shellStyles from "./components/Shell.module.css";
 import {
   routeDrawsUnderVerticalBar,
@@ -691,13 +692,14 @@ export function App() {
   };
 
   const handleOpenUpdateDownloadUrl = (url: string) => {
-    if (!/^https:\/\//i.test(url)) return;
+    const safe = safeHttpsUrl(url);
+    if (!safe) return;
     if (isTauriRuntime()) {
-      void ipc.openExternalUrl(url).catch((err) => {
+      void ipc.openExternalUrl(safe).catch((err) => {
         if (!appDisposed) setUpdateInstallError(normalizeError(err));
       });
     } else if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(safe, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -731,14 +733,21 @@ export function App() {
 
   let openSeq = 0;
   let activeP2pStreamId: string | null = null;
+  let unsubP2pStats: (() => void) | null = null;
   let memberAccessSeq = 0;
   let avatarCatalogSeq = 0;
   let appDisposed = false;
   let sidebarEl: HTMLElement | undefined;
   const [mainEl, setMainEl] = createSignal<HTMLElement | undefined>(undefined);
 
+  const clearP2pStatsSub = () => {
+    unsubP2pStats?.();
+    unsubP2pStats = null;
+  };
+
   onCleanup(() => {
     appDisposed = true;
+    clearP2pStatsSub();
   });
 
   // Keep member entitlements, profile backgrounds, and public avatar catalog synced across auth transitions.
@@ -1018,6 +1027,7 @@ export function App() {
       return;
     }
     const seq = ++openSeq;
+    clearP2pStatsSub();
     if (splashVisible()) setSplashVisible(false);
     const p2pId = opts?.p2pStreamId ?? null;
     const isHttpUrl = /^https?:\/\//i.test(trimmed);
@@ -1105,6 +1115,14 @@ export function App() {
               });
             }
           })
+          .then((unsub) => {
+            if (appDisposed || seq !== openSeq || activeP2pStreamId !== p2pId) {
+              unsub();
+            } else {
+              clearP2pStatsSub();
+              unsubP2pStats = unsub;
+            }
+          })
           .catch((err) => {
             console.debug("p2p_subscribe_stats failed:", normalizeError(err));
           });
@@ -1116,6 +1134,7 @@ export function App() {
         });
       }
       if (seq === openSeq) {
+        clearP2pStatsSub();
         if (activeP2pStreamId === p2pId) {
           activeP2pStreamId = null;
           setP2pStats(null);
@@ -1179,6 +1198,7 @@ export function App() {
   const resetSessionState = () => {
     const hadActivePlayback = playerActive() || activeP2pStreamId !== null;
     openSeq++;
+    clearP2pStatsSub();
     if (hadActivePlayback && isTauriRuntime()) {
       void ipc.playerCommand({ cmd: "stop" }).catch(() => {
         // Ignore if session already stopped.
@@ -1202,6 +1222,7 @@ export function App() {
 
   const exitPlayer = async () => {
     openSeq++;
+    clearP2pStatsSub();
     activeP2pStreamId = null;
     setP2pStats(null);
     setStreamHeaders(undefined);
@@ -1738,6 +1759,7 @@ export function App() {
     }
     if (playerActive()) {
       openSeq++;
+      clearP2pStatsSub();
       activeP2pStreamId = null;
       setP2pStats(null);
       setStreamHeaders(undefined);
@@ -2192,9 +2214,11 @@ export function App() {
             // Keep DEFAULT_LOCALE_OPTIONS fallback.
           });
 
-        void ipc.subscribeGamepad(handleGamepadEvent).catch(() => {
-          // Headless or missing gamepad backend is non-fatal.
-        });
+        void attach(
+          ipc.subscribeGamepad(handleGamepadEvent).catch(() => () => {
+            // Headless or missing gamepad backend is non-fatal.
+          }),
+        );
       });
     } else {
       if (import.meta.env.DEV) {
@@ -2351,6 +2375,7 @@ export function App() {
 
     onCleanup(() => {
       disposed = true;
+      clearP2pStatsSub();
       window.removeEventListener("keydown", onGateKeyDown);
       unsubRouter();
       unsubFocus();

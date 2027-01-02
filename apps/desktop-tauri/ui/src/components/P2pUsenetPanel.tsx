@@ -239,6 +239,7 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
   const [consentOpen, setConsentOpen] = createSignal(false);
   const [consentChecked, setConsentChecked] = createSignal(false);
   const [consentBusy, setConsentBusy] = createSignal(false);
+  const [consentError, setConsentError] = createSignal<string | null>(null);
 
   const [usenet, setUsenet] = createSignal<UsenetStatus | null>(null);
   const [sources, setSources] = createSignal<UsenetSources>(DEFAULT_USENET_SOURCES);
@@ -261,6 +262,7 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
 
   let disposed = false;
   let unlistenPack: (() => void) | undefined;
+  let unsubP2pStats: (() => void) | undefined;
   let p2pStatsSubscribed = false;
   let p2pStatsSubscribing = false;
   let p2pLoadSeq = 0;
@@ -270,6 +272,8 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
   onCleanup(() => {
     disposed = true;
     unlistenPack?.();
+    unsubP2pStats?.();
+    unsubP2pStats = undefined;
   });
 
   const applyP2pStatus = (status: P2pStatus) => {
@@ -296,8 +300,13 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
         .p2pSubscribeStats((snap) => {
           if (!disposed && activeSection() !== "usenet") setP2pStats(snap);
         })
-        .then(() => {
-          p2pStatsSubscribed = true;
+        .then((unsub) => {
+          if (disposed) {
+            unsub();
+          } else {
+            unsubP2pStats = unsub;
+            p2pStatsSubscribed = true;
+          }
         })
         .catch((err) => {
           if (!disposed && activeSection() !== "usenet") setP2pError(normalizeError(err));
@@ -397,13 +406,21 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
     }
   };
 
+  const closeConsentDialog = () => {
+    if (consentBusy()) return;
+    setConsentError(null);
+    setConsentOpen(false);
+  };
+
   const applyConsent = async (accepted: boolean) => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || consentBusy()) return;
     setConsentBusy(true);
-    setP2pError(null);
+    if (accepted) setConsentError(null);
+    else setP2pError(null);
     try {
       let next = await mediaEnginesIpc.p2pSetConsent(accepted);
       if (disposed) return;
+      applyP2pStatus(next);
       if (accepted && !next.enabled) {
         const enableSettings: P2pSettingsDto = {
           ...settingsFromStatus(p2pSettings(), next),
@@ -412,13 +429,18 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
         };
         next = await mediaEnginesIpc.p2pSetSettings(enableSettings);
         if (disposed) return;
+        applyP2pStatus(next);
       }
-      applyP2pStatus(next);
+      setConsentError(null);
       setConsentOpen(false);
       setConsentChecked(false);
       showToast(next.enabled ? "P2P enabled" : "P2P disabled");
     } catch (err) {
-      if (!disposed) setP2pError(normalizeError(err));
+      if (!disposed) {
+        const message = normalizeError(err);
+        if (accepted) setConsentError(message);
+        else setP2pError(message);
+      }
     } finally {
       if (!disposed) setConsentBusy(false);
     }
@@ -803,6 +825,7 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
                       class={primitiveStyles.btnPrimary}
                       data-focus-id="p2p-consent-open"
                       onClick={() => {
+                        setConsentError(null);
                         setConsentChecked(false);
                         setConsentOpen(true);
                       }}
@@ -1376,14 +1399,14 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
       <NuvioDialog
         open={consentOpen()}
         title="Enable P2P / Torrent Streaming?"
-        onClose={() => setConsentOpen(false)}
+        onClose={closeConsentDialog}
         actions={
           <>
             <button
               type="button"
               class={primitiveStyles.btnSecondary}
               disabled={consentBusy()}
-              onClick={() => setConsentOpen(false)}
+              onClick={closeConsentDialog}
             >
               Cancel
             </button>
@@ -1399,6 +1422,13 @@ export function P2pUsenetPanel(props: P2pUsenetPanelProps) {
           </>
         }
       >
+        <Show when={consentError()}>
+          {(msg) => (
+            <div class={styles.errorBox} role="alert">
+              {msg()}
+            </div>
+          )}
+        </Show>
         <p class="nuvio-body-md" style={{ margin: 0, color: "var(--text-secondary)" }}>
           Peer-to-peer streaming shares parts of the file with other peers in the BitTorrent swarm.
           Your public IP address will be visible to those peers unless routed through a VPN.

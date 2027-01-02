@@ -137,6 +137,46 @@ export function createShellPrefsTracker(): ShellPrefsTracker {
   };
 }
 
+export interface ChannelLike<T> {
+  onmessage: (payload: T) => void;
+}
+
+/**
+ * Wraps a Tauri Channel subscription with idempotent teardown, detaching
+ * `onmessage` immediately on subscribe failure or cleanup, and invoking
+ * optional server-side unsubscribe when `start` returns a numeric subscription ID.
+ */
+export async function createChannelSubscription<T>(
+  createChannel: () => ChannelLike<T>,
+  start: (channel: ChannelLike<T>) => Promise<number | void>,
+  onEvent: (payload: T) => void,
+  stop?: (subId: number) => Promise<void>,
+): Promise<() => void> {
+  const channel = createChannel();
+  let unsubscribed = false;
+  channel.onmessage = (payload) => {
+    if (!unsubscribed) onEvent(payload);
+  };
+  let subId: number | void;
+  try {
+    subId = await start(channel);
+  } catch (err) {
+    unsubscribed = true;
+    channel.onmessage = () => {};
+    throw err;
+  }
+  return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    channel.onmessage = () => {};
+    if (typeof subId === "number" && stop) {
+      void stop(subId).catch(() => {
+        // Ignore unsubscribe errors during teardown.
+      });
+    }
+  };
+}
+
 export function normalizeError(err: unknown): string {
   if (typeof err === "string" && err.trim().length > 0) return err;
   if (err instanceof Error && err.message.trim().length > 0) return err.message;
@@ -365,11 +405,12 @@ export const ipc = {
 
   // Splash & gamepad channels
   getSplashData: () => invoke<SplashData>("get_splash_data"),
-  subscribeGamepad: (onEvent: (event: GamepadEvent) => void) => {
-    const channel = new Channel<GamepadEvent>();
-    channel.onmessage = onEvent;
-    return invoke<void>("subscribe_gamepad", { onEvent: channel });
-  },
+  subscribeGamepad: (onEvent: (event: GamepadEvent) => void): Promise<() => void> =>
+    createChannelSubscription(
+      () => new Channel<GamepadEvent>(),
+      (channel) => invoke<void>("subscribe_gamepad", { onEvent: channel }),
+      onEvent,
+    ),
 
   // OS utilities & window chrome
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),

@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use nuvio_core::{API_RESPONSE_MAX_BYTES, AppVersionPolicy, read_bounded_text};
+use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,7 @@ const SILO_PLAYBACK_PROTOCOL: i32 = 3;
 const SILO_MAX_REPLANS: usize = 3;
 const SILO_STOP_TRIES: usize = 3;
 const SILO_STOP_RETRY_MS: u64 = 250;
+const SILO_PLAY_EXPIRY_MS: i64 = 6 * 60 * 60_000;
 
 const SILO_SYSTEM_INFO_PATH: &str = "/api/v2/system/info";
 const SILO_IDENTITY_PATH: &str = "/api/v2/system/identity";
@@ -85,12 +88,15 @@ impl std::fmt::Debug for SiloCredential {
 impl SiloCredential {
     /// Returns `true` once >= 50% of the access token's lifetime has elapsed (or within 60s of expiry).
     pub fn renewal_due(&self, now_ms: i64) -> bool {
+        if self.issued_at_ms > 0 && now_ms < self.issued_at_ms {
+            return true;
+        }
         let half_life = if self.issued_at_ms > 0 {
-            (self.access_expires_at_ms - self.issued_at_ms) / 2
+            self.access_expires_at_ms.saturating_sub(self.issued_at_ms).max(0) / 2
         } else {
             SILO_RENEW_BEFORE_MS
         };
-        now_ms >= self.access_expires_at_ms - half_life.max(SILO_RENEW_BEFORE_MS)
+        now_ms >= self.access_expires_at_ms.saturating_sub(half_life.max(SILO_RENEW_BEFORE_MS))
     }
 
     /// Refresh-token-only cloud sync copy (`access`, `issued_at_ms`, `access_expires_at_ms` cleared).
@@ -157,6 +163,7 @@ struct SiloPlayState {
     installation_id: String,
     timeline_offset_seconds: f64,
     sequence: AtomicI64,
+    prepared_at_ms: i64,
 }
 
 /// Silo v2 HTTP client reporting real desktop OS (`Windows`/`macOS`/`Linux`, NEVER `"Android"`).
@@ -267,7 +274,7 @@ pub struct SiloProvider {
     client: SiloClient,
     refresh_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     plays: StdMutex<HashMap<String, SiloPlayState>>,
-    installations: StdMutex<HashMap<String, String>>,
+    installations: StdMutex<HashMap<(String, String, String, String), String>>,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -579,7 +586,7 @@ impl SiloProvider {
         let latest = store
             .load_session(profile_index, &session.connection.id)
             .map_err(|e| ServerError::new(ServerFailure::Failed, e.to_string()))?
-            .unwrap_or_else(|| session.clone());
+            .ok_or_else(|| ServerError::from_failure(ServerFailure::NotFound))?;
         let cred = parse_credential(&latest.token)?;
         let now = (self.clock_ms)();
         if !cred.renewal_due(now) {
@@ -634,7 +641,9 @@ impl SiloProvider {
             profile_id: cred.profile_id,
             profile_token: cred.profile_token,
             sign_in_id: cred.sign_in_id,
-            synced_at_ms: if started_at - cred.synced_at_ms >= SILO_ACCOUNT_REFRESH_MS {
+            synced_at_ms: if started_at < cred.synced_at_ms
+                || started_at.saturating_sub(cred.synced_at_ms) >= SILO_ACCOUNT_REFRESH_MS
+            {
                 started_at
             } else {
                 cred.synced_at_ms
@@ -1069,13 +1078,19 @@ impl SiloProvider {
                 selected: Some(s.combined_index) == selected_sub,
             })
             .collect();
+        let now = (self.clock_ms)();
         if let Ok(mut guard) = self.plays.lock() {
+            guard.retain(|_, p| {
+                now >= p.prepared_at_ms
+                    && now.saturating_sub(p.prepared_at_ms) <= SILO_PLAY_EXPIRY_MS
+            });
             guard.insert(
                 session_id.clone(),
                 SiloPlayState {
                     installation_id,
                     timeline_offset_seconds: plan.timeline.timeline_offset_seconds,
                     sequence: AtomicI64::new(0),
+                    prepared_at_ms: now,
                 },
             );
         }
@@ -1264,7 +1279,15 @@ impl SiloProvider {
     }
 
     async fn installation_id(&self, session: &ServerSession) -> Result<String, ServerError> {
-        let key = session.connection.address.clone();
+        let profile_id = parse_credential(&session.token)?.profile_id;
+        let normalized_address = normalize_server_address(&session.connection.address, "")
+            .unwrap_or_else(|| session.connection.address.trim().trim_end_matches('/').to_owned());
+        let key = (
+            session.connection.id.clone(),
+            normalized_address,
+            session.connection.remote_user_id.clone(),
+            profile_id,
+        );
         if let Ok(guard) = self.installations.lock()
             && let Some(id) = guard.get(&key)
         {
@@ -1556,19 +1579,56 @@ fn silo_kind(raw: &str) -> Option<ServerMediaKind> {
     }
 }
 
+static SILO_W_X_H_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^0-9])(\d{3,5})\s*[x×]\s*(\d{3,5})(?:$|[^0-9])").unwrap());
+static SILO_HEIGHT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(\d{3,4})[pi](?:$|[^a-z0-9])").unwrap());
+static SILO_RES_8K_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])8k(?:$|[^a-z0-9])").unwrap());
+static SILO_RES_4K_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:4k|uhd)(?:$|[^a-z0-9])").unwrap());
+static SILO_RES_2K_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:2k|qhd)(?:$|[^a-z0-9])").unwrap());
+static SILO_RES_FHD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])(?:fhd|full[ ._-]?hd)(?:$|[^a-z0-9])").unwrap());
+static SILO_RES_HD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])hd(?:$|[^a-z0-9])").unwrap());
+static SILO_RES_SD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^a-z0-9])sd(?:$|[^a-z0-9])").unwrap());
+
 fn parse_resolution_label(label: &str) -> Option<i32> {
-    let lower = label.to_ascii_lowercase();
-    if lower.contains("4k") || lower.contains("uhd") {
-        return Some(2160);
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if lower == "sd" {
-        return Some(480);
+    if let Some(caps) = SILO_W_X_H_RE.captures(trimmed)
+        && let (Ok(w), Ok(h)) = (caps[1].parse::<i32>(), caps[2].parse::<i32>())
+    {
+        return ServerMediaFacts::lines_from_dims(Some(w), Some(h));
     }
-    let digits: String = lower
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<i32>().ok()
+    if let Some(caps) = SILO_HEIGHT_RE.captures(trimmed)
+        && let Ok(h) = caps[1].parse::<i32>()
+        && h > 0
+    {
+        return Some(h);
+    }
+    if SILO_RES_8K_RE.is_match(trimmed) {
+        Some(4320)
+    } else if SILO_RES_4K_RE.is_match(trimmed) {
+        Some(2160)
+    } else if SILO_RES_2K_RE.is_match(trimmed) {
+        Some(1440)
+    } else if SILO_RES_FHD_RE.is_match(trimmed) {
+        Some(1080)
+    } else if SILO_RES_HD_RE.is_match(trimmed) {
+        Some(720)
+    } else if SILO_RES_SD_RE.is_match(trimmed) {
+        Some(480)
+    } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse::<i32>().ok().filter(|&h| h > 0)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1870,4 +1930,219 @@ struct PlanSubtitleEntryWire {
     url: Option<String>,
     #[serde(default)]
     unplayable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servers::models::ServerConnection;
+    use nuvio_core::{AppError, AppPaths, AppStorage, MasterKeyProvider};
+    use std::sync::atomic::AtomicU64;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct MemKeyProvider;
+
+    impl MasterKeyProvider for MemKeyProvider {
+        fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+            Ok(Some([0x33u8; 32]))
+        }
+        fn set_key(&self, _key: &[u8; 32]) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn delete_key(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn make_session(conn_id: &str, addr: &str, user_id: &str, profile_id: &str) -> ServerSession {
+        let cred = SiloCredential {
+            access: "acc".to_owned(),
+            refresh: String::new(),
+            issued_at_ms: 1_000,
+            access_expires_at_ms: 100_000,
+            profile_id: profile_id.to_owned(),
+            profile_token: None,
+            sign_in_id: "sid".to_owned(),
+            synced_at_ms: 1_000,
+        };
+        ServerSession {
+            connection: ServerConnection {
+                id: conn_id.to_owned(),
+                provider_id: SILO_ID.to_owned(),
+                name: "Silo".to_owned(),
+                address: addr.to_owned(),
+                remote_server_id: "srv".to_owned(),
+                remote_user_id: user_id.to_owned(),
+                user_name: "User".to_owned(),
+                credential_ref: String::new(),
+                libraries: Vec::new(),
+                enabled: true,
+                use_catalog_metadata: false,
+                import_watch_state: false,
+            },
+            token: serde_json::to_string(&cred).unwrap(),
+            refresh_token: Some("ref".to_owned()),
+        }
+    }
+
+    #[test]
+    fn parse_resolution_label_and_renewal_due_handle_edge_cases() {
+        assert_eq!(parse_resolution_label("1920x1080"), Some(1080));
+        assert_eq!(parse_resolution_label("3840×1600"), Some(2160));
+        assert_eq!(parse_resolution_label("1080p HEVC"), Some(1080));
+        assert_eq!(parse_resolution_label("720i"), Some(720));
+        assert_eq!(parse_resolution_label("8K"), Some(4320));
+        assert_eq!(parse_resolution_label("4K HDR"), Some(2160));
+        assert_eq!(parse_resolution_label("UHD"), Some(2160));
+        assert_eq!(parse_resolution_label("QHD"), Some(1440));
+        assert_eq!(parse_resolution_label("2K"), Some(1440));
+        assert_eq!(parse_resolution_label("Full HD"), Some(1080));
+        assert_eq!(parse_resolution_label("FHD"), Some(1080));
+        assert_eq!(parse_resolution_label("HD"), Some(720));
+        assert_eq!(parse_resolution_label("SD"), Some(480));
+        assert_eq!(parse_resolution_label("h264"), None);
+        assert_eq!(parse_resolution_label(""), None);
+
+        let cred = SiloCredential {
+            access: "a".to_owned(),
+            refresh: String::new(),
+            issued_at_ms: 100_000,
+            access_expires_at_ms: 300_000,
+            profile_id: "p1".to_owned(),
+            profile_token: None,
+            sign_in_id: "s".to_owned(),
+            synced_at_ms: 100_000,
+        };
+        assert!(!cred.renewal_due(150_000));
+        assert!(cred.renewal_due(200_000));
+        // Backward clock skew before issued_at_ms forces renewal without overflow.
+        assert!(cred.renewal_due(50_000));
+        assert!(cred.renewal_due(i64::MIN));
+    }
+
+    #[tokio::test]
+    async fn ensure_fresh_session_returns_not_found_when_deleted_from_store() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("nuvio_silo_store_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::from_roots(root.join("data"), root.join("cache"), None);
+        let storage = Arc::new(AppStorage::open_with_key_provider(paths, Arc::new(MemKeyProvider)).unwrap());
+        let store = ServerStore::new(storage);
+        nuvio_core::ensure_rustls_ring_provider();
+        let provider = SiloProvider::with_http_client("dev", reqwest::Client::builder().no_proxy().build().unwrap());
+        let session = make_session("deleted-conn", "http://127.0.0.1:9", "u1", "p1");
+        let err = provider
+            .ensure_fresh_session(&store, 1, &session)
+            .await
+            .unwrap_err();
+        assert_eq!(err.failure, ServerFailure::NotFound);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn installation_id_cache_keys_by_connection_address_user_and_profile_and_plays_prune() {
+        let install_seq = Arc::new(AtomicI64::new(0));
+        let install_seq_srv = Arc::clone(&install_seq);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /api/v2/playback/capabilities") {
+                    let n = install_seq_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    format!(
+                        r#"{{"installation_id":"inst-{n}","state":"available","allowed":true,"protocol_versions":[3],"features":["sequenced_progress_v1"]}}"#
+                    )
+                } else if first.starts_with("GET /api/v2/watch/") {
+                    r#"{"versions":[{"file_id":"f1","resolution":"1080p","codec_video":"h264","container":"mkv"}]}"#.to_owned()
+                } else if first.starts_with("POST /api/v2/playback/start") {
+                    r#"{"outcome":"playable","session_id":"s-new","playback_plan":{"plan_id":"pl1","plan_attempt_key":"k1","delivery":"original_http","stream":{"url":"/stream.mkv"},"timeline":{"timeline_offset_seconds":0,"can_seek_anywhere":true},"selected_tracks":{},"subtitle":{"inventory":[]}}}"#.to_owned()
+                } else {
+                    "{}".to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let clock = Arc::new(AtomicI64::new(10_000_000));
+        let clock_ref = Arc::clone(&clock);
+        nuvio_core::ensure_rustls_ring_provider();
+        let client = SiloClient::with_client("dev", reqwest::Client::builder().no_proxy().build().unwrap());
+        let provider = SiloProvider::with_client_and_clock(
+            client,
+            Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+        );
+        let base = format!("http://{addr}");
+        let s1 = make_session("c1", &base, "u1", "p1");
+        let s1_trailing = make_session("c1", &format!("{base}/"), "u1", "p1");
+        let s_other_profile = make_session("c1", &base, "u1", "p2");
+        let s_other_user = make_session("c1", &base, "u2", "p1");
+        let s_other_conn = make_session("c2", &base, "u1", "p1");
+
+        assert_eq!(provider.installation_id(&s1).await.unwrap(), "inst-1");
+        assert_eq!(provider.installation_id(&s1_trailing).await.unwrap(), "inst-1");
+        assert_eq!(provider.installation_id(&s_other_profile).await.unwrap(), "inst-2");
+        assert_eq!(provider.installation_id(&s_other_user).await.unwrap(), "inst-3");
+        assert_eq!(provider.installation_id(&s_other_conn).await.unwrap(), "inst-4");
+
+        let now = clock.load(Ordering::Relaxed);
+        {
+            let mut guard = provider.plays.lock().unwrap();
+            guard.insert(
+                "expired".to_owned(),
+                SiloPlayState {
+                    installation_id: "i".to_owned(),
+                    timeline_offset_seconds: 0.0,
+                    sequence: AtomicI64::new(0),
+                    prepared_at_ms: now - SILO_PLAY_EXPIRY_MS - 1,
+                },
+            );
+            guard.insert(
+                "future-skew".to_owned(),
+                SiloPlayState {
+                    installation_id: "i".to_owned(),
+                    timeline_offset_seconds: 0.0,
+                    sequence: AtomicI64::new(0),
+                    prepared_at_ms: now + 60_000,
+                },
+            );
+        }
+        let _ = provider
+            .prepare_playback(
+                &s1,
+                &ServerPlaybackRequest {
+                    target: ServerPlaybackTarget {
+                        item: crate::servers::models::ServerItemRef {
+                            connection_id: "c1".to_owned(),
+                            item_id: "m1".to_owned(),
+                        },
+                        media_source_id: Some("f1".to_owned()),
+                    },
+                    capabilities: crate::servers::models::ServerPlayerCapabilities::default(),
+                    audio_stream_index: None,
+                    subtitle_stream_index: None,
+                },
+            )
+            .await
+            .unwrap();
+        let plays = provider.plays.lock().unwrap();
+        assert!(!plays.contains_key("expired"));
+        assert!(!plays.contains_key("future-skew"));
+        assert!(plays.contains_key("s-new"));
+        srv.abort();
+    }
 }

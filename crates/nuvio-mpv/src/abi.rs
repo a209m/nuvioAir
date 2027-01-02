@@ -538,27 +538,35 @@ pub fn default_lib_filename() -> &'static str {
 }
 
 pub fn candidate_library_paths() -> Vec<PathBuf> {
+    candidate_library_paths_inner(cfg!(any(test, debug_assertions)))
+}
+
+pub(crate) fn candidate_library_paths_inner(allow_dev_overrides: bool) -> Vec<PathBuf> {
     let lib_name = default_lib_filename();
     let mut list = Vec::new();
-    if let Ok(explicit) = std::env::var("NUVIO_LIBMPV_PATH") {
+    if allow_dev_overrides
+        && let Ok(explicit) = std::env::var("NUVIO_LIBMPV_PATH")
+    {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             list.push(PathBuf::from(trimmed));
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            list.push(dir.join(lib_name));
-            #[cfg(target_os = "macos")]
-            if let Some(contents_dir) = dir.parent() {
-                list.push(contents_dir.join("Resources").join(lib_name));
-                list.push(contents_dir.join("Frameworks").join(lib_name));
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(usr_dir) = dir.parent() {
-                list.push(usr_dir.join("lib").join(lib_name));
-            }
-            // Allow running release/debug binary straight from target/{debug,release} during Phase 0.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        list.push(dir.join(lib_name));
+        #[cfg(target_os = "macos")]
+        if let Some(contents_dir) = dir.parent() {
+            list.push(contents_dir.join("Resources").join(lib_name));
+            list.push(contents_dir.join("Frameworks").join(lib_name));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(usr_dir) = dir.parent() {
+            list.push(usr_dir.join("lib").join(lib_name));
+        }
+        if allow_dev_overrides {
+            // Allow running debug/test binaries straight from target/{debug,release} during dev.
             let mut ancestor = dir;
             for _ in 0..3 {
                 let probe = ancestor.join(".tmp").join("runtime").join("mpv-dev").join(lib_name);
@@ -572,7 +580,9 @@ pub fn candidate_library_paths() -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if allow_dev_overrides
+        && let Ok(cwd) = std::env::current_dir()
+    {
         let probe = cwd.join(".tmp").join("runtime").join("mpv-dev").join(lib_name);
         if !list.contains(&probe) {
             list.push(probe);
@@ -624,5 +634,37 @@ mod tests {
             assert!(probe.api_version.is_none());
             assert!(probe.error.is_some());
         }
+    }
+
+    #[test]
+    fn candidate_library_paths_inner_ignores_env_and_dev_tmp_in_release_mode() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("NUVIO_LIBMPV_PATH");
+        let injected = PathBuf::from("/custom/override/libmpv.so");
+        unsafe {
+            std::env::set_var("NUVIO_LIBMPV_PATH", &injected);
+        }
+
+        let release = candidate_library_paths_inner(false);
+        let dev = candidate_library_paths_inner(true);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("NUVIO_LIBMPV_PATH", v) },
+            None => unsafe { std::env::remove_var("NUVIO_LIBMPV_PATH") },
+        }
+
+        assert!(
+            !release.contains(&injected),
+            "release candidate paths must ignore NUVIO_LIBMPV_PATH"
+        );
+        assert!(
+            !release
+                .iter()
+                .any(|p| p.to_string_lossy().contains("mpv-dev")),
+            "release candidate paths must ignore .tmp/runtime/mpv-dev: {release:?}"
+        );
+        assert_eq!(dev.first(), Some(&injected));
+        assert!(dev.iter().any(|p| p.to_string_lossy().contains("mpv-dev")));
     }
 }

@@ -100,7 +100,9 @@ impl StreamSearchSessions {
     pub fn get_at(&self, key: &StreamSearchKey, now_ms: i64) -> Option<Vec<AddonStreamGroup>> {
         let mut cache = self.cache.lock().ok()?;
         let entry = cache.get(key)?;
-        if now_ms.saturating_sub(entry.completed_at_ms) >= SEARCH_SESSION_TTL_MS {
+        if now_ms < entry.completed_at_ms
+            || now_ms.saturating_sub(entry.completed_at_ms) >= SEARCH_SESSION_TTL_MS
+        {
             cache.pop(key);
             return None;
         }
@@ -149,15 +151,41 @@ impl StreamSearchSessions {
 }
 
 /// Replaces indexer API keys (`len >= 8`, longest first) with `{indexer-key:<id>}` placeholders
-/// so cached stream links never persist plaintext indexer credentials.
+/// so cached stream links never persist plaintext indexer credentials. Strips both literal and
+/// percent-encoded keys in query parameters while preserving literal `{indexer-key:<id>}`.
 pub fn strip_indexer_api_keys(nzb_url: &str, indexer_keys: &[(String, String)]) -> String {
     let mut sorted: Vec<&(String, String)> = indexer_keys
         .iter()
         .filter(|(_, key)| key.len() >= MIN_INDEXER_KEY_LEN)
         .collect();
     sorted.sort_by_key(|(_, key)| std::cmp::Reverse(key.len()));
+    if sorted.is_empty() {
+        return nzb_url.to_owned();
+    }
 
-    let mut out = nzb_url.to_owned();
+    let (without_frag, frag) = match nzb_url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (nzb_url, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+
+    let mut out = replace_literal_keys(base, &sorted);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(&strip_keys_from_query(q, &sorted));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(&replace_literal_keys(f, &sorted));
+    }
+    out
+}
+
+fn replace_literal_keys(input: &str, sorted: &[&(String, String)]) -> String {
+    let mut out = input.to_owned();
     for (id, key) in sorted {
         let placeholder = format!("{INDEXER_KEY_PREFIX}{id}}}");
         out = out.replace(key.as_str(), &placeholder);
@@ -165,14 +193,108 @@ pub fn strip_indexer_api_keys(nzb_url: &str, indexer_keys: &[(String, String)]) 
     out
 }
 
+fn strip_keys_from_query(query: &str, sorted: &[&(String, String)]) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut start = 0usize;
+    for (idx, ch) in query.char_indices() {
+        if ch == '&' || ch == ';' {
+            out.push_str(&strip_keys_from_query_param(&query[start..idx], sorted));
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    out.push_str(&strip_keys_from_query_param(&query[start..], sorted));
+    out
+}
+
+fn strip_keys_from_query_param(param: &str, sorted: &[&(String, String)]) -> String {
+    match param.split_once('=') {
+        Some((k, v)) => format!(
+            "{}={}",
+            strip_keys_from_query_component(k, sorted),
+            strip_keys_from_query_component(v, sorted)
+        ),
+        None => strip_keys_from_query_component(param, sorted),
+    }
+}
+
+fn strip_keys_from_query_component(component: &str, sorted: &[&(String, String)]) -> String {
+    let literal_stripped = replace_literal_keys(component, sorted);
+    let mut out = String::with_capacity(literal_stripped.len());
+    let mut cursor = 0usize;
+    for mat in KEY_REF_RE.find_iter(&literal_stripped) {
+        out.push_str(&strip_percent_encoded_keys(
+            &literal_stripped[cursor..mat.start()],
+            sorted,
+        ));
+        out.push_str(mat.as_str());
+        cursor = mat.end();
+    }
+    out.push_str(&strip_percent_encoded_keys(
+        &literal_stripped[cursor..],
+        sorted,
+    ));
+    out
+}
+
+fn strip_percent_encoded_keys(segment: &str, sorted: &[&(String, String)]) -> String {
+    if !segment.contains('%') && !segment.contains('+') {
+        return segment.to_owned();
+    }
+    let strict_decoded = percent_encoding::percent_decode_str(segment)
+        .decode_utf8_lossy()
+        .into_owned();
+    if let Some(replaced) = try_replace_and_encode(&strict_decoded, sorted) {
+        return replaced;
+    }
+    if segment.contains('+') {
+        let form_decoded = percent_encoding::percent_decode_str(&segment.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned();
+        if let Some(replaced) = try_replace_and_encode(&form_decoded, sorted) {
+            return replaced;
+        }
+    }
+    segment.to_owned()
+}
+
+fn try_replace_and_encode(decoded: &str, sorted: &[&(String, String)]) -> Option<String> {
+    let replaced = replace_literal_keys(decoded, sorted);
+    if replaced == decoded {
+        return None;
+    }
+    let mut out = String::with_capacity(replaced.len());
+    let mut cursor = 0usize;
+    for mat in KEY_REF_RE.find_iter(&replaced) {
+        out.push_str(&crate::addons::manifest::encode_addon_path_segment(
+            &replaced[cursor..mat.start()],
+        ));
+        out.push_str(mat.as_str());
+        cursor = mat.end();
+    }
+    out.push_str(&crate::addons::manifest::encode_addon_path_segment(
+        &replaced[cursor..],
+    ));
+    Some(out)
+}
+
 /// Restores `{indexer-key:<id>}` placeholders from current indexer configuration.
+/// Percent-encodes reserved characters when restoring into the query component.
 /// Returns `None` if any referenced indexer was removed or has an empty key.
 pub fn restore_indexer_api_keys(
     stored: &str,
     indexer_keys: &[(String, String)],
 ) -> Option<String> {
+    let (without_frag, frag) = match stored.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (stored, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
     let mut missing = false;
-    let replaced = KEY_REF_RE.replace_all(stored, |caps: &regex::Captures<'_>| {
+    let restored_base = KEY_REF_RE.replace_all(base, |caps: &regex::Captures<'_>| {
         let id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         match indexer_keys
             .iter()
@@ -185,7 +307,34 @@ pub fn restore_indexer_api_keys(
             }
         }
     });
-    (!missing).then(|| replaced.into_owned())
+    let restored_query = query.map(|q| {
+        KEY_REF_RE.replace_all(q, |caps: &regex::Captures<'_>| {
+            let id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            match indexer_keys
+                .iter()
+                .find(|(k_id, key)| k_id == id && !key.is_empty())
+            {
+                Some((_, key)) => crate::addons::manifest::encode_addon_path_segment(key),
+                None => {
+                    missing = true;
+                    String::new()
+                }
+            }
+        })
+    });
+    if missing {
+        return None;
+    }
+    let mut out = restored_base.into_owned();
+    if let Some(q) = restored_query {
+        out.push('?');
+        out.push_str(&q);
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
 }
 
 /// Mirrors `PlaybackUrlCredentials.hasLikelyExpiringPlaybackCredentials`.
@@ -198,10 +347,9 @@ pub fn has_likely_expiring_playback_credentials(url: &str) -> bool {
         return false;
     }
     query.split(['&', ';']).any(|param| {
-        let key = param
-            .split('=')
-            .next()
-            .unwrap_or("")
+        let raw_key = param.split('=').next().unwrap_or("").trim();
+        let key = percent_encoding::percent_decode_str(raw_key)
+            .decode_utf8_lossy()
             .trim()
             .to_ascii_lowercase();
         if key.is_empty() {
@@ -313,7 +461,10 @@ impl StreamLinkCache {
         }
         let mut map = self.entries.lock().ok()?;
         let entry = map.get(content_key)?.clone();
-        if entry.cached_at_ms <= 0 || now_ms.saturating_sub(entry.cached_at_ms) > max_age_ms {
+        if entry.cached_at_ms <= 0
+            || now_ms < entry.cached_at_ms
+            || now_ms.saturating_sub(entry.cached_at_ms) > max_age_ms
+        {
             map.remove(content_key);
             return None;
         }
@@ -374,5 +525,55 @@ mod tests {
             let key = format!("movie|tt{i:04}");
             assert!(cache.get_valid(&key, 60_000, 2_000).is_some());
         }
+    }
+
+    #[test]
+    fn strip_and_restore_indexer_keys_handle_percent_encoding_and_reserved_chars() {
+        let keys = vec![("idx1".to_owned(), "abc+def/ghi=123".to_owned())];
+        let encoded_url = "https://idx.example/get?apikey=abc%2bdef%2fghi%3d123&id=42";
+        let stripped = strip_indexer_api_keys(encoded_url, &keys);
+        assert_eq!(stripped, "https://idx.example/get?apikey={indexer-key:idx1}&id=42");
+        assert_eq!(
+            restore_indexer_api_keys(&stripped, &keys).as_deref(),
+            Some("https://idx.example/get?apikey=abc%2Bdef%2Fghi%3D123&id=42")
+        );
+
+        let keys_space = vec![("idx2".to_owned(), "secret key value".to_owned())];
+        let form_url = "https://idx.example/get?apikey=secret+key+value&id=7";
+        let stripped_space = strip_indexer_api_keys(form_url, &keys_space);
+        assert_eq!(stripped_space, "https://idx.example/get?apikey={indexer-key:idx2}&id=7");
+        assert_eq!(
+            restore_indexer_api_keys(&stripped_space, &keys_space).as_deref(),
+            Some("https://idx.example/get?apikey=secret%20key%20value&id=7")
+        );
+    }
+
+    #[test]
+    fn expiring_credentials_decodes_percent_encoded_keys_and_caches_handle_clock_skew() {
+        assert!(has_likely_expiring_playback_credentials(
+            "https://cdn.example/v.mp4?%74oken=abc"
+        ));
+        assert!(has_likely_expiring_playback_credentials(
+            "https://cdn.example/v.mp4?access%5ftoken=abc"
+        ));
+
+        let sessions = StreamSearchSessions::new();
+        let key = StreamSearchKey {
+            profile_index: 1,
+            source_key: "skew".to_owned(),
+        };
+        let groups = vec![AddonStreamGroup {
+            addon_name: "A".to_owned(),
+            addon_id: "addon:a".to_owned(),
+            streams: vec![crate::models::StreamItem::minimal("A", "addon:a")],
+            is_loading: false,
+            error: None,
+        }];
+        sessions.put_at(key.clone(), groups, 10_000);
+        assert!(sessions.get_at(&key, 5_000).is_none());
+
+        let link_cache = StreamLinkCache::new();
+        link_cache.save("movie|tt1", make_link(1, 10_000), &[]);
+        assert!(link_cache.get_valid("movie|tt1", 60_000, 5_000).is_none());
     }
 }

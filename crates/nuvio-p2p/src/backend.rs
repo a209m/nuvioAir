@@ -672,9 +672,8 @@ impl Drop for NuvioEngineBackend {
         let handle = guard.engine.take();
         drop(guard);
 
-        if let Some(pump) = pump {
+        if let Some(pump) = pump.as_ref() {
             pump.stop.store(true, Ordering::Release);
-            let _ = pump.thread.join();
         }
         let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in map.drain() {
@@ -684,8 +683,26 @@ impl Drop for NuvioEngineBackend {
             }));
         }
         drop(map);
-        if let Some(handle) = handle {
-            handle.shutdown();
+
+        if pump.is_some() || handle.is_some() {
+            let teardown = move || {
+                if let Some(pump) = pump {
+                    let _ = pump.thread.join();
+                }
+                if let Some(handle) = handle {
+                    handle.shutdown();
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Err(err) = std::thread::Builder::new()
+                    .name("nuvio-p2p-drop".to_owned())
+                    .spawn(teardown)
+                {
+                    warn!("failed to spawn nuvio-p2p-drop thread: {err}");
+                }
+            } else {
+                teardown();
+            }
         }
     }
 }
@@ -1312,5 +1329,49 @@ mod tests {
 
         drop(guard);
         assert!(backend.poll_open_progress().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn drop_with_slow_pump_does_not_block_tokio_worker_thread() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_thread = Arc::clone(&finished);
+        let thread = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            finished_thread.store(true, Ordering::Release);
+        });
+
+        let backend = NuvioEngineBackend::new(
+            PathBuf::from("data"),
+            PathBuf::from("cache"),
+            P2pSettings::default(),
+        );
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.event_pump = Some(EventPumpHandle {
+                stop: Arc::clone(&stop),
+                thread,
+            });
+        }
+
+        let start = Instant::now();
+        drop(backend);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "Drop blocked Tokio current_thread worker for {elapsed:?}"
+        );
+        assert!(stop.load(Ordering::Acquire));
+        assert!(!finished.load(Ordering::Acquire));
+        // Wait for the detached teardown thread to finish cleanly before test exits.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !finished.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished.load(Ordering::Acquire));
     }
 }

@@ -249,10 +249,23 @@ impl ServerStore {
         }
         let token_key = server_token_vault_key(profile_index, connection_id)?;
         let refresh_key = server_refresh_token_vault_key(profile_index, connection_id)?;
-        self.storage.vault().set_secret(&token_key, access_token)?;
+        let exists = self.storage.with_conn(|conn| {
+            let found: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_servers WHERE profile_index = ?1 AND connection_id = ?2)",
+                (profile_index, connection_id),
+                |row| row.get(0),
+            )?;
+            Ok(found != 0)
+        })?;
+        if !exists {
+            return Err(AppError::NotFound(format!(
+                "server connection '{connection_id}' not found for profile {profile_index}"
+            )));
+        }
         if let Some(rt) = refresh_token.filter(|s| !s.trim().is_empty()) {
             self.storage.vault().set_secret(&refresh_key, rt)?;
         }
+        self.storage.vault().set_secret(&token_key, access_token)?;
         Ok(())
     }
 
@@ -526,5 +539,69 @@ pub fn synced_to_connection(
         enabled: synced.enabled,
         use_catalog_metadata: synced.use_catalog_metadata,
         import_watch_state: synced.import_watch_state.unwrap_or(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuvio_core::{AppPaths, MasterKeyProvider};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct MemKeyProvider;
+
+    impl MasterKeyProvider for MemKeyProvider {
+        fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+            Ok(Some([0x22u8; 32]))
+        }
+        fn set_key(&self, _key: &[u8; 32]) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn delete_key(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn update_tokens_rejects_missing_connection_without_writing_vault() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "nuvio_server_store_test_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::from_roots(root.join("data"), root.join("cache"), None);
+        let storage = Arc::new(AppStorage::open_with_key_provider(paths, Arc::new(MemKeyProvider)).unwrap());
+        let store = ServerStore::new(Arc::clone(&storage));
+
+        let err = store
+            .update_tokens(1, "missing-conn", "tok-1", Some("ref-1"))
+            .unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)), "expected NotFound, got {err:?}");
+        assert_eq!(store.load_tokens(1, "missing-conn").unwrap(), (None, None));
+
+        let conn = ServerConnection {
+            id: "conn-1".to_owned(),
+            provider_id: "silo".to_owned(),
+            name: "Home".to_owned(),
+            address: "http://127.0.0.1:8080".to_owned(),
+            remote_server_id: "srv-1".to_owned(),
+            remote_user_id: "u-1".to_owned(),
+            user_name: "Alice".to_owned(),
+            credential_ref: String::new(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: false,
+            import_watch_state: false,
+        };
+        store.save(1, &conn, "tok-old", Some("ref-old")).unwrap();
+        store.update_tokens(1, "conn-1", "tok-new", Some("ref-new")).unwrap();
+        assert_eq!(
+            store.load_tokens(1, "conn-1").unwrap(),
+            (Some("tok-new".to_owned()), Some("ref-new".to_owned()))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -83,6 +83,9 @@ pub struct ExternalLaunchPlan {
     pub vlc_telnet_addr: Option<String>,
     /// Per-launch CSPRNG hex password for VLC Lua CLI telnet auth.
     pub vlc_telnet_password: Option<String>,
+    /// Private temp VLC config file carrying telnet CLI host/password off-argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlc_config_path: Option<PathBuf>,
 }
 
 /// Discovers installed external players for the current OS plus optional custom executable path.
@@ -208,7 +211,7 @@ pub fn discover_players(custom_path: Option<&Path>) -> Vec<DiscoveredPlayer> {
         }
     }
 
-    if let Some(custom) = custom_path.filter(|p| p.exists() && !is_forbidden_windows_script(p)) {
+    if let Some(custom) = custom_path.filter(|p| p.exists() && !is_disallowed_script_executable(p)) {
         let name = custom
             .file_stem()
             .and_then(|s| s.to_str())
@@ -422,7 +425,10 @@ fn discover_windows_registry_players() -> Vec<DiscoveredPlayer> {
         let label = app_name
             .filter(|n| !n.is_empty() && !n.starts_with('@'))
             .unwrap_or_else(|| stem.clone());
-        if is_unrelated_windows_app(&label.to_ascii_lowercase()) || !exe.is_file() {
+        if is_unrelated_windows_app(&label.to_ascii_lowercase())
+            || !exe.is_file()
+            || is_disallowed_script_executable(&exe)
+        {
             continue;
         }
         push_unique(&mut out, &label, kind, exe);
@@ -555,7 +561,9 @@ fn discover_linux_desktop_players(path_dirs: &[PathBuf]) -> Vec<DiscoveredPlayer
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(stem.as_str(), "flatpak" | "snap" | "env") {
+                if matches!(stem.as_str(), "flatpak" | "snap" | "env")
+                    || is_disallowed_script_executable(&exe)
+                {
                     continue;
                 }
                 push_unique(&mut out, &label, classify_player_kind(&stem), exe);
@@ -586,10 +594,53 @@ fn classify_player_kind(stem_lower: &str) -> ExternalPlayerKind {
     }
 }
 
-fn is_forbidden_windows_script(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "bat" | "cmd"))
+/// Returns `true` if `path` is a non-UTF-8 filename, contains an NTFS ADS colon, or ends
+/// (after stripping trailing spaces/dots) in a script or dangerous shell-executable extension.
+pub fn is_disallowed_script_executable(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if file_name.contains(':') {
+        return true;
+    }
+    let trimmed = file_name.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "scr"
+            | "pif"
+            | "msc"
+            | "msi"
+            | "msp"
+            | "lnk"
+            | "cpl"
+            | "jar"
+            | "com"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "py"
+            | "pyw"
+            | "rb"
+            | "pl"
+    )
 }
 
 /// Strictly validates media target: allows ONLY `http://`, `https://` with valid host,
@@ -673,26 +724,67 @@ pub fn random_nonce_hex(bytes_len: usize) -> String {
 /// Generates a per-launch IPC endpoint scoped with current PID and CSPRNG nonce.
 pub fn generate_mpv_ipc_endpoint() -> String {
     let pid = std::process::id();
-    let nonce = random_nonce_hex(16);
     #[cfg(target_os = "windows")]
     {
+        let nonce = random_nonce_hex(16);
         format!(r"\\.\pipe\nuvio-mpv-{pid}-{nonce}")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::DirBuilderExt;
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join("nuvio");
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        for _ in 0..16 {
+            let nonce = random_nonce_hex(8);
+            let dir = base.join(format!("nuvio-mpv-{pid}-{nonce}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir.join("ipc.sock").display().to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
         }
-        dir.join(format!("nuvio-mpv-{pid}-{nonce}.sock"))
+        let fallback_nonce = random_nonce_hex(8);
+        std::env::temp_dir()
+            .join(format!("nuvio-mpv-{pid}-{fallback_nonce}"))
+            .join("ipc.sock")
             .display()
             .to_string()
     }
+}
+
+fn write_private_vlc_config(addr: &str, password: &str) -> Result<PathBuf, AppError> {
+    let pid = std::process::id();
+    let content = format!("[lua]\nlua-config=cli={{host='telnet://{addr}',password='{password}'}}\n");
+    let temp_dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let nonce = random_nonce_hex(8);
+        let path = temp_dir.join(format!("nuvio-vlc-{pid}-{nonce}.conf"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(AppError::Io(err));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AppError::Io(e)),
+        }
+    }
+    Err(AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique VLC config file",
+    )))
 }
 
 /// Builds a hardened external player CLI launch plan with zero flag smuggling and zero auth-token argv leaks.
@@ -700,9 +792,9 @@ pub fn build_launch_plan(
     player: &DiscoveredPlayer,
     req: &ExternalLaunchRequest,
 ) -> Result<ExternalLaunchPlan, AppError> {
-    if is_forbidden_windows_script(&player.executable) {
+    if is_disallowed_script_executable(&player.executable) {
         return Err(AppError::InvalidArgument(
-            "refusing to launch .bat/.cmd script as external player".to_owned(),
+            "refusing to launch disallowed script executable as external player".to_owned(),
         ));
     }
     let media_url = validate_external_media_url(&req.source_url, req.has_clear_key)?;
@@ -741,6 +833,7 @@ pub fn build_launch_plan(
     let mut ipc_bootstrap_commands = Vec::new();
     let mut vlc_telnet_addr = None;
     let mut vlc_telnet_password = None;
+    let mut vlc_config_path = None;
 
     match player.kind {
         ExternalPlayerKind::Mpv | ExternalPlayerKind::Iina => {
@@ -811,13 +904,13 @@ pub fn build_launch_plan(
             let password = random_nonce_hex(16);
             let port = reserve_ephemeral_loopback_port()?;
             let addr = format!("127.0.0.1:{port}");
+            let conf_path = write_private_vlc_config(&addr, &password)?;
             #[cfg(not(target_os = "macos"))]
             args.push("--no-one-instance".to_owned());
+            args.push("--no-save-config".to_owned());
             args.push("--play-and-exit".to_owned());
             args.push("--extraintf=luacli".to_owned());
-            args.push(format!(
-                "--lua-config=cli={{host='telnet://{addr}',password='{password}'}}"
-            ));
+            args.push(format!("--config={}", conf_path.display()));
             if let Some(t) = title {
                 args.push(format!("--meta-title={t}"));
             }
@@ -842,6 +935,7 @@ pub fn build_launch_plan(
             args.push(media_url);
             vlc_telnet_addr = Some(addr);
             vlc_telnet_password = Some(password);
+            vlc_config_path = Some(conf_path);
         }
         _ => {
             if has_secret_header(&clean_headers) {
@@ -862,6 +956,7 @@ pub fn build_launch_plan(
         ipc_bootstrap_commands,
         vlc_telnet_addr,
         vlc_telnet_password,
+        vlc_config_path,
     })
 }
 
@@ -1227,18 +1322,33 @@ pub fn monitor_mpv_stream<R: Read, W: Write>(
     let mut buf_reader = BufReader::new(reader);
     let mut line = Vec::with_capacity(1024);
     loop {
-        line.clear();
-        let n = read_bounded_line(&mut buf_reader, &mut line, MAX_IPC_LINE_BYTES)?;
-        if n == 0 {
-            break;
-        }
-        let text = String::from_utf8_lossy(&line);
-        let (upd, stop) = parser.accept_line(&text, Utc::now());
-        if let Some(u) = upd {
-            on_update(u);
-        }
-        if stop {
-            break;
+        match read_bounded_line(&mut buf_reader, &mut line, MAX_IPC_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.is_empty() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&line);
+                let (upd, stop) = parser.accept_line(&text, Utc::now());
+                line.clear();
+                if let Some(u) = upd {
+                    on_update(u);
+                }
+                if stop {
+                    break;
+                }
+            }
+            Err(AppError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -1264,6 +1374,21 @@ pub fn monitor_mpv_ipc(
 
     #[cfg(unix)]
     if endpoint.starts_with('/') {
+        struct UnixSocketGuard(PathBuf);
+        impl Drop for UnixSocketGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                if let Some(parent) = self.0.parent()
+                    && parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("nuvio-mpv-"))
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+        let _guard = UnixSocketGuard(PathBuf::from(endpoint));
         let deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
         let stream = loop {
             match std::os::unix::net::UnixStream::connect(endpoint) {
@@ -1287,7 +1412,7 @@ pub fn monitor_mpv_ipc(
         ));
     }
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(AppError::Io)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let reader = stream.try_clone().map_err(AppError::Io)?;
     monitor_mpv_stream(reader, stream, bootstrap_commands, fallback_duration_ms, on_update)
 }
@@ -1380,8 +1505,26 @@ pub fn monitor_vlc_telnet(
         ));
     }
     let clean_pw = strip_control_chars(password);
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(AppError::Io)?;
+    let connect_deadline = Instant::now() + PIPE_CONNECT_TIMEOUT;
+    let stream = loop {
+        let now = Instant::now();
+        let remaining = connect_deadline.saturating_duration_since(now);
+        let attempt_timeout = remaining.min(Duration::from_secs(2)).max(Duration::from_millis(50));
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(s) => break s,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+                ) && Instant::now() < connect_deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(AppError::Io(e)),
+        }
+    };
     let _ = stream.set_read_timeout(Some(poll_interval.max(Duration::from_millis(50))));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut writer = stream.try_clone().map_err(AppError::Io)?;
     let mut reader = BufReader::new(stream);
 
@@ -1402,15 +1545,18 @@ pub fn monitor_vlc_telnet(
         }
         let poll_deadline = Instant::now() + poll_interval;
         while Instant::now() < poll_deadline {
-            line.clear();
             match read_bounded_line(&mut reader, &mut line, MAX_IPC_LINE_BYTES) {
                 Ok(0) => {
                     let _ = writer.shutdown(Shutdown::Both);
                     return Ok(());
                 }
                 Ok(_) => {
+                    if line.is_empty() {
+                        continue;
+                    }
                     let text = String::from_utf8_lossy(&line);
                     let (upd, stop) = parser.accept_line(&text, Utc::now());
+                    line.clear();
                     if let Some(u) = upd {
                         on_update(u);
                     }
@@ -1422,7 +1568,9 @@ pub fn monitor_vlc_telnet(
                 Err(AppError::Io(ref e))
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
                     ) =>
                 {
                     break;
@@ -1439,26 +1587,46 @@ fn read_bounded_line<R: BufRead>(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<usize, AppError> {
+    let max_drain = max_bytes.saturating_mul(16);
+    let mut draining = out.len() >= max_bytes;
+    if draining {
+        out.clear();
+    }
     let mut total = 0usize;
     loop {
         let buf = reader.fill_buf().map_err(AppError::Io)?;
         if buf.is_empty() {
+            if draining {
+                out.clear();
+            }
             return Ok(total);
         }
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let take = (pos + 1).min(max_bytes.saturating_sub(out.len()));
-            out.extend_from_slice(&buf[..take]);
-            reader.consume(pos + 1);
-            total += pos + 1;
+            let chunk_len = pos + 1;
+            total = total.saturating_add(chunk_len);
+            if draining || out.len().saturating_add(chunk_len) > max_bytes {
+                out.clear();
+            } else {
+                out.extend_from_slice(&buf[..chunk_len]);
+            }
+            reader.consume(chunk_len);
             return Ok(total);
         }
         let len = buf.len();
-        let take = len.min(max_bytes.saturating_sub(out.len()));
-        out.extend_from_slice(&buf[..take]);
-        reader.consume(len);
-        total += len;
-        if out.len() >= max_bytes {
-            return Ok(total);
+        total = total.saturating_add(len);
+        if draining || out.len().saturating_add(len) >= max_bytes {
+            draining = true;
+            out.clear();
+            reader.consume(len);
+            if total > max_drain {
+                return Err(AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "IPC line exceeded maximum drain limit",
+                )));
+            }
+        } else {
+            out.extend_from_slice(buf);
+            reader.consume(len);
         }
     }
 }
@@ -1496,5 +1664,177 @@ mod tests {
         assert_eq!(args.len(), 5);
         assert_eq!(args[3].as_i64(), Some(-1));
         assert_eq!(args[4].as_str(), Some("start=12.500"));
+    }
+
+    #[test]
+    fn is_disallowed_script_executable_blocks_extensions_trailing_dots_ads_and_non_utf8() {
+        for bad in [
+            "run.bat",
+            "run.CMD",
+            "script.ps1",
+            "script.ps1. . ",
+            "payload.sh",
+            "payload.py",
+            "dropper.vbs.",
+            "evil.exe:stream",
+            "player.lnk",
+            "tool.jar",
+            "tool.msi",
+        ] {
+            assert!(
+                is_disallowed_script_executable(Path::new(bad)),
+                "must reject {bad}"
+            );
+        }
+        for good in ["mpv", "mpv.exe", "vlc", "IINA", "player.bin"] {
+            assert!(
+                !is_disallowed_script_executable(Path::new(good)),
+                "must allow {good}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_utf8 = Path::new(OsStr::from_bytes(b"/tmp/bad\xffname"));
+            assert!(is_disallowed_script_executable(bad_utf8));
+        }
+    }
+
+    #[test]
+    fn vlc_launch_plan_writes_telnet_password_to_config_file_not_argv() {
+        let player = DiscoveredPlayer {
+            id: "vlc".to_owned(),
+            name: "VLC".to_owned(),
+            kind: ExternalPlayerKind::Vlc,
+            executable: PathBuf::from("/usr/bin/vlc"),
+            supports_ipc: true,
+        };
+        let req = ExternalLaunchRequest {
+            source_url: "https://cdn.example.com/movie.mp4".to_owned(),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&player, &req).expect("vlc plan");
+        let pw = plan.vlc_telnet_password.as_deref().expect("password");
+        let conf_path = plan.vlc_config_path.as_ref().expect("vlc config path");
+        assert!(plan.args.iter().any(|a| a == "--no-save-config"));
+        assert!(plan.args.iter().any(|a| a == &format!("--config={}", conf_path.display())));
+        assert!(!plan.args.iter().any(|a| a.contains(pw)));
+        assert!(!plan.args.iter().any(|a| a.contains("--lua-config")));
+        let body = std::fs::read_to_string(conf_path).expect("read config file");
+        assert!(body.contains("[lua]"));
+        assert!(body.contains(pw));
+        let _ = std::fs::remove_file(conf_path);
+    }
+
+    #[test]
+    fn monitor_mpv_stream_preserves_partial_line_across_would_block() {
+        struct FlakyReader {
+            steps: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(0),
+                }
+            }
+        }
+        let line1 = br#"{"event":"property-change","name":"pause","data":false}"#.to_vec();
+        let line2 = br#"{"event":"property-change","name":"duration","data":60.0}"#.to_vec();
+        let full = [
+            br#"{"event":"property-change","#.to_vec(),
+            br#""name":"time-pos","data":12.5}"#.to_vec(),
+        ];
+        let mut steps = std::collections::VecDeque::new();
+        steps.push_back(Ok([line1, b"\n".to_vec(), line2, b"\n".to_vec()].concat()));
+        steps.push_back(Ok(full[0].clone()));
+        steps.push_back(Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "idle tick",
+        )));
+        steps.push_back(Ok([full[1].clone(), b"\n".to_vec()].concat()));
+
+        let mut updates = Vec::new();
+        monitor_mpv_stream(FlakyReader { steps }, std::io::sink(), &[], Some(60_000), |u| {
+            updates.push(u);
+        })
+        .expect("stream should recover across WouldBlock");
+        assert!(
+            updates.iter().any(|u| u.position_ms == 12_500),
+            "expected split JSON line across WouldBlock to be parsed: {updates:?}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_drains_oversized_line_and_rejects_endless_flood() {
+        let mut data = vec![b'a'; 100];
+        data.extend_from_slice(b"\nnext\n");
+        let mut cursor = std::io::Cursor::new(data);
+        let mut buf = Vec::new();
+
+        let drained = read_bounded_line(&mut cursor, &mut buf, 16).unwrap();
+        assert_eq!(drained, 101);
+        assert!(buf.is_empty(), "oversized remainder must be discarded");
+
+        let next = read_bounded_line(&mut cursor, &mut buf, 16).unwrap();
+        assert_eq!(next, 5);
+        assert_eq!(buf, b"next\n");
+
+        // Endless flood exceeding max_bytes * 16 returns InvalidData.
+        let flood = vec![b'z'; 16 * 17];
+        let mut flood_cursor = std::io::Cursor::new(flood);
+        buf.clear();
+        let err = read_bounded_line(&mut flood_cursor, &mut buf, 16).unwrap_err();
+        match err {
+            AppError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn monitor_vlc_telnet_retries_connection_refused_until_listener_ready() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let pw = "testpw0123456789".to_owned();
+        let pw_srv = pw.clone();
+        let srv = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let listener = std::net::TcpListener::bind(addr).unwrap();
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut auth = String::new();
+            reader.read_line(&mut auth).unwrap();
+            assert_eq!(auth.trim(), pw_srv);
+            for resp in ["( state playing )\n60\n60\n", "( state stopped )\n"] {
+                for _ in 0..3 {
+                    let mut cmd = String::new();
+                    if reader.read_line(&mut cmd).unwrap() == 0 {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let mut updates = Vec::new();
+        monitor_vlc_telnet(
+            &addr.to_string(),
+            &pw,
+            Some(60_000),
+            Duration::from_millis(50),
+            |u| updates.push(u),
+        )
+        .expect("VLC telnet monitor should retry ConnectionRefused");
+        srv.join().unwrap();
+        assert!(updates.iter().any(|u| u.eof));
     }
 }

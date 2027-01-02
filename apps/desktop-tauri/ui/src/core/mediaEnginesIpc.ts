@@ -2,6 +2,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { createChannelSubscription } from "./ipc";
 
 /* ==========================================================================
  * Pure-TS formatting & validation helpers (zero DOM dependency for Node tests)
@@ -557,11 +558,15 @@ export const p2pOpenStream = (request: P2pStreamRequest) =>
   invoke<P2pStreamHandle>("p2p_open_stream", { request });
 export const p2pCloseStream = (streamId?: string | null) =>
   invoke<void>("p2p_close_stream", { streamId: streamId ?? null });
-export const p2pSubscribeStats = (onStats: (snap: P2pStatsSnapshot) => void) => {
-  const channel = new Channel<P2pStatsSnapshot>();
-  channel.onmessage = onStats;
-  return invoke<void>("p2p_subscribe_stats", { onStats: channel });
-};
+export const p2pSubscribeStats = (
+  onStats: (snap: P2pStatsSnapshot) => void,
+): Promise<() => void> =>
+  createChannelSubscription(
+    () => new Channel<P2pStatsSnapshot>(),
+    (channel) => invoke<number | void>("p2p_subscribe_stats", { onStats: channel }),
+    onStats,
+    (subId) => invoke<void>("p2p_unsubscribe_stats", { subId }),
+  );
 
 export const usenetStatus = () => invoke<UsenetStatus>("usenet_status");
 export const usenetInstallSidecar = () => invoke<UsenetStatus>("usenet_install_sidecar");

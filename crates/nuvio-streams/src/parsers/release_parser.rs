@@ -232,14 +232,14 @@ impl StreamReleaseParser {
             StreamReleaseQuality::WebDl
         } else if WEBRIP_RE.is_match(&text) {
             StreamReleaseQuality::WebRip
-        } else if CAM_RE.is_match(&text) {
-            StreamReleaseQuality::Cam
         } else if HDTV_RE.is_match(&text) {
             StreamReleaseQuality::Hdtv
         } else if DVD_RE.is_match(&text) {
             StreamReleaseQuality::Dvd
         } else if WEB_RE.is_match(&text) {
             StreamReleaseQuality::WebDl
+        } else if CAM_RE.is_match(&text) {
+            StreamReleaseQuality::Cam
         } else {
             StreamReleaseQuality::Unknown
         };
@@ -372,7 +372,7 @@ impl StreamReleaseParser {
     }
 
     /// Ordered visual tag labels matching `ReleaseNameValues.visualTags`:
-    /// `HDR10+` implies `HDR10`, either implies `HDR`.
+    /// `HDR10+` suppresses `HDR10` and `HDR`; `HDR10` suppresses `HDR`.
     pub fn visual_tag_labels(tags: &str) -> Vec<&'static str> {
         let plus = HDR10_PLUS_RE.is_match(tags);
         let hdr10 = !plus && HDR10_RE.is_match(tags);
@@ -543,4 +543,33 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         .checked_sub(suffix.len())
         .and_then(|start| s.as_bytes().get(start..))
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_precedence_checks_hdtv_dvd_web_before_cam_and_keeps_dvdscr_and_bdremux() {
+        assert_eq!(
+            StreamReleaseParser::parse("Show.S01E01.720p.HDTV.TS.x264-GRP.mkv").quality,
+            StreamReleaseQuality::Hdtv
+        );
+        assert_eq!(
+            StreamReleaseParser::parse("Movie.2024.DVD.SCR.x264-GRP.mkv").quality,
+            StreamReleaseQuality::Dvd
+        );
+        assert_eq!(
+            StreamReleaseParser::parse("Movie.2024.1080p.WEB.TC.x264-GRP.mkv").quality,
+            StreamReleaseQuality::WebDl
+        );
+        assert_eq!(
+            StreamReleaseParser::parse("Movie.2024.DVDSCR.x264-GRP.mkv").quality,
+            StreamReleaseQuality::Cam
+        );
+        assert_eq!(
+            StreamReleaseParser::parse("Doc.2023.1080p.BDRemux.AVC.TrueHD.7.1-TDD.m2ts").quality,
+            StreamReleaseQuality::BluRay
+        );
+    }
 }

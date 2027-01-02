@@ -30,9 +30,9 @@ jobs:
     name: Generate Media Fixtures
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -47,7 +47,7 @@ jobs:
             --generate-only \
             --fixtures-dir fixtures/generated
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: media-fixtures
           path: fixtures/generated
@@ -66,13 +66,13 @@ jobs:
       SHADER_COMPILER: ${{ matrix.shader_compiler }}
       FFMPEG_LINK_MODE: static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: CLANG64
           update: true
@@ -104,7 +104,7 @@ jobs:
           HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-windows.sh | sha256sum | awk '{print $1}')"
           echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: libmpv-cache
         with:
           path: dist/libmpv/windows-x86_64-${{ matrix.shader_compiler }}
@@ -134,7 +134,7 @@ jobs:
             --size-report "dist/libmpv/windows-x86_64-${SHADER_COMPILER}/size-report.json" \
             --ccs-manifest "dist/libmpv/windows-x86_64-${SHADER_COMPILER}/ccs-manifest.json"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libmpv-windows-x86_64-${{ matrix.shader_compiler }}
           path: dist/libmpv/windows-x86_64-${{ matrix.shader_compiler }}
@@ -158,9 +158,9 @@ jobs:
       SHADER_COMPILER: glslang
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -174,7 +174,7 @@ jobs:
           HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-macos.sh | shasum -a 256 | awk '{print $1}')"
           echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: libmpv-cache
         with:
           path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
@@ -186,7 +186,7 @@ jobs:
           OUT_DIR="${PWD}/dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}" \
           bash scripts/libmpv/build-macos.sh
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: media-fixtures
           path: fixtures/generated
@@ -207,7 +207,7 @@ jobs:
             --size-report "dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/size-report.json" \
             --ccs-manifest "dist/libmpv/macos-${ARCH}-${SHADER_COMPILER}/ccs-manifest.json"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libmpv-macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
           path: dist/libmpv/macos-${{ matrix.arch }}-${{ env.SHADER_COMPILER }}
@@ -223,9 +223,9 @@ jobs:
     env:
       SHADER_COMPILER: glslang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -255,7 +255,7 @@ jobs:
           HASH="$(cat scripts/libmpv/common-ffmpeg-flags.sh scripts/libmpv/build-linux.sh | sha256sum | awk '{print $1}')"
           echo "hash=${HASH}" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: libmpv-cache
         if: matrix.mode == 'bundle'
         with:
@@ -288,7 +288,7 @@ jobs:
           fi
           python3 scripts/size-budget-check.py "${args[@]}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libmpv-linux-x86_64-${{ matrix.mode }}
           path: dist/libmpv/linux-x86_64-${{ matrix.mode }}

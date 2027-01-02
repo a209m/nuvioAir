@@ -7,6 +7,7 @@ import {
 } from "../../core/icons";
 import { ipc, isTauriRuntime, normalizeError } from "../../core/ipc";
 import { formatSyncTimestamp, safeSvgDataUri } from "../../core/phase2Helpers";
+import { safeHttpsUrl } from "../../core/updateDialogHelpers";
 import {
   trackersGetStatus,
   trackersSetSettings,
@@ -55,6 +56,7 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
   let disposed = false;
   let pollGen = 0;
   let pollTimer: number | undefined;
+  let refreshSeq = 0;
 
   const stopPolling = () => {
     pollGen += 1;
@@ -64,15 +66,23 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
     }
   };
 
-  const refresh = async () => {
-    setError(null);
+  const refresh = async (opts?: { preserveError?: boolean; guardPolicySeq?: number }) => {
+    const seq = ++refreshSeq;
+    if (!opts?.preserveError) setError(null);
     try {
       const next = await trackersGetStatus();
-      if (!disposed) setStatus(next);
+      if (disposed || seq !== refreshSeq) return;
+      if (opts?.guardPolicySeq !== undefined && opts.guardPolicySeq !== patchPolicySeq) {
+        setStatus((prev) =>
+          prev ? { ...next, sync_settings: prev.sync_settings } : next,
+        );
+      } else {
+        setStatus(next);
+      }
     } catch (err) {
-      if (!disposed) setError(normalizeError(err));
+      if (!disposed && seq === refreshSeq && !opts?.preserveError) setError(normalizeError(err));
     } finally {
-      if (!disposed) setLoading(false);
+      if (!disposed && seq === refreshSeq) setLoading(false);
     }
   };
 
@@ -196,7 +206,7 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
       if (!disposed && seq === patchPolicySeq) {
         setStatus((prev) => (prev ? { ...prev, sync_settings: prevSettings } : prev));
         setError(normalizeError(err));
-        await refresh();
+        await refresh({ preserveError: true, guardPolicySeq: seq });
       }
     }
   };
@@ -208,18 +218,21 @@ export function TrackersPanel(props: { onOpenMdbListSettings?: () => void }) {
       } else if (typeof navigator !== "undefined" && navigator.clipboard) {
         await navigator.clipboard.writeText(val);
       }
-      showToast(`Copied ${val}`);
+      if (!disposed) showToast(`Copied ${val}`);
     } catch (err) {
-      setError(normalizeError(err));
+      if (!disposed) setError(normalizeError(err));
     }
   };
 
   const openVerification = (url: string) => {
-    if (!/^https:\/\//i.test(url)) return;
+    const safe = safeHttpsUrl(url);
+    if (!safe) return;
     if (isTauriRuntime()) {
-      void ipc.openExternalUrl(url).catch((err) => setError(normalizeError(err)));
+      void ipc.openExternalUrl(safe).catch((err) => {
+        if (!disposed) setError(normalizeError(err));
+      });
     } else if (typeof window !== "undefined") {
-      window.open(url, "_blank", "noopener,noreferrer");
+      window.open(safe, "_blank", "noopener,noreferrer");
     }
   };
 

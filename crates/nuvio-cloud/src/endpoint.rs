@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nuvio_core::{AppError, AppFeaturePolicy, AppStorage, RuntimeConfig, WELL_KNOWN_PATH, build_http_client, read_bounded_text};
+use nuvio_core::{
+    AppError, AppFeaturePolicy, AppStorage, RuntimeConfig, WELL_KNOWN_PATH, build_ssrf_http_client,
+    is_blocked_ip, read_bounded_text, validate_url_for_ssrf,
+};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -247,13 +250,20 @@ struct DiscoveryCapabilities {
 #[derive(Debug, Clone)]
 pub struct ServerDiscoveryService {
     official_supabase_url: String,
+    allow_private_network: bool,
 }
 
 impl ServerDiscoveryService {
     pub fn new(official_supabase_url: impl Into<String>) -> Self {
         Self {
             official_supabase_url: official_supabase_url.into(),
+            allow_private_network: false,
         }
+    }
+
+    pub fn with_allow_private_network(mut self, allow: bool) -> Self {
+        self.allow_private_network = allow;
+        self
     }
 
     /// Discovers a custom backend at `input_url` (no redirects, 15s timeout, 64 KiB cap).
@@ -265,15 +275,22 @@ impl ServerDiscoveryService {
                 "official Nuvio server cannot be added as a custom server",
             ));
         }
+        validate_url_for_ssrf(&discovery_url, self.allow_private_network).map_err(|e| {
+            ServerDiscoveryError::new(
+                ServerDiscoveryFailure::InvalidUrl,
+                format!("discovery URL blocked by SSRF policy: {e}"),
+            )
+        })?;
 
         let input_was_https = discovery_url
             .get(..8)
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
 
-        // `Policy::none()` strictly prevents redirect-based SSRF.
-        let client = build_http_client(false, DISCOVERY_TIMEOUT).map_err(|e| {
-            ServerDiscoveryError::new(ServerDiscoveryFailure::ConnectionFailed, e.to_string())
-        })?;
+        // `manual_redirects = true` enforces `Policy::none()` to prevent redirect-based SSRF.
+        let client = build_ssrf_http_client(self.allow_private_network, true, DISCOVERY_TIMEOUT)
+            .map_err(|e| {
+                ServerDiscoveryError::new(ServerDiscoveryFailure::ConnectionFailed, e.to_string())
+            })?;
 
         let response = client
             .get(&discovery_url)
@@ -315,7 +332,61 @@ impl ServerDiscoveryService {
                 }
             })?;
 
-        self.parse_document(&discovery_url, input_was_https, &body)
+        let cfg = self.parse_document(&discovery_url, input_was_https, &body)?;
+        if !self.allow_private_network {
+            let parsed = Url::parse(&cfg.backend_url).map_err(|e| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::InvalidUrl,
+                    format!("invalid backend_url: {e}"),
+                )
+            })?;
+            let host = normalized_host(&parsed).ok_or_else(|| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::InvalidUrl,
+                    "backend_url host must not be empty",
+                )
+            })?;
+            let port = parsed.port_or_known_default().ok_or_else(|| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::InvalidUrl,
+                    "backend_url port is invalid",
+                )
+            })?;
+            let resolved = tokio::time::timeout(
+                DISCOVERY_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::ConnectionFailed,
+                    "backend_url DNS resolution timed out",
+                )
+            })?
+            .map_err(|e| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::ConnectionFailed,
+                    format!("backend_url DNS resolution failed: {e}"),
+                )
+            })?;
+            let mut saw_any = false;
+            for addr in resolved {
+                saw_any = true;
+                if is_blocked_ip(addr.ip()) {
+                    return Err(ServerDiscoveryError::new(
+                        ServerDiscoveryFailure::InvalidUrl,
+                        "backend_url resolves to a blocked private or loopback IP",
+                    ));
+                }
+            }
+            if !saw_any {
+                return Err(ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::InvalidUrl,
+                    "backend_url DNS resolution returned no addresses",
+                ));
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn parse_document(
@@ -352,6 +423,15 @@ impl ServerDiscoveryService {
 
         let backend_url =
             validate_clean_http_url(&payload.backend_url, ServerDiscoveryFailure::MissingConfiguration)?;
+
+        if !self.allow_private_network {
+            validate_url_for_ssrf(&backend_url, false).map_err(|e| {
+                ServerDiscoveryError::new(
+                    ServerDiscoveryFailure::InvalidUrl,
+                    format!("discovery backend_url blocked by SSRF policy: {e}"),
+                )
+            })?;
+        }
 
         if is_official_url(&backend_url, &self.official_supabase_url) {
             return Err(ServerDiscoveryError::new(
@@ -533,28 +613,7 @@ fn normalized_host(url: &Url) -> Option<String> {
 }
 
 pub fn is_public_server_host(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url.trim()) else {
-        return false;
-    };
-    let Some(host) = normalized_host(&parsed) else {
-        return false;
-    };
-    if host.contains('%')
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "local"
-        || host.ends_with(".local")
-        || host == "internal"
-        || host.ends_with(".internal")
-        || host == "ip6-localhost"
-        || host == "ip6-loopback"
-    {
-        return false;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return !nuvio_core::ssrf::is_blocked_ip(ip);
-    }
-    true
+    validate_url_for_ssrf(url, false).is_ok()
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

@@ -157,7 +157,7 @@ pub fn is_newer_state(
 
 /// Returns `true` if `candidate` is strictly newer than `current`.
 pub fn is_newer_playback(candidate: &PartyPlayback, current: Option<&PartyPlayback>) -> bool {
-    if candidate.seq < 0 {
+    if candidate.seq < 0 || candidate.seq >= i64::MAX - 1024 {
         return false;
     }
     let Some(curr) = current else {
@@ -401,7 +401,8 @@ impl DriftController {
             .map(state_seq_of)
             .unwrap_or(0)
             .max(self.local_state_seq)
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(i64::MAX as u64);
         self.local_state_seq = next_seq;
         let playback = PartyPlayback {
             seq: next_seq as i64,
@@ -423,24 +424,24 @@ impl DriftController {
     /// Returns `(accepted, optional_notice)`.
     pub fn ingest_remote_playback(
         &mut self,
-        candidate: PartyPlayback,
+        mut candidate: PartyPlayback,
         active_media_key: &str,
         host_only: bool,
         host_member_id: Option<&str>,
         member_name: impl Fn(&str) -> Option<String>,
         now: Instant,
     ) -> (bool, Option<PartyNotice>) {
-        if let Some(ref key) = candidate.media_key
-            && key != active_media_key
-        {
+        if !active_media_key.is_empty() && candidate.media_key.as_deref() != Some(active_media_key) {
             return (false, None);
         }
-        if host_only && candidate.member_id.as_deref() != host_member_id {
+        if host_only && (host_member_id.is_none() || candidate.member_id.as_deref() != host_member_id) {
             return (false, None);
         }
         if !is_newer_playback(&candidate, self.current_playback.as_ref()) {
             return (false, None);
         }
+        candidate.position_ms = candidate.position_ms.max(0);
+        candidate.rate = clamp_rate(candidate.rate);
         let prev = self.current_playback.replace(candidate.clone());
         self.local_state_seq = self.local_state_seq.max(state_seq_of(&candidate));
 
@@ -477,6 +478,8 @@ impl DriftController {
             let own = playback.member_id.as_deref() == Some(self.self_member_id.as_str()) && !forced;
             self.last_applied_seq = Some(identity);
             self.mismatch_since = None;
+            self.nudging = false;
+            self.active_nudge_rate = None;
 
             if forced || (!own && input.local_paused != playback.paused) || input.desired_playing == playback.paused {
                 cmds.push(SyncCommand::SetPaused {
@@ -611,5 +614,163 @@ fn clamp_duration(pos_ms: i64, duration_ms: i64) -> i64 {
         non_neg.min(duration_ms)
     } else {
         non_neg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_pb(seq: i64, member_id: Option<&str>, media_key: Option<&str>) -> PartyPlayback {
+        PartyPlayback {
+            seq,
+            member_id: member_id.map(str::to_owned),
+            paused: false,
+            position_ms: 10_000,
+            rate: 1.0,
+            at: 100_000,
+            media_key: media_key.map(str::to_owned),
+            waiting: false,
+        }
+    }
+
+    #[test]
+    fn ingest_enforces_host_only_media_key_seq_bounds_and_normalization() {
+        let mut ctrl = DriftController::new("guest-1");
+        let now = Instant::now();
+
+        // host_only=true with host_member_id=None rejects even candidate.member_id=None.
+        let (acc, _) = ctrl.ingest_remote_playback(
+            mk_pb(1, None, Some("movie|tt1||")),
+            "movie|tt1||",
+            true,
+            None,
+            |_| None,
+            now,
+        );
+        assert!(!acc);
+
+        // media_key=None rejected when active_media_key is non-empty.
+        let (acc, _) = ctrl.ingest_remote_playback(
+            mk_pb(1, Some("host-1"), None),
+            "movie|tt1||",
+            true,
+            Some("host-1"),
+            |_| None,
+            now,
+        );
+        assert!(!acc);
+
+        // seq near i64::MAX rejected.
+        let (acc, _) = ctrl.ingest_remote_playback(
+            mk_pb(i64::MAX - 1024, Some("host-1"), Some("movie|tt1||")),
+            "movie|tt1||",
+            true,
+            Some("host-1"),
+            |_| None,
+            now,
+        );
+        assert!(!acc);
+
+        // Negative position and NaN rate are normalized before storing.
+        let mut weird = mk_pb(1, Some("host-1"), Some("movie|tt1||"));
+        weird.position_ms = -5_000;
+        weird.rate = f32::NAN;
+        let (acc, _) = ctrl.ingest_remote_playback(
+            weird,
+            "movie|tt1||",
+            true,
+            Some("host-1"),
+            |_| None,
+            now,
+        );
+        assert!(acc);
+        let stored = ctrl.current_playback().unwrap();
+        assert_eq!(stored.position_ms, 0);
+        assert_eq!(stored.rate, 1.0);
+
+        // build_local_playback caps seq at i64::MAX so casting never wraps negative.
+        ctrl.local_state_seq = i64::MAX as u64;
+        let built = ctrl
+            .build_local_playback(
+                ActionOrigin::Local,
+                false,
+                1_000,
+                1.0,
+                false,
+                "movie|tt1||".to_owned(),
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(built.seq, i64::MAX);
+    }
+
+    #[test]
+    fn evaluate_clears_active_nudge_on_new_remote_identity() {
+        let mut ctrl = DriftController::new("guest-1");
+        let t0 = Instant::now();
+        ctrl.ingest_remote_playback(
+            mk_pb(1, Some("host-1"), Some("movie|tt1||")),
+            "movie|tt1||",
+            false,
+            Some("host-1"),
+            |_| None,
+            t0,
+        );
+        let _ = ctrl.evaluate(DriftEvalInput {
+            now: t0,
+            server_now_ms: 100_000,
+            local_position_ms: 10_000,
+            duration_ms: 120_000,
+            local_paused: false,
+            desired_playing: true,
+            local_rate: 1.0,
+            is_loading: false,
+            is_scrubbing: false,
+            is_ended: false,
+            can_control: true,
+        });
+        // Trigger a speed nudge after settle window.
+        let t1 = t0 + Duration::from_millis(SEEK_SETTLE_WINDOW_MS + 100);
+        let cmds = ctrl.evaluate(DriftEvalInput {
+            now: t1,
+            server_now_ms: 100_000,
+            local_position_ms: 10_500,
+            duration_ms: 120_000,
+            local_paused: false,
+            desired_playing: true,
+            local_rate: 1.0,
+            is_loading: false,
+            is_scrubbing: false,
+            is_ended: false,
+            can_control: true,
+        });
+        assert!(cmds.iter().any(|c| matches!(c, SyncCommand::SetRate { nudging: true, .. })));
+        assert!(ctrl.is_nudging());
+
+        // New remote playback identity must reset nudging state and restore base rate.
+        ctrl.ingest_remote_playback(
+            mk_pb(2, Some("host-1"), Some("movie|tt1||")),
+            "movie|tt1||",
+            false,
+            Some("host-1"),
+            |_| None,
+            t1,
+        );
+        let cmds = ctrl.evaluate(DriftEvalInput {
+            now: t1,
+            server_now_ms: 100_000,
+            local_position_ms: 10_000,
+            duration_ms: 120_000,
+            local_paused: false,
+            desired_playing: true,
+            local_rate: 0.95,
+            is_loading: false,
+            is_scrubbing: false,
+            is_ended: false,
+            can_control: true,
+        });
+        assert!(!ctrl.is_nudging());
+        assert!(cmds.iter().any(|c| matches!(c, SyncCommand::SetRate { rate, nudging: false, .. } if (*rate - 1.0).abs() < 0.01)));
     }
 }

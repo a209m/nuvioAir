@@ -879,7 +879,12 @@ impl TmdbClient {
     ) -> Result<Option<TmdbEnrichment>, AppError> {
         let mt = normalize_media_type(media_type);
         let lang = settings.normalized_language();
-        let cache_key = format!("{tmdb_id}:{mt}:{lang}");
+        let cache_key = format!(
+            "{tmdb_id}:{mt}:{lang}:mlt={}:tr={}:col={}",
+            u8::from(settings.use_more_like_this),
+            u8::from(settings.use_trailers),
+            u8::from(settings.use_collections)
+        );
         if let Some(hit) = self.caches.enrichment_cache.get(&cache_key) {
             return Ok(Some(hit));
         }
@@ -961,16 +966,19 @@ impl TmdbClient {
             }
         };
         let (collection_name, collection_items) = match details.belongs_to_collection.as_ref() {
-            Some(col) if settings.use_collections && col.id.is_some() => {
-                let col_id = col.id.unwrap();
-                match self.fetch_collection(col_id, &lang).await {
-                    Ok((fetched_name, items)) => (
-                        non_blank(col.name.as_deref())
-                            .map(str::to_owned)
-                            .or(fetched_name),
-                        items,
-                    ),
-                    Err(_) => (non_blank(col.name.as_deref()).map(str::to_owned), Vec::new()),
+            Some(col) if settings.use_collections => {
+                if let Some(col_id) = col.id {
+                    match self.fetch_collection(col_id, &lang).await {
+                        Ok((fetched_name, items)) => (
+                            non_blank(col.name.as_deref())
+                                .map(str::to_owned)
+                                .or(fetched_name),
+                            items,
+                        ),
+                        Err(_) => (non_blank(col.name.as_deref()).map(str::to_owned), Vec::new()),
+                    }
+                } else {
+                    (non_blank(col.name.as_deref()).map(str::to_owned), Vec::new())
                 }
             }
             Some(col) => (non_blank(col.name.as_deref()).map(str::to_owned), Vec::new()),
@@ -1607,5 +1615,77 @@ mod tests {
                 .expect_err("expected InvalidArgument");
             assert!(matches!(err, AppError::InvalidArgument(_)), "bad={bad}, err={err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn enrichment_cache_keys_on_feature_flags_and_handles_missing_collection_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let body = if target.contains("/videos") {
+                        r#"{"results":[{"key":"vid1","site":"YouTube","type":"Trailer","official":true,"name":"Trailer"}]}"#
+                    } else if target.contains("/recommendations") {
+                        r#"{"results":[{"id":77,"title":"Rec","media_type":"movie"}]}"#
+                    } else if target.contains("/movie/42?") {
+                        r#"{"id":42,"title":"Movie","belongs_to_collection":{"id":null,"name":"NoIdCollection"}}"#
+                    } else {
+                        r#"{"results":[],"cast":[],"crew":[],"logos":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TmdbClient::new(
+            RuntimeConfig::default(),
+            TmdbSettings {
+                enabled: true,
+                api_key: "test_key".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_base_url(format!("http://{addr}"));
+
+        let flags_off = TmdbSettings {
+            enabled: true,
+            api_key: "test_key".to_owned(),
+            use_more_like_this: false,
+            use_trailers: false,
+            use_collections: false,
+            ..Default::default()
+        };
+        let e1 = client.fetch_enrichment(42, "movie", &flags_off).await.unwrap().unwrap();
+        assert!(e1.more_like_this.is_empty());
+        assert!(e1.trailers.is_empty());
+        assert_eq!(e1.collection_name.as_deref(), Some("NoIdCollection"));
+
+        let flags_on = TmdbSettings {
+            enabled: true,
+            api_key: "test_key".to_owned(),
+            use_more_like_this: true,
+            use_trailers: true,
+            use_collections: true,
+            ..Default::default()
+        };
+        let e2 = client.fetch_enrichment(42, "movie", &flags_on).await.unwrap().unwrap();
+        assert!(!e2.more_like_this.is_empty());
+        assert!(!e2.trailers.is_empty());
+        assert_eq!(e2.collection_name.as_deref(), Some("NoIdCollection"));
+        assert!(e2.collection_items.is_empty());
+        server.abort();
     }
 }

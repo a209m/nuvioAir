@@ -559,7 +559,7 @@ fn parse_stsd_codec(bytes: &[u8], stsd: Mp4Box) -> Result<Option<Mp4SubtitleCode
 }
 
 struct EditList {
-    durations: Vec<u64>,
+    durations: Vec<i64>,
     media_times: Vec<i64>,
 }
 
@@ -572,16 +572,24 @@ fn parse_elst(bytes: &[u8], elst: Mp4Box) -> Result<EditList, AutoSyncError> {
     let mut durations = Vec::with_capacity(entry_count);
     let mut media_times = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        let dur = if version == 1 {
+        let raw_dur = if version == 1 {
             r.read_u64()?
         } else {
             u64::from(r.read_u32()?)
         };
+        let dur = i64::try_from(raw_dur).map_err(|_| {
+            AutoSyncError::InvalidContainer("elst segment_duration exceeds i64::MAX".to_owned())
+        })?;
         let mt = if version == 1 {
             r.read_i64()?
         } else {
             i64::from(r.read_i32()?)
         };
+        if mt < -1 {
+            return Err(AutoSyncError::InvalidContainer(
+                "elst media_time must be >= -1".to_owned(),
+            ));
+        }
         let rate_int = r.read_i16()?;
         if rate_int != 1 {
             return Err(AutoSyncError::InvalidContainer("unsupported elst media rate".to_owned()));
@@ -784,7 +792,7 @@ fn parse_stbl(
                 ranges.push((0usize, 0usize));
                 continue;
             }
-            let edit_dur = scale_large_timestamp(dur as i64, timescale as i64, movie_timescale as i64);
+            let edit_dur = scale_large_timestamp(dur, timescale as i64, movie_timescale as i64);
             let mut s = binary_search_floor(&timestamps, mt);
             let e = binary_search_ceil(&timestamps, mt.saturating_add(edit_dur));
             let init_s = s;
@@ -824,7 +832,7 @@ fn parse_stbl(
                 edited_ts.push(pts_us.saturating_add(rel));
                 edited_sz.push(sizes[j]);
             }
-            pts = pts.saturating_add(elst.durations[idx] as i64);
+            pts = pts.saturating_add(elst.durations[idx]);
         }
         duration_us = scale_large_timestamp(pts, MICROS_PER_SECOND, movie_timescale as i64);
         return Ok(Mp4SubtitleSampleTable {
@@ -1205,6 +1213,45 @@ mod tests {
         let mvhd = read_box_at(&box_bytes, 0, box_bytes.len()).expect("parse extended mvhd");
         assert_eq!(mvhd.header_size, 16);
         assert_eq!(parse_mvhd_timescale(&box_bytes, mvhd).unwrap(), 1000);
+    }
+
+    fn build_elst_v1(entries: &[(u64, i64)]) -> Vec<u8> {
+        let payload_len = 8 + entries.len() * 20;
+        let total = (8 + payload_len) as u32;
+        let mut buf = Vec::with_capacity(total as usize);
+        buf.extend_from_slice(&total.to_be_bytes());
+        buf.extend_from_slice(b"elst");
+        buf.extend_from_slice(&0x0100_0000u32.to_be_bytes()); // version 1, flags 0
+        buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(dur, mt) in entries {
+            buf.extend_from_slice(&dur.to_be_bytes());
+            buf.extend_from_slice(&mt.to_be_bytes());
+            buf.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer
+            buf.extend_from_slice(&0u16.to_be_bytes()); // media_rate_fraction
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_elst_rejects_overflowing_durations_and_invalid_negative_media_times() {
+        for bad_dur in [u64::MAX, 0x8000_0000_0000_0000u64] {
+            let bytes = build_elst_v1(&[(bad_dur, 0)]);
+            let elst = read_box_at(&bytes, 0, bytes.len()).unwrap();
+            assert!(
+                parse_elst(&bytes, elst).is_err(),
+                "must reject v1 elst segment_duration={bad_dur:#x}"
+            );
+        }
+
+        let bad_mt = build_elst_v1(&[(1000, -2)]);
+        let elst = read_box_at(&bad_mt, 0, bad_mt.len()).unwrap();
+        assert!(parse_elst(&bad_mt, elst).is_err());
+
+        let valid = build_elst_v1(&[(500, -1), (i64::MAX as u64, 0)]);
+        let elst = read_box_at(&valid, 0, valid.len()).unwrap();
+        let parsed = parse_elst(&valid, elst).expect("valid v1 elst must parse");
+        assert_eq!(parsed.durations, vec![500, i64::MAX]);
+        assert_eq!(parsed.media_times, vec![-1, 0]);
     }
 }
 

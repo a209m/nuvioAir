@@ -197,12 +197,15 @@ impl DownloadSpeedTracker {
         let Some((prev_bytes, prev_ms)) = prev else {
             return self.speeds.get(id).copied();
         };
-        let elapsed_ms = at_ms - prev_ms;
-        if elapsed_ms <= 0 || downloaded_bytes < prev_bytes {
+        if at_ms <= prev_ms || downloaded_bytes < prev_bytes {
             return self.speeds.get(id).copied();
         }
-        let delta = downloaded_bytes - prev_bytes;
-        let instant_bps = delta.saturating_mul(1_000) / (elapsed_ms as u64);
+        let elapsed_ms = at_ms.saturating_sub(prev_ms) as u64;
+        if elapsed_ms == 0 {
+            return self.speeds.get(id).copied();
+        }
+        let delta = downloaded_bytes.saturating_sub(prev_bytes);
+        let instant_bps = delta.saturating_mul(1_000) / elapsed_ms;
         let ema = match self.speeds.get(id).copied() {
             Some(old) => (old.saturating_mul(7) + instant_bps.saturating_mul(3)) / 10,
             None => instant_bps,
@@ -317,25 +320,82 @@ pub fn is_supported_download_url(raw: &str) -> bool {
 }
 
 /// Returns `true` only for explicit media server direct-download endpoints
-/// (Jellyfin/Emby `/Download`, Plex `?download=1`, Silo `/api/v2/direct-download`).
+/// (Jellyfin/Emby `/Items/<id>/Download`, Plex `/library/parts/<part_id>/...?download=1`,
+/// Silo `/api/v2/direct-download?file_id=<id>`).
 pub fn is_media_server_download_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw.trim()) else {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
         return false;
     }
-    let path_lower = parsed.path().to_ascii_lowercase();
-    if path_lower.ends_with("/download") || path_lower.ends_with("/api/v2/direct-download") {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.is_empty() || host.contains('%') {
+        return false;
+    }
+    if has_dot_or_invalid_raw_segment(trimmed) {
+        return false;
+    }
+    let segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|&seg| is_dot_segment(seg)) {
+        return false;
+    }
+    if segments.len() >= 3 {
+        let n = segments.len();
+        if segments[n - 3].eq_ignore_ascii_case("items")
+            && !segments[n - 2].trim().is_empty()
+            && segments[n - 1].eq_ignore_ascii_case("download")
+        {
+            return true;
+        }
+        if segments[n - 3].eq_ignore_ascii_case("api")
+            && segments[n - 2].eq_ignore_ascii_case("v2")
+            && segments[n - 1].eq_ignore_ascii_case("direct-download")
+            && parsed
+                .query_pairs()
+                .any(|(k, v)| k.eq_ignore_ascii_case("file_id") && !v.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    let is_plex_part = segments.windows(3).any(|w| {
+        w[0].eq_ignore_ascii_case("library")
+            && w[1].eq_ignore_ascii_case("parts")
+            && !w[2].trim().is_empty()
+    });
+    is_plex_part
+        && parsed
+            .query_pairs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("download") && v == "1")
+}
+
+fn has_dot_or_invalid_raw_segment(trimmed: &str) -> bool {
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return true;
+    };
+    let path_and_rest = after_scheme.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let raw_path = path_and_rest.split(['?', '#']).next().unwrap_or("");
+    if raw_path.contains('\\') {
         return true;
     }
-    parsed
-        .query_pairs()
-        .any(|(k, v)| k.eq_ignore_ascii_case("download") && v == "1")
+    raw_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .any(is_dot_segment)
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    if seg == "." || seg == ".." {
+        return true;
+    }
+    let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+    decoded == "." || decoded == ".."
 }
 
 /// Canonicalizes a 40-hex BTv1 or 32-char base32 BTv1 info hash into lowercase 40-hex (`P1-24`).
@@ -446,4 +506,46 @@ pub fn sanitize_request_headers(
 
 pub(crate) fn current_unix_ms() -> i64 {
     now_unix_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_media_server_download_url_requires_exact_provider_shapes_and_blocks_tricks() {
+        assert!(is_media_server_download_url("http://192.168.1.10:8096/Items/abc-1/Download"));
+        assert!(is_media_server_download_url("https://jf.example/jellyfin/items/42/download?api_key=x"));
+        assert!(is_media_server_download_url("http://192.168.1.10:32400/library/parts/1001/file.mkv?download=1"));
+        assert!(is_media_server_download_url("http://192.168.1.10:32400/library/parts/1001?DOWNLOAD=1"));
+        assert!(is_media_server_download_url("https://silo.local/api/v2/direct-download?file_id=f123"));
+
+        // Rejected near-misses, traversal, userinfo, and percent-encoded hosts.
+        assert!(!is_media_server_download_url("http://192.168.1.10/download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/other/1/download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/items//download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/items/1/../download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/items/1/x/../download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/items/%2e%2e/download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/items/./download"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/random?download=1"));
+        assert!(!is_media_server_download_url("http://192.168.1.10/library/parts/1001/file.mkv"));
+        assert!(!is_media_server_download_url("https://silo.local/api/v2/direct-download"));
+        assert!(!is_media_server_download_url("https://silo.local/api/v2/direct-download?file_id="));
+        assert!(!is_media_server_download_url("http://user@192.168.1.10/Items/1/Download"));
+        assert!(!is_media_server_download_url("ftp://192.168.1.10/Items/1/Download"));
+        assert!(!is_media_server_download_url("http://[fe80::1%25eth0]/Items/1/Download"));
+    }
+
+    #[test]
+    fn speed_tracker_handles_backward_clock_skew_and_extreme_timestamps() {
+        let mut tracker = DownloadSpeedTracker::new();
+        assert_eq!(tracker.update("d1", 100, 1_000), None);
+        assert_eq!(tracker.update("d1", 1_100, 2_000), Some(1_000));
+        // Backward skew returns previous speed without panicking or producing bogus values.
+        assert_eq!(tracker.update("d1", 2_000, 500), Some(1_000));
+        // Extreme jump from i64::MIN to i64::MAX must not overflow.
+        assert_eq!(tracker.update("d2", 0, i64::MIN), None);
+        let _ = tracker.update("d2", 100, i64::MAX);
+    }
 }

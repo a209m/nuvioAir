@@ -19,6 +19,7 @@ pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
 pub const MAX_RETRY_AFTER_WAIT_MS: u64 = 5_000;
 pub const FALLBACK_RATE_LIMIT_BLOCK_MS: u64 = 60_000;
 pub const MIN_RATE_LIMIT_BLOCK_MS: u64 = 1_000;
+pub const MAX_RATE_LIMIT_BLOCK_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdbListHttpMethod {
@@ -289,19 +290,17 @@ impl MdbListHttpClient {
             if response.status == 429 || remaining_zero {
                 let reset_ms = response
                     .header("X-RateLimit-Reset")
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .filter(|&s| s > 0 && s <= i64::MAX / 1_000)
-                    .map(|s| s * 1_000);
-                let block_until = now_ms
-                    .saturating_add(MIN_RATE_LIMIT_BLOCK_MS as i64)
-                    .max(
-                        retry_at_ms
-                            .or(reset_ms)
-                            .unwrap_or_else(|| now_ms.saturating_add(FALLBACK_RATE_LIMIT_BLOCK_MS as i64)),
-                    )
+                    .and_then(|raw| parse_rate_limit_reset_epoch_ms(raw, now_ms));
+                let raw_until = retry_at_ms
+                    .or(reset_ms)
+                    .unwrap_or_else(|| now_ms.saturating_add(FALLBACK_RATE_LIMIT_BLOCK_MS as i64))
                     .max(reset_ms.unwrap_or(0));
+                let min_until = now_ms.saturating_add(MIN_RATE_LIMIT_BLOCK_MS as i64);
+                let max_until = now_ms.saturating_add(MAX_RATE_LIMIT_BLOCK_MS as i64);
+                let block_until = raw_until.clamp(min_until, max_until);
                 if let Ok(mut guard) = self.blocked_until.lock() {
-                    guard.insert(request.limit_key.clone(), block_until);
+                    let entry = guard.entry(request.limit_key.clone()).or_insert(0);
+                    *entry = (*entry).max(block_until);
                 }
             }
 
@@ -390,6 +389,23 @@ impl MdbListHttpClient {
     }
 }
 
+pub fn parse_rate_limit_reset_epoch_ms(raw: &str, now_ms: i64) -> Option<i64> {
+    let val = raw.trim().parse::<i64>().ok()?;
+    if val <= 0 {
+        return None;
+    }
+    if val < 1_000_000_000 {
+        // Relative seconds from now.
+        Some(now_ms.saturating_add(val.saturating_mul(1_000)))
+    } else if val < 100_000_000_000 {
+        // Unix epoch seconds.
+        Some(val.saturating_mul(1_000))
+    } else {
+        // Unix epoch milliseconds.
+        Some(val)
+    }
+}
+
 pub fn parse_retry_after_epoch_ms(raw: &str, now_ms: i64) -> Option<i64> {
     let ref_time = if now_ms >= 0 {
         UNIX_EPOCH.checked_add(Duration::from_millis(now_ms as u64))?
@@ -405,4 +421,69 @@ pub(crate) fn system_now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rate_limit_reset_handles_relative_epoch_secs_and_epoch_millis() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(parse_rate_limit_reset_epoch_ms("120", now), Some(now + 120_000));
+        assert_eq!(
+            parse_rate_limit_reset_epoch_ms("1700000300", now),
+            Some(1_700_000_300_000)
+        );
+        assert_eq!(
+            parse_rate_limit_reset_epoch_ms("1700000450000", now),
+            Some(1_700_000_450_000)
+        );
+        assert_eq!(parse_rate_limit_reset_epoch_ms("0", now), None);
+        assert_eq!(parse_rate_limit_reset_epoch_ms("-5", now), None);
+        assert_eq!(parse_rate_limit_reset_epoch_ms("abc", now), None);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_block_clamps_to_max_and_updates_monotonically() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit_s = Arc::clone(&hit);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit_s = Arc::clone(&hit_s);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let n = hit_s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reset = if n == 0 { "9999999999999999" } else { "5" };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let client = MdbListHttpClient::new(format!("http://{addr}"))
+            .unwrap()
+            .with_clock(Arc::new(|| 1_700_000_000_000));
+        client
+            .execute(&MdbListHttpRequest::get("/test", "u1"))
+            .await
+            .unwrap();
+        let rem = client.blocked_remaining_ms("u1").unwrap();
+        assert_eq!(rem, MAX_RATE_LIMIT_BLOCK_MS);
+        // Simulate a smaller reset arriving while an existing longer block is already recorded.
+        let mut guard = client.blocked_until.lock().unwrap();
+        let entry = guard.entry("u1".to_owned()).or_insert(0);
+        *entry = (*entry).max(1_700_000_005_000);
+        drop(guard);
+        assert_eq!(client.blocked_remaining_ms("u1").unwrap(), MAX_RATE_LIMIT_BLOCK_MS);
+        srv.abort();
+    }
 }

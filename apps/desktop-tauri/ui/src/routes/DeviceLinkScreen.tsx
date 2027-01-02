@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { BrandWordmark } from "../components/BrandWordmark";
 import { LoadingArc, primitiveStyles } from "../components/Primitives";
 import { IconBack } from "../core/icons";
@@ -24,6 +24,7 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
   const [openFailed, setOpenFailed] = createSignal(false);
 
   let disposed = false;
+  let sessionSeq = 0;
   let approved = false;
   let activeCode: string | null = null;
   let pollTimer: number | undefined;
@@ -44,37 +45,46 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
 
   const cancelActiveSession = (code: string | null) => {
     if (!code || approved || !isTauriRuntime()) return;
-    void ipc.authDeviceLinkCancel(code).catch((err) => {
-      console.warn("authDeviceLinkCancel failed:", err);
+    void ipc.authDeviceLinkCancel(code).catch(() => {
+      // Non-fatal cleanup failure during session transition or teardown.
     });
   };
 
-  const schedulePoll = (code: string, intervalSec: number) => {
+  const schedulePoll = (code: string, intervalSec: number, seq: number) => {
     stopPolling();
     const delayMs = clampPollIntervalSeconds(intervalSec) * 1000;
     pollTimer = window.setTimeout(() => {
-      void runPoll(code, intervalSec);
+      void runPoll(code, intervalSec, seq);
     }, delayMs);
   };
 
-  const runPoll = async (code: string, intervalSec: number) => {
-    if (disposed || activeCode !== code || phase() !== "waiting") return;
+  const runPoll = async (code: string, intervalSec: number, seq: number) => {
+    if (disposed || seq !== sessionSeq || activeCode !== code || phase() !== "waiting") return;
     attemptCount += 1;
     if (attemptCount > MAX_POLL_ATTEMPTS) {
+      stopPolling();
+      cancelActiveSession(code);
       activeCode = null;
       setPhase("expired");
       return;
     }
     try {
       const res = await ipc.authDeviceLinkPoll(code);
-      if (disposed || activeCode !== code) return;
+      if (disposed || seq !== sessionSeq || activeCode !== code) return;
       if (res.status === "approved") {
         approved = true;
         stopPolling();
         activeCode = null;
         setPhase("completing");
-        const nextAuth: AuthStateDto = res.auth ?? (await ipc.authGetState());
-        if (!disposed) props.onApproved(nextAuth);
+        try {
+          const nextAuth: AuthStateDto = res.auth ?? (await ipc.authGetState());
+          if (!disposed && seq === sessionSeq) props.onApproved(nextAuth);
+        } catch (err) {
+          if (disposed || seq !== sessionSeq) return;
+          approved = false;
+          setErrorMsg(normalizeError(err));
+          setPhase("failed");
+        }
         return;
       }
       if (res.status === "expired") {
@@ -89,16 +99,18 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
         setPhase("failed");
         return;
       }
-      schedulePoll(code, intervalSec);
-    } catch {
-      if (disposed || activeCode !== code) return;
+      schedulePoll(code, intervalSec, seq);
+    } catch (err) {
+      if (disposed || seq !== sessionSeq) return;
       stopPolling();
       activeCode = null;
+      setErrorMsg(normalizeError(err));
       setPhase("failed");
     }
   };
 
   const startSession = async () => {
+    const seq = ++sessionSeq;
     stopPolling();
     const previous = activeCode;
     activeCode = null;
@@ -117,16 +129,16 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
 
     try {
       const created = await ipc.authDeviceLinkStart();
-      if (disposed) {
+      if (disposed || seq !== sessionSeq) {
         cancelActiveSession(created.device_code);
         return;
       }
       activeCode = created.device_code;
       setSession(created);
       setPhase("waiting");
-      schedulePoll(created.device_code, created.poll_interval_seconds);
+      schedulePoll(created.device_code, created.poll_interval_seconds, seq);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== sessionSeq) return;
       setErrorMsg(normalizeError(err));
       setPhase("failed");
     }
@@ -146,12 +158,11 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
     }
   };
 
-  onMount(() => {
-    onCleanup(() => {
-      disposed = true;
-      stopPolling();
-      cancelActiveSession(activeCode);
-    });
+  onCleanup(() => {
+    disposed = true;
+    sessionSeq += 1;
+    stopPolling();
+    cancelActiveSession(activeCode);
   });
 
   return (
@@ -224,6 +235,7 @@ export function DeviceLinkScreen(props: DeviceLinkScreenProps) {
                   class={styles.cancelLink}
                   data-focus-id="device-link-cancel"
                   onClick={() => {
+                    sessionSeq += 1;
                     stopPolling();
                     cancelActiveSession(activeCode);
                     activeCode = null;

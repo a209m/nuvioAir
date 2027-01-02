@@ -15,13 +15,21 @@ use flate2::Crc;
 use flate2::read::{DeflateDecoder, GzDecoder};
 use sha2::{Digest, Sha256};
 
-use crate::ssrf::{build_ssrf_http_client, validate_url_for_ssrf};
+use crate::ssrf::{build_ssrf_http_client, is_followable_redirect, validate_url_for_ssrf};
 use crate::AppError;
 
 pub const PACK_PROGRESS_THROTTLE: Duration = Duration::from_millis(250);
 pub const MAX_PACK_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_LICENSE_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_TAR_UNCOMPRESSED_STREAM_BYTES: u64 = 128 * 1024 * 1024;
+const TAR_STREAM_OVERHEAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TAR_UNCOMPRESSED_STREAM_BYTES: u64 =
+    (MAX_PACK_DOWNLOAD_BYTES as u64) + TAR_STREAM_OVERHEAD_BYTES;
+
+fn tar_stream_cap_for(max_bin_bytes: u64) -> u64 {
+    max_bin_bytes
+        .saturating_add(TAR_STREAM_OVERHEAD_BYTES)
+        .min(MAX_TAR_UNCOMPRESSED_STREAM_BYTES)
+}
 const MAX_TAR_EXTENDED_PATH_BYTES: u64 = 4096;
 const ZIP_EOCD_MAX_SCAN: u64 = 65_535 + 22;
 
@@ -565,7 +573,7 @@ where
                 .send()
                 .await
                 .map_err(|e| AppError::Network(format!("pack download failed: {e}")))?;
-            if resp.status().is_redirection() {
+            if is_followable_redirect(resp.status()) {
                 if hops >= 10 {
                     return Err(AppError::Network(
                         "pack download exceeded maximum redirect hops".to_owned(),
@@ -584,6 +592,15 @@ where
                 let resolved = current_url
                     .join(loc)
                     .map_err(|e| AppError::Network(format!("invalid redirect URL: {e}")))?;
+                if !allow_private_network
+                    && current_url.scheme() == "https"
+                    && resolved.scheme() != "https"
+                {
+                    return Err(AppError::InvalidArgument(format!(
+                        "refusing HTTPS downgrade redirect to {}",
+                        resolved.scheme()
+                    )));
+                }
                 current_url = validate_url_for_ssrf(resolved.as_str(), allow_private_network)?;
                 hops += 1;
                 continue;
@@ -1122,9 +1139,29 @@ fn extract_from_tar_gz(
     licenses_prefix: Option<&str>,
     max_bin_bytes: u64,
 ) -> Result<ExtractedFiles, AppError> {
+    extract_from_tar_gz_with_stream_cap(
+        archive_path,
+        staging_dir,
+        bin_label,
+        binary_target,
+        licenses_prefix,
+        max_bin_bytes,
+        tar_stream_cap_for(max_bin_bytes),
+    )
+}
+
+fn extract_from_tar_gz_with_stream_cap(
+    archive_path: &Path,
+    staging_dir: &Path,
+    bin_label: &str,
+    binary_target: &str,
+    licenses_prefix: Option<&str>,
+    max_bin_bytes: u64,
+    max_stream_bytes: u64,
+) -> Result<ExtractedFiles, AppError> {
     let file = fs::File::open(archive_path)?;
     let gz = GzDecoder::new(file);
-    let mut reader = BoundedTarReader::new(gz, MAX_TAR_UNCOMPRESSED_STREAM_BYTES);
+    let mut reader = BoundedTarReader::new(gz, max_stream_bytes);
 
     let mut binary: Option<TempFileGuard> = None;
     let mut licenses: Vec<(String, TempFileGuard)> = Vec::new();
@@ -1787,5 +1824,117 @@ mod tests {
         drop(guard);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_stream_cap_exceeds_max_pack_download_and_enforces_bound() {
+        assert!(MAX_TAR_UNCOMPRESSED_STREAM_BYTES > MAX_PACK_DOWNLOAD_BYTES as u64);
+        assert!(
+            tar_stream_cap_for(MAX_PACK_DOWNLOAD_BYTES as u64)
+                >= (MAX_PACK_DOWNLOAD_BYTES as u64).saturating_add(2048)
+        );
+        assert_eq!(
+            tar_stream_cap_for(64 * 1024 * 1024),
+            64 * 1024 * 1024 + TAR_STREAM_OVERHEAD_BYTES
+        );
+
+        let tmp = std::env::temp_dir().join(format!("nuvio-lazy-tarcap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let payload = vec![0x42u8; 4096];
+        let tar_bytes = build_test_tar_gz(&[("pkg/bin.so", b'0', &payload)]);
+        let tar_path = tmp.join("cap.tar.gz");
+        fs::write(&tar_path, &tar_bytes).unwrap();
+
+        // Payload + tar header (512) + EOF blocks (1024) = 5632 bytes; fits in 6144 cap.
+        let ok = extract_from_tar_gz_with_stream_cap(
+            &tar_path,
+            &tmp,
+            "bin.so",
+            "pkg/bin.so",
+            None,
+            4096,
+            6144,
+        )
+        .unwrap();
+        let guard = ok.binary.expect("binary extracted");
+        assert_eq!(fs::read(guard.path()).unwrap(), payload);
+        drop(guard);
+
+        // Tighter stream cap rejects tar-bomb style stream before completing.
+        let err = match extract_from_tar_gz_with_stream_cap(
+            &tar_path,
+            &tmp,
+            "bin.so",
+            "pkg/bin.so",
+            None,
+            4096,
+            2048,
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected tar stream cap error"),
+        };
+        assert!(
+            err.to_string().contains("limit") || err.to_string().contains("exceed"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pack_download_does_not_follow_304_or_305() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for status_line in ["304 Not Modified", "305 Use Proxy"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_copy = status_line.to_owned();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_copy}\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+
+            let tmp_path = std::env::temp_dir().join(format!(
+                "nuvio-lazy-3xx-{}-{}.tmp",
+                std::process::id(),
+                &status_line[..3]
+            ));
+            let err = match download_and_verify_to_temp(
+                DownloadVerifyRequest {
+                    pack_name: "p2p",
+                    download_url: &format!("http://{addr}/pack"),
+                    expected_sha: &"00".repeat(32),
+                    expected_ed25519_sig_hex: None,
+                    verifying_key_hex: None,
+                    max_bytes: 1024,
+                    allow_private_network: true,
+                    tmp_path: tmp_path.clone(),
+                },
+                &mut |_| {},
+            )
+            .await
+            {
+                Err(err) => err,
+                Ok(_) => panic!("expected non-redirect HTTP error for {status_line}"),
+            };
+            let _ = server.await;
+            let _ = fs::remove_file(&tmp_path);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("HTTP {}", &status_line[..3])),
+                "expected non-redirect HTTP error for {status_line}, got: {msg}"
+            );
+            assert!(
+                !msg.contains("missing Location"),
+                "should not treat {status_line} as redirect: {msg}"
+            );
+        }
     }
 }

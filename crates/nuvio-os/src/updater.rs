@@ -271,7 +271,7 @@ async fn send_ssrf_get_manual_redirects_tracked_inner(
 ) -> Result<(reqwest::Response, Option<(String, String)>), AppError> {
     let mut current = validate_url_for_ssrf(raw_url, allow_private_network)?;
     let mut pinned = extract_github_release_download_base(&current);
-    for _ in 0..=MAX_REDIRECT_HOPS {
+    for hop in 0..=MAX_REDIRECT_HOPS {
         let mut req = client.get(current.as_str());
         if let Some(timeout) = request_timeout {
             req = req.timeout(timeout);
@@ -280,7 +280,12 @@ async fn send_ssrf_get_manual_redirects_tracked_inner(
             .send()
             .await
             .map_err(|e| AppError::Network(format!("update fetch failed: {e}")))?;
-        if resp.status().is_redirection() {
+        if nuvio_core::is_followable_redirect(resp.status()) {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(AppError::Network(
+                    "update fetch exceeded maximum redirect hops".to_owned(),
+                ));
+            }
             let Some(loc) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
@@ -915,11 +920,12 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, AppError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        UpdateInstallerKind, download_verified_artifact_atomic,
+        AppError, Duration, UpdateInstallerKind, download_verified_artifact_atomic,
         extract_github_release_download_base, extract_version_from_filename,
-        select_best_update_artifact, validate_redirect_target, validate_update_filename,
-        verify_checksums_signature,
+        select_best_update_artifact, send_ssrf_get_manual_redirects_tracked,
+        validate_redirect_target, validate_update_filename, verify_checksums_signature,
     };
+    use nuvio_core::build_ssrf_http_client;
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     use std::fs;
@@ -1185,5 +1191,40 @@ mod tests {
             "temp files must be cleaned up: {leftover_tmp:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_redirect_3xx_statuses_are_not_treated_as_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for status_line in ["304 Not Modified", "305 Use Proxy"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_copy = status_line.to_owned();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_copy}\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+
+            let client = build_ssrf_http_client(true, true, Duration::from_secs(5)).unwrap();
+            let err = send_ssrf_get_manual_redirects_tracked(
+                &client,
+                &format!("http://{addr}/manifest"),
+                true,
+            )
+            .await
+            .unwrap_err();
+            let _ = server.await;
+            let expected_code: u16 = status_line[..3].parse().unwrap();
+            assert!(
+                matches!(err, AppError::Http { status, .. } if status == expected_code),
+                "expected AppError::Http {{ status: {expected_code} }}, got {err:?}"
+            );
+        }
     }
 }

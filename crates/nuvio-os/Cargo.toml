@@ -9,7 +9,7 @@ chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-lru = "0.18"
+lru.workspace = true
 nuvio-core = { path = "../nuvio-core" }
 reqwest.workspace = true
 rodio = { version = "0.20", default-features = false, features = ["wav"] }

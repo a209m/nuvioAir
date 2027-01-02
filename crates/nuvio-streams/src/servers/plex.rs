@@ -899,22 +899,26 @@ impl PlexProvider {
     ) -> Result<ServerPlaybackSession, ServerError> {
         let rating_key = &request.target.item.item_id;
         let item = self.fetch_item(session, rating_key).await?;
-        let media_index = item
-            .media
-            .iter()
-            .position(|m| {
-                m.parts
-                    .iter()
-                    .any(|p| Some(p.id.to_string()) == request.target.media_source_id)
+        let (media_index, part_index) = request
+            .target
+            .media_source_id
+            .as_deref()
+            .and_then(|target_id| {
+                item.media.iter().enumerate().find_map(|(mi, m)| {
+                    m.parts
+                        .iter()
+                        .position(|p| p.id.to_string() == target_id)
+                        .map(|pi| (mi, pi))
+                })
             })
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
         let media = item
             .media
             .get(media_index)
             .ok_or_else(|| ServerError::from_failure(ServerFailure::NotFound))?;
         let part = media
             .parts
-            .first()
+            .get(part_index)
             .ok_or_else(|| ServerError::from_failure(ServerFailure::NotFound))?;
 
         let play_session = hex::encode(rand::random::<[u8; 16]>());
@@ -973,15 +977,23 @@ impl PlexProvider {
                 item.key.clone()
             };
             let media_idx_s = media_index.to_string();
+            let part_idx_s = part_index.to_string();
             let burn = if request.subtitle_stream_index.is_some() {
                 "burn"
             } else {
                 "none"
             };
+            self.select_streams(
+                session,
+                part.id,
+                request.audio_stream_index,
+                request.subtitle_stream_index,
+            )
+            .await?;
             let query = [
                 ("path", item_key.as_str()),
                 ("mediaIndex", media_idx_s.as_str()),
-                ("partIndex", "0"),
+                ("partIndex", part_idx_s.as_str()),
                 ("protocol", "hls"),
                 ("fastSeek", "1"),
                 ("directPlay", "0"),
@@ -999,8 +1011,12 @@ impl PlexProvider {
             let decided_streams = decision
                 .metadata
                 .first()
-                .and_then(|m| m.media.first())
-                .and_then(|m| m.parts.first())
+                .and_then(|m| {
+                    m.media
+                        .iter()
+                        .flat_map(|med| med.parts.iter())
+                        .find(|p| p.id == part.id)
+                })
                 .map(|p| p.streams.as_slice())
                 .unwrap_or(&[]);
             let videos: Vec<_> = decided_streams.iter().filter(|s| s.stream_type == 1).collect();
@@ -1068,7 +1084,10 @@ impl PlexProvider {
             playing: false,
         };
         if let Ok(mut guard) = self.plays.lock() {
-            guard.retain(|_, p| now - p.prepared_at_ms <= PLAY_EXPIRY_MS);
+            guard.retain(|_, p| {
+                now >= p.prepared_at_ms
+                    && now.saturating_sub(p.prepared_at_ms) <= PLAY_EXPIRY_MS
+            });
             guard.insert(play_session, play);
         }
         Ok(playback)
@@ -1207,6 +1226,39 @@ impl PlexProvider {
             headers,
             subtitles: external_subtitles(session, part),
         })
+    }
+
+    pub async fn select_streams(
+        &self,
+        session: &ServerSession,
+        part_id: i64,
+        audio_id: Option<i32>,
+        subtitle_id: Option<i32>,
+    ) -> Result<(), ServerError> {
+        let path = format!("{PLEX_PARTS_PATH}/{part_id}");
+        let audio_s = audio_id.map(|id| id.to_string());
+        let sub_s = match subtitle_id {
+            Some(id) => id.to_string(),
+            None => "0".to_owned(),
+        };
+        let mut query: Vec<(&str, &str)> = vec![("allParts", "1")];
+        if let Some(ref a) = audio_s {
+            query.push(("audioStreamID", a.as_str()));
+        }
+        query.push(("subtitleStreamID", sub_s.as_str()));
+        self.client
+            .execute(
+                Method::PUT,
+                &session.connection.address,
+                &path,
+                Some(&session.token),
+                &query,
+                &[],
+                None,
+                &[],
+            )
+            .await?;
+        Ok(())
     }
 
     async fn check_readable(&self, session: &ServerSession, path: &str) -> Result<(), ServerError> {
@@ -1653,4 +1705,143 @@ struct StreamWire {
     #[serde(default)]
     selected: bool,
     decision: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servers::models::{ServerConnection, ServerItemRef};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn prepare_playback_selects_matching_part_streams_and_prunes_skewed_plays() {
+        let recorded = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("").to_owned();
+                rec_srv.lock().unwrap().push(first.clone());
+                let (status, body) = if first.starts_with("GET /library/metadata/99") {
+                    (
+                        "200 OK",
+                        r#"{"MediaContainer":{"Metadata":[{"ratingKey":"99","key":"/library/metadata/99","type":"movie","duration":1000,"Media":[{"container":"mkv","videoCodec":"hevc","audioCodec":"aac","Part":[{"id":101,"key":"/library/parts/101/file.mkv","Stream":[{"id":1,"streamType":1,"codec":"hevc"},{"id":11,"streamType":2,"codec":"aac"}]},{"id":102,"key":"/library/parts/102/file.mkv","Stream":[{"id":2,"streamType":1,"codec":"hevc"},{"id":12,"streamType":2,"codec":"aac"},{"id":22,"streamType":3,"codec":"srt"}]}]}]}]}}"#,
+                    )
+                } else if first.starts_with("PUT /library/parts/102") {
+                    ("200 OK", "{}")
+                } else if first.starts_with("GET /video/:/transcode/universal/decision") {
+                    // Part 101 says copy, Part 102 says transcode: must match Part 102 by id.
+                    (
+                        "200 OK",
+                        r#"{"MediaContainer":{"transcodeDecisionText":"Need transcode","Metadata":[{"Media":[{"Part":[{"id":101,"Stream":[{"id":1,"streamType":1,"decision":"copy"}]},{"id":102,"Stream":[{"id":2,"streamType":1,"decision":"transcode"}]}]}]}]}}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        nuvio_core::ensure_rustls_ring_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let plex = PlexProvider::with_http_client("cid-1", http);
+        let now = now_unix_ms();
+        {
+            let mut guard = plex.plays.lock().unwrap();
+            guard.insert(
+                "expired".to_owned(),
+                PlexPlayState {
+                    rating_key: "1".to_owned(),
+                    key: "/1".to_owned(),
+                    duration_ms: 0,
+                    transcoded: false,
+                    prepared_at_ms: now - PLAY_EXPIRY_MS - 1,
+                    playing: false,
+                },
+            );
+            guard.insert(
+                "future-skew".to_owned(),
+                PlexPlayState {
+                    rating_key: "2".to_owned(),
+                    key: "/2".to_owned(),
+                    duration_ms: 0,
+                    transcoded: false,
+                    prepared_at_ms: now + 60_000,
+                    playing: false,
+                },
+            );
+        }
+        let session = ServerSession {
+            connection: ServerConnection {
+                id: "plex-test".to_owned(),
+                provider_id: PLEX_ID.to_owned(),
+                name: "Plex".to_owned(),
+                address: format!("http://{addr}"),
+                remote_server_id: "ms1".to_owned(),
+                remote_user_id: "u1".to_owned(),
+                user_name: "Alice".to_owned(),
+                credential_ref: String::new(),
+                libraries: Vec::new(),
+                enabled: true,
+                use_catalog_metadata: false,
+                import_watch_state: false,
+            },
+            token: "tok".to_owned(),
+            refresh_token: None,
+        };
+        let playback = plex
+            .prepare_playback(
+                &session,
+                &ServerPlaybackRequest {
+                    target: ServerPlaybackTarget {
+                        item: ServerItemRef {
+                            connection_id: "plex-test".to_owned(),
+                            item_id: "99".to_owned(),
+                        },
+                        media_source_id: Some("102".to_owned()),
+                    },
+                    capabilities: ServerPlayerCapabilities {
+                        direct_play_all: true,
+                        allow_direct_play: false,
+                    },
+                    audio_stream_index: Some(12),
+                    subtitle_stream_index: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(playback.media_source_id, "102");
+        assert_eq!(playback.play_method, ServerPlayMethod::Transcode);
+        assert!(playback.url.contains("partIndex=1"));
+
+        let seen = recorded.lock().unwrap().clone();
+        let put_req = seen
+            .iter()
+            .find(|l| l.starts_with("PUT /library/parts/102"))
+            .expect("expected PUT /library/parts/102");
+        assert!(put_req.contains("allParts=1"));
+        assert!(put_req.contains("audioStreamID=12"));
+        assert!(put_req.contains("subtitleStreamID=0"));
+
+        let plays = plex.plays.lock().unwrap();
+        assert!(!plays.contains_key("expired"));
+        assert!(!plays.contains_key("future-skew"));
+        assert_eq!(plays.len(), 1);
+        srv.abort();
+    }
 }

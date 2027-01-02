@@ -161,7 +161,8 @@ pub(crate) struct AppState {
     trailer_frame_channel: Arc<Mutex<Option<Channel<Vec<u8>>>>>,
     trailer_session_gen: AtomicU64,
     trailer_reap_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    p2p_stats_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    p2p_stats_task: Mutex<Option<(u64, tauri::async_runtime::JoinHandle<()>)>>,
+    p2p_stats_sub_id: AtomicU64,
     downloads_progress_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     downloads_progress_sub_id: AtomicU64,
     media_controls_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -1958,7 +1959,7 @@ async fn player_open(
     if let Ok(facade) = state.facade() {
         if let Some(prev_id) = facade.active_p2p_stream_id() {
             if requested_p2p.as_deref() != Some(prev_id.as_str()) {
-                if let Some(task) = state
+                if let Some((_, task)) = state
                     .p2p_stats_task
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2296,7 +2297,7 @@ fn player_command(
         let snap = player.snapshot();
         drop(guard);
         let pos_ms = (snap.time_pos.max(0.0) * 1000.0).round() as i64;
-        let effective_paused = toggled_paused.unwrap_or(snap.paused);
+        let effective_paused = commanded_effective_paused(&command, toggled_paused, snap.paused);
         if let Ok(facade) = state.facade() {
             let dur_ms = (snap.duration > 0.0).then(|| (snap.duration * 1000.0).round() as u64);
             facade.os_on_playback_state(!effective_paused, None, pos_ms.max(0) as u64, dur_ms);
@@ -2322,6 +2323,19 @@ fn player_command(
         }
     }
     res.map_err(|e| e.to_string())
+}
+
+fn commanded_effective_paused(
+    command: &PlayerCommand,
+    toggled_paused: Option<bool>,
+    snapshot_paused: bool,
+) -> bool {
+    match command {
+        PlayerCommand::Play => false,
+        PlayerCommand::Pause => true,
+        PlayerCommand::TogglePause => toggled_paused.unwrap_or(snapshot_paused),
+        _ => snapshot_paused,
+    }
 }
 
 // ---- Phase 5: Player 3-lane dispatch, PiP, External Players, Trailers, Skip & Subtitles (23) ----
@@ -3220,26 +3234,58 @@ async fn p2p_close_stream(
 fn p2p_subscribe_stats(
     state: State<'_, Arc<AppState>>,
     on_stats: Channel<P2pStatsSnapshot>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let facade = state.facade()?;
+    let sub_id = state.p2p_stats_sub_id.fetch_add(1, Ordering::AcqRel) + 1;
+    let state_cleanup = Arc::clone(state.inner());
     let handle = tauri::async_runtime::spawn(async move {
         loop {
             AppFacade::p2p_wait_stats_tick().await;
             if let Some(snap) = facade.p2p_poll_active_stats().await {
                 if on_stats.send(snap).is_err() {
+                    let mut slot = state_cleanup
+                        .p2p_stats_task
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|(id, _)| *id == sub_id) {
+                        *slot = None;
+                    }
                     break;
                 }
             }
         }
     });
-    if let Some(prev) = state
+    if let Some((_, prev)) = state
         .p2p_stats_task
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .replace(handle)
+        .replace((sub_id, handle))
     {
         prev.abort();
     }
+    Ok(sub_id)
+}
+
+fn unsubscribe_p2p_stats_inner(state: &AppState, sub_id: u64) -> bool {
+    let mut slot = state
+        .p2p_stats_task
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|(id, _)| sub_id == 0 || *id == sub_id)
+    {
+        if let Some((_, task)) = slot.take() {
+            task.abort();
+        }
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+fn p2p_unsubscribe_stats(state: State<'_, Arc<AppState>>, sub_id: u64) -> Result<(), String> {
+    let _ = unsubscribe_p2p_stats_inner(&state, sub_id);
     Ok(())
 }
 
@@ -3784,8 +3830,9 @@ fn autosync_set_settings(
 #[tauri::command]
 async fn autosync_run(
     state: State<'_, Arc<AppState>>,
-    req: AutoSyncRunRequest,
+    mut req: AutoSyncRunRequest,
 ) -> Result<AutoSyncRunResultDto, String> {
+    req.allow_private_network = None;
     state
         .facade()?
         .autosync_run(req)
@@ -4192,8 +4239,10 @@ async fn updater_install(
         .map_err(|e| e.to_string())?;
     if res.should_exit {
         let exit_handle = app.clone();
+        let exit_state = Arc::clone(state.inner());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(350));
+            run_graceful_app_shutdown(&exit_handle, &exit_state);
             exit_handle.exit(0);
         });
     }
@@ -4345,7 +4394,7 @@ fn teardown_player(app: &AppHandle, state: &Arc<AppState>) {
     if let Ok(mut w) = state.overlay_idle_skip_windows.lock() {
         *w = None;
     }
-    if let Some(task) = state
+    if let Some((_, task)) = state
         .p2p_stats_task
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4413,7 +4462,7 @@ fn abort_subscription_tasks(state: &AppState) {
     {
         task.abort();
     }
-    if let Some(task) = state
+    if let Some((_, task)) = state
         .p2p_stats_task
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4518,6 +4567,20 @@ fn shutdown_facade_blocking_once(state: &Arc<AppState>, timeout: Duration) -> bo
 
 fn shutdown_facade_blocking(state: &Arc<AppState>) {
     let _ = shutdown_facade_blocking_once(state, FACADE_SHUTDOWN_TIMEOUT);
+}
+
+fn run_graceful_app_shutdown_with(state: &Arc<AppState>, stop_ui_and_player: impl FnOnce()) {
+    state.quitting.store(true, Ordering::SeqCst);
+    flush_pending_bounds(state);
+    stop_ui_and_player();
+    shutdown_facade_blocking(state);
+}
+
+fn run_graceful_app_shutdown(app: &AppHandle, state: &Arc<AppState>) {
+    run_graceful_app_shutdown_with(state, || {
+        crate::tray::remove_tray(app, &state._tray);
+        teardown_player(app, state);
+    });
 }
 
 fn teardown_player_preserve_gen(app: &AppHandle, state: &Arc<AppState>, notify_party_closed: bool) {
@@ -5216,18 +5279,25 @@ fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
                                     state
                                         .idle_top_subclass_installed
                                         .store(false, Ordering::Release);
-                                    let _ = windows_sys::Win32::UI::Shell::RemoveWindowSubclass(
-                                        parent_hwnd.0,
-                                        Some(idle_playback_subclass_proc),
-                                        IDLE_WAKE_SUBCLASS_ID,
-                                    );
-                                    drop(Box::from_raw(ctx_ptr));
-                                    state
-                                        .idle_subclass_installed
-                                        .store(false, Ordering::Release);
-                                    tracing::warn!(
-                                        "SetWindowSubclass on top-level HWND failed; idle WebView2 surface hide disabled"
-                                    );
+                                    let removed =
+                                        windows_sys::Win32::UI::Shell::RemoveWindowSubclass(
+                                            parent_hwnd.0,
+                                            Some(idle_playback_subclass_proc),
+                                            IDLE_WAKE_SUBCLASS_ID,
+                                        );
+                                    if should_free_subclass_ctx_after_remove(removed) {
+                                        drop(Box::from_raw(ctx_ptr));
+                                        state
+                                            .idle_subclass_installed
+                                            .store(false, Ordering::Release);
+                                        tracing::warn!(
+                                            "SetWindowSubclass on top-level HWND failed; idle WebView2 surface hide disabled"
+                                        );
+                                    } else {
+                                        tracing::error!(
+                                            "RemoveWindowSubclass failed during top-level rollback; keeping subclass context alive to prevent UAF"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -5239,6 +5309,11 @@ fn configure_windows_webview2(window: &WebviewWindow, state: Arc<AppState>) {
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
         cvar.notify_all();
     });
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_free_subclass_ctx_after_remove(removed: i32) -> bool {
+    removed != 0
 }
 
 fn can_suspend_webview_flags(
@@ -5266,7 +5341,8 @@ fn can_suspend_webview(state: &AppState) -> bool {
         .p2p_stats_task
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_some()
+        .as_ref()
+        .is_some_and(|(_, h)| !h.inner().is_finished())
         || state
             .facade()
             .ok()
@@ -5387,7 +5463,8 @@ fn has_active_background_jobs(state: &AppState) -> bool {
         .p2p_stats_task
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_some()
+        .as_ref()
+        .is_some_and(|(_, h)| !h.inner().is_finished())
         || facade.active_p2p_stream_id().is_some();
     if p2p_active {
         return true;
@@ -5758,6 +5835,7 @@ fn main() {
         trailer_reap_task: Mutex::new(None),
         trailer_session_gen: AtomicU64::new(0),
         p2p_stats_task: Mutex::new(None),
+        p2p_stats_sub_id: AtomicU64::new(0),
         downloads_progress_task: Mutex::new(None),
         downloads_progress_sub_id: AtomicU64::new(0),
         media_controls_task: Mutex::new(None),
@@ -6317,6 +6395,7 @@ fn main() {
             p2p_open_stream,
             p2p_close_stream,
             p2p_subscribe_stats,
+            p2p_unsubscribe_stats,
             usenet_status,
             usenet_install_sidecar,
             usenet_get_sources,
@@ -6631,18 +6710,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shutdown_facade_blocking_is_run_once_idempotent() {
-        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
-        use std::time::{Duration, Instant};
+    fn make_test_app_state() -> std::sync::Arc<super::AppState> {
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        use std::time::Instant;
 
         use nuvio_mpv::pip::{PipAspectLock, PipState, current_pip_capability};
         use nuvio_mpv::surface::windows::VideoHostMode;
 
-        use super::{AppState, shutdown_facade_blocking, shutdown_facade_blocking_once};
-
-        let state = Arc::new(AppState {
+        Arc::new(super::AppState {
             started_at: Instant::now(),
             startup_ms: Mutex::new(None),
             bench_startup: false,
@@ -6694,13 +6770,25 @@ mod tests {
             trailer_session_gen: AtomicU64::new(0),
             trailer_reap_task: Mutex::new(None),
             p2p_stats_task: Mutex::new(None),
+            p2p_stats_sub_id: AtomicU64::new(0),
             downloads_progress_task: Mutex::new(None),
             downloads_progress_sub_id: AtomicU64::new(0),
             media_controls_task: Mutex::new(None),
             gamepad_channel: Arc::new(Mutex::new(None)),
             gamepad_poller: Mutex::new(None),
             _tray: Mutex::new(None),
-        });
+        })
+    }
+
+    #[test]
+    fn shutdown_facade_blocking_is_run_once_idempotent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        use super::{shutdown_facade_blocking, shutdown_facade_blocking_once};
+
+        let state = make_test_app_state();
 
         assert!(!state.shutdown_started.load(Ordering::Acquire));
         let threads = 8usize;
@@ -6742,5 +6830,137 @@ mod tests {
         let (waiter_ran, waited) = waiter.join().expect("waiter thread panicked");
         assert!(!waiter_ran);
         assert!(waited >= Duration::from_millis(45), "expected concurrent caller to wait, got {waited:?}");
+    }
+
+    #[test]
+    fn should_free_subclass_ctx_after_remove_checks_win32_bool() {
+        use super::should_free_subclass_ctx_after_remove;
+
+        assert!(!should_free_subclass_ctx_after_remove(0));
+        assert!(should_free_subclass_ctx_after_remove(1));
+    }
+
+    #[test]
+    fn run_graceful_app_shutdown_sets_quitting_and_runs_idempotent_shutdown() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use super::{run_graceful_app_shutdown_with, shutdown_facade_blocking_once};
+
+        let state = make_test_app_state();
+        assert!(!state.quitting.load(Ordering::SeqCst));
+        assert!(!state.shutdown_started.load(Ordering::Acquire));
+
+        let mut stopped = false;
+        run_graceful_app_shutdown_with(&state, || {
+            assert!(state.quitting.load(Ordering::SeqCst));
+            stopped = true;
+        });
+        assert!(stopped);
+        assert!(state.quitting.load(Ordering::SeqCst));
+        assert!(state.shutdown_started.load(Ordering::Acquire));
+        assert!(*state.shutdown_done.0.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(!shutdown_facade_blocking_once(&state, Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn unsubscribe_p2p_stats_matches_id_or_zero_and_allows_suspend() {
+        use super::{can_suspend_webview, unsubscribe_p2p_stats_inner};
+
+        let state = make_test_app_state();
+        assert!(can_suspend_webview(&state));
+
+        let pending = tauri::async_runtime::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        *state
+            .p2p_stats_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((42, pending));
+        assert!(!can_suspend_webview(&state));
+
+        assert!(!unsubscribe_p2p_stats_inner(&state, 41));
+        assert!(
+            state
+                .p2p_stats_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        );
+        assert!(!can_suspend_webview(&state));
+
+        assert!(unsubscribe_p2p_stats_inner(&state, 42));
+        assert!(
+            state
+                .p2p_stats_task
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+        assert!(can_suspend_webview(&state));
+
+        let pending_wildcard = tauri::async_runtime::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        *state
+            .p2p_stats_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((7, pending_wildcard));
+        assert!(unsubscribe_p2p_stats_inner(&state, 0));
+        assert!(can_suspend_webview(&state));
+
+        // Calling unsubscribe on empty slot returns false without error.
+        assert!(!unsubscribe_p2p_stats_inner(&state, 0));
+    }
+
+    #[test]
+    fn can_suspend_webview_ignores_finished_p2p_stats_task() {
+        use super::can_suspend_webview;
+
+        let state = make_test_app_state();
+        let done = tauri::async_runtime::spawn(async {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !done.inner().is_finished() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(done.inner().is_finished());
+        *state
+            .p2p_stats_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((99, done));
+        assert!(can_suspend_webview(&state));
+    }
+
+    #[test]
+    fn commanded_effective_paused_overrides_stale_snapshot() {
+        use super::{PlayerCommand, commanded_effective_paused};
+
+        assert!(!commanded_effective_paused(&PlayerCommand::Play, None, true));
+        assert!(commanded_effective_paused(&PlayerCommand::Pause, None, false));
+        assert!(commanded_effective_paused(
+            &PlayerCommand::TogglePause,
+            Some(true),
+            false
+        ));
+        assert!(!commanded_effective_paused(
+            &PlayerCommand::TogglePause,
+            Some(false),
+            true
+        ));
+        assert!(commanded_effective_paused(
+            &PlayerCommand::TogglePause,
+            None,
+            true
+        ));
+        assert!(commanded_effective_paused(
+            &PlayerCommand::SeekAbs { position: 12.0 },
+            None,
+            true
+        ));
+        assert!(!commanded_effective_paused(
+            &PlayerCommand::SeekAbs { position: 12.0 },
+            None,
+            false
+        ));
     }
 }

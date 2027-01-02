@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use nuvio_core::policy::AppVersionPolicy;
 use nuvio_core::redact_sensitive;
-use nuvio_core::ssrf::{shared_ssrf_http_client, validate_url_for_ssrf};
+use nuvio_core::ssrf::{is_followable_redirect, shared_ssrf_http_client, validate_url_for_ssrf};
 use reqwest::Method;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName,
@@ -328,7 +328,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
         let mut resp = req.send().await.map_err(|e| e.to_string())?;
         let status = resp.status();
 
-        if status.is_redirection() && follow_redirects {
+        if is_followable_redirect(status) && follow_redirects {
             if let Some(loc_val) = resp.headers().get(LOCATION) {
                 let loc_str = loc_val
                     .to_str()

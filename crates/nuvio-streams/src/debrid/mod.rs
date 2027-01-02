@@ -366,8 +366,7 @@ impl DebridResolveCache {
     pub fn get_at(&self, key: &str, now_ms: i64) -> Option<DebridResolveResult> {
         let mut map = self.entries.lock().ok()?;
         let (res, cached_at) = map.get(key)?.clone();
-        let age = now_ms - cached_at;
-        if (0..=DEBRID_RESOLVE_CACHE_TTL_MS).contains(&age) {
+        if now_ms >= cached_at && now_ms.saturating_sub(cached_at) <= DEBRID_RESOLVE_CACHE_TTL_MS {
             Some(res)
         } else {
             map.remove(key);
@@ -384,7 +383,8 @@ impl DebridResolveCache {
             && let Ok(mut map) = self.entries.lock()
         {
             map.retain(|_, (_, cached_at)| {
-                (0..=DEBRID_RESOLVE_CACHE_TTL_MS).contains(&now_ms.saturating_sub(*cached_at))
+                now_ms >= *cached_at
+                    && now_ms.saturating_sub(*cached_at) <= DEBRID_RESOLVE_CACHE_TTL_MS
             });
             if !map.contains_key(&key)
                 && map.len() >= MAX_DEBRID_RESOLVE_ENTRIES
@@ -549,5 +549,14 @@ mod tests {
         cache.put_at("fresh-259".to_owned(), success(999), fresh_base + 300);
         assert_eq!(cache.entries.lock().unwrap().len(), MAX_DEBRID_RESOLVE_ENTRIES);
         assert!(cache.get_at("fresh-4", fresh_base + 300).is_some());
+    }
+
+    #[test]
+    fn debrid_resolve_cache_expires_on_backward_clock_skew_without_overflow() {
+        let cache = DebridResolveCache::new();
+        cache.put_at("k".to_owned(), success(1), i64::MAX);
+        assert!(cache.get_at("k", i64::MIN).is_none());
+        cache.put_at("k2".to_owned(), success(2), 10_000);
+        assert!(cache.get_at("k2", 5_000).is_none());
     }
 }

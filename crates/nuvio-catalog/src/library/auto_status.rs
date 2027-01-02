@@ -244,6 +244,14 @@ pub fn watched_item_keys(content_type: &str, content_id: &str) -> [String; 2] {
 /// - Series transition to `Completed` when in `fully_watched_series_keys`, else `Watching` on play/watch activity.
 /// - Manual statuses (including `OnHold` and `Dropped`) are preserved unless `last_activity_at > item.status_updated_at`.
 /// - Exact timestamp tie (`last_activity_at == item.status_updated_at`) advances ONLY `Watching -> Completed` with `+1ms`.
+fn canonical_media_bucket(content_type: &str) -> String {
+    if is_library_series_type(content_type) {
+        "series".to_owned()
+    } else {
+        content_type.trim().to_ascii_lowercase()
+    }
+}
+
 pub fn compute_status_changes(
     items: &[LibraryItem],
     progress: &[WatchProgressInput],
@@ -254,18 +262,18 @@ pub fn compute_status_changes(
         return Vec::new();
     }
 
-    let mut progress_by_id: HashMap<&str, Vec<&WatchProgressInput>> = HashMap::new();
+    let mut progress_by_id: HashMap<(String, &str), Vec<&WatchProgressInput>> = HashMap::new();
     for entry in progress {
         progress_by_id
-            .entry(entry.content_id.as_str())
+            .entry((canonical_media_bucket(&entry.content_type), entry.content_id.trim()))
             .or_default()
             .push(entry);
     }
 
-    let mut watched_by_id: HashMap<&str, Vec<&WatchedItemInput>> = HashMap::new();
+    let mut watched_by_id: HashMap<(String, &str), Vec<&WatchedItemInput>> = HashMap::new();
     for entry in watched {
         watched_by_id
-            .entry(entry.content_id.as_str())
+            .entry((canonical_media_bucket(&entry.content_type), entry.content_id.trim()))
             .or_default()
             .push(entry);
     }
@@ -273,12 +281,13 @@ pub fn compute_status_changes(
     items
         .iter()
         .filter_map(|item| {
+            let bucket_key = (canonical_media_bucket(&item.content_type), item.id.trim());
             let item_progress = progress_by_id
-                .get(item.id.as_str())
+                .get(&bucket_key)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let item_watched = watched_by_id
-                .get(item.id.as_str())
+                .get(&bucket_key)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let keys = watched_item_keys(&item.content_type, &item.id);
@@ -423,5 +432,41 @@ impl AutoStatusDebouncer {
 
     pub fn clear(&mut self) {
         self.last_event_at_ms = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_status_changes_scopes_progress_and_watched_by_media_bucket() {
+        let movie = LibraryItem {
+            id: "12345".to_owned(),
+            content_type: "movie".to_owned(),
+            name: "Movie".to_owned(),
+            status: Some(TrackingListStatus::PlanToWatch),
+            status_updated_at: 10,
+            ..LibraryItem::default()
+        };
+        let series = LibraryItem {
+            id: "12345".to_owned(),
+            content_type: "tv".to_owned(),
+            name: "Series".to_owned(),
+            status: Some(TrackingListStatus::PlanToWatch),
+            status_updated_at: 10,
+            ..LibraryItem::default()
+        };
+        let watched = vec![WatchedItemInput {
+            content_id: "12345".to_owned(),
+            content_type: "series".to_owned(),
+            season: Some(1),
+            episode: Some(1),
+            marked_at_epoch_ms: 500,
+        }];
+        let changes = compute_status_changes(&[movie, series], &[], &watched, &HashSet::new());
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].content_type, "tv");
+        assert_eq!(changes[0].status, TrackingListStatus::Watching);
     }
 }

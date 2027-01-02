@@ -806,22 +806,75 @@ pub fn build_server_url(
     path: &str,
     query: &[(&str, &str)],
 ) -> Result<String, ServerError> {
-    if !path.starts_with('/') {
+    let trimmed_base = base_url.trim();
+    if trimmed_base.is_empty() {
         return Err(ServerError::new(
             ServerFailure::NotFound,
-            "server request path must start with '/'",
+            "server base URL must not be empty",
         ));
     }
-    let mut url = Url::parse(base_url)
+    let mut url = Url::parse(trimmed_base)
         .map_err(|e| ServerError::new(ServerFailure::NotFound, format!("invalid base URL: {e}")))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
+    if (url.scheme() != "http" && url.scheme() != "https")
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(ServerError::new(
             ServerFailure::NotFound,
-            "unsupported server URL scheme",
+            "invalid server base URL",
         ));
     }
-    let combined = format!("{}{}", url.path().trim_end_matches('/'), path);
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err(ServerError::new(
+            ServerFailure::NotFound,
+            "server request path must start with a single '/'",
+        ));
+    }
+    if path
+        .chars()
+        .any(|c| matches!(c, '?' | '#' | '\\') || c.is_control())
+    {
+        return Err(ServerError::new(
+            ServerFailure::NotFound,
+            "server request path contains forbidden characters",
+        ));
+    }
+    for seg in path.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+        if seg == ".."
+            || decoded == ".."
+            || lower == "%2e%2e"
+            || lower == ".%2e"
+            || lower == "%2e."
+            || seg == "."
+            || decoded == "."
+        {
+            return Err(ServerError::new(
+                ServerFailure::NotFound,
+                "server request path must not contain traversal segments",
+            ));
+        }
+    }
+    let base_prefix = url.path().trim_end_matches('/').to_owned();
+    let combined = format!("{base_prefix}{path}");
     url.set_path(&combined);
+    let final_path = url.path();
+    let stays_under_prefix = if base_prefix.is_empty() {
+        final_path.starts_with('/')
+    } else {
+        final_path == base_prefix
+            || final_path
+                .strip_prefix(&base_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if !stays_under_prefix {
+        return Err(ServerError::new(
+            ServerFailure::NotFound,
+            "server request path escapes base URL prefix",
+        ));
+    }
     url.set_fragment(None);
     url.set_query(None);
     if !query.is_empty() {
@@ -889,4 +942,29 @@ pub fn scrub_url_tokens(input: &str) -> String {
         }
     }
     redact_sensitive(parsed.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_server_url_validates_base_and_rejects_traversal_and_injection() {
+        assert_eq!(
+            build_server_url("  https://srv.example/plex/  ", "/library/sections", &[("type", "1")]).unwrap(),
+            "https://srv.example/plex/library/sections?type=1"
+        );
+        assert!(build_server_url("", "/items", &[]).is_err());
+        assert!(build_server_url("ftp://srv.example", "/items", &[]).is_err());
+        assert!(build_server_url("http://user:pass@srv.example", "/items", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "items", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "//evil.example/x", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "/items?admin=1", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "/items#frag", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "/items\\evil", &[]).is_err());
+        assert!(build_server_url("http://srv.example", "/items\r\n", &[]).is_err());
+        assert!(build_server_url("http://srv.example/sub", "/../admin", &[]).is_err());
+        assert!(build_server_url("http://srv.example/sub", "/%2e%2e/admin", &[]).is_err());
+        assert!(build_server_url("http://srv.example/sub", "/./items", &[]).is_err());
+    }
 }

@@ -235,22 +235,73 @@ meson setup "${BUILD_ROOT}/libass" "${SRC_DIR}/libass" ${MESON_CROSS_ARGS[@]+"${
 ninja -C "${BUILD_ROOT}/libass" -j"${JOBS}" install
 
 # 5. Build MoltenVK (single-arch dylib shipped alongside libmpv.2.dylib via @rpath)
-#    Supply-chain note: ./fetchDependencies clones external repos pinned by MoltenVK v${MOLTENVK_VERSION}'s
-#    ExternalRevisions/*_repo_revision files without local fetch_tarball SHA-256 verification.
+#    All External dependencies are verified against ExternalRevisions/*_repo_revision and
+#    downloaded via fetch_tarball with pinned SHA-256 digests instead of running ./fetchDependencies.
+verify_moltenvk_revision() {
+  local mvk_dir="$1" name="$2" expected_rev="$3"
+  local rev_file="${mvk_dir}/ExternalRevisions/${name}_repo_revision"
+  if [[ ! -f "${rev_file}" ]]; then
+    echo "ERROR: MoltenVK revision file missing: ${rev_file}" >&2
+    return 1
+  fi
+  local actual_rev
+  actual_rev="$(tr -d '[:space:]' < "${rev_file}")"
+  if [[ "${actual_rev}" != "${expected_rev}" ]]; then
+    echo "ERROR: MoltenVK ${name} revision mismatch: ExternalRevisions has ${actual_rev}, pinned ${expected_rev}; refresh MOLTENVK_* pins." >&2
+    return 1
+  fi
+}
+
+stage_moltenvk_dep() {
+  local mvk_dir="$1" cache_dir="$2" name="$3" url="$4" sha256="$5" dest_rel="$6"
+  local archive
+  archive="$(fetch_tarball "MoltenVK-${name}" "${url}" "${sha256}" "${cache_dir}")"
+  extract_tarball "${archive}" "${mvk_dir}/${dest_rel}"
+}
+
+populate_moltenvk_external_deps() {
+  local mvk_dir="$1" cache_dir="$2"
+  verify_moltenvk_revision "${mvk_dir}" "cereal" "${MOLTENVK_CEREAL_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "Vulkan-Headers" "${MOLTENVK_VULKAN_HEADERS_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "SPIRV-Cross" "${MOLTENVK_SPIRV_CROSS_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "SPIRV-Tools" "${MOLTENVK_SPIRV_TOOLS_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "SPIRV-Headers" "${MOLTENVK_SPIRV_HEADERS_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "Vulkan-Tools" "${MOLTENVK_VULKAN_TOOLS_REV}"
+  verify_moltenvk_revision "${mvk_dir}" "Volk" "${MOLTENVK_VOLK_REV}"
+
+  rm -rf "${mvk_dir}/External"
+  mkdir -p "${mvk_dir}/External"
+
+  # Extract SPIRV-Tools before SPIRV-Headers because extract_tarball wipes its destination directory.
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "cereal" "${MOLTENVK_CEREAL_URL}" "${MOLTENVK_CEREAL_SHA256}" "External/cereal"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "Vulkan-Headers" "${MOLTENVK_VULKAN_HEADERS_URL}" "${MOLTENVK_VULKAN_HEADERS_SHA256}" "External/Vulkan-Headers"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "SPIRV-Cross" "${MOLTENVK_SPIRV_CROSS_URL}" "${MOLTENVK_SPIRV_CROSS_SHA256}" "External/SPIRV-Cross"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "SPIRV-Tools" "${MOLTENVK_SPIRV_TOOLS_URL}" "${MOLTENVK_SPIRV_TOOLS_SHA256}" "External/SPIRV-Tools"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "SPIRV-Headers" "${MOLTENVK_SPIRV_HEADERS_URL}" "${MOLTENVK_SPIRV_HEADERS_SHA256}" "External/SPIRV-Tools/external/spirv-headers"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "Vulkan-Tools" "${MOLTENVK_VULKAN_TOOLS_URL}" "${MOLTENVK_VULKAN_TOOLS_SHA256}" "External/Vulkan-Tools"
+  stage_moltenvk_dep "${mvk_dir}" "${cache_dir}" "Volk" "${MOLTENVK_VOLK_URL}" "${MOLTENVK_VOLK_SHA256}" "External/Volk"
+
+  unzip -q -o "${mvk_dir}/Templates/spirv-tools/build.zip" -d "${mvk_dir}/External/SPIRV-Tools"
+  rm -rf "${mvk_dir}/External/SPIRV-Tools/__MACOSX"
+
+  (
+    cd "${mvk_dir}"
+    xcodebuild -project ExternalDependencies.xcodeproj \
+      -scheme ExternalDependencies-macOS \
+      -destination "generic/platform=macOS" \
+      -configuration Release \
+      -derivedDataPath "${mvk_dir}/External/build" \
+      SKIP_PACKAGING=Y \
+      build
+    export PROJECT_DIR="." CONFIGURATION="Release" SKIP_PACKAGING=""
+    . "./Scripts/create_ext_lib_xcframeworks.sh"
+    . "./Scripts/package_ext_libs_finish.sh"
+  )
+}
+
 (
   cd "${SRC_DIR}/MoltenVK"
-  for attempt in 1 2 3; do
-    if ./fetchDependencies --macos; then
-      break
-    fi
-    if [[ "${attempt}" -eq 3 ]]; then
-      echo "ERROR: MoltenVK fetchDependencies failed after 3 attempts" >&2
-      exit 1
-    fi
-    echo "WARN: MoltenVK fetchDependencies attempt ${attempt} failed; cleaning External/ and retrying in 5s..." >&2
-    rm -rf External
-    sleep 5
-  done
+  populate_moltenvk_external_deps "${SRC_DIR}/MoltenVK" "${SRC_CACHE}"
   make macos
 )
 MVK_DYLIB="${SRC_DIR}/MoltenVK/Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"

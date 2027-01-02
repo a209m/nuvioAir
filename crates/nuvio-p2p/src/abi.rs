@@ -303,16 +303,25 @@ unsafe impl Sync for NuvioEngineLibrary {}
 
 impl NuvioEngineLibrary {
     /// Returns candidate paths in priority order:
-    /// 1. `NUVIO_P2P_ENGINE_PATH` env var
+    /// 1. `NUVIO_P2P_ENGINE_PATH` env var (debug/test builds only)
     /// 2. `<data_dir>/packs/nuvio_engine/<version>/<lib>`
     /// 3. executable directory (`current_exe().parent()`)
     pub fn candidate_paths(data_dir: Option<&Path>) -> Vec<PathBuf> {
+        Self::candidate_paths_inner(data_dir, cfg!(any(test, debug_assertions)))
+    }
+
+    pub(crate) fn candidate_paths_inner(
+        data_dir: Option<&Path>,
+        allow_env_override: bool,
+    ) -> Vec<PathBuf> {
         let Ok(filename) = library_filename_for_os(std::env::consts::OS) else {
             return Vec::new();
         };
         let mut out = Vec::new();
 
-        if let Ok(env_path) = std::env::var(ENGINE_PATH_ENV) {
+        if allow_env_override
+            && let Ok(env_path) = std::env::var(ENGINE_PATH_ENV)
+        {
             let trimmed = env_path.trim();
             if !trimmed.is_empty() {
                 out.push(PathBuf::from(trimmed));
@@ -924,11 +933,40 @@ fn path_to_cstring(path: &Path, field: &str) -> Result<CString, P2pError> {
 
 #[cfg(test)]
 mod tests {
-    use super::NuvioEngineHandle;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use super::{ENGINE_PATH_ENV, NuvioEngineHandle, NuvioEngineLibrary};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn engine_handle_is_send_and_sync_via_mutex() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<NuvioEngineHandle>();
+    }
+
+    #[test]
+    fn candidate_paths_inner_ignores_env_override_in_release_mode() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(ENGINE_PATH_ENV);
+        let injected = PathBuf::from("/custom/override/libnuvio_engine.so");
+        unsafe {
+            std::env::set_var(ENGINE_PATH_ENV, &injected);
+        }
+
+        let release = NuvioEngineLibrary::candidate_paths_inner(Some(Path::new("/data")), false);
+        let dev = NuvioEngineLibrary::candidate_paths_inner(Some(Path::new("/data")), true);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(ENGINE_PATH_ENV, v) },
+            None => unsafe { std::env::remove_var(ENGINE_PATH_ENV) },
+        }
+
+        assert!(
+            !release.contains(&injected),
+            "release candidate paths must ignore {ENGINE_PATH_ENV}"
+        );
+        assert_eq!(dev.first(), Some(&injected));
     }
 }

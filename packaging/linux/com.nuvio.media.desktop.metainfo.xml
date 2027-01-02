@@ -20,6 +20,7 @@
   <provides>
     <binary>nuvio-desktop-tauri</binary>
     <mediatype>x-scheme-handler/nuvio</mediatype>
+    <mediatype>x-scheme-handler/nuvioair</mediatype>
     <mediatype>x-scheme-handler/stremio</mediatype>
   </provides>
 

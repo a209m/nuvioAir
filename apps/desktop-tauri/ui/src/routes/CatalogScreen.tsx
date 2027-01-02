@@ -19,6 +19,7 @@ import {
   type MetaPreviewDto,
 } from "../core/discoveryIpc";
 import { IconBack } from "../core/icons";
+import { librarySourcesIpc } from "../core/librarySourcesIpc";
 import { router } from "../core/router";
 import styles from "./CatalogScreen.module.css";
 
@@ -38,6 +39,7 @@ export function CatalogScreen(props: {
   landscape?: boolean;
 }) {
   let reqSeq = 0;
+  let membershipSeq = 0;
   let alive = true;
   let loadMoreInFlight = false;
   let scrollSaveTimer = 0;
@@ -200,9 +202,22 @@ export function CatalogScreen(props: {
     }
   };
 
+  const refreshMembership = async () => {
+    const seq = ++membershipSeq;
+    try {
+      const res = await librarySourcesIpc.libraryGetState({ source_mode: "LOCAL" });
+      if (!alive || seq !== membershipSeq) return;
+      setLibrarySet(new Set(res.items.map((it) => stableMetaKey(it.type, it.id))));
+      setWatchedSet(new Set(res.watched_keys ?? []));
+    } catch {
+      // Non-fatal: catalog cards remain browsable without membership badges.
+    }
+  };
+
   createEffect(() => {
     void props.launchId;
     void openCatalog();
+    void refreshMembership();
   });
 
   createEffect(() => {
@@ -239,10 +254,16 @@ export function CatalogScreen(props: {
   onMount(() => {
     measureGrid();
 
+    const saveScroll = (launchId: number, offset: number) => {
+      void discoveryIpc.catalogSaveScroll(launchId, offset).catch(() => {});
+    };
+
     const onScroll = () => {
+      const activeLaunchId = props.launchId;
       if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
       scrollSaveTimer = window.setTimeout(() => {
-        void discoveryIpc.catalogSaveScroll(props.launchId, Math.round(window.scrollY));
+        if (!alive) return;
+        saveScroll(activeLaunchId, Math.round(window.scrollY));
       }, 180);
 
       const total = items().length;
@@ -264,7 +285,7 @@ export function CatalogScreen(props: {
     onCleanup(() => {
       alive = false;
       if (scrollSaveTimer) window.clearTimeout(scrollSaveTimer);
-      void discoveryIpc.catalogSaveScroll(props.launchId, Math.round(window.scrollY));
+      saveScroll(props.launchId, Math.round(window.scrollY));
       window.removeEventListener("resize", measureGrid);
       window.removeEventListener("scroll", onScroll);
     });

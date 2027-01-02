@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use nuvio_core::{build_ssrf_http_client, validate_url_for_ssrf};
+use nuvio_core::{build_ssrf_http_client, is_followable_redirect, validate_url_for_ssrf};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, HOST, LOCATION, RANGE};
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
@@ -337,7 +337,7 @@ impl RangeSource for HttpRangeSource {
                 }
             })?;
 
-            if response.status().is_redirection() {
+            if is_followable_redirect(response.status()) {
                 if hops >= MAX_REDIRECT_HOPS {
                     return Err(AutoSyncError::Core(nuvio_core::AppError::Network(
                         "range request exceeded max redirect hops".to_owned(),

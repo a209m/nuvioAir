@@ -33,6 +33,7 @@ import {
   tp,
 } from "../i18n.ts";
 import {
+  createChannelSubscription,
   createShellPrefsTracker,
   getRuntimeRamTierHint,
   isLowRamTier,
@@ -89,6 +90,7 @@ const {
   authDisplayLabel,
   clampMdbListPollIntervalSeconds,
   clampPollIntervalSeconds,
+  createPinSessionGuard,
   extractPolicyBool,
   formatDeviceLinkCode,
   formatLockoutRemaining,
@@ -119,6 +121,8 @@ const {
   BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
   calculateLiveAge,
   computeHexRelativeLuminance,
+  createScopedActionGuard,
+  createTtlLruCache,
   detailScrolledBackgroundAlpha,
   discoveryIpc,
   evalCriticallyDampedSpring,
@@ -139,13 +143,20 @@ const {
   setHoverPreviewMuted,
   subscribeHoverPreviewMuted,
 } = await import("../discoveryIpc.ts");
-const { librarySourcesIpc, resolveArtworkUrl } = await import("../librarySourcesIpc.ts");
+const {
+  librarySourcesIpc,
+  reduceDebridPollOutcome,
+  resolveArtworkUrl,
+} = await import("../librarySourcesIpc.ts");
 const {
   ALL_PLAYER_ACTION_TYPES,
+  applyArgbAlpha,
+  argbToCssColor,
   blitBgraToRgba,
   buildSkipIntervalKey,
   computeSkipPromptVisible,
   decodeTrailerFrameHeader,
+  extractArgbAlphaPct,
   formatPlayerTime,
   normalizeTrailerMode,
   resolveSubtitleFontUrl,
@@ -162,12 +173,14 @@ const {
 } = await import("../mediaEnginesIpc.ts");
 const {
   buildPartyInviteMessage,
+  createOptimisticPatchTracker,
   filterSettingsSearch,
   formatDriftBadge,
   formatPartyCode,
   isOwnPartyChatMessage,
   normalizePartyCode,
   resolveSettingsDestination,
+  restorePartyChatDraftOnError,
   SETTINGS_ROOTS,
   SETTINGS_SEARCH_INDEX,
   validatePartyChatMessage,
@@ -2055,9 +2068,19 @@ test("safeHttpsUrl permits only https links", () => {
     safeHttpsUrl("https://github.com/a209m/nuvioAir/releases/download/v0.1.6/app.exe"),
     "https://github.com/a209m/nuvioAir/releases/download/v0.1.6/app.exe",
   );
-  assert.equal(safeHttpsUrl("  HTTPS://example.com/a  "), "HTTPS://example.com/a");
+  assert.equal(safeHttpsUrl("  HTTPS://example.com/a  "), "https://example.com/a");
   assert.equal(safeHttpsUrl("http://example.com/app.exe"), null);
   assert.equal(safeHttpsUrl("javascript:alert(1)"), null);
+  assert.equal(safeHttpsUrl("https://user:pass@example.com/a"), null);
+  assert.equal(safeHttpsUrl("https://user@example.com/a"), null);
+  assert.equal(safeHttpsUrl("https://:pass@example.com/a"), null);
+  assert.equal(safeHttpsUrl("https://example.com/a\nb"), null);
+  assert.equal(safeHttpsUrl("https://example.com/a\tb"), null);
+  assert.equal(safeHttpsUrl("https://example.com/a\x00b"), null);
+  assert.equal(safeHttpsUrl("https://example.com/a\x7fb"), null);
+  assert.equal(safeHttpsUrl("https://example.com/a b"), null);
+  assert.equal(safeHttpsUrl("https://"), null);
+  assert.equal(safeHttpsUrl("https:///path"), null);
   assert.equal(safeHttpsUrl(""), null);
   assert.equal(safeHttpsUrl(null), null);
 });
@@ -2458,4 +2481,214 @@ test("formatStreamLaunchError hides cancellations, explains timeouts, and strips
     detail: "connection reset by peer",
     canRetry: true,
   });
+});
+
+test("createPinSessionGuard invalidates stale and disposed sessions (H-06)", () => {
+  const guard = createPinSessionGuard();
+  const s1 = guard.begin();
+  assert.equal(guard.isCurrent(s1), true);
+  const s2 = guard.begin();
+  assert.equal(guard.isCurrent(s1), false);
+  assert.equal(guard.isCurrent(s2), true);
+  guard.invalidate();
+  assert.equal(guard.isCurrent(s2), false);
+  const s3 = guard.begin();
+  assert.equal(guard.isCurrent(s3), true);
+  guard.dispose();
+  assert.equal(guard.isCurrent(s3), false);
+  const s4 = guard.begin();
+  assert.equal(guard.isCurrent(s4), false);
+});
+
+test("createChannelSubscription detaches on unsubscribe, handles void subId, and cleans up on error (M-35, L-12)", async () => {
+  const received: number[] = [];
+  const stopped: number[] = [];
+  let channelRef: { onmessage: (payload: number) => void } = { onmessage: () => {} };
+
+  const unsub = await createChannelSubscription(
+    () => {
+      channelRef = { onmessage: () => {} };
+      return channelRef;
+    },
+    async () => 42,
+    (val) => received.push(val),
+    async (id) => {
+      stopped.push(id);
+    },
+  );
+  channelRef.onmessage(1);
+  assert.deepEqual(received, [1]);
+  unsub();
+  unsub();
+  channelRef.onmessage(2);
+  assert.deepEqual(received, [1]);
+  assert.deepEqual(stopped, [42]);
+
+  const voidUnsub = await createChannelSubscription(
+    () => {
+      channelRef = { onmessage: () => {} };
+      return channelRef;
+    },
+    async () => undefined,
+    (val) => received.push(val),
+    async (id) => {
+      stopped.push(id);
+    },
+  );
+  voidUnsub();
+  channelRef.onmessage(3);
+  assert.deepEqual(received, [1]);
+  assert.deepEqual(stopped, [42]);
+
+  let failingChannel: { onmessage: (payload: number) => void } = { onmessage: () => {} };
+  await assert.rejects(
+    () =>
+      createChannelSubscription(
+        () => {
+          failingChannel = { onmessage: () => {} };
+          return failingChannel;
+        },
+        async () => {
+          throw new Error("subscribe failed");
+        },
+        (val) => received.push(val),
+      ),
+    /subscribe failed/,
+  );
+  failingChannel.onmessage(4);
+  assert.deepEqual(received, [1]);
+});
+
+test("createScopedActionGuard isolates action keys, loadSeq, alive, and prefix resets (M-38)", () => {
+  const guard = createScopedActionGuard();
+  const lib1 = guard.begin("library", 1);
+  const watch1 = guard.begin("watched", 1);
+  const ep1 = guard.begin("ep:series:1:1", 1);
+  assert.equal(guard.isCurrent("library", lib1, 1, true), true);
+  assert.equal(guard.isCurrent("watched", watch1, 1, true), true);
+  assert.equal(guard.isCurrent("ep:series:1:1", ep1, 1, true), true);
+
+  const lib2 = guard.begin("library", 1);
+  assert.equal(guard.isCurrent("library", lib1, 1, true), false);
+  assert.equal(guard.isCurrent("library", lib2, 1, true), true);
+  assert.equal(guard.isCurrent("watched", watch1, 1, true), true);
+  assert.equal(guard.isCurrent("library", lib2, 2, true), false);
+  assert.equal(guard.isCurrent("library", lib2, 1, false), false);
+
+  guard.resetPrefix("ep:");
+  assert.equal(guard.isCurrent("ep:series:1:1", ep1, 1, true), false);
+  assert.equal(guard.isCurrent("library", lib2, 1, true), true);
+
+  guard.reset();
+  assert.equal(guard.isCurrent("library", lib2, 1, true), false);
+});
+
+test("createOptimisticPatchTracker handles rollbacks and out-of-order responses (M-39)", () => {
+  type Sample = { a: number; b: string };
+  const tracker = createOptimisticPatchTracker<Sample>();
+
+  const init: Sample = { a: 1, b: "one" };
+  const s1 = tracker.begin(init, { a: 2 });
+  const cur1: Sample = { a: 2, b: "one" };
+  const rej1 = tracker.reject(cur1, init, s1);
+  assert.deepEqual(rej1.next, { a: 1, b: "one" });
+  assert.deepEqual(rej1.rolledBackKeys, ["a"]);
+
+  const sA = tracker.begin(init, { a: 10 });
+  const sB = tracker.begin({ a: 10, b: "one" }, { a: 20 });
+  const staleReject = tracker.reject({ a: 20, b: "one" }, init, sA);
+  assert.equal(staleReject.next.a, 20);
+  assert.deepEqual(staleReject.rolledBackKeys, []);
+  const latestReject = tracker.reject({ a: 20, b: "one" }, { a: 10, b: "one" }, sB);
+  assert.equal(latestReject.next.a, 1);
+  assert.deepEqual(latestReject.rolledBackKeys, ["a"]);
+
+  const sC = tracker.begin(init, { a: 5 });
+  const sD = tracker.begin({ a: 5, b: "one" }, { a: 9 });
+  const afterC = tracker.resolve({ a: 9, b: "one" }, sC, { a: 5, b: "one" });
+  assert.equal(afterC.a, 9);
+  const rejD = tracker.reject(afterC, { a: 5, b: "one" }, sD);
+  assert.equal(rejD.next.a, 5);
+  assert.deepEqual(rejD.rolledBackKeys, ["a"]);
+});
+
+test("reduceDebridPollOutcome handles authorized, null provider, terminal, and pending (M-41)", () => {
+  const provider = {
+    id: "rd",
+    display_name: "Real-Debrid",
+    short_name: "RD",
+    visible_in_ui: true,
+    auth_method: "DeviceCode" as const,
+    capabilities: [],
+    connected: true,
+    has_key: true,
+    secret_hint: null,
+    is_preferred: true,
+    account_label: null,
+    expires_at: null,
+  };
+  assert.deepEqual(
+    reduceDebridPollOutcome({ status: "authorized", provider, error_message: null }),
+    { kind: "authorized", provider },
+  );
+  assert.deepEqual(
+    reduceDebridPollOutcome({ status: "authorized", provider: null, error_message: null }),
+    { kind: "pending" },
+  );
+  assert.deepEqual(
+    reduceDebridPollOutcome({ status: "expired", provider: null, error_message: null }),
+    { kind: "terminal", message: "Device authorization expired." },
+  );
+  assert.deepEqual(
+    reduceDebridPollOutcome({ status: "failed", provider: null, error_message: "Denied" }),
+    { kind: "terminal", message: "Denied" },
+  );
+  assert.deepEqual(
+    reduceDebridPollOutcome({ status: "pending", provider: null, error_message: null }),
+    { kind: "pending" },
+  );
+});
+
+test("restorePartyChatDraftOnError preserves newer user text (M-45)", () => {
+  assert.equal(restorePartyChatDraftOnError("", "hello"), "hello");
+  assert.equal(restorePartyChatDraftOnError("typing", "hello"), "typing");
+});
+
+test("createTtlLruCache bounds capacity, evicts expired entries first, and refreshes LRU order (L-27)", () => {
+  const cache = createTtlLruCache<string>(2, 100);
+  cache.set("a", "1", 0);
+  cache.set("b", "2", 50);
+  assert.equal(cache.size(), 2);
+  // Accessing "a" refreshes its recency while still within TTL.
+  assert.equal(cache.get("a", 60), "1");
+  cache.set("c", "3", 70);
+  assert.equal(cache.get("b", 80), null);
+  assert.equal(cache.get("a", 80), "1");
+  assert.equal(cache.get("c", 80), "3");
+  // At t=120, "a" (storedAt=0) is expired and evicted before "c" (storedAt=70).
+  cache.set("d", "4", 120);
+  assert.equal(cache.get("a", 120), null);
+  assert.equal(cache.get("c", 120), "3");
+  assert.equal(cache.get("d", 120), "4");
+  cache.clear();
+  assert.equal(cache.size(), 0);
+});
+
+test("ARGB color helpers strictly validate 6/8-digit hex strings (L-28)", () => {
+  assert.equal(extractArgbAlphaPct("#80FF0000"), 50);
+  assert.equal(extractArgbAlphaPct("FF00AA"), 100);
+  assert.equal(extractArgbAlphaPct("00ZZ1122"), 100);
+  assert.equal(extractArgbAlphaPct("##80000000"), 100);
+
+  assert.equal(applyArgbAlpha("#FF112233", 50), "#80112233");
+  assert.equal(applyArgbAlpha("aabbcc", 100), "#FFAABBCC");
+  assert.equal(applyArgbAlpha("ZZZZZZZZ", 50), "#80FFFFFF");
+  assert.equal(applyArgbAlpha("12345z", 0), "#00FFFFFF");
+
+  assert.equal(argbToCssColor("#80FF00AA"), "rgba(255, 0, 170, 0.50)");
+  assert.equal(argbToCssColor("112233"), "#112233");
+  assert.equal(argbToCssColor("123456zz"), "#FFFFFF");
+  assert.equal(argbToCssColor("##112233"), "#FFFFFF");
+  assert.equal(argbToCssColor("#12345"), "#FFFFFF");
+  assert.equal(argbToCssColor(""), "#FFFFFF");
 });

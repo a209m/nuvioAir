@@ -166,6 +166,36 @@ export function isValidPin(pin: string): boolean {
   return /^\d{4}$/.test(pin);
 }
 
+export interface PinSessionGuard {
+  begin: () => number;
+  invalidate: () => number;
+  dispose: () => void;
+  isCurrent: (seq: number) => boolean;
+}
+
+/** Tracks async PIN verification/reset sessions so closed, switched, or unmounted modals ignore stale responses. */
+export function createPinSessionGuard(): PinSessionGuard {
+  let sessionSeq = 0;
+  let disposed = false;
+  return {
+    begin() {
+      sessionSeq += 1;
+      return sessionSeq;
+    },
+    invalidate() {
+      sessionSeq += 1;
+      return sessionSeq;
+    },
+    dispose() {
+      disposed = true;
+      sessionSeq += 1;
+    },
+    isCurrent(seq: number) {
+      return !disposed && seq === sessionSeq;
+    },
+  };
+}
+
 /** Computes remaining lockout seconds from `pin_locked_until` ISO string or numeric fallback. */
 export function getPinLockoutSeconds(
   pinLockedUntil: string | null | undefined,

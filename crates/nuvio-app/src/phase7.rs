@@ -90,6 +90,8 @@ pub struct AutoSyncRunRequest {
     pub media_url: String,
     pub subtitle_text: String,
     pub subtitle_format: String,
+    /// Kept for serde backwards-compatibility; IPC values are ignored in favor of
+    /// server-side derivation in `AppFacade::autosync_run`.
     #[serde(default)]
     pub allow_private_network: Option<bool>,
     #[serde(default)]
@@ -796,7 +798,7 @@ impl AppFacade {
 
         let stored = load_autosync_stored(&self.storage, self.active_profile_index());
         let use_audio = req.use_audio_sync.unwrap_or(stored.audio.fallback_enabled);
-        let allow_private = req.allow_private_network.unwrap_or(false);
+        let allow_private = self.derive_autosync_allow_private(media_url).await;
 
         let cancel = {
             let mut delay = self
@@ -943,6 +945,45 @@ impl AppFacade {
             retimed_text: None,
             reason: Some(container_reason),
         })
+    }
+
+    async fn derive_autosync_allow_private(&self, media_url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(media_url) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return false;
+        }
+        if self
+            .p2p_backend
+            .active_playback_stream_url()
+            .await
+            .as_deref()
+            .is_some_and(|u| u.trim() == media_url)
+        {
+            return true;
+        }
+        if let Some((active_url, _)) = self.usenet_sidecar.active_playback_context().await
+            && active_url.trim() == media_url
+        {
+            return true;
+        }
+        let target_origin = parsed.origin().ascii_serialization();
+        self.media_server_store
+            .list(self.active_profile_index())
+            .ok()
+            .is_some_and(|servers| {
+                servers.into_iter().any(|c| {
+                    c.enabled
+                        && url::Url::parse(c.address.trim())
+                            .ok()
+                            .is_some_and(|u| u.origin().ascii_serialization() == target_origin)
+                })
+            })
     }
 
     fn finalize_autosync_match(
@@ -1115,6 +1156,7 @@ impl AppFacade {
             max_bytes,
             min_spot_ms: MIN_SPOT_AUDIO_MS,
             audio_language: None,
+            allow_private_network: allow_private,
         };
 
         let spot_res = tokio::select! {
@@ -3698,5 +3740,72 @@ mod tests {
         assert_eq!(msgs.len(), 2);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn autosync_run_ignores_ipc_allow_private_network_for_unconfigured_loopback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let srv = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_ok() {
+                    accepted_srv.fetch_add(1, Ordering::Release);
+                }
+            }
+        });
+
+        let (_dir, _host, facade) = setup("autosync-ssrf");
+        let media_url = format!("http://{addr}/movie.mkv");
+        let subtitle_text = "1\n00:00:01,000 --> 00:00:03,000\nHello world\n".to_owned();
+
+        // With audio sync fallback disabled: returns skipped with SSRF error reason and 0 socket hits.
+        let res = facade
+            .autosync_run(AutoSyncRunRequest {
+                media_url: media_url.clone(),
+                subtitle_text: subtitle_text.clone(),
+                subtitle_format: "srt".to_owned(),
+                allow_private_network: Some(true),
+                use_audio_sync: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status, "skipped");
+        assert!(
+            res.reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("ssrf")
+                    || r.to_ascii_lowercase().contains("non-public")),
+            "expected SSRF block reason, got {:?}",
+            res.reason
+        );
+
+        // With audio sync fallback enabled: returns InvalidArgument error and 0 socket hits.
+        let err = facade
+            .autosync_run(AutoSyncRunRequest {
+                media_url,
+                subtitle_text,
+                subtitle_format: "srt".to_owned(),
+                allow_private_network: Some(true),
+                use_audio_sync: Some(true),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::InvalidArgument(_)),
+            "expected InvalidArgument from audio fallback SSRF gate, got {err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            0,
+            "autosync_run must ignore IPC allow_private_network and make 0 loopback connections"
+        );
+
+        srv.abort();
     }
 }

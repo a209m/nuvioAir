@@ -200,10 +200,16 @@ export function SubmitIntroModal(props: {
   const [endText, setEndText] = createSignal(formatMmSs(props.currentTimeSecs + 60));
   const [submitting, setSubmitting] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  let disposed = false;
+
+  onCleanup(() => {
+    disposed = true;
+  });
 
   const segmentIndex = (s: "intro" | "recap" | "outro") => (s === "intro" ? 0 : s === "recap" ? 1 : 2);
 
   const handleSubmit = async () => {
+    if (submitting()) return;
     setError(null);
     const startSec = parseMmSs(startText());
     const endSec = parseMmSs(endText());
@@ -229,13 +235,14 @@ export function SubmitIntroModal(props: {
         end_ms: Math.round(endSec * 1000),
         segment_type: segment(),
       });
+      if (disposed) return;
       props.onDispatch({ type: "submitIntroCommit" });
       props.onNotify(`Submitted ${segment()} timestamps`);
       props.onClose();
     } catch (err) {
-      setError(describePlayerError(err));
+      if (!disposed) setError(describePlayerError(err));
     } finally {
-      setSubmitting(false);
+      if (!disposed) setSubmitting(false);
     }
   };
 

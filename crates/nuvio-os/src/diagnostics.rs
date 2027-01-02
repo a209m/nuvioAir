@@ -598,4 +598,27 @@ mod tests {
             scrub_sensitive_text(r#"{"clear_keys":{"a":"b\\"},"visible":"ok"}"#);
         assert_eq!(scrubbed_obj, r#"{"clear_keys":[REDACTED],"visible":"ok"}"#);
     }
+
+    #[test]
+    fn scrubs_emby_authorization_profile_headers_and_apikey() {
+        let raw = concat!(
+            "X-Emby-Authorization: Bearer diag_emby_auth_1\n",
+            "X-Profile-Token: diag_prof_tok_2\n",
+            "X-Profile-Id: diag_prof_id_3\n",
+            "ApiKey: diag_apikey_4\n",
+            r#"{"x-emby-authorization":"diag_emby_json","x-profile-token":"diag_pt_json","x-profile-id":"diag_pi_json"}"#,
+        );
+        let cleaned = scrub_sensitive_text(raw);
+        for leak in [
+            "diag_emby_auth_1",
+            "diag_prof_tok_2",
+            "diag_prof_id_3",
+            "diag_apikey_4",
+            "diag_emby_json",
+            "diag_pt_json",
+            "diag_pi_json",
+        ] {
+            assert!(!cleaned.contains(leak), "leaked {leak} in: {cleaned}");
+        }
+    }
 }

@@ -472,9 +472,8 @@ impl TraktClient {
         &self,
         profile_id: i64,
     ) -> Result<TraktLastActivities, TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
         let url = format!("{}/sync/last_activities", self.config.base_url);
-        let (_, bytes) = self.get_with_permit(&url, &token).await?;
+        let (_, bytes) = self.get_with_permit_authed(profile_id, &url).await?;
         let raw: Value =
             serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))?;
         Ok(parse_last_activities(&raw))
@@ -508,7 +507,7 @@ impl TraktClient {
 
     /// Runs `last_activities`-driven delta sync with split watched/playback persistence.
     pub async fn delta_sync(&self, profile_id: i64) -> Result<TraktSyncResult, TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
+        let _ = self.require_access_token(profile_id).await?;
         let activities = self.fetch_last_activities(profile_id).await?;
         let mut watched = self.load_watched_snapshot(profile_id).await?.unwrap_or_default();
         let mut playback = self.load_playback_snapshot(profile_id).await?.unwrap_or_default();
@@ -528,18 +527,18 @@ impl TraktClient {
         let mut watched_dirty = prev_ref.is_none();
         if activities.movies_watched_changed(prev_ref) {
             watched.movies = self
-                .fetch_paged_values("/sync/watched/movies", TRAKT_WATCHED_PAGE_LIMIT, Some("extended=full"), &token)
+                .fetch_paged_values_authed(profile_id, "/sync/watched/movies", TRAKT_WATCHED_PAGE_LIMIT, Some("extended=full"))
                 .await?;
             res.fetched_watched_movies = true;
             watched_dirty = true;
         }
         if activities.episodes_watched_changed(prev_ref) {
             watched.shows = self
-                .fetch_paged_values(
+                .fetch_paged_values_authed(
+                    profile_id,
                     "/sync/watched/shows",
                     TRAKT_WATCHED_PAGE_LIMIT,
                     Some("extended=full,progress"),
-                    &token,
                 )
                 .await?;
             res.fetched_watched_shows = true;
@@ -547,7 +546,7 @@ impl TraktClient {
         }
         if activities.dropped_changed(prev_ref) {
             watched.dropped_shows = self
-                .fetch_paged_values("/users/hidden/dropped", TRAKT_WATCHED_PAGE_LIMIT, Some("type=show"), &token)
+                .fetch_paged_values_authed(profile_id, "/users/hidden/dropped", TRAKT_WATCHED_PAGE_LIMIT, Some("type=show"))
                 .await?;
             res.fetched_dropped = true;
             watched_dirty = true;
@@ -557,7 +556,7 @@ impl TraktClient {
             for kind in ["movies", "shows", "episodes"] {
                 let path = format!("/sync/ratings/{kind}");
                 ratings.extend(
-                    self.fetch_paged_values(&path, TRAKT_WATCHED_PAGE_LIMIT, None, &token)
+                    self.fetch_paged_values_authed(profile_id, &path, TRAKT_WATCHED_PAGE_LIMIT, None)
                         .await?,
                 );
             }
@@ -579,7 +578,7 @@ impl TraktClient {
             for kind in ["movies", "episodes"] {
                 let path = format!("/sync/playback/{kind}");
                 items.extend(
-                    self.fetch_paged_values(&path, TRAKT_WATCHED_PAGE_LIMIT, None, &token)
+                    self.fetch_paged_values_authed(profile_id, &path, TRAKT_WATCHED_PAGE_LIMIT, None)
                         .await?,
                 );
             }
@@ -603,9 +602,8 @@ impl TraktClient {
         profile_id: i64,
         media_type: &str,
     ) -> Result<Vec<Value>, TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
         let path = format!("/users/me/watchlist/{media_type}/rank");
-        self.fetch_paged_values(&path, TRAKT_LIST_PAGE_LIMIT, Some("extended=full,images"), &token)
+        self.fetch_paged_values_authed(profile_id, &path, TRAKT_LIST_PAGE_LIMIT, Some("extended=full,images"))
             .await
     }
 
@@ -626,7 +624,7 @@ impl TraktClient {
                 "invalid Trakt media type or identifier".to_owned(),
             ));
         }
-        let token = self.require_access_token(profile_id).await?;
+        let _token = self.require_access_token(profile_id).await?;
         let mut parsed = url::Url::parse(&self.config.base_url)
             .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
         {
@@ -644,7 +642,7 @@ impl TraktClient {
             pairs.append_pair("page", &page.to_string());
             pairs.append_pair("limit", &limit.to_string());
         }
-        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
+        let (_, bytes) = self.get_with_permit_authed(profile_id, parsed.as_str()).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -663,7 +661,6 @@ impl TraktClient {
                 "invalid Trakt media type or identifier".to_owned(),
             ));
         }
-        let token = self.require_access_token(profile_id).await?;
         let mut parsed = url::Url::parse(&self.config.base_url)
             .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
         {
@@ -678,7 +675,7 @@ impl TraktClient {
         parsed
             .query_pairs_mut()
             .append_pair("extended", "full,images");
-        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
+        let (_, bytes) = self.get_with_permit_authed(profile_id, parsed.as_str()).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -692,7 +689,6 @@ impl TraktClient {
         sort_by: Option<&str>,
         sort_how: Option<&str>,
     ) -> Result<Vec<Value>, TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
         let mut parsed = url::Url::parse(&self.config.base_url)
             .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
         {
@@ -716,7 +712,7 @@ impl TraktClient {
                 pairs.append_pair("sort_how", sh);
             }
         }
-        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
+        let (_, bytes) = self.get_with_permit_authed(profile_id, parsed.as_str()).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -725,7 +721,6 @@ impl TraktClient {
         profile_id: i64,
         id: &str,
     ) -> Result<Vec<TraktSeason>, TrackerError> {
-        let token = self.require_access_token(profile_id).await?;
         let mut parsed = url::Url::parse(&self.config.base_url)
             .map_err(|e| TrackerError::InvalidInput(format!("invalid Trakt base URL: {e}")))?;
         {
@@ -739,7 +734,7 @@ impl TraktClient {
         parsed
             .query_pairs_mut()
             .append_pair("extended", "full,episodes");
-        let (_, bytes) = self.get_with_permit(parsed.as_str(), &token).await?;
+        let (_, bytes) = self.get_with_permit_authed(profile_id, parsed.as_str()).await?;
         serde_json::from_slice(&bytes).map_err(|e| TrackerError::Decode(e.to_string()))
     }
 
@@ -864,7 +859,7 @@ impl TraktClient {
             return Ok(ScrobbleOutcome::skipped("above_completion_bar_on_start"));
         }
 
-        let token = self.require_access_token(profile_id).await?;
+        let mut token = self.require_access_token(profile_id).await?;
         let item_key = event.item.item_key();
         let now = (self.clock)();
         let completes_playback =
@@ -893,15 +888,17 @@ impl TraktClient {
 
         let url = format!("{}/scrobble/{}", self.config.base_url, action.wire_value());
         let body = build_trakt_scrobble_body(&event.item, progress, &self.config.app_version);
-        let attempts = if action == ScrobbleAction::Stop {
+        let max_attempts = if action == ScrobbleAction::Stop {
             MAX_STOP_RETRIES + 1
         } else {
             1
         };
 
-        let mut soft_success = false;
-        let mut server_action = None;
-        for attempt in 1..=attempts {
+        let soft_success;
+        let server_action;
+        let mut attempt = 1usize;
+        let mut refreshed_on_401 = false;
+        loop {
             let resp = self
                 .http
                 .post(&url)
@@ -915,11 +912,12 @@ impl TraktClient {
             let resp = match resp {
                 Ok(r) => r,
                 Err(e) => {
-                    if attempt < attempts {
+                    if attempt < max_attempts {
                         tokio::time::sleep(Duration::from_millis(
                             self.stop_retry_base_ms.saturating_mul(attempt as u64),
                         ))
                         .await;
+                        attempt += 1;
                         continue;
                     }
                     return Err(TrackerError::Network(e.to_string()));
@@ -928,6 +926,11 @@ impl TraktClient {
             let status = resp.status();
             let bytes = read_bounded_bytes(resp, TRACKER_RESPONSE_MAX_BYTES).await?;
             if status == StatusCode::UNAUTHORIZED {
+                if !refreshed_on_401 {
+                    token = self.refresh_after_unauthorized(profile_id, &token).await?;
+                    refreshed_on_401 = true;
+                    continue;
+                }
                 return Err(TrackerError::Unauthorized);
             }
             if status.is_success() || (status == StatusCode::CONFLICT && action == ScrobbleAction::Stop) {
@@ -937,13 +940,14 @@ impl TraktClient {
                     .and_then(|v| v.get("action").and_then(Value::as_str).map(str::to_owned));
                 break;
             }
-            if status.is_server_error() && attempt < attempts {
+            if status.is_server_error() && attempt < max_attempts {
                 let delay_ms = if matches!(status.as_u16(), 502..=504) {
                     self.stop_retry_base_ms.max(1).saturating_mul(3)
                 } else {
                     self.stop_retry_base_ms.saturating_mul(attempt as u64)
                 };
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                attempt += 1;
                 continue;
             }
             return Err(TrackerError::Http {
@@ -990,7 +994,68 @@ impl TraktClient {
         if tokens.access_token.trim().is_empty() {
             return Err(TrackerError::NotAuthenticated);
         }
+        let now_secs = ((self.clock)() / 1_000).max(0) as u64;
+        if tokens.expires_in > 0
+            && !tokens.refresh_token.trim().is_empty()
+            && tokens.needs_refresh(now_secs)
+        {
+            return Ok(self.refresh_token(profile_id).await?.access_token);
+        }
         Ok(tokens.access_token)
+    }
+
+    async fn refresh_after_unauthorized(
+        &self,
+        profile_id: i64,
+        failed_token: &str,
+    ) -> Result<String, TrackerError> {
+        let current = self
+            .load_tokens(profile_id)
+            .await?
+            .ok_or(TrackerError::Unauthorized)?;
+        if !current.access_token.trim().is_empty() && current.access_token != failed_token {
+            return Ok(current.access_token);
+        }
+        if current.refresh_token.trim().is_empty() {
+            return Err(TrackerError::Unauthorized);
+        }
+        Ok(self.refresh_token(profile_id).await?.access_token)
+    }
+
+    async fn get_with_permit_authed(
+        &self,
+        profile_id: i64,
+        url: &str,
+    ) -> Result<(Option<usize>, Vec<u8>), TrackerError> {
+        let token = self.require_access_token(profile_id).await?;
+        match self.get_with_permit(url, &token).await {
+            Err(TrackerError::Unauthorized) => {
+                let refreshed = self.refresh_after_unauthorized(profile_id, &token).await?;
+                self.get_with_permit(url, &refreshed).await
+            }
+            other => other,
+        }
+    }
+
+    async fn fetch_paged_values_authed(
+        &self,
+        profile_id: i64,
+        path: &str,
+        limit: usize,
+        extra_query: Option<&str>,
+    ) -> Result<Vec<Value>, TrackerError> {
+        let token = self.require_access_token(profile_id).await?;
+        match self
+            .fetch_paged_values(path, limit, extra_query, &token)
+            .await
+        {
+            Err(TrackerError::Unauthorized) => {
+                let refreshed = self.refresh_after_unauthorized(profile_id, &token).await?;
+                self.fetch_paged_values(path, limit, extra_query, &refreshed)
+                    .await
+            }
+            other => other,
+        }
     }
 
     fn page_url(&self, path: &str, limit: usize, extra_query: Option<&str>, page: usize) -> String {

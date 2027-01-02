@@ -5,14 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
 use nuvio_core::AppError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use crate::models::{AddonStreamGroup, StreamBadge, StreamItem};
 
@@ -498,7 +498,21 @@ impl StreamBadgeMatcher {
     pub fn match_key(stream: &StreamItem) -> String {
         candidate_sources(stream)
             .into_iter()
-            .map(|opt| opt.unwrap_or_default())
+            .map(|opt| match opt {
+                None => "N".to_owned(),
+                Some(s) => {
+                    let mut out = String::with_capacity(s.len() + 1);
+                    out.push('S');
+                    for ch in s.chars() {
+                        match ch {
+                            '\u{0002}' => out.push_str("\u{0002}2"),
+                            '\u{0001}' => out.push_str("\u{0002}1"),
+                            other => out.push(other),
+                        }
+                    }
+                    out
+                }
+            })
             .collect::<Vec<_>>()
             .join(MATCH_KEY_SEPARATOR)
     }
@@ -773,9 +787,34 @@ pub fn with_badges(stream: &StreamItem, new_badges: &[StreamBadge]) -> StreamIte
 pub struct DeferredStreamBadges {
     presentation: Arc<StreamBadgePresentation>,
     rules: StreamBadgeRules,
-    pending: Arc<Mutex<Vec<(String, StreamItem)>>>,
+    pending: Arc<Mutex<Vec<([u8; 32], String, StreamItem)>>>,
     paused: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    next_batch_id: AtomicU64,
+    flush_handles: Arc<Mutex<HashMap<u64, Vec<AbortHandle>>>>,
+}
+
+impl Drop for DeferredStreamBadges {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
+
+struct FlushBatchGuard {
+    batch_id: u64,
+    flush_handles: Arc<Mutex<HashMap<u64, Vec<AbortHandle>>>>,
+}
+
+impl Drop for FlushBatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.flush_handles.lock()
+            && let Some(handles) = map.remove(&self.batch_id)
+        {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl DeferredStreamBadges {
@@ -788,6 +827,8 @@ impl DeferredStreamBadges {
             pending: Arc::new(Mutex::new(Vec::new())),
             paused: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
+            next_batch_id: AtomicU64::new(0),
+            flush_handles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -823,7 +864,7 @@ impl DeferredStreamBadges {
                 match badges {
                     Some(b) => with_badges(stream, &b),
                     None => {
-                        newly_queued.push((key, stream.clone()));
+                        newly_queued.push((hash, key, stream.clone()));
                         stream.clone()
                     }
                 }
@@ -833,9 +874,9 @@ impl DeferredStreamBadges {
         if !newly_queued.is_empty()
             && let Ok(mut queue) = self.pending.lock()
         {
-            for (k, s) in newly_queued {
-                if !queue.iter().any(|(existing, _)| existing == &k) {
-                    queue.push((k, s));
+            for (h, k, s) in newly_queued {
+                if !queue.iter().any(|(existing_hash, _, _)| existing_hash == &h) {
+                    queue.push((h, k, s));
                 }
             }
         }
@@ -856,6 +897,13 @@ impl DeferredStreamBadges {
         {
             handle.abort();
         }
+        if let Ok(mut batches) = self.flush_handles.lock() {
+            for (_, handles) in batches.drain() {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+        }
     }
 
     pub fn cancel(&self) {
@@ -870,7 +918,7 @@ impl DeferredStreamBadges {
         if self.paused.load(Ordering::SeqCst) {
             return HashMap::new();
         }
-        let batch: Vec<(String, StreamItem)> = {
+        let batch: Vec<([u8; 32], String, StreamItem)> = {
             let Ok(mut queue) = self.pending.lock() else {
                 return HashMap::new();
             };
@@ -880,21 +928,34 @@ impl DeferredStreamBadges {
         if batch.is_empty() {
             return HashMap::new();
         }
-        let mut out = HashMap::new();
-        let mut handles = Vec::with_capacity(batch.len());
-        for (key, stream) in batch {
+        let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
+        let _cleanup = FlushBatchGuard {
+            batch_id,
+            flush_handles: Arc::clone(&self.flush_handles),
+        };
+        let mut join_set = JoinSet::new();
+        let mut spawned_handles = Vec::with_capacity(batch.len());
+        for (hash, key, stream) in batch {
             let pres = Arc::clone(&self.presentation);
             let rules = self.rules.clone();
-            handles.push(tokio::spawn(async move {
-                let hash = StreamBadgeMatcher::match_key_hash(&stream);
+            let abort_handle = join_set.spawn(async move {
                 let badges = pres
                     .cached_badges_by_hash(hash, &rules)
                     .unwrap_or_else(|| pres.match_and_cache_by_hash(&stream, hash, &rules));
                 (key, badges)
-            }));
+            });
+            spawned_handles.push(abort_handle);
         }
-        for handle in handles {
-            if let Ok((k, badges)) = handle.await
+        if let Ok(mut map) = self.flush_handles.lock() {
+            map.insert(batch_id, spawned_handles);
+        }
+        if self.paused.load(Ordering::SeqCst) {
+            join_set.abort_all();
+            return HashMap::new();
+        }
+        let mut out = HashMap::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((k, badges)) = res
                 && !badges.is_empty()
             {
                 out.insert(k, badges);
@@ -924,7 +985,7 @@ impl DeferredStreamBadges {
                 if paused.load(Ordering::SeqCst) {
                     break;
                 }
-                let batch: Vec<(String, StreamItem)> = {
+                let batch: Vec<([u8; 32], String, StreamItem)> = {
                     let Ok(mut q) = pending.lock() else {
                         break;
                     };
@@ -935,8 +996,7 @@ impl DeferredStreamBadges {
                     q.drain(..take).collect()
                 };
                 let mut found = HashMap::new();
-                for (k, s) in batch {
-                    let hash = StreamBadgeMatcher::match_key_hash(&s);
+                for (hash, k, s) in batch {
                     let badges = pres
                         .cached_badges_by_hash(hash, &rules)
                         .unwrap_or_else(|| pres.match_and_cache_by_hash(&s, hash, &rules));
@@ -977,7 +1037,7 @@ mod tests {
         let mut sep2 = StreamItem::minimal("Addon", "addon:a");
         sep2.name = Some("a".to_owned());
         sep2.title = Some(format!("b{MATCH_KEY_SEPARATOR}c"));
-        assert_eq!(
+        assert_ne!(
             StreamBadgeMatcher::match_key(&sep1),
             StreamBadgeMatcher::match_key(&sep2)
         );
@@ -986,10 +1046,23 @@ mod tests {
             StreamBadgeMatcher::match_key_hash(&sep2)
         );
 
+        let mut esc1 = StreamItem::minimal("Addon", "addon:a");
+        esc1.name = Some("a\u{0002}1b".to_owned());
+        let mut esc2 = StreamItem::minimal("Addon", "addon:a");
+        esc2.name = Some("a\u{0001}b".to_owned());
+        assert_ne!(
+            StreamBadgeMatcher::match_key(&esc1),
+            StreamBadgeMatcher::match_key(&esc2)
+        );
+
         let mut none_name = StreamItem::minimal("Addon", "addon:a");
         none_name.name = None;
         let mut empty_name = StreamItem::minimal("Addon", "addon:a");
         empty_name.name = Some(String::new());
+        assert_ne!(
+            StreamBadgeMatcher::match_key(&none_name),
+            StreamBadgeMatcher::match_key(&empty_name)
+        );
         assert_ne!(
             StreamBadgeMatcher::match_key_hash(&none_name),
             StreamBadgeMatcher::match_key_hash(&empty_name)
@@ -1026,18 +1099,17 @@ mod tests {
         assert_eq!(pres.cached_badges(&key, &rules).unwrap()[0].name, "REMUX");
         assert_eq!(pres.cache_len(), 1);
 
-        // Colliding string keys must fail closed in cached_badges() while staying distinct by hash.
+        // Colliding custom alias keys must fail closed in cached_badges() while staying distinct by hash.
         let mut sep1 = StreamItem::minimal("Addon", "addon:a");
         sep1.name = Some(format!("a{MATCH_KEY_SEPARATOR}b"));
         sep1.title = Some("c".to_owned());
         let mut sep2 = StreamItem::minimal("Addon", "addon:a");
         sep2.name = Some("a".to_owned());
         sep2.title = Some(format!("b{MATCH_KEY_SEPARATOR}c"));
-        let shared_key = StreamBadgeMatcher::match_key(&sep1);
-        assert_eq!(shared_key, StreamBadgeMatcher::match_key(&sep2));
-        pres.match_and_cache(&sep1, &shared_key, &rules);
-        pres.match_and_cache(&sep2, &shared_key, &rules);
-        assert!(pres.cached_badges(&shared_key, &rules).is_none());
+        let shared_key = "explicit-colliding-alias";
+        pres.match_and_cache(&sep1, shared_key, &rules);
+        pres.match_and_cache(&sep2, shared_key, &rules);
+        assert!(pres.cached_badges(shared_key, &rules).is_none());
         assert!(pres.cached_badges_by_hash(StreamBadgeMatcher::match_key_hash(&sep1), &rules).is_some());
         assert!(pres.cached_badges_by_hash(StreamBadgeMatcher::match_key_hash(&sep2), &rules).is_some());
 
@@ -1045,5 +1117,31 @@ mod tests {
         assert_eq!(pres.cache_len(), 0);
         assert!(pres.cached_badges_by_hash(hash, &rules).is_none());
         assert!(pres.cached_badges(&key, &rules).is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_badges_dedups_by_hash_and_aborts_flush_tasks_on_pause_cancel_and_drop() {
+        let rules = StreamBadgeRules::default().upsert(builtin_badge_packs().remove(0), true);
+        let pres = Arc::new(StreamBadgePresentation::new());
+        let mut s = StreamItem::minimal("Addon", "addon:a");
+        s.name = Some("Movie.2160p.REMUX.mkv".to_owned());
+        let group = AddonStreamGroup {
+            addon_name: "Addon".to_owned(),
+            addon_id: "addon:a".to_owned(),
+            streams: vec![s.clone(), s],
+            is_loading: false,
+            error: None,
+        };
+        let deferred = DeferredStreamBadges::new(Arc::clone(&pres), rules);
+        let _ = deferred.present(&group, |_| false);
+        assert_eq!(deferred.pending_len(), 1);
+        let out = deferred.flush_next_batch().await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(deferred.pending_len(), 0);
+        assert!(deferred.flush_handles.lock().unwrap().is_empty());
+
+        deferred.cancel();
+        assert_eq!(deferred.pending_len(), 0);
+        drop(deferred);
     }
 }

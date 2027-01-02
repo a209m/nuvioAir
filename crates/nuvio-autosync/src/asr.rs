@@ -240,12 +240,8 @@ impl AsrBackend for SherpaSubprocessBackend {
             return Ok(Vec::new());
         }
         tokio::fs::create_dir_all(&self.temp_dir).await?;
-        let wav_path = self.temp_dir.join(format!(
-            "nuvio_asr_{}_{segment_id}.wav",
-            std::process::id()
-        ));
+        let wav_path = create_and_write_unique_wav(&self.temp_dir, segment_id, samples_16k_mono)?;
         let wav_guard = TempWavGuard(wav_path.clone());
-        write_wav_16k_mono_pcm16(&wav_path, samples_16k_mono).await?;
 
         let mut cmd = Command::new(&self.runner_binary);
         cmd.args(self.build_command_args(&wav_path))
@@ -363,7 +359,51 @@ pub fn merge_asr_tokens(tokens: &[String], timestamps: &[f64]) -> Vec<(f64, Stri
     words
 }
 
-async fn write_wav_16k_mono_pcm16(path: &std::path::Path, samples: &[f32]) -> Result<(), AutoSyncError> {
+fn create_and_write_unique_wav(
+    temp_dir: &std::path::Path,
+    segment_id: usize,
+    samples: &[f32],
+) -> Result<PathBuf, AutoSyncError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static ASR_WAV_NONCE: AtomicU64 = AtomicU64::new(0);
+    let buf = encode_wav_16k_mono_pcm16(samples)?;
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = ASR_WAV_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = temp_dir.join(format!("nuvio_asr_{pid}_{nanos}_{seq}_{segment_id}.wav"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(&buf).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(AutoSyncError::Io(err));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AutoSyncError::Io(e)),
+        }
+    }
+    Err(AutoSyncError::Asr(
+        "failed to allocate unique temp WAV file".to_owned(),
+    ))
+}
+
+fn encode_wav_16k_mono_pcm16(samples: &[f32]) -> Result<Vec<u8>, AutoSyncError> {
     let byte_len = samples
         .len()
         .checked_mul(2)
@@ -393,8 +433,7 @@ async fn write_wav_16k_mono_pcm16(path: &std::path::Path, samples: &[f32]) -> Re
         let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
         buf.extend_from_slice(&q.to_le_bytes());
     }
-    tokio::fs::write(path, buf).await?;
-    Ok(())
+    Ok(buf)
 }
 
 /// Result of aligning ASR word timestamps against a subtitle file.
@@ -835,7 +874,20 @@ impl SubtitleBridge {
             return None;
         }
         let end_ms = *reference.ends_ms.iter().max()?;
-        let frames = (end_ms as f64 / crate::audio_sync::FRAME_DURATION_MS) as usize + 1;
+        if end_ms <= 0 {
+            return None;
+        }
+        let frame_f64 = end_ms as f64 / crate::audio_sync::FRAME_DURATION_MS;
+        if !frame_f64.is_finite()
+            || frame_f64 < 0.0
+            || frame_f64 >= crate::audio_sync::MAX_TIMELINE_FRAMES as f64
+        {
+            return None;
+        }
+        let frames = frame_f64 as usize + 1;
+        if frames > crate::audio_sync::MAX_TIMELINE_FRAMES {
+            return None;
+        }
         let mut coverage = vec![0.0f32; frames];
         reference.render_into_f32(&mut coverage, 0, 1.0);
         let seg = crate::audio_sync::SpeechSegment {
@@ -947,22 +999,32 @@ mod tests {
             num_threads: 1,
             timeout: Duration::from_secs(30),
         };
-        let wav_path = dir.join(format!("nuvio_asr_{}_77.wav", std::process::id()));
+        let prefix = format!("nuvio_asr_{}_", std::process::id());
+        let suffix = "_77.wav";
+        let find_wav = || -> Option<PathBuf> {
+            std::fs::read_dir(&dir).ok()?.flatten().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(&prefix) && name.ends_with(suffix)).then(|| e.path())
+            })
+        };
 
         let samples = vec![0.1f32; 1600];
         let mut fut = Box::pin(backend.transcribe(&samples, 77, 0.0));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        tokio::select! {
+        let wav_path = tokio::select! {
             res = &mut fut => panic!("wait runner exited unexpectedly: {res:?}"),
-            _ = async {
-                while !wav_path.exists() {
+            found = async {
+                loop {
+                    if let Some(p) = find_wav() {
+                        return p;
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         panic!("temp wav file was never created before deadline");
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            } => {}
-        }
+            } => found,
+        };
         assert!(wav_path.exists());
         drop(fut);
         assert!(
@@ -995,7 +1057,6 @@ mod tests {
             num_threads: 1,
             timeout: Duration::from_millis(150),
         };
-        let wav_path = dir.join(format!("nuvio_asr_{}_88.wav", std::process::id()));
         let samples = vec![0.1f32; 1600];
         let err = backend
             .transcribe(&samples, 88, 0.0)
@@ -1005,9 +1066,97 @@ mod tests {
             matches!(err, AutoSyncError::Timeout(_)),
             "expected Timeout error, got {err:?}"
         );
+        let prefix = format!("nuvio_asr_{}_", std::process::id());
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&prefix) && name.ends_with("_88.wav")
+            })
+            .collect();
         assert!(
-            !wav_path.exists(),
-            "temp wav must be removed after killing timed-out child"
+            leftover.is_empty(),
+            "temp wav must be removed after killing timed-out child: {leftover:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_transcribe_same_segment_id_uses_distinct_temp_wavs() {
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio_asr_concurrent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (runner_binary, stop_file) = make_wait_runner(&dir);
+        let _cleanup = StopDirGuard {
+            stop_file,
+            dir: dir.clone(),
+        };
+
+        let backend = SherpaSubprocessBackend {
+            runner_binary,
+            encoder_path: dir.join("enc"),
+            decoder_path: dir.join("dec"),
+            joiner_path: dir.join("join"),
+            tokens_path: dir.join("tok"),
+            temp_dir: dir.clone(),
+            num_threads: 1,
+            timeout: Duration::from_secs(30),
+        };
+        let prefix = format!("nuvio_asr_{}_", std::process::id());
+        let count_wavs = || -> Vec<PathBuf> {
+            std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    (name.starts_with(&prefix) && name.ends_with("_42.wav")).then(|| e.path())
+                })
+                .collect()
+        };
+
+        let samples = vec![0.2f32; 800];
+        let mut f1 = Box::pin(backend.transcribe(&samples, 42, 0.0));
+        let mut f2 = Box::pin(backend.transcribe(&samples, 42, 0.0));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::select! {
+            r = &mut f1 => panic!("f1 exited early: {r:?}"),
+            r = &mut f2 => panic!("f2 exited early: {r:?}"),
+            wavs = async {
+                loop {
+                    let found = count_wavs();
+                    if found.len() == 2 {
+                        return found;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!("expected 2 distinct wav files, saw {}", found.len());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {
+                assert_ne!(wavs[0], wavs[1]);
+            }
+        }
+        drop(f1);
+        drop(f2);
+        assert!(count_wavs().is_empty());
+    }
+
+    #[test]
+    fn subtitle_bridge_rejects_non_positive_and_extreme_end_ms() {
+        for bad_end in [i64::MIN, -5, 0, i64::MAX] {
+            let track = SubtitleSpeechTrack {
+                starts_ms: vec![0],
+                ends_ms: vec![bad_end],
+            };
+            assert!(
+                SubtitleBridge::align(&track, &track).is_none(),
+                "must reject end_ms={bad_end}"
+            );
+        }
     }
 }

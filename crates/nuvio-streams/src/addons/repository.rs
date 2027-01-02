@@ -236,6 +236,31 @@ impl AddonRepository {
         })
     }
 
+    fn matching_stored_urls(
+        &self,
+        profile_index: i64,
+        raw_url: &str,
+        normalized_url: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let raw_trimmed = raw_url.trim();
+        let stored = self.storage.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT manifest_url FROM addons WHERE profile_index = ?1")?;
+            let rows = stmt
+                .query_map([profile_index], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(stored
+            .into_iter()
+            .filter(|u| {
+                u == raw_trimmed
+                    || u == normalized_url
+                    || normalize_manifest_url(u).ok().as_deref() == Some(normalized_url)
+            })
+            .collect())
+    }
+
     /// Installs an addon by URL. Returns `TrackingConsentRequired` if it declares `player`/`library`.
     pub async fn add(
         &self,
@@ -244,8 +269,10 @@ impl AddonRepository {
     ) -> Result<AddAddonResult, AppError> {
         self.ensure_writable(profile_index)?;
         let manifest_url = normalize_manifest_url(raw_manifest_url)?;
-        let existing = self.list(profile_index)?;
-        if existing.iter().any(|a| a.manifest_url == manifest_url) {
+        if !self
+            .matching_stored_urls(profile_index, raw_manifest_url, &manifest_url)?
+            .is_empty()
+        {
             return Err(AppError::InvalidArgument(format!(
                 "addon already installed: {manifest_url}"
             )));
@@ -308,14 +335,27 @@ impl AddonRepository {
     pub fn remove(&self, profile_index: i64, manifest_url: &str) -> Result<bool, AppError> {
         self.ensure_writable(profile_index)?;
         let normalized = normalize_manifest_url(manifest_url)?;
+        let matched = self.matching_stored_urls(profile_index, manifest_url, &normalized)?;
         self.consent.revoke_consent(profile_index, &normalized);
-        let removed = self.storage.with_conn(|conn| {
-            let n = conn.execute(
-                "DELETE FROM addons WHERE profile_index = ?1 AND manifest_url = ?2",
-                (profile_index, &normalized),
-            )?;
-            Ok(n > 0)
-        })?;
+        for url in &matched {
+            self.consent.revoke_consent(profile_index, url);
+        }
+        let removed = if matched.is_empty() {
+            false
+        } else {
+            self.storage.with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let mut total = 0usize;
+                for url in &matched {
+                    total += tx.execute(
+                        "DELETE FROM addons WHERE profile_index = ?1 AND manifest_url = ?2",
+                        (profile_index, url),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(total > 0)
+            })?
+        };
         if removed {
             self.compact_sort_order(profile_index)?;
         }
@@ -361,11 +401,16 @@ impl AddonRepository {
     ) -> Result<(), AppError> {
         self.ensure_writable(profile_index)?;
         let normalized = normalize_manifest_url(manifest_url)?;
+        let matched = self.matching_stored_urls(profile_index, manifest_url, &normalized)?;
         self.storage.with_conn(|conn| {
-            conn.execute(
-                "UPDATE addons SET enabled = ?1 WHERE profile_index = ?2 AND manifest_url = ?3",
-                (if enabled { 1i64 } else { 0i64 }, profile_index, &normalized),
-            )?;
+            let tx = conn.unchecked_transaction()?;
+            for url in &matched {
+                tx.execute(
+                    "UPDATE addons SET enabled = ?1 WHERE profile_index = ?2 AND manifest_url = ?3",
+                    (if enabled { 1i64 } else { 0i64 }, profile_index, url),
+                )?;
+            }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -379,6 +424,7 @@ impl AddonRepository {
     ) -> Result<AddonManifest, AppError> {
         self.ensure_writable(profile_index)?;
         let normalized = normalize_manifest_url(manifest_url)?;
+        let matched = self.matching_stored_urls(profile_index, manifest_url, &normalized)?;
         let client = self.client.clone();
         let url_clone = normalized.clone();
         let manifest = self
@@ -390,13 +436,16 @@ impl AddonRepository {
 
         let now = now_unix_ms();
         let manifest_json = serde_json::to_string(&manifest)?;
-        let raw_trimmed = manifest_url.trim();
         self.storage.with_conn(|conn| {
-            conn.execute(
-                "UPDATE addons SET name = COALESCE(NULLIF(name, ''), ?1), manifest_json = ?2, refreshed_at = ?3
-                 WHERE profile_index = ?4 AND (manifest_url = ?5 OR manifest_url = ?6)",
-                (&manifest.name, &manifest_json, now, profile_index, &normalized, raw_trimmed),
-            )?;
+            let tx = conn.unchecked_transaction()?;
+            for url in &matched {
+                tx.execute(
+                    "UPDATE addons SET name = COALESCE(NULLIF(name, ''), ?1), manifest_json = ?2, refreshed_at = ?3
+                     WHERE profile_index = ?4 AND manifest_url = ?5",
+                    (&manifest.name, &manifest_json, now, profile_index, url),
+                )?;
+            }
+            tx.commit()?;
             Ok(())
         })?;
         self.reset_backoff_for(&normalized);
@@ -823,5 +872,51 @@ mod tests {
         assert!(list.iter().find(|x| x.manifest_url == url_slow).unwrap().manifest.is_none());
         // Aborted slow manifest must NOT be negative-cached.
         assert!(repo.failed_hydrations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn matching_stored_urls_handles_unnormalized_rows_across_crud() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = spawn_manifest_server(Arc::clone(&hits)).await;
+        let tmp = TempDir::new("unnorm");
+        let storage = tmp.open_storage();
+        let consent = Arc::new(TrackingAddonConsent::new());
+        let repo = AddonRepository::new(
+            Arc::clone(&storage),
+            AddonClient::new().unwrap(),
+            Arc::clone(&consent),
+        );
+
+        let raw_stored = format!("{base}/a/");
+        let norm_url = format!("{base}/a/manifest.json");
+        consent.grant_consent(1, &raw_stored);
+        consent.grant_consent(1, &norm_url);
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO addons (profile_index, manifest_url, name, enabled, sort_order, manifest_json, refreshed_at)
+                     VALUES (1, ?1, '', 1, 0, NULL, 1)",
+                    [&raw_stored],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Duplicate add using normalized URL must fail.
+        assert!(repo.add(1, &norm_url).await.is_err());
+
+        // set_enabled with normalized URL updates unnormalized row.
+        repo.set_enabled(1, &norm_url, false).unwrap();
+        assert!(!repo.list(1).unwrap()[0].enabled);
+
+        // refresh with normalized URL updates unnormalized row.
+        repo.refresh(1, &norm_url, true).await.unwrap();
+        assert!(repo.list(1).unwrap()[0].manifest.is_some());
+
+        // remove deletes unnormalized row AND revokes consent for both forms.
+        assert!(repo.remove(1, &norm_url).unwrap());
+        assert!(repo.list(1).unwrap().is_empty());
+        assert!(!consent.has_consent(1, &raw_stored));
+        assert!(!consent.has_consent(1, &norm_url));
     }
 }

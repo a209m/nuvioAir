@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::models::StreamItem;
+use crate::parsers::release_parser::StreamReleaseParser;
 use crate::preferences::{
     DECIMAL_GB_BYTES, DebridStreamAudioChannel, DebridStreamAudioTag, DebridStreamEncode,
     DebridStreamLanguage, DebridStreamPreferences, DebridStreamQuality, DebridStreamResolution,
@@ -45,13 +46,72 @@ static DOLBY_VISION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^a-z0-9])(dv|dovi|dolby[ ._-]?vision)(?:[^a-z0-9]|$)").unwrap());
 static HDR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^a-z0-9])(hdr|hdr10|hdr10plus|hdr10\+|hlg)(?:[^a-z0-9]|$)").unwrap());
-static RELEASE_GROUP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)-([a-z0-9][a-z0-9._]{1,24})(?:$|\.)").unwrap());
 static NON_ALNUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]").unwrap());
 static NON_ALNUM_PLUS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9+]").unwrap());
 static NON_ALNUM_RUN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());
 static SEEDERS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:👤|seed(?:er)?s?[:\s]+)([0-9]{1,6})").unwrap());
+
+fn audio_tok_re(pattern: &str) -> Regex {
+    Regex::new(&format!(r"(?i)(?:^|[^a-z0-9])(?:{pattern})(?:$|[^a-z0-9])")).unwrap()
+}
+
+const AUDIO_CH: &str = r"(?:[ ._-]?[1-9][ ._]?[0-2])?";
+
+static AUDIO_ATMOS_RE: LazyLock<Regex> = LazyLock::new(|| audio_tok_re("atmos"));
+static AUDIO_DD_PLUS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    audio_tok_re(&format!(
+        r"ddp{AUDIO_CH}|dd\+{AUDIO_CH}|e[ ._-]?ac[ ._-]?3{AUDIO_CH}|dolby[ ._-]?digital[ ._-]?plus"
+    ))
+});
+static AUDIO_DD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    audio_tok_re(&format!(
+        r"dd{AUDIO_CH}|ac[ ._-]?3{AUDIO_CH}|dolby[ ._-]?digital"
+    ))
+});
+static AUDIO_DTS_X_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"dts[ ._:-]?x{AUDIO_CH}")));
+static AUDIO_DTS_HD_MA_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"dts[ ._-]?hd[ ._-]?ma{AUDIO_CH}")));
+static AUDIO_DTS_HD_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"dts[ ._-]?hd(?:[ ._-]?hra?)?{AUDIO_CH}")));
+static AUDIO_DTS_ES_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"dts[ ._-]?es{AUDIO_CH}")));
+static AUDIO_DTS_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"dts{AUDIO_CH}")));
+static AUDIO_TRUEHD_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"true[ ._-]?hd{AUDIO_CH}")));
+static AUDIO_OPUS_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"opus{AUDIO_CH}")));
+static AUDIO_FLAC_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"flac{AUDIO_CH}")));
+static AUDIO_AAC_RE: LazyLock<Regex> =
+    LazyLock::new(|| audio_tok_re(&format!(r"aac{AUDIO_CH}")));
+
+const NON_GROUP_HYPHENATED_TAILS: &[&str] = &[
+    "web-dl",
+    "web-rip",
+    "blu-ray",
+    "hd-rip",
+    "bd-rip",
+    "br-rip",
+    "dvd-rip",
+    "dvd-scr",
+    "dts-hd",
+    "dts-es",
+    "dts-x",
+    "true-hd",
+    "e-ac-3",
+    "ac-3",
+    "h-264",
+    "h-265",
+    "x-264",
+    "x-265",
+    "hd-cam",
+    "hd-ts",
+    "hdr-10",
+    "10-bit",
+];
 
 static RESOLUTION_TOKENS: LazyLock<Vec<(Regex, DebridStreamResolution)>> = LazyLock::new(|| {
     vec![
@@ -155,11 +215,12 @@ impl DebridStreamMetadata {
                 .collect()
         };
 
+        let candidate_fields = stream_texts(stream);
         let release_group = parsed
             .and_then(|p| p.group.as_deref())
             .filter(|g| !g.trim().is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| release_group_from_text(&search_text));
+            .unwrap_or_else(|| release_group_from_fields(&candidate_fields));
 
         let seeders = SEEDERS_RE
             .captures(&search_text)
@@ -360,40 +421,43 @@ fn stream_audio_tags(parsed_audio: &[String], search_text: &str) -> Vec<DebridSt
     text.push_str(search_text);
 
     let mut tags = Vec::new();
-    if has_token(&text, "atmos") {
+    if AUDIO_ATMOS_RE.is_match(&text) {
         push_unique(&mut tags, DebridStreamAudioTag::Atmos);
     }
-    if text.contains("dd+") || text.contains("ddp") || text.contains("dolby digital plus") {
+
+    let mut dd_text = text.clone();
+    if AUDIO_DD_PLUS_RE.is_match(&dd_text) {
         push_unique(&mut tags, DebridStreamAudioTag::DdPlus);
+        dd_text = AUDIO_DD_PLUS_RE.replace_all(&dd_text, " ").into_owned();
     }
-    if has_token(&text, "dd") || text.contains("ac3") || text.contains("dolby digital") {
+    if AUDIO_DD_RE.is_match(&dd_text) {
         push_unique(&mut tags, DebridStreamAudioTag::Dd);
     }
-    if text.contains("dts:x") || text.contains("dtsx") {
-        push_unique(&mut tags, DebridStreamAudioTag::DtsX);
+
+    let mut dts_text = text.clone();
+    for (re, tag) in [
+        (&*AUDIO_DTS_X_RE, DebridStreamAudioTag::DtsX),
+        (&*AUDIO_DTS_HD_MA_RE, DebridStreamAudioTag::DtsHdMa),
+        (&*AUDIO_DTS_HD_RE, DebridStreamAudioTag::DtsHd),
+        (&*AUDIO_DTS_ES_RE, DebridStreamAudioTag::DtsEs),
+        (&*AUDIO_DTS_RE, DebridStreamAudioTag::Dts),
+    ] {
+        if re.is_match(&dts_text) {
+            push_unique(&mut tags, tag);
+            dts_text = re.replace_all(&dts_text, " ").into_owned();
+        }
     }
-    if text.contains("dts-hd ma") || text.contains("dtshd ma") {
-        push_unique(&mut tags, DebridStreamAudioTag::DtsHdMa);
-    }
-    if text.contains("dts-hd") || text.contains("dtshd") {
-        push_unique(&mut tags, DebridStreamAudioTag::DtsHd);
-    }
-    if text.contains("dts-es") || text.contains("dtses") {
-        push_unique(&mut tags, DebridStreamAudioTag::DtsEs);
-    }
-    if has_token(&text, "dts") {
-        push_unique(&mut tags, DebridStreamAudioTag::Dts);
-    }
-    if text.contains("truehd") || text.contains("true hd") {
+
+    if AUDIO_TRUEHD_RE.is_match(&text) {
         push_unique(&mut tags, DebridStreamAudioTag::TrueHd);
     }
-    if has_token(&text, "opus") {
+    if AUDIO_OPUS_RE.is_match(&text) {
         push_unique(&mut tags, DebridStreamAudioTag::Opus);
     }
-    if has_token(&text, "flac") {
+    if AUDIO_FLAC_RE.is_match(&text) {
         push_unique(&mut tags, DebridStreamAudioTag::Flac);
     }
-    if has_token(&text, "aac") {
+    if AUDIO_AAC_RE.is_match(&text) {
         push_unique(&mut tags, DebridStreamAudioTag::Aac);
     }
     if tags.is_empty() {
@@ -458,12 +522,40 @@ fn language_for(raw: &str) -> Option<DebridStreamLanguage> {
     })
 }
 
-fn release_group_from_text(text: &str) -> String {
-    RELEASE_GROUP_RE
-        .captures(text)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_default()
+fn release_group_from_fields(fields: &[&str]) -> String {
+    for &field in fields {
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = strip_video_extension(trimmed).trim_end_matches(['-', ' ']);
+        let lower_stem = stem.to_ascii_lowercase();
+        if NON_GROUP_HYPHENATED_TAILS
+            .iter()
+            .any(|tail| lower_stem.ends_with(tail))
+        {
+            continue;
+        }
+        if let Some(group) = StreamReleaseParser::release_group(trimmed) {
+            return group;
+        }
+    }
+    String::new()
+}
+
+fn strip_video_extension(name: &str) -> &str {
+    for ext in [".mkv", ".mp4", ".m2ts", ".ts", ".nzb"] {
+        if let Some(prefix_len) = name.len().checked_sub(ext.len())
+            && name
+                .as_bytes()
+                .get(prefix_len..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext.as_bytes()))
+            && name.is_char_boundary(prefix_len)
+        {
+            return &name[..prefix_len];
+        }
+    }
+    name
 }
 
 fn is_dv_token(s: &str) -> bool {
@@ -595,5 +687,102 @@ fn rank_any<T: PartialEq + Copy>(values: &[T], preferred: &[T]) -> usize {
 fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {
     if !vec.contains(&val) {
         vec.push(val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_with_filename(name: &str, filename: &str) -> StreamItem {
+        let mut s = StreamItem::minimal("Addon", "addon:a");
+        s.name = Some(name.to_owned());
+        s.behavior_hints.filename = Some(filename.to_owned());
+        s
+    }
+
+    #[test]
+    fn audio_tags_cascade_without_subsuming_while_keeping_dual_tracks() {
+        let prefs = DebridStreamPreferences::default();
+
+        let dd_plus = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DD+5.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(dd_plus.audio_tags, vec![DebridStreamAudioTag::DdPlus]);
+
+        let eac3 = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.EAC3.5.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(eac3.audio_tags, vec![DebridStreamAudioTag::DdPlus]);
+
+        let ddp_words = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie 2024 Dolby Digital Plus 5.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(ddp_words.audio_tags, vec![DebridStreamAudioTag::DdPlus]);
+
+        let dts_hd_ma = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DTS-HD.MA.7.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(dts_hd_ma.audio_tags, vec![DebridStreamAudioTag::DtsHdMa]);
+
+        let dts_hd = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DTS-HD.HRA.7.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(dts_hd.audio_tags, vec![DebridStreamAudioTag::DtsHd]);
+
+        let dts_es = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DTS-ES.6.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(dts_es.audio_tags, vec![DebridStreamAudioTag::DtsEs]);
+
+        let dts_x = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DTS:X.7.1.mkv"),
+            &prefs,
+        );
+        assert_eq!(dts_x.audio_tags, vec![DebridStreamAudioTag::DtsX]);
+
+        let dual_dd = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DD+5.1.DD5.1.mkv"),
+            &prefs,
+        );
+        assert!(dual_dd.audio_tags.contains(&DebridStreamAudioTag::DdPlus));
+        assert!(dual_dd.audio_tags.contains(&DebridStreamAudioTag::Dd));
+
+        let dual_dts = DebridStreamMetadata::facts(
+            &stream_with_filename("4K", "Movie.2024.DTS-HD.MA.7.1.DTS.5.1.mkv"),
+            &prefs,
+        );
+        assert!(dual_dts.audio_tags.contains(&DebridStreamAudioTag::DtsHdMa));
+        assert!(dual_dts.audio_tags.contains(&DebridStreamAudioTag::Dts));
+    }
+
+    #[test]
+    fn release_group_extracted_per_field_filtering_non_group_tails() {
+        let prefs = DebridStreamPreferences::default();
+
+        // Concatenating fields used to leak trailing hyphenated metadata from another field.
+        let mut s_non_group = StreamItem::minimal("Addon", "addon:a");
+        s_non_group.name = Some("Movie.1080p.Blu-Ray".to_owned());
+        s_non_group.title = Some("WEB-DL".to_owned());
+        s_non_group.description = Some("DTS-HD".to_owned());
+        assert_eq!(
+            DebridStreamMetadata::facts(&s_non_group, &prefs).release_group,
+            ""
+        );
+
+        let mut s_with_group = StreamItem::minimal("Addon", "addon:a");
+        s_with_group.name = Some("RD 1080p WEB-DL".to_owned());
+        s_with_group.behavior_hints.filename =
+            Some("Movie.2024.1080p.WEB-DL.x264-FLUX-xpost.mkv".to_owned());
+        assert_eq!(
+            DebridStreamMetadata::facts(&s_with_group, &prefs).release_group,
+            "FLUX"
+        );
     }
 }

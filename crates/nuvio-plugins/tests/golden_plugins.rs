@@ -13,7 +13,7 @@ use nuvio_core::{AppError, MasterKeyProvider, RamTier};
 use nuvio_plugins::{
     DEFAULT_MEMORY_LIMIT_BYTES, PluginCallArgs, PluginExecutionOptions, PluginRepository,
     PluginRuntime, parse_manifest, resolve_and_validate_redirect, scraper_secret_vault_key,
-    to_stream_clear_keys,
+    scraper_secret_vault_prefix, to_stream_clear_keys,
 };
 
 fn matrix_args() -> PluginCallArgs<'static> {
@@ -1816,4 +1816,443 @@ async fn rsa_crafted_pkcs8_jwk_export_and_strict_hash_algorithms_in_quickjs() {
     assert_eq!(v["md5VerifyRejected"], json!(true));
     assert_eq!(v["sha224SignRejected"], json!(true));
     assert_eq!(v["sha224VerifyRejected"], json!(true));
+}
+
+#[tokio::test]
+async fn dom_has_depth_and_selector_escaping_in_quickjs() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        var cheerio = require('cheerio');
+        function nestHas(n, leaf) {
+            var s = leaf;
+            for (var i = n - 1; i >= 0; i--) s = 'div[data-d="' + i + '"]:has(' + s + ')';
+            return s;
+        }
+        function nestDivs(n, inner) {
+            var s = inner;
+            for (var i = n - 1; i >= 0; i--) s = '<div data-d="' + i + '">' + s + '</div>';
+            return s;
+        }
+        module.exports.getStreams = function() {
+            var $ = cheerio.load(nestDivs(9, '<span>leaf</span>'));
+            var depth8Count = $(nestHas(8, 'span')).length;
+            var depth8Id = $(nestHas(8, 'span')).attr('data-d');
+            var depth9Count = $(nestHas(9, 'span')).length;
+            var depth2000DeepCount = $(nestHas(2000, 'span')).length;
+            var $empty = cheerio.load('');
+            var depth2000EmptyCount = $empty(nestHas(2000, 'span')).length;
+
+            var $esc = cheerio.load(
+                '<div id="d1"><a href="x:first" data-k=\'foo"bar:last\'>One</a></div>' +
+                '<div id="d2"><a href="x:first" data-k="foo\\">Two</a></div>' +
+                '<div id="d3"><a href="y" data-k="foo:eq(bad)">Three</a></div>' +
+                '<div id="id:last" class="colon-id">Four</div>'
+            );
+            var hasQuotedLast = $esc('div:has(a[href="x:first"]):last').attr('id');
+            var escapedQuoteFirst = $esc('a[data-k="foo\\"bar:last"]:first').text();
+            var trailingBsLast = $esc('a[data-k="foo\\\\"]:last').text();
+            var bracketEqText = $esc('a[data-k=foo\\:eq\\(bad\\)]').text();
+            var bracketQuotedEqText = $esc('a[data-k="foo:eq(bad)"]').text();
+            var notPseudoSafe = $esc('div:not(.a:first)').length;
+            var notAttrPseudoSafe = $esc('div:not([id="id:last"])').length;
+            var escapedColonId = $esc('#id\\:last').text();
+
+            return [{
+                title: JSON.stringify({
+                    depth8Count: depth8Count,
+                    depth8Id: depth8Id,
+                    depth9Count: depth9Count,
+                    depth2000DeepCount: depth2000DeepCount,
+                    depth2000EmptyCount: depth2000EmptyCount,
+                    hasQuotedLast: hasQuotedLast,
+                    escapedQuoteFirst: escapedQuoteFirst,
+                    trailingBsLast: trailingBsLast,
+                    bracketEqText: bracketEqText,
+                    bracketQuotedEqText: bracketQuotedEqText,
+                    notPseudoSafe: notPseudoSafe,
+                    notAttrPseudoSafe: notAttrPseudoSafe,
+                    escapedColonId: escapedColonId
+                }),
+                url: 'https://example.test/dom-h04-l20'
+            }];
+        };
+    "#;
+    let res = rt
+        .execute_plugin(
+            "dom-h04-l20",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["depth8Count"], json!(1));
+    assert_eq!(v["depth8Id"], json!("0"));
+    assert_eq!(v["depth9Count"], json!(0));
+    assert_eq!(v["depth2000DeepCount"], json!(0));
+    assert_eq!(v["depth2000EmptyCount"], json!(0));
+    assert_eq!(v["hasQuotedLast"], json!("d2"));
+    assert_eq!(v["escapedQuoteFirst"], json!("One"));
+    assert_eq!(v["trailingBsLast"], json!("Two"));
+    assert_eq!(v["bracketEqText"], json!("Three"));
+    assert_eq!(v["bracketQuotedEqText"], json!("Three"));
+    assert_eq!(v["notPseudoSafe"], json!(0));
+    assert_eq!(v["notAttrPseudoSafe"], json!(3));
+    assert_eq!(v["escapedColonId"], json!("Four"));
+}
+
+#[test]
+fn repo_rejects_invalid_ids_and_isolates_colon_url_prefixes() {
+    let tmp = TestDir::new("repo-h05");
+    let paths = AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None);
+    let storage = Arc::new(
+        AppStorage::open_with_key_provider(paths, Arc::new(MemoryKeyProvider::new())).unwrap(),
+    );
+    let repo = PluginRepository::new(Arc::clone(&storage));
+
+    let bad_manifest: nuvio_plugins::PluginManifest = serde_json::from_value(json!({
+        "name": "Bad",
+        "version": "1.0.0",
+        "scrapers": [{
+            "id": "bad:id",
+            "name": "Bad",
+            "version": "1.0.0",
+            "filename": "bad.js"
+        }]
+    }))
+    .unwrap();
+    let mut scripts = BTreeMap::new();
+    scripts.insert("bad:id".to_owned(), "module.exports.getStreams = () => [];".to_owned());
+    let err = repo.upsert_repository_from_manifest(
+        1,
+        "https://h.test/bad",
+        &bad_manifest,
+        &scripts,
+        0,
+        true,
+    );
+    assert!(matches!(err, Err(AppError::InvalidArgument(_))));
+
+    let manifest_a = parse_manifest(
+        r#"{"name":"A","version":"1.0.0","scrapers":[{"id":"b","name":"B","version":"1.0.0","filename":"b.js"}]}"#,
+    )
+    .unwrap();
+    let manifest_b = parse_manifest(
+        r#"{"name":"B","version":"1.0.0","scrapers":[{"id":"c","name":"C","version":"1.0.0","filename":"c.js"}]}"#,
+    )
+    .unwrap();
+    let mut scripts_a = BTreeMap::new();
+    scripts_a.insert("b".to_owned(), "module.exports.getStreams = () => [];".to_owned());
+    let mut scripts_b = BTreeMap::new();
+    scripts_b.insert("c".to_owned(), "module.exports.getStreams = () => [];".to_owned());
+
+    repo.upsert_repository_from_manifest(1, "https://h.test/a", &manifest_a, &scripts_a, 0, true)
+        .unwrap();
+    repo.upsert_repository_from_manifest(1, "https://h.test/a:b", &manifest_b, &scripts_b, 1, true)
+        .unwrap();
+
+    let id_a = "https://h.test/a:b";
+    let id_b = "https://h.test/a:b:c";
+    let layout: Vec<nuvio_plugins::PluginSettingsField> = serde_json::from_value(json!([
+        { "key": "apiKey", "title": "API Key", "type": "text", "isPassword": true }
+    ]))
+    .unwrap();
+
+    let mut updates_a = Map::new();
+    updates_a.insert("apiKey".to_owned(), json!("SECRET_A"));
+    repo.save_scraper_settings(1, id_a, &layout, &updates_a).unwrap();
+
+    let mut updates_b = Map::new();
+    updates_b.insert("apiKey".to_owned(), json!("SECRET_B"));
+    repo.save_scraper_settings(1, id_b, &layout, &updates_b).unwrap();
+
+    // Inject an empty-key vault entry under id_a's prefix; runtime loader must ignore it.
+    let empty_setting_vault_key = scraper_secret_vault_prefix(1, id_a);
+    storage.vault().set_secret(&empty_setting_vault_key, "BOGUS").unwrap();
+
+    let json_a: Value = serde_json::from_str(
+        &repo.load_scraper_settings_json_for_runtime(1, id_a).unwrap(),
+    )
+    .unwrap();
+    let json_b: Value = serde_json::from_str(
+        &repo.load_scraper_settings_json_for_runtime(1, id_b).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json_a, json!({ "apiKey": "SECRET_A" }));
+    assert_eq!(json_b, json!({ "apiKey": "SECRET_B" }));
+
+    // Removing repo A must NOT delete repo B's vault secret.
+    assert!(repo.remove_repository(1, "https://h.test/a").unwrap());
+    assert_eq!(
+        storage
+            .vault()
+            .get_secret(&scraper_secret_vault_key(1, id_a, "apiKey"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage
+            .vault()
+            .get_secret(&scraper_secret_vault_key(1, id_b, "apiKey"))
+            .unwrap()
+            .as_deref(),
+        Some("SECRET_B")
+    );
+}
+
+#[tokio::test]
+async fn crypto_random_limits_aes_mode_and_oversized_inputs_in_quickjs() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        var CryptoJS = require('crypto-js');
+        function isRangeErr(fn) {
+            try { fn(); return false; } catch (e) { return e && e.name === 'RangeError'; }
+        }
+        function domErrName(fn) {
+            try { fn(); return null; } catch (e) {
+                return e instanceof DOMException && e instanceof Error ? e.name + ':' + e.code : 'OTHER:' + e;
+            }
+        }
+        module.exports.getStreams = function() {
+            var maxOk = crypto.getRandomValues(new Uint8Array(65536)).byteLength === 65536;
+            var u8Over = domErrName(function() { crypto.getRandomValues(new Uint8Array(65537)); });
+            var u32Over = domErrName(function() { crypto.getRandomValues(new Uint32Array(16385)); });
+            var negLen = domErrName(function() { crypto.getRandomValues({ byteLength: -1 }); });
+            var f32Err = domErrName(function() { crypto.getRandomValues(new Float32Array(4)); });
+            var f64Err = domErrName(function() { crypto.getRandomValues(new Float64Array(4)); });
+            var dvErr = domErrName(function() { crypto.getRandomValues(new DataView(new ArrayBuffer(8))); });
+            var bridgeNeg = isRangeErr(function() { __crypto_get_random_values_hex(-1); });
+            var bridgeOver = isRangeErr(function() { __crypto_get_random_values_hex(65537); });
+
+            var ctrRejected = false;
+            try {
+                CryptoJS.AES.encrypt('hello', CryptoJS.enc.Hex.parse('00112233445566778899aabbccddeeff'), { mode: 'AES-CTR' });
+            } catch (e) {
+                ctrRejected = true;
+            }
+            var gcmPkcs7Rejected = false;
+            try {
+                __crypto_aes_decrypt_hex('AES-GCM-PKCS7', '00112233445566778899aabbccddeeff', '00112233445566778899aabb', '00');
+            } catch (e) {
+                gcmPkcs7Rejected = true;
+            }
+
+            var s8m = 'a'.repeat(8 * 1024 * 1024 + 1);
+            var s4m = 'a'.repeat(4 * 1024 * 1024 + 1);
+            var s128k = 'a'.repeat(128 * 1024 + 1);
+            var s64k = 'a'.repeat(64 * 1024 + 1);
+            var s32k = 'a'.repeat(32 * 1024 + 1);
+            var s16k = 'a'.repeat(16 * 1024 + 1);
+            var s2k = 'a'.repeat(2049);
+            var s129 = 'a'.repeat(129);
+            var s65 = 'a'.repeat(65);
+
+            var caps = {
+                digestRaw: isRangeErr(function() { __crypto_digest_hex_raw('SHA-256', s8m); }),
+                hmacKeyRaw: isRangeErr(function() { __crypto_hmac_hex_raw('SHA-256', s128k, '00'); }),
+                hmacDataRaw: isRangeErr(function() { __crypto_hmac_hex_raw('SHA-256', '00', s8m); }),
+                pbkdf2Pass: isRangeErr(function() { __crypto_pbkdf2_hex(s128k, '00', 1, 256, 'SHA-256'); }),
+                aesEncKey: isRangeErr(function() { __crypto_aes_encrypt_hex('AES-CBC', s129, '00'.repeat(16), '00'); }),
+                aesEncIv: isRangeErr(function() { __crypto_aes_encrypt_hex('AES-CBC', '00'.repeat(16), s65, '00'); }),
+                aesEncData: isRangeErr(function() { __crypto_aes_encrypt_hex('AES-CBC', '00'.repeat(16), '00'.repeat(16), s8m); }),
+                aesDecKey: isRangeErr(function() { __crypto_aes_decrypt_hex('AES-CBC', s129, '00'.repeat(16), '00'); }),
+                signKey: isRangeErr(function() { __crypto_sign_hex('RSA-SHA-256', s16k, '00'); }),
+                signData: isRangeErr(function() { __crypto_sign_hex('RSA-SHA-256', '00', s8m); }),
+                verifyKey: isRangeErr(function() { __crypto_verify_hex('RSA-SHA-256', s16k, '00', '00'); }),
+                verifySig: isRangeErr(function() { __crypto_verify_hex('RSA-SHA-256', '00', s2k, '00'); }),
+                jwkIn: isRangeErr(function() { __crypto_jwk_to_key_hex(s32k, 'AES-GCM'); }),
+                jwkOut: isRangeErr(function() { __crypto_key_to_jwk_json('private', 'RSA', 'SHA256', s16k); }),
+                digestStr: isRangeErr(function() { __crypto_digest_hex('SHA-256', s4m); }),
+                hmacKeyStr: isRangeErr(function() { __crypto_hmac_hex('SHA-256', s64k, 'x'); }),
+                b64Enc: isRangeErr(function() { __crypto_base64_encode(s4m); }),
+                b64Dec: isRangeErr(function() { __crypto_base64_decode(s8m); }),
+                utf8ToHex: isRangeErr(function() { __crypto_utf8_to_hex(s4m); }),
+                hexToUtf8: isRangeErr(function() { __crypto_hex_to_utf8(s8m); })
+            };
+
+            return [{
+                title: JSON.stringify({
+                    maxOk: maxOk,
+                    u8Over: u8Over,
+                    u32Over: u32Over,
+                    negLen: negLen,
+                    f32Err: f32Err,
+                    f64Err: f64Err,
+                    dvErr: dvErr,
+                    bridgeNeg: bridgeNeg,
+                    bridgeOver: bridgeOver,
+                    ctrRejected: ctrRejected,
+                    gcmPkcs7Rejected: gcmPkcs7Rejected,
+                    caps: caps
+                }),
+                url: 'https://example.test/crypto-m07-l06'
+            }];
+        };
+    "#;
+    let res = rt
+        .execute_plugin(
+            "crypto-m07-l06",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    assert_eq!(v["maxOk"], json!(true));
+    assert_eq!(v["u8Over"], json!("QuotaExceededError:22"));
+    assert_eq!(v["u32Over"], json!("QuotaExceededError:22"));
+    assert_eq!(v["negLen"], json!("QuotaExceededError:22"));
+    assert_eq!(v["f32Err"], json!("TypeMismatchError:17"));
+    assert_eq!(v["f64Err"], json!("TypeMismatchError:17"));
+    assert_eq!(v["dvErr"], json!("TypeMismatchError:17"));
+    assert_eq!(v["bridgeNeg"], json!(true));
+    assert_eq!(v["bridgeOver"], json!(true));
+    assert_eq!(v["ctrRejected"], json!(true));
+    assert_eq!(v["gcmPkcs7Rejected"], json!(true));
+    let caps = v["caps"].as_object().unwrap();
+    for (name, ok) in caps {
+        assert_eq!(ok, &json!(true), "expected RangeError for {name}");
+    }
+}
+
+#[tokio::test]
+async fn webcrypto_pbkdf2_key_usages_and_iterations_in_quickjs() {
+    let rt = PluginRuntime::new();
+    let code = r#"
+        async function rejects(fn) {
+            try { await fn(); return false; } catch (e) { return true; }
+        }
+        module.exports.getStreams = async function() {
+            var enc = new TextEncoder();
+            var pass = enc.encode('password');
+            var salt = enc.encode('salt');
+            var pbkdf2Params = { name: 'PBKDF2', salt: salt, iterations: 1, hash: 'SHA-256' };
+
+            var onlyDeriveKey = await crypto.subtle.importKey('raw', pass, 'PBKDF2', false, ['deriveKey']);
+            var dkOk = !!(await crypto.subtle.deriveKey(pbkdf2Params, onlyDeriveKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']));
+            var dkBitsFail = await rejects(function() { return crypto.subtle.deriveBits(pbkdf2Params, onlyDeriveKey, 256); });
+            var dkBadAlgoFail = await rejects(function() { return crypto.subtle.deriveKey(pbkdf2Params, onlyDeriveKey, { name: 'RSA-OAEP', length: 256 }, false, ['encrypt']); });
+
+            var onlyDeriveBits = await crypto.subtle.importKey('raw', pass, 'PBKDF2', false, ['deriveBits']);
+            var dbOk = (await crypto.subtle.deriveBits(pbkdf2Params, onlyDeriveBits, 256)).byteLength === 32;
+            var dbKeyFail = await rejects(function() { return crypto.subtle.deriveKey(pbkdf2Params, onlyDeriveBits, { name: 'AES-CBC', length: 256 }, false, ['encrypt']); });
+
+            var noUsages = await crypto.subtle.importKey('raw', pass, 'PBKDF2', false, []);
+            var emptyBitsFail = await rejects(function() { return crypto.subtle.deriveBits(pbkdf2Params, noUsages, 256); });
+            var emptyKeyFail = await rejects(function() { return crypto.subtle.deriveKey(pbkdf2Params, noUsages, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign']); });
+
+            var nonPbkdf2 = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['deriveBits', 'deriveKey']);
+            var nonPbkBitsFail = await rejects(function() { return crypto.subtle.deriveBits(pbkdf2Params, nonPbkdf2, 256); });
+            var nonPbkKeyFail = await rejects(function() { return crypto.subtle.deriveKey(pbkdf2Params, nonPbkdf2, { name: 'AES-GCM', length: 256 }, false, ['encrypt']); });
+
+            var mutableUsages = ['deriveKey'];
+            var clonedKey = await crypto.subtle.importKey('raw', pass, 'PBKDF2', false, mutableUsages);
+            mutableUsages.push('deriveBits');
+            var mutationBlocked = clonedKey.usages.length === 1 && await rejects(function() { return crypto.subtle.deriveBits(pbkdf2Params, clonedKey, 256); });
+
+            var zeroIterParams = { name: 'PBKDF2', salt: salt, iterations: 0, hash: 'SHA-256' };
+            var zeroIterBitsFail = await rejects(function() { return crypto.subtle.deriveBits(zeroIterParams, onlyDeriveBits, 256); });
+            var zeroIterKeyFail = await rejects(function() { return crypto.subtle.deriveKey(zeroIterParams, onlyDeriveKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']); });
+
+            return [{
+                title: JSON.stringify({
+                    dkOk: dkOk,
+                    dkBitsFail: dkBitsFail,
+                    dkBadAlgoFail: dkBadAlgoFail,
+                    dbOk: dbOk,
+                    dbKeyFail: dbKeyFail,
+                    emptyBitsFail: emptyBitsFail,
+                    emptyKeyFail: emptyKeyFail,
+                    nonPbkBitsFail: nonPbkBitsFail,
+                    nonPbkKeyFail: nonPbkKeyFail,
+                    mutationBlocked: mutationBlocked,
+                    zeroIterBitsFail: zeroIterBitsFail,
+                    zeroIterKeyFail: zeroIterKeyFail
+                }),
+                url: 'https://example.test/pbkdf2-l07'
+            }];
+        };
+    "#;
+    let res = rt
+        .execute_plugin(
+            "pbkdf2-l07",
+            code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&res[0].title).unwrap();
+    for (k, val) in v.as_object().unwrap() {
+        assert_eq!(val, &json!(true), "expected true for {k}");
+    }
+}
+
+#[tokio::test]
+async fn non_followable_300_redirect_is_not_followed_by_fetch_bridge_or_repo() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target_hit = Arc::new(AtomicBool::new(false));
+    let target_hit_srv = Arc::clone(&target_hit);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /target ") {
+                target_hit_srv.store(true, Ordering::Release);
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 300 Multiple Choices\r\nLocation: http://127.0.0.1:{port}/target\r\nContent-Length: 7\r\nConnection: close\r\n\r\nchoices"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let tmp = TestDir::new("repo-l21");
+    let paths = AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None);
+    let storage = Arc::new(
+        AppStorage::open_with_key_provider(paths, Arc::new(MemoryKeyProvider::new())).unwrap(),
+    );
+    let repo = PluginRepository::new(storage);
+    let repo_res = repo
+        .add_repository(1, &format!("http://127.0.0.1:{port}/manifest.json"), true)
+        .await;
+    assert!(matches!(repo_res, Err(AppError::Http { status: 300, .. })));
+    assert!(!target_hit.load(Ordering::Acquire));
+
+    let rt = PluginRuntime::new();
+    let code = format!(
+        r#"
+        module.exports.getStreams = async function() {{
+            var resp = await fetch("http://127.0.0.1:{port}/start");
+            return [{{ title: String(resp.status), url: "https://example.test/l21" }}];
+        }};
+        "#
+    );
+    let res = rt
+        .execute_plugin(
+            "l21-fetch",
+            &code,
+            "{}",
+            matrix_args(),
+            PluginExecutionOptions {
+                allow_private_network: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].title, "300");
+    assert!(!target_hit.load(Ordering::Acquire));
+
+    server.abort();
 }

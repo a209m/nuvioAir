@@ -44,7 +44,22 @@ export function formatVersionTag(raw: string | null | undefined): string {
 
 export function safeHttpsUrl(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim() ?? "";
-  return /^https:\/\//i.test(trimmed) ? trimmed : null;
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return null;
+  }
+  if (/\s/.test(trimmed)) return null;
+  if (!/^https:\/\/[^/?#\\]/i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function deriveUpdateDialogViewModel(
