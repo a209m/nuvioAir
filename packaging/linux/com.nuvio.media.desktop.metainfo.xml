@@ -29,6 +29,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.8" date="2027-01-02">
+      <description>
+        <p>Make P2P stream opening cancellable with live telemetry, redesign stream loading to match NuvioDesktop's full-screen OpeningOverlay, raise interactive P2P metadata timeout to 180s (60s for downloads), and update README playback RAM benchmarks.</p>
+      </description>
+    </release>
     <release version="0.1.7" date="2027-01-02">
       <description>
         <p>Harden RSA crypto bridge, bounded YouTube trailer reads, Windows IPC pipe timeouts, and NNTP line limits; redesign Update Available dialog and fix anchored right-click poster actions.</p>
