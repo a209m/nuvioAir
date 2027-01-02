@@ -94,7 +94,7 @@ export FFMPEG_SHA256 MPV_SHA256 LIBPLACEBO_SHA256 LIBASS_SHA256 LIBDAV1D_SHA256 
   FREETYPE_SHA256 FRIBIDI_SHA256 HARFBUZZ_SHA256 LIBUNIBREAK_SHA256 NASM_SHA256
 
 # --- Non-negotiable playback-only FFmpeg feature floor (GPLv3) ---
-FFMPEG_DECODERS="h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,msmpeg4v3,mjpeg,png,webp"
+FFMPEG_DECODERS="h264,hevc,vp8,vp9,av1,libdav1d,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,msmpeg4v3,mjpeg,png,webp,flv"
 FFMPEG_DECODERS+=",aac,aac_latm,ac3,eac3,truehd,mlp,dca,opus,vorbis,flac,alac,mp3,mp2,wmav2,wmapro"
 FFMPEG_DECODERS+=",pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,pcm_f32be,pcm_u8,pcm_alaw,pcm_mulaw"
 FFMPEG_DECODERS+=",srt,subrip,ass,ssa,webvtt,mov_text,dvdsub,hdmv_pgs_subtitle,dvbsub,microdvd,subviewer,subviewer1,text,realtext,stl,mpl2,jacosub,vplayer,sami"
@@ -108,7 +108,10 @@ FFMPEG_BSFS="h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,av1_frame_split
 
 FFMPEG_PROTOCOLS="file,http,https,httpproxy,tcp,udp,crypto,data,pipe,subfile,tls"
 
-FFMPEG_FILTERS="format,aformat,scale,crop,pad,null,anull,volume,aresample,pan,atempo,dynaudnorm,loudnorm,hwupload,hwdownload,hwmap"
+# Native FFmpeg screenshot encoders (WebP encoding requires external libwebp, kept disabled for bundle size).
+FFMPEG_ENCODERS="mjpeg,png"
+
+FFMPEG_FILTERS="format,aformat,scale,crop,pad,null,anull,volume,aresample,pan,atempo,dynaudnorm,loudnorm,hwupload,hwdownload,hwmap,bwdif,yadif"
 
 # Base flags shared across Windows, macOS, and Linux bundled builds.
 # Note: ao=pcm in libmpv uses mpv's internal PCM writer, so FFmpeg muxers stay disabled.
@@ -121,7 +124,7 @@ FFMPEG_COMMON_FLAGS=(
   --enable-stripping
   --disable-everything
   --disable-avdevice
-  --disable-encoders
+  --enable-encoder="${FFMPEG_ENCODERS}"
   --disable-muxers
   --disable-bsfs
   --disable-indevs

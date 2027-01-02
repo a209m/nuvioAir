@@ -268,6 +268,16 @@ fn drop_request_body_headers(headers: &mut HeaderMap) {
     headers.remove(TRANSFER_ENCODING);
 }
 
+fn sanitize_live_response_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.to_string();
+    }
+    let mut cleaned = url.clone();
+    let _ = cleaned.set_username("");
+    let _ = cleaned.set_password(None);
+    cleaned.to_string()
+}
+
 struct NativeFetchRequest<'a> {
     raw_url: &'a str,
     method_str: &'a str,
@@ -356,7 +366,7 @@ async fn perform_native_fetch(req: NativeFetchRequest<'_>) -> Result<NativeFetch
             }
         }
 
-        let resp_url = redact_sensitive(&resp.url().to_string());
+        let resp_url = sanitize_live_response_url(resp.url());
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("").to_owned();
         let mut resp_headers = BTreeMap::new();
@@ -581,5 +591,85 @@ fn parse_url_json(url_str: &str, base: Option<&str>) -> String {
             "origin": "null"
         })
         .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn sanitize_live_response_url_strips_userinfo_and_preserves_query_tokens() {
+        let with_auth =
+            Url::parse("https://user:pass@cdn.example.test/proxy/seg123?token=abc&apikey=xyz")
+                .expect("valid url");
+        assert_eq!(
+            sanitize_live_response_url(&with_auth),
+            "https://cdn.example.test/proxy/seg123?token=abc&apikey=xyz"
+        );
+
+        let without_auth =
+            Url::parse("http://127.0.0.1:8080/stream?token=live_token_1").expect("valid url");
+        assert_eq!(
+            sanitize_live_response_url(&without_auth),
+            "http://127.0.0.1:8080/stream?token=live_token_1"
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_native_fetch_preserves_token_query_in_live_response_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /start ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final?token=liveSecret99&api_key=k42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = b"ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            }
+        });
+
+        let start_url = format!("http://{addr}/start");
+        let out = perform_native_fetch(NativeFetchRequest {
+            raw_url: &start_url,
+            method_str: "GET",
+            headers_json: "{}",
+            body_kind: "none",
+            body_value: "",
+            follow_redirects: true,
+            allow_private_network: true,
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect("fetch succeeds");
+
+        assert!(out.ok);
+        assert_eq!(
+            out.url,
+            format!("http://{addr}/final?token=liveSecret99&api_key=k42")
+        );
+        assert!(!out.url.contains("[REDACTED]"));
+        server.abort();
     }
 }

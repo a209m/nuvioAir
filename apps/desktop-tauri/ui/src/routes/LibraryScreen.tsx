@@ -93,6 +93,14 @@ const SORT_LABELS: Record<LibrarySortOptionDto, string> = {
   TITLE_DESC: "Title Z–A",
 };
 
+function readUiScale(): number {
+  if (typeof document === "undefined" || typeof window === "undefined") return 1;
+  const parsed = Number.parseFloat(
+    window.getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"),
+  );
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
 const SOURCE_MODES: readonly LibrarySourceModeDto[] = ["LOCAL", "TRAKT", "SIMKL", "MDBLIST"];
 
 function DisintegratingContainer(props: {
@@ -301,6 +309,7 @@ export function LibraryScreen(props: {
     }
   };
   const [gridCols, setGridCols] = createSignal(5);
+  const [uiScale, setUiScale] = createSignal(readUiScale());
 
   let reqSeq = 0;
   let mounted = true;
@@ -315,8 +324,10 @@ export function LibraryScreen(props: {
   createEffect(() => {
     const el = scrollEl();
     const updateCols = () => {
+      const scale = readUiScale();
+      setUiScale(scale);
       const w = el?.clientWidth || window.innerWidth - 120;
-      setGridCols(Math.max(2, Math.floor((w + 16) / 192)));
+      setGridCols(Math.max(2, Math.floor((w + 16 * scale) / (192 * scale))));
     };
     updateCols();
     window.addEventListener("resize", updateCols);
@@ -416,8 +427,36 @@ export function LibraryScreen(props: {
       return gridRows().length;
     },
     getScrollElement: () => scrollEl(),
-    estimateSize: () => 352,
+    getItemKey: (index) => {
+      const first = gridRows()[index]?.[0];
+      return first ? `${gridCols()}:${first.type}:${first.id}` : `lib-empty-${index}`;
+    },
+    estimateSize: () => Math.round(352 * uiScale()),
     overscan: 3,
+  });
+
+  const measureRow = (el: HTMLDivElement) => {
+    if (el.isConnected) {
+      rowVirtualizer.measureElement(el);
+    } else {
+      queueMicrotask(() => {
+        if (mounted && el.isConnected) rowVirtualizer.measureElement(el);
+      });
+    }
+  };
+
+  createEffect(() => {
+    void uiScale();
+    void gridCols();
+    void layoutMode();
+    void gridRows().length;
+    const first = gridRows()[0]?.[0];
+    void (first ? `${first.type}:${first.id}` : "");
+    queueMicrotask(() => {
+      if (mounted && layoutMode() === "VERTICAL" && !loading() && gridRows().length > 0) {
+        rowVirtualizer.measure();
+      }
+    });
   });
 
   const handleRemoveItem = (item: LibraryItemDto) => {
@@ -893,6 +932,8 @@ export function LibraryScreen(props: {
                           const rowItems = () => gridRows()[vRow.index] ?? [];
                           return (
                             <div
+                              data-index={vRow.index}
+                              ref={measureRow}
                               class={styles.virtualGridRow}
                               style={{
                                 transform: `translateY(${vRow.start}px)`,

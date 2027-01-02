@@ -162,6 +162,16 @@ pub fn scraper_secret_vault_prefix(profile_index: i64, scraper_id: &str) -> Stri
     format!("p{profile_index}:plugin:{scraper_id}:")
 }
 
+struct UpsertRepoManifest<'a> {
+    profile_index: i64,
+    manifest_url: &'a str,
+    manifest: &'a PluginManifest,
+    scripts_by_info_id: &'a BTreeMap<String, String>,
+    preserve_failed_ids: &'a BTreeSet<String>,
+    sort_order: i64,
+    repo_enabled: bool,
+}
+
 /// Profile-scoped SQLite + `SecretVault` repository for JS plugin repositories and scrapers.
 pub struct PluginRepository {
     storage: Arc<AppStorage>,
@@ -349,20 +359,30 @@ impl PluginRepository {
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
-        let (manifest, codes) =
+        let (manifest, codes, failed_scrapers) =
             fetch_manifest_and_scripts(&manifest_url, allow_private_network).await?;
-        self.upsert_repository_from_manifest(
+        let mut item = self.upsert_repository_from_manifest(
             profile_index,
             &manifest_url,
             &manifest,
             &codes,
             sort_order,
             true,
-        )
+        )?;
+        if !failed_scrapers.is_empty() {
+            let summary = failed_scrapers
+                .iter()
+                .map(|(_, msg)| msg.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            item.error_message = Some(format!("failed to fetch scraper(s): {summary}"));
+        }
+        Ok(item)
     }
 
-    /// Refreshes an existing repository while preserving user enable/disable toggles and
-    /// explicit per-scraper permissions (`allow_private_network`, `allow_tmdb_key`).
+    /// Refreshes an existing repository while preserving user enable/disable toggles,
+    /// explicit per-scraper permissions (`allow_private_network`, `allow_tmdb_key`), and
+    /// previously stored scraper code/metadata when individual scraper fetches fail.
     pub async fn refresh_repository(
         &self,
         profile_index: i64,
@@ -377,16 +397,30 @@ impl PluginRepository {
             .ok_or_else(|| {
                 AppError::NotFound(format!("plugin repository not found: {manifest_url}"))
             })?;
-        let (manifest, codes) =
+        let (manifest, codes, failed_scrapers) =
             fetch_manifest_and_scripts(&manifest_url, allow_private_network).await?;
-        self.upsert_repository_from_manifest(
+        let preserve_ids: BTreeSet<String> = failed_scrapers
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut item = self.upsert_repository_from_manifest_inner(UpsertRepoManifest {
             profile_index,
-            &manifest_url,
-            &manifest,
-            &codes,
-            existing.sort_order,
-            existing.enabled,
-        )
+            manifest_url: &manifest_url,
+            manifest: &manifest,
+            scripts_by_info_id: &codes,
+            preserve_failed_ids: &preserve_ids,
+            sort_order: existing.sort_order,
+            repo_enabled: existing.enabled,
+        })?;
+        if !failed_scrapers.is_empty() {
+            let summary = failed_scrapers
+                .iter()
+                .map(|(_, msg)| msg.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            item.error_message = Some(format!("failed to fetch scraper(s): {summary}"));
+        }
+        Ok(item)
     }
 
     /// Persists a parsed manifest and map of `manifest_scraper.id -> js_code`.
@@ -399,6 +433,31 @@ impl PluginRepository {
         sort_order: i64,
         repo_enabled: bool,
     ) -> Result<PluginRepositoryItem, AppError> {
+        let empty = BTreeSet::new();
+        self.upsert_repository_from_manifest_inner(UpsertRepoManifest {
+            profile_index,
+            manifest_url,
+            manifest,
+            scripts_by_info_id,
+            preserve_failed_ids: &empty,
+            sort_order,
+            repo_enabled,
+        })
+    }
+
+    fn upsert_repository_from_manifest_inner(
+        &self,
+        args: UpsertRepoManifest<'_>,
+    ) -> Result<PluginRepositoryItem, AppError> {
+        let UpsertRepoManifest {
+            profile_index,
+            manifest_url,
+            manifest,
+            scripts_by_info_id,
+            preserve_failed_ids,
+            sort_order,
+            repo_enabled,
+        } = args;
         let eff = self.effective_profile_index(profile_index)?;
         self.storage.ensure_profile_exists(eff)?;
         let normalized_url = normalize_manifest_url(manifest_url)?;
@@ -410,6 +469,17 @@ impl PluginRepository {
         let prev_by_id: BTreeMap<String, StoredScraperMetadata> = previous_meta
             .map(|m| m.scrapers.into_iter().map(|s| (s.id.clone(), s)).collect())
             .unwrap_or_default();
+        let existing_code_ids: BTreeSet<String> = if preserve_failed_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.storage.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT scraper_id FROM plugin_scrapers WHERE profile_index = ?1 AND manifest_url = ?2",
+                )?;
+                let rows = stmt.query_map((eff, &normalized_url), |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<BTreeSet<_>, _>>().map_err(AppError::from)
+            })?
+        };
 
         let mut stored_scrapers = Vec::new();
         let mut code_entries: Vec<(String, String, String)> = Vec::new();
@@ -418,10 +488,16 @@ impl PluginRepository {
             if !info.is_supported_on_platform(&platform_tags) {
                 continue;
             }
+            let scraper_id = format!("{url_lower}:{}", info.id);
             let Some(code) = scripts_by_info_id.get(&info.id) else {
+                if preserve_failed_ids.contains(&info.id)
+                    && let Some(prev_meta) = prev_by_id.get(&scraper_id)
+                    && existing_code_ids.contains(&scraper_id)
+                {
+                    stored_scrapers.push(prev_meta.clone());
+                }
                 continue;
             };
-            let scraper_id = format!("{url_lower}:{}", info.id);
             let prev = prev_by_id.get(&scraper_id);
             let manifest_enabled = info.effective_enabled();
             let enabled = if !manifest_enabled {
@@ -468,6 +544,7 @@ impl PluginRepository {
             .cloned()
             .collect();
 
+        let scraper_count = stored_scrapers.len();
         let meta = StoredRepoMetadata {
             description: manifest.description.clone(),
             version: Some(manifest.version.clone()),
@@ -532,7 +609,7 @@ impl PluginRepository {
             author: manifest.author.clone(),
             enabled: repo_enabled,
             sort_order,
-            scraper_count: code_entries.len(),
+            scraper_count,
             last_updated: now,
             is_refreshing: false,
             error_message: None,
@@ -892,7 +969,7 @@ impl PluginRepository {
 async fn fetch_manifest_and_scripts(
     manifest_url: &str,
     allow_private_network: bool,
-) -> Result<(PluginManifest, BTreeMap<String, String>), AppError> {
+) -> Result<(PluginManifest, BTreeMap<String, String>, Vec<(String, String)>), AppError> {
     let manifest_text =
         fetch_text_ssrf_guarded(manifest_url, allow_private_network, MAX_MANIFEST_BYTES).await?;
     let manifest = parse_manifest(&manifest_text)?;
@@ -904,7 +981,20 @@ async fn fetch_manifest_and_scripts(
         if !info.is_supported_on_platform(&platform_tags) {
             continue;
         }
-        let code_url = resolve_scraper_url(manifest_url, &info.filename)?;
+        let code_url = match resolve_scraper_url(manifest_url, &info.filename) {
+            Ok(url) => url,
+            Err(err) => {
+                let safe_err = redact_sensitive(&err.to_string());
+                tracing::warn!(
+                    scraper_id = %info.id,
+                    filename = %redact_sensitive(&info.filename),
+                    error = %safe_err,
+                    "invalid plugin scraper URL"
+                );
+                failed_scrapers.push((info.id.clone(), format!("{}: {safe_err}", info.id)));
+                continue;
+            }
+        };
         match fetch_text_ssrf_guarded(&code_url, allow_private_network, MAX_SCRAPER_CODE_BYTES).await
         {
             Ok(code) => {
@@ -918,17 +1008,21 @@ async fn fetch_manifest_and_scripts(
                     error = %safe_err,
                     "failed to fetch plugin scraper script"
                 );
-                failed_scrapers.push(format!("{}: {safe_err}", info.id));
+                failed_scrapers.push((info.id.clone(), format!("{}: {safe_err}", info.id)));
             }
         }
     }
-    if !failed_scrapers.is_empty() {
+    if scripts.is_empty() && !failed_scrapers.is_empty() {
+        let summary = failed_scrapers
+            .iter()
+            .map(|(_, msg)| msg.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         return Err(AppError::Network(format!(
-            "failed to fetch plugin scraper script(s): {}",
-            failed_scrapers.join("; ")
+            "failed to fetch all plugin scraper script(s): {summary}"
         )));
     }
-    Ok((manifest, scripts))
+    Ok((manifest, scripts, failed_scrapers))
 }
 
 async fn fetch_text_ssrf_guarded(

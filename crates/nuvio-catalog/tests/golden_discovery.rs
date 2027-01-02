@@ -980,11 +980,51 @@ fn meta_details_merge_sections_tab_groups_anime_and_bulk_watched() {
                  VALUES (1, 'tt100:1:1', 'tt100', 'series', 'ep1', 1, 1, 500, 1000, 100, 0)",
                 (),
             )?;
+            conn.execute(
+                "INSERT INTO watched_items
+                    (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                 VALUES (1, 'tt100:1:1', 'tt100', 'series', 'Old Key', 1, 1, 100, 'local', 0)",
+                (),
+            )?;
             Ok(())
         })
         .unwrap();
+    tmp.storage
+        .set_profile_setting(
+            1,
+            nuvio_catalog::library::store::WATCHED_PENDING_DELETES_NAMESPACE,
+            r#"[{"content_id":"tt100","season":1,"episode":1},{"content_id":"tt100","season":2,"episode":1}]"#,
+        )
+        .unwrap();
     let marked_prev = mark_previous_watched(&tmp.storage, 1, "tt100", "series", 1, 3, &eps, false, 1000).unwrap();
     assert_eq!(marked_prev, 2, "only S1E1 & S1E2; skips special S0E1");
+    let watch_keys: Vec<String> = tmp
+        .storage
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT watch_key FROM watched_items WHERE profile_index = 1 AND content_id = 'tt100' ORDER BY watch_key",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        })
+        .unwrap();
+    assert_eq!(
+        watch_keys,
+        vec!["series:tt100:s1e1".to_owned(), "series:tt100:s1e2".to_owned()]
+    );
+    let pending_raw = tmp
+        .storage
+        .get_profile_setting(
+            1,
+            nuvio_catalog::library::store::WATCHED_PENDING_DELETES_NAMESPACE,
+        )
+        .unwrap()
+        .unwrap();
+    let pending_items: Vec<serde_json::Value> = serde_json::from_str(&pending_raw).unwrap();
+    assert_eq!(pending_items.len(), 1);
+    assert_eq!(pending_items[0]["content_id"], "tt100");
+    assert_eq!(pending_items[0]["season"], 2);
+    assert_eq!(pending_items[0]["episode"], 1);
     let remaining_prog: i64 = tmp
         .storage
         .with_conn(|conn| {

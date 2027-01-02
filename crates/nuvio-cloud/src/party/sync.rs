@@ -478,7 +478,7 @@ impl DriftController {
             self.last_applied_seq = Some(identity);
             self.mismatch_since = None;
 
-            if forced || input.desired_playing == playback.paused {
+            if forced || (!own && input.local_paused != playback.paused) || input.desired_playing == playback.paused {
                 cmds.push(SyncCommand::SetPaused {
                     paused: playback.paused,
                     origin: ActionOrigin::PartySync,

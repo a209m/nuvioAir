@@ -1542,3 +1542,387 @@ async fn realtime_join_access_token_presence_refs_and_phx_reply() {
     http_task.abort();
     ws_task.abort();
 }
+
+#[tokio::test]
+async fn create_and_join_include_null_avatars_and_fallback_dropping_max_members() {
+    let media = sample_media();
+    let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let captured_srv = Arc::clone(&captured);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let media_json = serde_json::to_value(&media).unwrap();
+            let captured_srv = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let payload: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                captured_srv.lock().unwrap().push((target.clone(), payload.clone()));
+
+                let (status, resp_body) = if target.ends_with("/watch_party_create")
+                    && payload.get("p_max_members").is_some()
+                {
+                    (
+                        404,
+                        json!({
+                            "code": "PGRST202",
+                            "message": "Could not find the function public.watch_party_create with p_max_members"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "party": {
+                                "id": "party-null-avatars",
+                                "code": "NUV234",
+                                "host_member_id": "m1",
+                                "host_only": null,
+                                "media": media_json,
+                                "max_members": null
+                            },
+                            "members": [{ "id": "m1", "display_name": "Host" }],
+                            "member_id": "m1",
+                            "server_time_ms": 1_000_000
+                        })
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TestDir::new("avatar_null_and_max_members_fallback");
+    let client = SupabaseClient::new(
+        ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+        dir.open_storage(),
+        Arc::new(BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    let rt = Arc::new(PhoenixRealtimeClient::with_url(
+        "ws://127.0.0.1:1/unused",
+        Duration::from_millis(50),
+    ));
+    let svc = WatchPartyService::new(Arc::clone(&client), rt);
+
+    let identity = PartyIdentity {
+        device_id: "dev-1".to_owned(),
+        display_name: "Host".to_owned(),
+        avatar_url: None,
+        avatar_color: None,
+        profile_index: Some(1),
+    };
+    let created = svc
+        .create_with_max_members(&identity, &sample_media(), None, Some(4))
+        .await
+        .unwrap();
+    assert_eq!(created.id, "party-null-avatars");
+    assert_eq!(created.max_members, 3);
+    assert!(!client.supports_watch_party_max_members());
+
+    // Subsequent create skips p_max_members immediately without hitting PGRST202 again.
+    let _ = svc
+        .create_with_max_members(&identity, &sample_media(), None, Some(5))
+        .await
+        .unwrap();
+    let _ = svc.join("NUV234", &identity).await.unwrap();
+
+    let calls = captured.lock().unwrap().clone();
+    assert_eq!(calls.len(), 5);
+    for (target, body) in &calls {
+        if target.ends_with("/watch_party_create") || target.ends_with("/watch_party_join") {
+            let obj = body.as_object().unwrap();
+            assert_eq!(obj.get("p_avatar_url"), Some(&Value::Null));
+            assert_eq!(obj.get("p_avatar_color"), Some(&Value::Null));
+        }
+    }
+    assert!(calls[0].1.get("p_max_members").is_some());
+    assert!(calls[0].1.get("p_profile_index").is_some());
+    assert!(calls[1].1.get("p_max_members").is_some());
+    assert!(calls[1].1.get("p_profile_index").is_none());
+    assert!(calls[2].1.get("p_max_members").is_none());
+    assert!(calls[2].1.get("p_profile_index").is_some());
+    assert!(calls[3].1.get("p_max_members").is_none());
+    assert!(calls[4].0.ends_with("/watch_party_join"));
+    srv.abort();
+}
+
+#[test]
+fn party_rpc_dtos_accept_explicit_json_nulls() {
+    let snap: nuvio_cloud::rpc::PartySnapshot = serde_json::from_value(json!({
+        "party": {
+            "id": "p1",
+            "code": "NUV234",
+            "host_only": null,
+            "max_members": null,
+            "media": {
+                "type": null,
+                "meta_id": "tt1234567",
+                "meta_type": null,
+                "title": null
+            },
+            "playback": {
+                "seq": 1,
+                "paused": false,
+                "position_ms": 1000,
+                "rate": null,
+                "at": 5000,
+                "waiting": null
+            }
+        },
+        "members": null,
+        "member_id": "m1"
+    }))
+    .unwrap();
+    let party = snap.party.unwrap();
+    assert!(!party.host_only);
+    assert_eq!(party.max_members, 3);
+    assert_eq!(party.media.media_type, "");
+    assert_eq!(party.media.meta_type, "");
+    assert_eq!(party.media.title, "");
+    let pb = party.playback.unwrap();
+    assert_eq!(pb.rate, 1.0);
+    assert!(!pb.waiting);
+    assert!(snap.members.is_empty());
+
+    let hist: nuvio_cloud::rpc::PartyChatHistory = serde_json::from_value(json!({
+        "messages": null
+    }))
+    .unwrap();
+    assert!(hist.messages.is_empty());
+
+    let msg: nuvio_cloud::rpc::PartyChatPayload = serde_json::from_value(json!({
+        "id": 1,
+        "member_id": "m1",
+        "name": null,
+        "body": "hi",
+        "sent_at": null,
+        "mine": null
+    }))
+    .unwrap();
+    assert_eq!(msg.name, "");
+    assert_eq!(msg.sent_at, 0);
+    assert!(!msg.mine);
+
+    let preview: nuvio_cloud::rpc::PartyPreview = serde_json::from_value(json!({
+        "members": null,
+        "max_members": null
+    }))
+    .unwrap();
+    assert_eq!(preview.members, 0);
+    assert_eq!(preview.max_members, 0);
+}
+
+#[test]
+fn drift_controller_applies_remote_pause_and_resume_without_echoing_state() {
+    let t0 = Instant::now();
+    let media_key = "movie|tt1234567||";
+    let mut ctrl = DriftController::new("peer-b");
+
+    let pb1 = PartyPlayback {
+        seq: 1,
+        member_id: Some("host-a".to_owned()),
+        paused: false,
+        position_ms: 10_000,
+        rate: 1.0,
+        at: 100_000,
+        media_key: Some(media_key.to_owned()),
+        waiting: false,
+    };
+    assert!(ctrl.ingest_remote_playback(pb1.clone(), media_key, false, Some("host-a"), |_| None, t0).0);
+    let _ = ctrl.evaluate(DriftEvalInput {
+        now: t0,
+        server_now_ms: 100_000,
+        local_position_ms: 10_000,
+        duration_ms: 600_000,
+        local_paused: false,
+        desired_playing: true,
+        local_rate: 1.0,
+        is_loading: false,
+        is_scrubbing: false,
+        is_ended: false,
+        can_control: true,
+    });
+
+    // Host pauses (seq=2); guest passes desired_playing = !pb2.paused = false while local is still playing.
+    let pb2 = PartyPlayback {
+        seq: 2,
+        paused: true,
+        position_ms: 12_000,
+        at: 102_000,
+        ..pb1.clone()
+    };
+    assert!(ctrl.ingest_remote_playback(pb2, media_key, false, Some("host-a"), |_| None, t0 + Duration::from_secs(2)).0);
+    let pause_cmds = ctrl.evaluate(DriftEvalInput {
+        now: t0 + Duration::from_secs(2),
+        server_now_ms: 102_000,
+        local_position_ms: 12_000,
+        duration_ms: 600_000,
+        local_paused: false,
+        desired_playing: false,
+        local_rate: 1.0,
+        is_loading: false,
+        is_scrubbing: false,
+        is_ended: false,
+        can_control: true,
+    });
+    assert!(
+        pause_cmds.contains(&SyncCommand::SetPaused {
+            paused: true,
+            origin: ActionOrigin::PartySync,
+        }),
+        "expected SetPaused(true), got {pause_cmds:?}"
+    );
+    assert!(!pause_cmds.iter().any(|c| matches!(c, SyncCommand::PublishState { .. })));
+
+    // Host resumes (seq=3); guest passes desired_playing = !pb3.paused = true while local is still paused.
+    let pb3 = PartyPlayback {
+        seq: 3,
+        paused: false,
+        position_ms: 12_000,
+        at: 105_000,
+        ..pb1
+    };
+    assert!(ctrl.ingest_remote_playback(pb3, media_key, false, Some("host-a"), |_| None, t0 + Duration::from_secs(5)).0);
+    let resume_cmds = ctrl.evaluate(DriftEvalInput {
+        now: t0 + Duration::from_secs(5),
+        server_now_ms: 105_000,
+        local_position_ms: 12_000,
+        duration_ms: 600_000,
+        local_paused: true,
+        desired_playing: true,
+        local_rate: 1.0,
+        is_loading: false,
+        is_scrubbing: false,
+        is_ended: false,
+        can_control: true,
+    });
+    assert!(
+        resume_cmds.contains(&SyncCommand::SetPaused {
+            paused: false,
+            origin: ActionOrigin::PartySync,
+        }),
+        "expected SetPaused(false), got {resume_cmds:?}"
+    );
+    assert!(!resume_cmds.iter().any(|c| matches!(c, SyncCommand::PublishState { .. })));
+}
+
+#[tokio::test]
+async fn publish_playback_and_disable_sharing_succeed_while_ws_disconnected() {
+    let media = sample_media();
+    let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let update_tx = Arc::new(update_tx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let media_json = serde_json::to_value(&media).unwrap();
+            let update_tx = Arc::clone(&update_tx);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let target = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                if target.ends_with("/watch_party_update") {
+                    let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let val: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                    let _ = update_tx.send(val);
+                }
+                let body = json!({
+                    "party": {
+                        "id": "party-offline",
+                        "code": "NUV234",
+                        "host_member_id": "m1",
+                        "host_only": false,
+                        "media": media_json,
+                        "max_members": 3
+                    },
+                    "members": [{ "id": "m1", "display_name": "Host" }],
+                    "member_id": "m1",
+                    "server_time_ms": 1_000_000
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TestDir::new("ws_disconnected_persist");
+    let client = SupabaseClient::new(
+        ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+        dir.open_storage(),
+        Arc::new(BackendRateLimitCoordinator::new()),
+    )
+    .unwrap();
+    // Never connect Realtime WS.
+    let rt = Arc::new(PhoenixRealtimeClient::with_url(
+        "ws://127.0.0.1:1/unused",
+        Duration::from_millis(50),
+    ));
+    let svc = WatchPartyService::new(client, rt);
+    svc.create(&sample_identity("dev-1", "Host"), &sample_media(), None)
+        .await
+        .unwrap();
+
+    svc.set_sharing(true).await.unwrap();
+    svc.set_sharing(false).await.unwrap();
+    assert!(!svc.active_party().await.unwrap().sharing);
+
+    let published = svc
+        .publish_playback(true, 45_000, 1.0, false, ActionOrigin::Local)
+        .await
+        .unwrap()
+        .expect("playback should be recorded even when WS is disconnected");
+    assert_eq!(published.position_ms, 45_000);
+    assert!(published.paused);
+    assert_eq!(svc.current_playback().await.unwrap().position_ms, 45_000);
+
+    let persisted = tokio::time::timeout(Duration::from_secs(3), update_rx.recv())
+        .await
+        .expect("watch_party_update was not sent while WS disconnected")
+        .unwrap();
+    assert_eq!(persisted["p_playback"]["position_ms"], json!(45_000));
+    assert_eq!(persisted["p_playback"]["paused"], json!(true));
+    srv.abort();
+}

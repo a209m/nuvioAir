@@ -237,11 +237,16 @@ impl ActivePlaybackTracker {
     }
 }
 
+const MAX_BUFFERED_DISPLACED_EVENTS: usize = 128;
+const MAX_BUFFERED_ORPHANED_SESSIONS: usize = 64;
+
 /// Manages active server playback sessions keyed by playback URL with `DIRECT_PLAY` -> transcode
 /// fallback and burn-in subtitle track switching.
 #[derive(Default)]
 pub struct ServerPlayback {
     active: Mutex<HashMap<String, ActivePlaybackTracker>>,
+    displaced_events: Mutex<VecDeque<QueuedPlaybackEvent>>,
+    orphaned_sessions: Mutex<VecDeque<ServerPlaybackSession>>,
     next_generation: std::sync::atomic::AtomicU64,
 }
 
@@ -325,7 +330,59 @@ impl ServerPlayback {
             .unwrap_or_default()
     }
 
+    pub fn drain_displaced_events(&self) -> Vec<QueuedPlaybackEvent> {
+        self.displaced_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    pub fn take_orphaned_sessions(&self) -> Vec<ServerPlaybackSession> {
+        self.orphaned_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    fn buffer_displaced_events(&self, events: Vec<QueuedPlaybackEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .displaced_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            if guard.len() >= MAX_BUFFERED_DISPLACED_EVENTS {
+                tracing::warn!(
+                    "displaced playback event buffer full; dropping oldest event"
+                );
+                guard.pop_front();
+            }
+            guard.push_back(ev);
+        }
+    }
+
+    fn buffer_orphaned_session(&self, session: ServerPlaybackSession) {
+        tracing::warn!(
+            media_source_id = %session.media_source_id,
+            "playback transition superseded before commit; retaining orphaned session for cleanup"
+        );
+        let mut guard = self
+            .orphaned_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_BUFFERED_ORPHANED_SESSIONS {
+            guard.pop_front();
+        }
+        guard.push_back(session);
+    }
+
     /// Transitions a failed `DirectPlay` session to transcode via `restart(allow_direct_play = false)`.
+    /// Any displaced Stop events are retained in [`Self::drain_displaced_events`] and any orphaned
+    /// `next` session on generation mismatch is retained in [`Self::take_orphaned_sessions`].
     pub async fn fallback<F, Fut>(
         &self,
         url: &str,
@@ -334,6 +391,36 @@ impl ServerPlayback {
     where
         F: FnOnce(ServerPlaybackSession, bool) -> Fut,
         Fut: Future<Output = Result<ServerPlaybackSession, ServerError>>,
+    {
+        let mut orphaned = None;
+        let out = self
+            .fallback_with_cleanup(url, restart, |session| {
+                orphaned = Some(session);
+                async {}
+            })
+            .await?;
+        if let Some(orphan) = orphaned {
+            self.buffer_orphaned_session(orphan);
+        }
+        Ok(out.map(|(session, displaced)| {
+            self.buffer_displaced_events(displaced);
+            session
+        }))
+    }
+
+    /// Same as [`Self::fallback`], returning displaced Stop events directly and invoking
+    /// `on_orphan(next)` if the source session changed or stopped while `restart` was in flight.
+    pub async fn fallback_with_cleanup<F, Fut, C, CFut>(
+        &self,
+        url: &str,
+        restart: F,
+        on_orphan: C,
+    ) -> Result<Option<(ServerPlaybackSession, Vec<QueuedPlaybackEvent>)>, ServerError>
+    where
+        F: FnOnce(ServerPlaybackSession, bool) -> Fut,
+        Fut: Future<Output = Result<ServerPlaybackSession, ServerError>>,
+        C: FnOnce(ServerPlaybackSession) -> CFut,
+        CFut: Future<Output = ()>,
     {
         let current = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,27 +434,42 @@ impl ServerPlayback {
         };
         // `false` forces transcoding fallback (disables direct play).
         let next = restart(current.1, false).await?;
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(url)
-            .is_none_or(|t| t.generation != current.0)
-        {
-            return Ok(None);
+        let commit = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(url)
+                .is_none_or(|t| t.generation != current.0)
+            {
+                None
+            } else {
+                guard.remove(url);
+                let mut next_tracker = ActivePlaybackTracker::new(next.clone());
+                next_tracker.generation = self
+                    .next_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let displaced = guard
+                    .insert(next.url.clone(), next_tracker)
+                    .map(|mut displaced| {
+                        let stop_ms = displaced.last_report_at_ms;
+                        displaced.stop(stop_ms);
+                        displaced.queue.drain_ready()
+                    })
+                    .unwrap_or_default();
+                Some(displaced)
+            }
+        };
+        match commit {
+            Some(displaced) => Ok(Some((next, displaced))),
+            None => {
+                on_orphan(next).await;
+                Ok(None)
+            }
         }
-        guard.remove(url);
-        let mut next_tracker = ActivePlaybackTracker::new(next.clone());
-        next_tracker.generation = self
-            .next_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(mut displaced) = guard.insert(next.url.clone(), next_tracker) {
-            let stop_ms = displaced.last_report_at_ms;
-            displaced.stop(stop_ms);
-            let _ = displaced.queue.drain_ready();
-        }
-        Ok(Some(next))
     }
 
     /// Switches burn-in subtitle track on an active transcoded session.
+    /// Any displaced Stop events are retained in [`Self::drain_displaced_events`] and any orphaned
+    /// `next` session on generation mismatch is retained in [`Self::take_orphaned_sessions`].
     pub async fn switch_burn_in_subtitle<F, Fut>(
         &self,
         url: &str,
@@ -377,6 +479,37 @@ impl ServerPlayback {
     where
         F: FnOnce(ServerPlaybackSession, Option<i32>, Option<i32>) -> Fut,
         Fut: Future<Output = Result<ServerPlaybackSession, ServerError>>,
+    {
+        let mut orphaned = None;
+        let out = self
+            .switch_burn_in_subtitle_with_cleanup(url, subtitle_stream_index, restart, |session| {
+                orphaned = Some(session);
+                async {}
+            })
+            .await?;
+        if let Some(orphan) = orphaned {
+            self.buffer_orphaned_session(orphan);
+        }
+        Ok(out.map(|(session, displaced)| {
+            self.buffer_displaced_events(displaced);
+            session
+        }))
+    }
+
+    /// Same as [`Self::switch_burn_in_subtitle`], returning displaced Stop events directly and
+    /// invoking `on_orphan(next)` if the source session changed or stopped while `restart` ran.
+    pub async fn switch_burn_in_subtitle_with_cleanup<F, Fut, C, CFut>(
+        &self,
+        url: &str,
+        subtitle_stream_index: Option<i32>,
+        restart: F,
+        on_orphan: C,
+    ) -> Result<Option<(ServerPlaybackSession, Vec<QueuedPlaybackEvent>)>, ServerError>
+    where
+        F: FnOnce(ServerPlaybackSession, Option<i32>, Option<i32>) -> Fut,
+        Fut: Future<Output = Result<ServerPlaybackSession, ServerError>>,
+        C: FnOnce(ServerPlaybackSession) -> CFut,
+        CFut: Future<Output = ()>,
     {
         let current = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,24 +528,37 @@ impl ServerPlayback {
             .find(|t| t.selected)
             .map(|t| t.index);
         let next = restart(current.1, audio_idx, subtitle_stream_index).await?;
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(url)
-            .is_none_or(|t| t.generation != current.0)
-        {
-            return Ok(None);
+        let commit = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(url)
+                .is_none_or(|t| t.generation != current.0)
+            {
+                None
+            } else {
+                guard.remove(url);
+                let mut next_tracker = ActivePlaybackTracker::new(next.clone());
+                next_tracker.generation = self
+                    .next_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let displaced = guard
+                    .insert(next.url.clone(), next_tracker)
+                    .map(|mut displaced| {
+                        let stop_ms = displaced.last_report_at_ms;
+                        displaced.stop(stop_ms);
+                        displaced.queue.drain_ready()
+                    })
+                    .unwrap_or_default();
+                Some(displaced)
+            }
+        };
+        match commit {
+            Some(displaced) => Ok(Some((next, displaced))),
+            None => {
+                on_orphan(next).await;
+                Ok(None)
+            }
         }
-        guard.remove(url);
-        let mut next_tracker = ActivePlaybackTracker::new(next.clone());
-        next_tracker.generation = self
-            .next_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(mut displaced) = guard.insert(next.url.clone(), next_tracker) {
-            let stop_ms = displaced.last_report_at_ms;
-            displaced.stop(stop_ms);
-            let _ = displaced.queue.drain_ready();
-        }
-        Ok(Some(next))
     }
 
     pub fn stop(&self, url: &str, now_ms: i64) -> Option<Vec<QueuedPlaybackEvent>> {
@@ -474,5 +620,92 @@ mod tests {
             .iter()
             .any(|q| q.event.event_type == ServerPlaybackEventType::Stop));
         assert!(playback.session("http://s/1").is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_preserves_displaced_stop_and_cleans_up_orphaned_session() {
+        let playback = ServerPlayback::new();
+        assert!(playback.register(test_session("http://s/dp", "a")).is_none());
+        let mut colliding = test_session("http://s/tx", "b");
+        colliding.play_method = ServerPlayMethod::Transcode;
+        assert!(playback.register(colliding).is_none());
+
+        let (next, displaced) = playback
+            .fallback_with_cleanup(
+                "http://s/dp",
+                |_, _| async {
+                    let mut tx = test_session("http://s/tx", "a");
+                    tx.play_method = ServerPlayMethod::Transcode;
+                    Ok(tx)
+                },
+                |_| async { panic!("must not invoke orphan cleanup on commit") },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.url, "http://s/tx");
+        assert!(displaced
+            .iter()
+            .any(|q| q.event.event_type == ServerPlaybackEventType::Stop));
+
+        // Legacy fallback() also retains displaced Stop events.
+        let mut dp2 = test_session("http://s/dp2", "c");
+        dp2.play_method = ServerPlayMethod::DirectPlay;
+        playback.register(dp2);
+        let _ = playback
+            .fallback("http://s/dp2", |_, _| async {
+                let mut tx = test_session("http://s/tx", "c");
+                tx.play_method = ServerPlayMethod::Transcode;
+                Ok(tx)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(playback
+            .drain_displaced_events()
+            .iter()
+            .any(|q| q.event.event_type == ServerPlaybackEventType::Stop));
+
+        // Generation mismatch invokes orphan cleanup for switch_burn_in_subtitle_with_cleanup.
+        let cleaned = Arc::new(Mutex::new(Vec::new()));
+        let cleaned_cb = Arc::clone(&cleaned);
+        let res = playback
+            .switch_burn_in_subtitle_with_cleanup(
+                "http://s/tx",
+                Some(2),
+                |_, _, _| async {
+                    // Replace active entry to bump generation while restart is in flight.
+                    let mut replacement = test_session("http://s/tx", "z");
+                    replacement.play_method = ServerPlayMethod::Transcode;
+                    playback.register(replacement);
+                    let mut orphan = test_session("http://s/orphan", "c");
+                    orphan.media_source_id = "orphan-ms".to_owned();
+                    orphan.play_method = ServerPlayMethod::Transcode;
+                    Ok(orphan)
+                },
+                |orphan| async move {
+                    cleaned_cb.lock().unwrap().push(orphan.media_source_id);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(*cleaned.lock().unwrap(), vec!["orphan-ms"]);
+
+        // Legacy fallback() retains orphaned session instead of silently dropping it.
+        playback.register(test_session("http://s/dp3", "d"));
+        let res = playback
+            .fallback("http://s/dp3", |_, _| async {
+                playback.register(test_session("http://s/dp3", "e"));
+                let mut orphan = test_session("http://s/orphan2", "d");
+                orphan.media_source_id = "orphan-ms-2".to_owned();
+                Ok(orphan)
+            })
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        let orphans = playback.take_orphaned_sessions();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].media_source_id, "orphan-ms-2");
     }
 }

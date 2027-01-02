@@ -97,8 +97,28 @@ export function CatalogScreen(props: {
     get scrollMargin() {
       return scrollMargin();
     },
+    getItemKey: (index) => {
+      const first = gridRows()[index]?.items[0];
+      return first
+        ? `${gridCols()}:${props.landscape ? "l" : "p"}:${stableMetaKey(first.type, first.id)}`
+        : `catalog-empty-${index}`;
+    },
     estimateSize: () => Math.round((props.landscape ? 186 : 332) * uiScale()),
     overscan: 3,
+  });
+
+  createEffect(() => {
+    void uiScale();
+    void gridCols();
+    void props.landscape;
+    void gridRows().length;
+    const firstKey = gridRows()[0]?.items[0];
+    void (firstKey ? stableMetaKey(firstKey.type, firstKey.id) : "");
+    queueMicrotask(() => {
+      if (alive && !loading() && gridRows().length > 0) {
+        rowVirtualizer.measure();
+      }
+    });
   });
 
   const measureRow = (el: HTMLDivElement) => {
@@ -342,7 +362,7 @@ export function CatalogScreen(props: {
                           ref={measureRow}
                           class={`${styles.virtualGridRow} ${props.landscape ? styles.gridLandscape : ""}`}
                           style={{
-                            transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                            transform: `translateY(${vRow.start - scrollMargin()}px)`,
                             "grid-template-columns": `repeat(${gridCols()}, min(calc(${props.landscape ? 288 : 176} * var(--dp)), 100%))`,
                           }}
                         >

@@ -121,6 +121,7 @@ export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
     get scrollMargin() {
       return scrollMargin();
     },
+    getItemKey: (index) => collections()[index]?.id ?? `col-empty-${index}`,
     estimateSize: (idx) => {
       const col = collections()[idx];
       const scale = uiScale();
@@ -131,6 +132,18 @@ export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
       return Math.round((88 + rows * 132) * scale);
     },
     overscan: 3,
+  });
+
+  createEffect(() => {
+    void uiScale();
+    void collections()
+      .map((c) => `${c.id}:${c.folders.length}`)
+      .join("|");
+    queueMicrotask(() => {
+      if (mounted && !loading() && collections().length > 0) {
+        rowVirtualizer.measure();
+      }
+    });
   });
 
   const measureRow = (el: HTMLDivElement) => {
@@ -499,7 +512,7 @@ export function CollectionsScreen(props: { onToggleFullscreen?: () => void }) {
                         ref={measureRow}
                         class={styles.virtualRow}
                         style={{
-                          transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                          transform: `translateY(${vRow.start - scrollMargin()}px)`,
                         }}
                       >
                         <article

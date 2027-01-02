@@ -93,7 +93,7 @@ export type AppRoute =
   | { name: "Calendar"; title?: string }
   | { name: "Shuffle"; contentId?: string; title?: string }
   | { name: "Downloads"; title?: string; showId?: string }
-  | { name: "Addons"; title?: string }
+  | { name: "Addons"; title?: string; manifestUrl?: string }
   | { name: "Plugins"; title?: string }
   | { name: "MediaServers"; title?: string }
   | { name: "WatchParty"; code?: string; title?: string }
@@ -203,6 +203,8 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
       );
     case "WatchParty":
       return a.code === (b as typeof a).code;
+    case "Addons":
+      return a.manifestUrl === (b as typeof a).manifestUrl;
     case "Downloads":
       return a.showId === (b as typeof a).showId;
     default:

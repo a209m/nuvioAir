@@ -30,6 +30,7 @@ import {
   formatRemainingTime,
   HERO_BACKGROUND_PARALLAX,
   HERO_CONTENT_PARALLAX,
+  HOME_PREFS_CHANGED_EVENT,
   heroImageWidthHint,
   heroPageForItem,
   heroPageVisibility,
@@ -67,6 +68,7 @@ export interface HomeScreenProps {
   onPickMedia?: () => void;
   onLaunchPlayer?: (path: string) => void;
   onToggleFullscreen?: () => void;
+  onContentReady?: () => void;
   overlayTitlebarActive?: boolean;
   syncRevision?: number;
 }
@@ -805,6 +807,8 @@ export function HomeScreen(props: HomeScreenProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [watchedSet, setWatchedSet] = createSignal<Set<string>>(new Set());
   const [librarySet, setLibrarySet] = createSignal<Set<string>>(new Set());
+  const [homePrefsTick, setHomePrefsTick] = createSignal(0);
+  let didNotifyContentReady = false;
   const readBoolPref = (key: string, fallback: boolean): boolean => {
     try {
       if (typeof localStorage === "undefined") return fallback;
@@ -1108,6 +1112,7 @@ export function HomeScreen(props: HomeScreenProps) {
     const onVisibilityChange = () => setDocHidden(document.hidden);
     const onFocus = () => setWindowFocused(true);
     const onBlur = () => setWindowFocused(false);
+    const onHomePrefsChanged = () => setHomePrefsTick((n) => n + 1);
 
     window.addEventListener("resize", updateLayout, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
@@ -1116,6 +1121,7 @@ export function HomeScreen(props: HomeScreenProps) {
     window.addEventListener("click", onDocClick);
     window.addEventListener("focus", onFocus);
     window.addEventListener("blur", onBlur);
+    window.addEventListener(HOME_PREFS_CHANGED_EVENT, onHomePrefsChanged);
     document.addEventListener("visibilitychange", onVisibilityChange);
     onCleanup(() => {
       alive = false;
@@ -1130,6 +1136,7 @@ export function HomeScreen(props: HomeScreenProps) {
       window.removeEventListener("click", onDocClick);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener(HOME_PREFS_CHANGED_EVENT, onHomePrefsChanged);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     });
   });
@@ -1486,14 +1493,17 @@ export function HomeScreen(props: HomeScreenProps) {
 
   const cwVisiblePref = createMemo(() => {
     void props.syncRevision;
+    void homePrefsTick();
     return readBoolPref("nuvio_cw_visible", true);
   });
   const cwEpThumbsPref = createMemo(() => {
     void props.syncRevision;
+    void homePrefsTick();
     return readBoolPref("nuvio_cw_ep_thumbs", true);
   });
   const cwUnairedPref = createMemo(() => {
     void props.syncRevision;
+    void homePrefsTick();
     return readBoolPref("nuvio_cw_unaired", true);
   });
   const cwItems = createMemo(() =>
@@ -1513,13 +1523,39 @@ export function HomeScreen(props: HomeScreenProps) {
       return rows().length;
     },
     get enabled() {
-      return props.active !== false && !loading() && rows().length > 0;
+      return !loading() && rows().length > 0;
     },
     get scrollMargin() {
       return rowsScrollMargin();
     },
+    getItemKey: (index) => rows()[index]?.key ?? index,
     estimateSize: () => Math.round((isLandscapeCards() ? 258 : 400) * heroLayout().uiScale),
     overscan: 2,
+  });
+
+  createEffect(() => {
+    void heroLayout().uiScale;
+    void isLandscapeCards();
+    void settings()?.hide_labels;
+    void rows().map((r) => r.key).join("|");
+    queueMicrotask(() => {
+      if (alive && !loading() && rows().length > 0) {
+        rowVirtualizer.measure();
+      }
+    });
+  });
+
+  createEffect(() => {
+    if (didNotifyContentReady || loading() || (!data() && !error())) return;
+    didNotifyContentReady = true;
+    const notify = () => {
+      if (alive) props.onContentReady?.();
+    };
+    if (typeof requestAnimationFrame !== "undefined") {
+      requestAnimationFrame(notify);
+    } else {
+      queueMicrotask(notify);
+    }
   });
 
   const measureRowsListMargin = () => {
@@ -2293,7 +2329,7 @@ export function HomeScreen(props: HomeScreenProps) {
                           ref={measureShelfRow}
                           class={styles.virtualShelfRow}
                           style={{
-                            transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                            transform: `translateY(${vRow.start - rowsScrollMargin()}px)`,
                           }}
                         >
                           <ShelfRow

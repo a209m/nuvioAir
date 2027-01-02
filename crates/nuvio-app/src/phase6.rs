@@ -1695,37 +1695,51 @@ impl AppFacade {
                 if let Ok(mut g) = self.plex_pending_pins.lock() {
                     g.remove(&key);
                 }
-                let mut options = Vec::with_capacity(resources.len());
                 let now = Instant::now();
-                for srv in resources {
-                    let addresses: Vec<String> =
-                        srv.addresses.iter().map(|a| a.uri.clone()).collect();
-                    let address = addresses.first().cloned().unwrap_or_default();
-                    let local = srv.addresses.iter().any(|a| a.local);
-                    options.push(PlexServerCandidateDto {
-                        machine_id: srv.machine_id.clone(),
-                        name: srv.name.clone(),
-                        address,
-                        addresses,
-                        owned: srv.owned,
-                        local,
-                    });
-                    self.insert_plex_pending_auth(
-                        srv.machine_id.clone(),
-                        PendingPlexAuth {
-                            server: srv,
-                            account: account.clone(),
-                            created_at: now,
-                        },
-                        now,
-                    );
-                }
+                let options = self.store_plex_pin_candidates(resources, &account, now);
                 Ok(PlexPinPollDto {
                     status: "authorized".to_owned(),
                     servers: options,
                 })
             }
         }
+    }
+
+    pub(crate) fn store_plex_pin_candidates(
+        &self,
+        resources: Vec<PlexServer>,
+        account: &PlexAccount,
+        now: Instant,
+    ) -> Vec<PlexServerCandidateDto> {
+        let mut options = Vec::with_capacity(resources.len());
+        for srv in resources {
+            let addresses: Vec<String> = srv.addresses.iter().map(|a| a.uri.clone()).collect();
+            let address = addresses.first().cloned().unwrap_or_default();
+            let local = srv.addresses.iter().any(|a| a.local);
+            options.push(PlexServerCandidateDto {
+                machine_id: srv.machine_id.clone(),
+                name: srv.name.clone(),
+                address,
+                addresses,
+                owned: srv.owned,
+                local,
+            });
+            self.insert_plex_pending_auth(
+                srv.machine_id.clone(),
+                PendingPlexAuth {
+                    server: srv,
+                    account: account.clone(),
+                    created_at: now,
+                },
+                now,
+            );
+        }
+        if let Ok(pending) = self.plex_pending_auth.lock() {
+            options.retain(|opt| pending.contains_key(&opt.machine_id));
+        } else {
+            options.clear();
+        }
+        options
     }
 
     pub async fn servers_plex_connect(
@@ -2810,6 +2824,42 @@ mod tests {
             assert!(!import_legacy_nuvio_engine_from_root(&legacy_root, &data_dir, lib_name, false));
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plex_pin_candidates_filter_to_retained_pending_auth() {
+        let (root, facade) = setup("plex_cap");
+        let now = Instant::now();
+        let total = crate::facade::PLEX_PENDING_AUTH_CAP + 12;
+        let resources: Vec<PlexServer> = (0..total)
+            .map(|i| PlexServer {
+                machine_id: format!("srv-{i:03}"),
+                name: format!("Plex {i}"),
+                owned: true,
+                access_token: "srv-tok".to_owned(),
+                addresses: Vec::new(),
+                address: None,
+            })
+            .collect();
+        let account = PlexAccount {
+            token: "tok".to_owned(),
+            id: "1".to_owned(),
+            uuid: "uuid-1".to_owned(),
+            name: "user".to_owned(),
+        };
+        let returned = facade.store_plex_pin_candidates(resources, &account, now);
+        assert_eq!(returned.len(), crate::facade::PLEX_PENDING_AUTH_CAP);
+        let pending = facade.plex_pending_auth.lock().unwrap();
+        assert_eq!(pending.len(), crate::facade::PLEX_PENDING_AUTH_CAP);
+        for opt in &returned {
+            assert!(
+                pending.contains_key(&opt.machine_id),
+                "returned server {} was evicted from pending_plex_auth",
+                opt.machine_id
+            );
+        }
+        drop(pending);
         let _ = fs::remove_dir_all(&root);
     }
 }

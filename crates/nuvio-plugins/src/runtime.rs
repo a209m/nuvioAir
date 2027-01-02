@@ -328,7 +328,7 @@ impl PluginRuntime {
             let _ = watcher.await;
 
             if pause_flag.load(Ordering::Acquire) && !external_cancel.is_cancelled() {
-                return Err(AppError::Platform("plugin execution paused".to_owned()));
+                continue;
             }
             return result;
         }
@@ -979,5 +979,57 @@ mod tests {
         assert_eq!(cache.get("k1"), Some(vec![1]));
         assert_eq!(cache.get("k2"), None);
         assert_eq!(cache.get("k3"), Some(vec![3]));
+    }
+
+    #[tokio::test]
+    async fn mid_execution_pause_waits_for_resume_and_retries() {
+        let rt = Arc::new(PluginRuntime::new());
+        let rt_bg = Arc::clone(&rt);
+        let opts = PluginExecutionOptions {
+            timeout: Duration::from_secs(5),
+            respect_search_pause: true,
+            ..Default::default()
+        };
+        let code = r#"
+            module.exports.getStreams = async function() {
+                await new Promise(function(resolve) { setTimeout(resolve, 120); });
+                return [{ title: "resumed", url: "https://example.test/ok" }];
+            };
+        "#;
+
+        let mut task = tokio::spawn(async move {
+            rt_bg
+                .execute_plugin(
+                    "pause-retry-test",
+                    code,
+                    "{}",
+                    PluginCallArgs {
+                        tmdb_id: "603",
+                        media_type: "movie",
+                        season: None,
+                        episode: None,
+                    },
+                    opts,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rt.set_search_paused(true);
+
+        // Must remain paused rather than failing immediately or completing early.
+        let paused_wait = tokio::time::timeout(Duration::from_millis(200), &mut task).await;
+        assert!(
+            paused_wait.is_err(),
+            "plugin must wait while search is paused instead of failing immediately"
+        );
+
+        rt.set_search_paused(false);
+        let results = task
+            .await
+            .expect("task join")
+            .expect("plugin should retry and succeed after resume");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "resumed");
     }
 }

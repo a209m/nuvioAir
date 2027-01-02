@@ -273,6 +273,18 @@ def parse_byte_size(value: int | str | None) -> int | None:
     return int(text) if text.isascii() and text.isdigit() else None
 
 
+def build_screenshot_check_options(out_dir: pathlib.Path, fmt: str = "png") -> dict[str, str]:
+    """Return headless vo=image options exercising libavcodec image encoders for screenshots."""
+    return {
+        "vo": "image",
+        "vo-image-outdir": str(out_dir),
+        "vo-image-format": fmt,
+        "ao": "null",
+        "keep-open": "no",
+        "frames": "1",
+    }
+
+
 def build_mpv_options(buffer_mode: str = "balanced") -> dict[str, str]:
     """Return cross-platform unified mpv options for balanced (default) or large opt-in."""
     opts = dict(UNIFIED_MPV_OPTIONS)
@@ -1057,6 +1069,33 @@ def verify_libmpv(libmpv_path: str, fixtures_dir: pathlib.Path, gen_info: dict[s
         ok = bool(res["ok"] and res["sub_added"])
         record_check(key, ok, res)
 
+    # Screenshot encoder check (exercises FFmpeg png encoder via mpv's image writer)
+    with tempfile.TemporaryDirectory() as td:
+        shot_dir = pathlib.Path(td)
+        shot_opts = build_screenshot_check_options(shot_dir, "png")
+        shot_res = mpv.run_file(
+            fixtures_dir / "h264_aac.mp4",
+            shot_opts,
+            timeout_s=15.0,
+            wait_for_eof=True,
+            mpv_version=mpv_version,
+        )
+        png_files = sorted(shot_dir.glob("*.png"))
+        has_valid_png = bool(
+            png_files and png_files[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        )
+        shot_ok = bool(
+            shot_res["file_loaded"]
+            and shot_res["end_reason"] != MPV_END_FILE_REASON_ERROR
+            and not shot_res["option_errors"]
+            and has_valid_png
+        )
+        record_check("screenshot_png_encoder", shot_ok, {
+            **shot_res,
+            "png_count": len(png_files),
+            "has_valid_png": has_valid_png,
+        })
+
     # Headless ao=pcm 16 kHz mono extraction probe
     with tempfile.TemporaryDirectory() as td:
         pcm_path = pathlib.Path(td) / "probe.pcm"
@@ -1196,6 +1235,16 @@ def run_self_test() -> int:
             raise AssertionError(msg)
         passed += 1
         print(f"PASS: {msg}")
+
+    shot_dir_sample = pathlib.Path("shots-out")
+    shot_opts_sample = build_screenshot_check_options(shot_dir_sample, "png")
+    expect(
+        shot_opts_sample["vo"] == "image"
+        and shot_opts_sample["vo-image-format"] == "png"
+        and shot_opts_sample["vo-image-outdir"] == str(shot_dir_sample)
+        and shot_opts_sample["frames"] == "1",
+        "build_screenshot_check_options configures headless png image output",
+    )
 
     balanced = build_mpv_options()
     expect(balanced["demuxer-max-bytes"] == "48MiB", "default demuxer-max-bytes is 48MiB (Balanced)")

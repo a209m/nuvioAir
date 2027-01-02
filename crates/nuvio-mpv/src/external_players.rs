@@ -780,7 +780,7 @@ pub fn build_launch_plan(
                 let start_secs = format!("{:.3}", start_ms as f64 / 1000.0);
                 ipc_bootstrap_commands.push(
                     serde_json::json!({
-                        "command": ["loadfile", media_url, "replace", "-1", format!("start={start_secs}")]
+                        "command": ["loadfile", media_url, "replace", -1, format!("start={start_secs}")]
                     })
                     .to_string(),
                 );
@@ -1466,3 +1466,35 @@ fn read_bounded_line<R: BufRead>(
 /// Ensures unused-import cleanliness on targets where `Instant` is only used by Unix/Windows pipe retry.
 #[cfg(not(any(target_os = "windows", unix)))]
 fn _unused_instant_marker(_: Instant) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_launch_plan_sends_numeric_loadfile_index_for_nonzero_start() {
+        let player = DiscoveredPlayer {
+            id: "mpv".to_owned(),
+            name: "mpv".to_owned(),
+            kind: ExternalPlayerKind::Mpv,
+            executable: PathBuf::from("/usr/bin/mpv"),
+            supports_ipc: true,
+        };
+        let req = ExternalLaunchRequest {
+            source_url: "https://cdn.example.com/movie.mkv".to_owned(),
+            start_position_ms: Some(12_500),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&player, &req).expect("launch plan should succeed");
+        let loadfile_cmd = plan
+            .ipc_bootstrap_commands
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid JSON IPC command"))
+            .find(|v| v.get("command").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) == Some("loadfile"))
+            .expect("loadfile command present");
+        let args = loadfile_cmd["command"].as_array().expect("command array");
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[3].as_i64(), Some(-1));
+        assert_eq!(args[4].as_str(), Some("start=12.500"));
+    }
+}

@@ -131,6 +131,7 @@ export interface PlayerOverlayProps {
   telemetry: TelemetrySnapshot;
   isFullscreen: boolean;
   overlayTitlebarActive?: boolean;
+  windowControlsActive?: boolean;
   globalOverlayOpen?: boolean;
   onChromeVisibleChange?: (visible: boolean) => void;
   onToggleFullscreen?: () => void;
@@ -198,6 +199,7 @@ type NextEpisodeCardState = PlayerNextEpisodeInfo & {
 const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 const HOLD_SPEED_DELAY_MS = 220;
 const HOLD_SPEED_VALUE = 2;
+const OVERLAY_IDLE_FADE_MS = 180;
 const WAKE_VK_TO_KEY: Record<number, string> = {
   0x7a: "F11",
   0x1b: "Escape",
@@ -672,6 +674,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   let resizeObserver: ResizeObserver | undefined;
   let trackRef: HTMLDivElement | undefined;
   let hideTimer: number | undefined;
+  let overlayIdleTimer: number | undefined;
   let toastTimer: number | undefined;
   let holdKeyTimer: number | undefined;
   let holdPtrTimer: number | undefined;
@@ -680,11 +683,9 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
   let lastScrubEmitAt = 0;
   let exitedExplicitly = false;
   let holdKeyOrigin: " " | "ArrowRight" | null = null;
-  let syntheticWakeSpaceGuardUntil = 0;
-  let lastRealSpaceKeyDownAt = -Infinity;
-  const syntheticWakeToggleGuardUntil = new Map<string, number>();
-  const lastRealToggleKeyDownAt = new Map<string, number>();
-  const WAKE_GUARDED_TOGGLE_KEYS = new Set(["k", "m", "f", "f11", "p", "c", "a", "i", "escape", "s"]);
+  const syntheticWakeKeyGuardUntil = new Map<string, number>();
+  const lastRealKeyDownAt = new Map<string, number>();
+  const WAKE_GUARDED_KEYS = new Set(Object.values(WAKE_VK_TO_KEY).map((k) => k.toLowerCase()));
   let disposed = false;
 
   const showToastMsg = (msg: string) => {
@@ -729,7 +730,10 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       isPaused() ||
       Boolean(props.initialError) ||
       hasEndError() ||
+      Boolean(cmdError()) ||
+      holdSpeedActive() ||
       dragging() ||
+      Boolean(props.windowControlsActive) ||
       Boolean(activeModal()) ||
       partyDrawerOpen() ||
       Boolean(props.stillWatchingActive),
@@ -958,7 +962,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     }
   });
 
-  const overlayIdle = createMemo(
+  const overlayIdleRaw = createMemo(
     () =>
       !(import.meta.env.DEV && !isTauriRuntime() && devPreviewActive) &&
       !chromeVisible() &&
@@ -967,8 +971,11 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       !isEof() &&
       !props.initialError &&
       !hasEndError() &&
+      !cmdError() &&
+      !holdSpeedActive() &&
       !dragging() &&
       !pointerInteracting() &&
+      !props.windowControlsActive &&
       !props.globalOverlayOpen &&
       !activeModal() &&
       !partyDrawerOpen() &&
@@ -982,6 +989,25 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       !resumePrompt() &&
       (parentalDone() || parentalWarnings().length === 0),
   );
+  const [overlayIdle, setOverlayIdle] = createSignal(false);
+
+  createEffect(() => {
+    if (!overlayIdleRaw()) {
+      if (overlayIdleTimer !== undefined) {
+        window.clearTimeout(overlayIdleTimer);
+        overlayIdleTimer = undefined;
+      }
+      setOverlayIdle(false);
+      return;
+    }
+    if (untrack(overlayIdle) || overlayIdleTimer !== undefined) return;
+    overlayIdleTimer = window.setTimeout(() => {
+      overlayIdleTimer = undefined;
+      if (!disposed && untrack(overlayIdleRaw)) {
+        setOverlayIdle(true);
+      }
+    }, OVERLAY_IDLE_FADE_MS);
+  });
 
   const bottomBarVisible = () => !overlayIdle() && !pipLocked();
 
@@ -1129,21 +1155,27 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     const shiftKey = Boolean(opts.shiftKey);
     const repeat = Boolean(opts.repeat);
     const syntheticWake = Boolean(opts.syntheticWake);
-    const normalizedToggleKey = key.toLowerCase();
-    if (key !== " " && WAKE_GUARDED_TOGGLE_KEYS.has(normalizedToggleKey)) {
+    const normalizedWakeKey = key.toLowerCase();
+    if (WAKE_GUARDED_KEYS.has(normalizedWakeKey)) {
       const now = performance.now();
       if (syntheticWake) {
-        const lastReal = lastRealToggleKeyDownAt.get(normalizedToggleKey) ?? -Infinity;
-        if (now - lastReal < HOLD_SPEED_DELAY_MS) {
+        const lastReal = lastRealKeyDownAt.get(normalizedWakeKey) ?? -Infinity;
+        if (
+          (normalizedWakeKey === " " && holdKeyOrigin === " ") ||
+          (normalizedWakeKey === "arrowright" && holdKeyOrigin === "ArrowRight") ||
+          now - lastReal < HOLD_SPEED_DELAY_MS
+        ) {
           return true;
         }
-        syntheticWakeToggleGuardUntil.set(normalizedToggleKey, now + HOLD_SPEED_DELAY_MS);
-      } else if (!repeat) {
-        const guardUntil = syntheticWakeToggleGuardUntil.get(normalizedToggleKey) ?? 0;
+        syntheticWakeKeyGuardUntil.set(normalizedWakeKey, now + HOLD_SPEED_DELAY_MS);
+      } else {
+        const guardUntil = syntheticWakeKeyGuardUntil.get(normalizedWakeKey) ?? 0;
         if (now < guardUntil) {
           return true;
         }
-        lastRealToggleKeyDownAt.set(normalizedToggleKey, now);
+        if (!repeat) {
+          lastRealKeyDownAt.set(normalizedWakeKey, now);
+        }
       }
     }
 
@@ -1180,23 +1212,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     if (pipLocked() || activeModal() || partyDrawerOpen()) return false;
 
     if (key === " ") {
-      const now = performance.now();
       if (syntheticWake) {
         // Synthetic wakes have no guaranteed paired keyup, so never arm hold-speed.
-        // If a real OS keydown already landed after MoveFocus before this IPC event,
-        // let that keydown/keyup pair own the press instead of double-toggling.
-        if (holdKeyOrigin === " " || now - lastRealSpaceKeyDownAt < HOLD_SPEED_DELAY_MS) {
-          return true;
-        }
-        syntheticWakeSpaceGuardUntil = now + HOLD_SPEED_DELAY_MS;
         void dispatchAction({ type: "keyboardToggle" });
         return true;
       }
-      if (!repeat && now < syntheticWakeSpaceGuardUntil) {
-        return true;
-      }
       if (holdKeyOrigin === null && !repeat) {
-        lastRealSpaceKeyDownAt = now;
         holdKeyOrigin = " ";
         holdKeyTimer = window.setTimeout(() => startHoldSpeed(), HOLD_SPEED_DELAY_MS);
       }
@@ -1315,6 +1336,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       return;
     }
     if (pipLocked() || activeModal() || partyDrawerOpen()) return;
+    if (performance.now() < (syntheticWakeKeyGuardUntil.get(origin.toLowerCase()) ?? 0)) return;
     if (origin === " ") {
       void dispatchAction({ type: "keyboardToggle" });
     } else if (origin === "ArrowRight") {
@@ -1554,6 +1576,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
     window.removeEventListener("keyup", handleKeyUp);
     window.removeEventListener("blur", handleWindowBlur);
     if (hideTimer !== undefined) window.clearTimeout(hideTimer);
+    if (overlayIdleTimer !== undefined) window.clearTimeout(overlayIdleTimer);
     if (toastTimer !== undefined) window.clearTimeout(toastTimer);
     if (holdKeyTimer !== undefined) window.clearTimeout(holdKeyTimer);
     if (holdPtrTimer !== undefined) window.clearTimeout(holdPtrTimer);
@@ -1827,6 +1850,7 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
       media_type: inferredType,
       meta_id: props.metaId ?? props.imdbId ?? null,
       meta_type: inferredType,
+      video_id: props.videoId ?? null,
       season: props.season ?? null,
       episode: props.episode ?? null,
       title: displayTitle() || null,
@@ -1974,10 +1998,12 @@ export function PlayerOverlay(props: PlayerOverlayProps) {
           e.target !== e.currentTarget ||
           pipLocked() ||
           activeModal() ||
+          partyDrawerOpen() ||
           inOverlayTopChromeZone(e.clientY)
         ) {
           return;
         }
+        if (holdPtrTimer !== undefined) window.clearTimeout(holdPtrTimer);
         holdPtrTimer = window.setTimeout(() => startHoldSpeed(), HOLD_SPEED_DELAY_MS);
       }}
       onPointerUp={() => {

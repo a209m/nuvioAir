@@ -427,7 +427,10 @@ impl Drop for ActiveCancelGuard<'_> {
 
 fn upsert_party_chat_message(messages: &mut Vec<PartyChatMessageDto>, msg: PartyChatMessageDto) {
     let existing = messages.iter_mut().find(|cur| {
-        cur.id == msg.id || (!msg.client_id.is_empty() && cur.client_id == msg.client_id)
+        cur.id == msg.id
+            || (!msg.client_id.is_empty()
+                && cur.user_id == msg.user_id
+                && cur.client_id == msg.client_id)
     });
     if let Some(slot) = existing {
         *slot = msg;
@@ -1564,10 +1567,7 @@ impl AppFacade {
         });
     }
 
-    async fn sync_party_dto_from_service(
-        &self,
-        override_max_members: Option<i32>,
-    ) -> WatchPartyStateDto {
+    async fn sync_party_dto_from_service(&self) -> WatchPartyStateDto {
         let Some(active) = self.party_service.active_party().await else {
             return self.publish_party_state(WatchPartyStateDto::inactive());
         };
@@ -1582,7 +1582,7 @@ impl AppFacade {
             .filter(|g| g.active && g.party_id.as_deref() == Some(active.id.as_str()))
             .map(|g| g.messages.clone())
             .unwrap_or_default();
-        let mut dto = active_party_to_dto(
+        let dto = active_party_to_dto(
             &active,
             playback.as_ref(),
             shared.as_ref(),
@@ -1590,9 +1590,6 @@ impl AppFacade {
             offset_ms,
             drift_ms,
         );
-        if let Some(cap) = override_max_members {
-            dto.max_members = cap.clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS);
-        }
         self.publish_party_state(dto)
     }
 
@@ -1607,18 +1604,16 @@ impl AppFacade {
         if !self.auth_repo.state().is_registered_authenticated() {
             return Err(map_party_error(PartyError::SignInRequired));
         }
-        self.cancel_party_supervisor();
         let identity = self.current_party_identity();
-        let cap = max_members
-            .unwrap_or(DEFAULT_MAX_PARTY_MEMBERS)
-            .clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS);
+        let requested_cap = max_members.map(|m| m.clamp(PARTY_MIN_MEMBERS, PARTY_MAX_MEMBERS));
         let party_media = build_party_media_from_input(media);
         self.party_service
-            .create_with_max_members(&identity, &party_media, None, Some(cap))
+            .create_with_max_members(&identity, &party_media, None, requested_cap)
             .await
             .map_err(map_party_error)?;
+        self.cancel_party_supervisor();
         self.reset_party_nudge_if_active().await;
-        let dto = self.sync_party_dto_from_service(Some(cap)).await;
+        let dto = self.sync_party_dto_from_service().await;
         self.spawn_party_supervisor();
         Ok(dto)
     }
@@ -1631,18 +1626,24 @@ impl AppFacade {
     }
 
     pub async fn party_join(&self, code: &str) -> Result<WatchPartyStateDto, AppError> {
+        if !self.supabase.server_config().await.capabilities.watch_party {
+            return Err(map_party_error(PartyError::Unavailable));
+        }
+        if !self.auth_repo.state().is_registered_authenticated() {
+            return Err(map_party_error(PartyError::SignInRequired));
+        }
         if !is_valid_party_code(code) {
             return Err(map_party_error(PartyError::InvalidCode));
         }
-        self.cancel_party_supervisor();
         let normalized = normalize_party_code(code);
         let identity = self.current_party_identity();
         self.party_service
             .join(&normalized, &identity)
             .await
             .map_err(map_party_error)?;
+        self.cancel_party_supervisor();
         self.reset_party_nudge_if_active().await;
-        let dto = self.sync_party_dto_from_service(None).await;
+        let dto = self.sync_party_dto_from_service().await;
         self.spawn_party_supervisor();
         Ok(dto)
     }
@@ -1663,11 +1664,15 @@ impl AppFacade {
                 "Only the Watch Party host can end the watch party.".to_owned(),
             ));
         }
-        self.cancel_party_supervisor();
-        self.reset_party_nudge_if_active().await;
         match self.party_service.end().await {
-            Ok(()) => Ok(self.publish_party_state(WatchPartyStateDto::inactive())),
+            Ok(()) => {
+                self.cancel_party_supervisor();
+                self.reset_party_nudge_if_active().await;
+                Ok(self.publish_party_state(WatchPartyStateDto::inactive()))
+            }
             Err(PartyError::Ended | PartyError::NotFound | PartyError::Removed) => {
+                self.cancel_party_supervisor();
+                self.reset_party_nudge_if_active().await;
                 let _ = self.party_service.leave().await;
                 Ok(self.publish_party_state(WatchPartyStateDto::inactive()))
             }
@@ -1680,7 +1685,7 @@ impl AppFacade {
             .set_host_only(enabled)
             .await
             .map_err(map_party_error)?;
-        Ok(self.sync_party_dto_from_service(None).await)
+        Ok(self.sync_party_dto_from_service().await)
     }
 
     pub async fn party_set_sharing(&self, enabled: bool) -> Result<WatchPartyStateDto, AppError> {
@@ -1688,7 +1693,7 @@ impl AppFacade {
         if enabled {
             self.try_auto_share_current_stream().await;
         }
-        Ok(self.sync_party_dto_from_service(None).await)
+        Ok(self.sync_party_dto_from_service().await)
     }
 
     pub async fn party_update_media(
@@ -1714,7 +1719,7 @@ impl AppFacade {
         if active.sharing {
             self.try_auto_share_current_stream().await;
         }
-        Ok(self.sync_party_dto_from_service(None).await)
+        Ok(self.sync_party_dto_from_service().await)
     }
 
     async fn try_auto_share_current_stream(&self) {
@@ -1823,12 +1828,12 @@ impl AppFacade {
                     filename: info.filename.clone(),
                 }));
                 let _ = self.party_service.update_media(&pm, None).await;
-                let _ = self.sync_party_dto_from_service(None).await;
+                let _ = self.sync_party_dto_from_service().await;
             }
         }
         if active.is_host() && active.sharing {
             self.try_auto_share_current_stream().await;
-            let _ = self.sync_party_dto_from_service(None).await;
+            let _ = self.sync_party_dto_from_service().await;
         }
         let presence = self.build_current_local_presence(&active);
         let _ = self.party_service.broadcast_status(&presence).await;
@@ -1856,7 +1861,7 @@ impl AppFacade {
         if let Some(active) = self.party_service.active_party().await {
             let presence = self.build_current_local_presence(&active);
             let _ = self.party_service.broadcast_status(&presence).await;
-            let _ = self.sync_party_dto_from_service(None).await;
+            let _ = self.sync_party_dto_from_service().await;
         }
     }
 
@@ -1900,7 +1905,7 @@ impl AppFacade {
             )
             .await
         {
-            let _ = self.sync_party_dto_from_service(None).await;
+            let _ = self.sync_party_dto_from_service().await;
         }
     }
 
@@ -1981,6 +1986,22 @@ impl AppFacade {
         let duration_ms = (snap.duration.max(0.0) * 1000.0).round() as i64;
         let server_now_ms = self.party_service.clock_now_ms().await;
         let current_pb = self.party_service.current_playback().await;
+        if current_pb.is_none() && active.is_host() && !snap.buffering {
+            if let Ok(Some(_)) = self
+                .party_service
+                .publish_playback(
+                    snap.paused,
+                    local_pos_ms,
+                    snap.speed as f32,
+                    false,
+                    ActionOrigin::Local,
+                )
+                .await
+            {
+                let _ = self.sync_party_dto_from_service().await;
+            }
+            return;
+        }
         let drift_ms = current_pb
             .as_ref()
             .map(|pb| local_pos_ms.saturating_sub(expected_position_ms(pb, server_now_ms, duration_ms)))
@@ -2107,7 +2128,7 @@ impl AppFacade {
                 }
             });
         if should_emit {
-            let _ = self.sync_party_dto_from_service(None).await;
+            let _ = self.sync_party_dto_from_service().await;
         }
     }
 
@@ -2134,7 +2155,7 @@ impl AppFacade {
             self.cancel_party_supervisor();
             return Ok(self.publish_party_state(WatchPartyStateDto::inactive()));
         }
-        Ok(self.sync_party_dto_from_service(None).await)
+        Ok(self.sync_party_dto_from_service().await)
     }
 
     pub async fn party_transfer_host(&self, user_id: &str) -> Result<WatchPartyStateDto, AppError> {
@@ -2502,7 +2523,7 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
     }
 
     // 3. Start 2-minute room heartbeat RPC loop.
-    ctx.party_service.start_heartbeat_loop().await;
+    let hb_ended = ctx.party_service.start_heartbeat_loop().await;
 
     // 4. Realtime WS connect + heartbeat + JWT refresh + reconnect loop.
     let mut terminal = false;
@@ -2512,7 +2533,21 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
         if cancel.is_cancelled() || ctx.party_supervisor_gen.load(Ordering::Acquire) != ctx.my_gen {
             break;
         }
+        if hb_ended.is_cancelled() {
+            if let Some(SyncCommand::SetRate { rate, .. }) =
+                ctx.party_service.reset_nudge_if_active().await
+            {
+                ctx.host.emit_event(AppEvent::PartySyncCommand {
+                    command: PartySyncCommandDto::SetRate { rate },
+                });
+            }
+            emit_supervisor_state(&ctx).await;
+            terminal = true;
+            break;
+        }
         let Some(active) = ctx.party_service.active_party().await else {
+            emit_supervisor_state(&ctx).await;
+            terminal = true;
             break;
         };
 
@@ -2525,6 +2560,18 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
             reconnect_attempt = reconnect_attempt.saturating_add(1);
             tokio::select! {
                 _ = cancel.cancelled() => break 'outer,
+                _ = hb_ended.cancelled() => {
+                    if let Some(SyncCommand::SetRate { rate, .. }) =
+                        ctx.party_service.reset_nudge_if_active().await
+                    {
+                        ctx.host.emit_event(AppEvent::PartySyncCommand {
+                            command: PartySyncCommandDto::SetRate { rate },
+                        });
+                    }
+                    emit_supervisor_state(&ctx).await;
+                    terminal = true;
+                    break 'outer;
+                }
                 _ = tokio::time::sleep(delay) => continue 'outer,
             }
         }
@@ -2541,6 +2588,18 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
             reconnect_attempt = reconnect_attempt.saturating_add(1);
             tokio::select! {
                 _ = cancel.cancelled() => break 'outer,
+                _ = hb_ended.cancelled() => {
+                    if let Some(SyncCommand::SetRate { rate, .. }) =
+                        ctx.party_service.reset_nudge_if_active().await
+                    {
+                        ctx.host.emit_event(AppEvent::PartySyncCommand {
+                            command: PartySyncCommandDto::SetRate { rate },
+                        });
+                    }
+                    emit_supervisor_state(&ctx).await;
+                    terminal = true;
+                    break 'outer;
+                }
                 _ = tokio::time::sleep(delay) => continue 'outer,
             }
         }
@@ -2556,6 +2615,18 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
         'ws: loop {
             tokio::select! {
                 _ = cancel.cancelled() => break 'outer,
+                _ = hb_ended.cancelled() => {
+                    if let Some(SyncCommand::SetRate { rate, .. }) =
+                        ctx.party_service.reset_nudge_if_active().await
+                    {
+                        ctx.host.emit_event(AppEvent::PartySyncCommand {
+                            command: PartySyncCommandDto::SetRate { rate },
+                        });
+                    }
+                    emit_supervisor_state(&ctx).await;
+                    terminal = true;
+                    break 'outer;
+                }
                 _ = hb_interval.tick() => {
                     if pending_hb_ref.is_some()
                         && ctx.party_service.realtime().unanswered_heartbeat_ref().await == pending_hb_ref
@@ -2631,6 +2702,36 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
                                     };
                                     let _ = ctx.party_service.track_presence(&presence).await;
                                     let _ = ctx.party_service.request_state().await;
+                                    if cur.is_host() {
+                                        let topic =
+                                            nuvio_cloud::realtime::watch_party_topic(&cur.id);
+                                        if let Some(pb) = ctx.party_service.current_playback().await
+                                            && let Ok(val) = serde_json::to_value(&pb)
+                                        {
+                                            let _ = ctx
+                                                .party_service
+                                                .broadcast_event(&topic, "state", val)
+                                                .await;
+                                        }
+                                        if cur.sharing
+                                            && let Some(stream) =
+                                                ctx.party_service.shared_stream().await
+                                            && let Ok(val) =
+                                                serde_json::to_value(stream.as_party_stream())
+                                        {
+                                            let _ = ctx
+                                                .party_service
+                                                .broadcast_event(
+                                                    &topic,
+                                                    "stream",
+                                                    serde_json::json!({
+                                                        "member_id": cur.member_id,
+                                                        "stream": val,
+                                                    }),
+                                                )
+                                                .await;
+                                        }
+                                    }
                                 }
                                 emit_supervisor_state(&ctx).await;
                             }
@@ -2764,6 +2865,18 @@ async fn run_party_supervisor_loop(ctx: PartySupervisorCtx, cancel: Cancellation
         reconnect_attempt = reconnect_attempt.saturating_add(1);
         tokio::select! {
             _ = cancel.cancelled() => break 'outer,
+            _ = hb_ended.cancelled() => {
+                if let Some(SyncCommand::SetRate { rate, .. }) =
+                    ctx.party_service.reset_nudge_if_active().await
+                {
+                    ctx.host.emit_event(AppEvent::PartySyncCommand {
+                        command: PartySyncCommandDto::SetRate { rate },
+                    });
+                }
+                emit_supervisor_state(&ctx).await;
+                terminal = true;
+                break 'outer;
+            }
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -3280,5 +3393,310 @@ mod tests {
         assert!(!cleared.active);
         assert!(cleared.messages.is_empty());
         assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn party_create_join_end_preserve_supervisor_until_rpc_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 0 = fail with 500, 1 = return valid host snapshot on create, 2 = return party_ended on end
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(1));
+        let mode_srv = Arc::clone(&mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_srv = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let m = mode_srv.load(Ordering::SeqCst);
+                    let (status, body) = if req.contains("watch_party_create") && m == 1 {
+                        (
+                            200,
+                            serde_json::json!({
+                                "member_id": "m-host",
+                                "members": [{ "id": "m-host", "display_name": "Host" }],
+                                "server_time_ms": 1_000_000,
+                                "party": {
+                                    "id": "party-1",
+                                    "code": "NUV234",
+                                    "host_member_id": "m-host",
+                                    "host_only": false,
+                                    "max_members": 4,
+                                    "media": {
+                                        "type": "movie",
+                                        "meta_id": "tt1234567",
+                                        "meta_type": "movie",
+                                        "title": "Test Film"
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if req.contains("watch_party_end") && m == 2 {
+                        (200, r#"{"error":"party_ended"}"#.to_owned())
+                    } else {
+                        (500, r#"{"message":"rpc failed"}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = TempDir::new("party-rpc-fail");
+        let paths = AppPaths::from_roots(dir.0.join("data"), dir.0.join("cache"), None);
+        let storage =
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(Mutex::new(None)))).unwrap();
+        let host = Arc::new(CaptureHost::default());
+        let base_url = format!("http://{addr}");
+        let cfg = nuvio_core::RuntimeConfig {
+            supabase_url: base_url.clone(),
+            supabase_anon_key: "anon".to_owned(),
+            ..Default::default()
+        };
+        let facade = AppFacade::from_storage_with_config(
+            storage,
+            host,
+            cfg,
+            nuvio_cloud::NetworkProbeConfig {
+                primary_internet_url: format!("{base_url}/probe"),
+                fallback_internet_url: format!("{base_url}/probe"),
+                request_timeout: Duration::from_secs(2),
+                confirm_failure_delay: Duration::from_millis(10),
+            },
+            &base_url,
+            &base_url,
+        )
+        .unwrap();
+        facade
+            .auth_repo
+            .import_session(nuvio_cloud::AuthSession {
+                access_token: "tok-access".to_owned(),
+                refresh_token: "tok-refresh".to_owned(),
+                token_type: "bearer".to_owned(),
+                expires_in: 3600,
+                expires_at: None,
+                user: nuvio_cloud::AuthUser {
+                    id: "user-1".to_owned(),
+                    email: Some("u@example.com".to_owned()),
+                    role: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        // Seed active host party directly on party_service (no background WS spawned).
+        let identity = facade.current_party_identity();
+        let media = build_party_media_from_input(None);
+        facade
+            .party_service
+            .create_with_max_members(&identity, &media, None, Some(4))
+            .await
+            .unwrap();
+        let tok = CancellationToken::new();
+        *facade.party_runtime_cancel.lock().unwrap() = Some(tok.clone());
+        facade.party_drift_ms.store(420, Ordering::Release);
+        let prev_gen = facade.party_supervisor_gen.load(Ordering::Acquire);
+
+        mode.store(0, Ordering::SeqCst);
+        assert!(facade.party_create(Some(4), None).await.is_err());
+        assert!(!tok.is_cancelled());
+        assert_eq!(facade.party_supervisor_gen.load(Ordering::Acquire), prev_gen);
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 420);
+
+        assert!(facade.party_join("NUV234").await.is_err());
+        assert!(!tok.is_cancelled());
+        assert_eq!(facade.party_supervisor_gen.load(Ordering::Acquire), prev_gen);
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 420);
+
+        assert!(facade.party_end().await.is_err());
+        assert!(!tok.is_cancelled());
+        assert_eq!(facade.party_supervisor_gen.load(Ordering::Acquire), prev_gen);
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 420);
+
+        // party_end returning party_ended cancels supervisor and publishes inactive state.
+        mode.store(2, Ordering::SeqCst);
+        let ended = facade.party_end().await.unwrap();
+        assert!(!ended.active);
+        assert!(tok.is_cancelled());
+        assert!(facade.party_supervisor_gen.load(Ordering::Acquire) > prev_gen);
+        assert_eq!(facade.party_drift_ms.load(Ordering::Acquire), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn party_join_requires_registered_auth_and_watch_party_capability() {
+        let (_dir, _host, facade) = setup("party-join-guards");
+        let err = facade.party_join("NUV234").await.unwrap_err();
+        match err {
+            AppError::Auth(msg) => assert!(msg.to_lowercase().contains("sign in"), "{msg}"),
+            other => panic!("expected AppError::Auth, got {other:?}"),
+        }
+
+        facade.auth_repo.sign_in_anonymously().await.unwrap();
+        let anon_err = facade.party_join("NUV234").await.unwrap_err();
+        assert!(matches!(anon_err, AppError::Auth(ref m) if m.to_lowercase().contains("sign in")));
+
+        let mut cfg = facade.supabase.server_config().await;
+        cfg.capabilities.watch_party = false;
+        facade.supabase.reset_for_server_switch(cfg).await;
+        let cap_err = facade.party_join("NUV234").await.unwrap_err();
+        assert!(matches!(cap_err, AppError::Platform(ref m) if m.to_lowercase().contains("available")));
+    }
+
+    #[tokio::test]
+    async fn party_on_player_telemetry_seeds_host_initial_playback_and_chat_scopes_user_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "member_id": "m-host",
+                        "members": [{ "id": "m-host", "display_name": "Host" }],
+                        "server_time_ms": 1_000_000,
+                        "party": {
+                            "id": "party-seed",
+                            "code": "NUV234",
+                            "host_member_id": "m-host",
+                            "host_only": false,
+                            "max_members": 3,
+                            "media": {
+                                "type": "movie",
+                                "meta_id": "tt1234567",
+                                "meta_type": "movie",
+                                "title": "Seed Film"
+                            }
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = TempDir::new("party-seed-telemetry");
+        let paths = AppPaths::from_roots(dir.0.join("data"), dir.0.join("cache"), None);
+        let storage =
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(Mutex::new(None)))).unwrap();
+        let host = Arc::new(CaptureHost::default());
+        let base_url = format!("http://{addr}");
+        let cfg = nuvio_core::RuntimeConfig {
+            supabase_url: base_url.clone(),
+            supabase_anon_key: "anon".to_owned(),
+            ..Default::default()
+        };
+        let facade = AppFacade::from_storage_with_config(
+            storage,
+            host,
+            cfg,
+            nuvio_cloud::NetworkProbeConfig {
+                primary_internet_url: format!("{base_url}/probe"),
+                fallback_internet_url: format!("{base_url}/probe"),
+                request_timeout: Duration::from_secs(2),
+                confirm_failure_delay: Duration::from_millis(10),
+            },
+            &base_url,
+            &base_url,
+        )
+        .unwrap();
+        let identity = facade.current_party_identity();
+        let media = build_party_media_from_input(Some(PartyCreateMediaInput {
+            meta_id: Some("tt1234567".to_owned()),
+            meta_type: Some("movie".to_owned()),
+            title: Some("Seed Film".to_owned()),
+            ..Default::default()
+        }));
+        facade
+            .party_service
+            .create_with_max_members(&identity, &media, None, None)
+            .await
+            .unwrap();
+        facade.sync_party_dto_from_service().await;
+        assert!(facade.party_service.current_playback().await.is_none());
+
+        facade
+            .party_on_player_media_opened(
+                1,
+                PartyPlayerMediaInfo {
+                    url: "https://cdn.example.com/movie.mp4".to_owned(),
+                    meta_id: Some("tt1234567".to_owned()),
+                    meta_type: Some("movie".to_owned()),
+                    title: Some("Seed Film".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let mut snap = TelemetrySnapshot::default();
+        snap.duration = 120.0;
+        snap.time_pos = 33.5;
+        snap.paused = true;
+        snap.speed = 1.25;
+        snap.buffering = false;
+        facade.party_on_player_telemetry(1, snap).await;
+
+        let seeded = facade
+            .party_service
+            .current_playback()
+            .await
+            .expect("host telemetry should seed initial playback");
+        assert_eq!(seeded.seq, 1);
+        assert!(seeded.paused);
+        assert_eq!(seeded.position_ms, 33_500);
+        assert!((seeded.rate - 1.25).abs() < 0.01);
+
+        // Chat client_id dedup is scoped to matching user_id.
+        let mut msgs = Vec::new();
+        upsert_party_chat_message(
+            &mut msgs,
+            PartyChatMessageDto {
+                id: "m1".to_owned(),
+                client_id: "same-cid".to_owned(),
+                user_id: "u1".to_owned(),
+                display_name: "Alice".to_owned(),
+                text: "from alice".to_owned(),
+                created_at_ms: 1,
+                pending: false,
+                mine: false,
+            },
+        );
+        upsert_party_chat_message(
+            &mut msgs,
+            PartyChatMessageDto {
+                id: "m2".to_owned(),
+                client_id: "same-cid".to_owned(),
+                user_id: "u2".to_owned(),
+                display_name: "Bob".to_owned(),
+                text: "from bob".to_owned(),
+                created_at_ms: 2,
+                pending: false,
+                mine: false,
+            },
+        );
+        assert_eq!(msgs.len(), 2);
+
+        server.abort();
     }
 }

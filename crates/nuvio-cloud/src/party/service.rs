@@ -388,7 +388,10 @@ impl WatchPartyService {
                 self.apply_snapshot_locked(&mut inner, snapshot);
                 inner.active.clone().ok_or(PartyError::Ended)
             }
-            _ => {
+            Ok(snapshot) => {
+                let err = PartyError::from_code(snapshot.error.as_deref())
+                    .unwrap_or(PartyError::Network);
+                tracing::warn!(?err, "watch party set_host_only rejected by server");
                 let mut inner = self.inner.lock().await;
                 if inner.session_gen == session_gen
                     && let Some(active) = inner.active.as_mut()
@@ -397,7 +400,19 @@ impl WatchPartyService {
                 {
                     active.host_only = prev;
                 }
-                Err(PartyError::Network)
+                Err(err)
+            }
+            Err(err) => {
+                let mapped = map_supabase_error(err);
+                let mut inner = self.inner.lock().await;
+                if inner.session_gen == session_gen
+                    && let Some(active) = inner.active.as_mut()
+                    && active.id == party_id
+                    && active.host_only == host_only
+                {
+                    active.host_only = prev;
+                }
+                Err(mapped)
             }
         }
     }
@@ -421,12 +436,16 @@ impl WatchPartyService {
             }
         };
         if let Some((party_id, member_id)) = topic {
-            self.broadcast_event(
-                &watch_party_topic(&party_id),
-                "stream",
-                json!({ "member_id": member_id, "stream": Value::Null }),
-            )
-            .await?;
+            if let Err(err) = self
+                .broadcast_event(
+                    &watch_party_topic(&party_id),
+                    "stream",
+                    json!({ "member_id": member_id, "stream": Value::Null }),
+                )
+                .await
+            {
+                tracing::debug!(%err, "watch party clear shared stream broadcast deferred");
+            }
         }
         Ok(())
     }
@@ -758,8 +777,16 @@ impl WatchPartyService {
                 .map(|a| (watch_party_topic(&a.id), a.member_id.clone()))
         };
         if let Some((topic, member_id)) = broadcast_info {
-            self.broadcast_event(&topic, "stream", json!({ "member_id": member_id, "stream": Value::Null }))
-                .await?;
+            if let Err(err) = self
+                .broadcast_event(
+                    &topic,
+                    "stream",
+                    json!({ "member_id": member_id, "stream": Value::Null }),
+                )
+                .await
+            {
+                tracing::debug!(%err, "watch party clear shared stream broadcast deferred");
+            }
         }
         Ok(true)
     }
@@ -845,7 +872,14 @@ impl WatchPartyService {
     }
 
     /// Starts the `2m` room heartbeat loop until cancelled or session cleared.
-    pub async fn start_heartbeat_loop(&self) {
+    /// Returns a token that is cancelled when the heartbeat detects a terminal
+    /// room error (`party_ended`, `not_member`, `removed`) and clears the session.
+    pub async fn start_heartbeat_loop(&self) -> CancellationToken {
+        self.start_heartbeat_loop_with_interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS))
+            .await
+    }
+
+    async fn start_heartbeat_loop_with_interval(&self, interval: Duration) -> CancellationToken {
         let cancel = {
             let mut inner = self.inner.lock().await;
             if let Some(prev) = inner.heartbeat_cancel.take() {
@@ -855,13 +889,15 @@ impl WatchPartyService {
             inner.heartbeat_cancel = Some(next.clone());
             next
         };
+        let ended = CancellationToken::new();
+        let ended_tx = ended.clone();
         let this_client = Arc::clone(&self.client);
         let this_inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(HEARTBEAT_INTERVAL_MS)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                 }
                 let ids = {
                     let inner = this_inner.lock().await;
@@ -879,10 +915,14 @@ impl WatchPartyService {
                     if inner.session_gen != session_gen {
                         return;
                     }
-                    apply_snapshot_inner(&mut inner, snapshot);
+                    if apply_snapshot_inner(&mut inner, snapshot) {
+                        ended_tx.cancel();
+                        return;
+                    }
                 }
             }
         });
+        ended
     }
 
     /// Publishes a local playback update, broadcasting immediately and debouncing
@@ -930,8 +970,12 @@ impl WatchPartyService {
             (watch_party_topic(&party_id), playback, next_cancel)
         };
 
-        self.broadcast_event(&topic, "state", serde_json::to_value(&playback)?)
-            .await?;
+        if let Err(err) = self
+            .broadcast_event(&topic, "state", serde_json::to_value(&playback)?)
+            .await
+        {
+            tracing::debug!(%err, "watch party state broadcast deferred while WS disconnected");
+        }
 
         let client = Arc::clone(&self.client);
         let inner_arc = Arc::clone(&self.inner);
@@ -978,6 +1022,11 @@ impl WatchPartyService {
                 if let Some(active) = inner.active.as_mut() {
                     active.connected = ok;
                     if !ok {
+                        tracing::warn!(
+                            topic = %msg.topic,
+                            payload = %msg.payload,
+                            "watch party channel join rejected"
+                        );
                         active.presence.clear();
                         inner.presence_refs.clear();
                     }
@@ -1445,8 +1494,8 @@ impl WatchPartyService {
         Ok(party)
     }
 
-    fn apply_snapshot_locked(&self, inner: &mut PartyInner, snapshot: PartySnapshot) {
-        apply_snapshot_inner(inner, snapshot);
+    fn apply_snapshot_locked(&self, inner: &mut PartyInner, snapshot: PartySnapshot) -> bool {
+        apply_snapshot_inner(inner, snapshot)
     }
 
     fn next_ref(&self) -> String {
@@ -1454,18 +1503,22 @@ impl WatchPartyService {
     }
 }
 
-fn apply_snapshot_inner(inner: &mut PartyInner, snapshot: PartySnapshot) {
+/// Applies a party snapshot to `inner`. Returns `true` if a terminal error
+/// (`party_ended`, `not_member`, `removed`) cleared an active session.
+fn apply_snapshot_inner(inner: &mut PartyInner, snapshot: PartySnapshot) -> bool {
     if let Some(err) = snapshot.error.as_deref() {
         if matches!(err, "party_ended" | "not_member" | "removed") {
+            let had_active = inner.active.is_some();
             inner.clear_session();
+            return had_active;
         }
-        return;
+        return false;
     }
     let Some(info) = snapshot.party else {
-        return;
+        return false;
     };
     let Some(active) = inner.active.as_mut() else {
-        return;
+        return false;
     };
     active.members = snapshot.members;
     active.host_member_id = info.host_member_id;
@@ -1514,6 +1567,7 @@ fn apply_snapshot_inner(inner: &mut PartyInner, snapshot: PartySnapshot) {
             Instant::now(),
         );
     }
+    false
 }
 
 /// Extracts `phx_ref` sets per member key from a Supabase Phoenix presence map.
@@ -1567,8 +1621,155 @@ pub fn parse_presence_map(value: &Value) -> BTreeMap<String, PartyPresence> {
 }
 
 fn map_supabase_error(err: SupabaseError) -> PartyError {
+    tracing::warn!(%err, "watch party RPC failed");
     match err {
         SupabaseError::RateLimited { .. } => PartyError::RateLimited,
+        SupabaseError::Http(resp) if resp.status == 401 => PartyError::SignInRequired,
+        SupabaseError::Http(resp) if resp.status == 429 => PartyError::RateLimited,
+        SupabaseError::Http(resp) if resp.status == 404 => PartyError::Unavailable,
         _ => PartyError::Network,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BackendRateLimitCoordinator, ServerConfiguration};
+
+    fn test_snapshot(error: Option<&str>) -> PartySnapshot {
+        PartySnapshot {
+            party: error.is_none().then(|| crate::rpc::PartyInfo {
+                id: "p1".to_owned(),
+                code: "NUV234".to_owned(),
+                host_member_id: Some("m1".to_owned()),
+                host_only: false,
+                media: PartyMedia {
+                    media_type: "movie".to_owned(),
+                    meta_id: "tt1234567".to_owned(),
+                    meta_type: "movie".to_owned(),
+                    video_id: None,
+                    season: None,
+                    episode: None,
+                    title: "Film".to_owned(),
+                    episode_title: None,
+                    description: None,
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    source: None,
+                },
+                playback: None,
+                max_members: 4,
+            }),
+            members: vec![PartyMember {
+                id: "m1".to_owned(),
+                display_name: "Host".to_owned(),
+                avatar_url: None,
+                avatar_color: None,
+            }],
+            member_id: Some("m1".to_owned()),
+            server_time_ms: Some(1_000),
+            error: error.map(str::to_owned),
+            ok: Some(error.is_none()),
+        }
+    }
+
+    #[test]
+    fn apply_snapshot_inner_reports_when_terminal_error_clears_active_session() {
+        let mut inner = PartyInner::new();
+        assert!(!apply_snapshot_inner(&mut inner, test_snapshot(Some("party_ended"))));
+
+        inner.active = ActiveParty::from_snapshot(&test_snapshot(None));
+        assert!(!apply_snapshot_inner(&mut inner, test_snapshot(Some("transient"))));
+        assert!(inner.active.is_some());
+
+        for code in ["party_ended", "not_member", "removed"] {
+            inner.active = ActiveParty::from_snapshot(&test_snapshot(None));
+            assert!(
+                apply_snapshot_inner(&mut inner, test_snapshot(Some(code))),
+                "expected true for terminal error {code}"
+            );
+            assert!(inner.active.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_loop_signals_ended_token_on_party_ended() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"error":"party_ended"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        struct MemKey(std::sync::Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, key: &[u8; 32]) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = Some(*key);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "nuvio_party_hb_ended_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            nuvio_core::AppStorage::open_with_key_provider(
+                paths,
+                Arc::new(MemKey(std::sync::Mutex::new(None))),
+            )
+            .unwrap(),
+        );
+        let client = SupabaseClient::new(
+            ServerConfiguration::custom_for_test(&format!("http://{addr}"), "anon"),
+            storage,
+            Arc::new(BackendRateLimitCoordinator::new()),
+        )
+        .unwrap();
+        let rt = Arc::new(PhoenixRealtimeClient::with_url(
+            format!("ws://{addr}/realtime/v1/websocket"),
+            Duration::from_millis(50),
+        ));
+        let svc = WatchPartyService::new(client, rt);
+        {
+            let mut inner = svc.inner.lock().await;
+            inner.active = ActiveParty::from_snapshot(&test_snapshot(None));
+            inner.device_id = Some("dev-1".to_owned());
+        }
+        let ended = svc
+            .start_heartbeat_loop_with_interval(Duration::from_millis(10))
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), ended.cancelled())
+            .await
+            .expect("heartbeat loop did not signal ended token");
+        assert!(svc.active_party().await.is_none());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

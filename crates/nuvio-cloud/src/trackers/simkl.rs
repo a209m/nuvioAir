@@ -870,7 +870,7 @@ impl SimklClient {
         let min_progress = (threshold as i32)
             .clamp(SIMKL_MIN_PROGRESS_MIN_PERCENT, SIMKL_MIN_PROGRESS_MAX_PERCENT)
             .to_string();
-        let session_key = (profile_id, event.item.content_id.clone());
+        let session_key = (profile_id, event.item.item_key());
         let has_running_session = self
             .rewatch
             .lock()
@@ -1055,5 +1055,130 @@ mod tests {
         let after_idle = t0 + Duration::from_secs(10);
         assert_eq!(spacer.reserve_slot(false, after_idle), after_idle);
         assert_eq!(spacer.reserve_slot(true, after_idle), after_idle);
+    }
+
+    #[tokio::test]
+    async fn running_sessions_are_scoped_per_episode_not_per_series() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let captured_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured_queries);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_srv = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first_line) = req.lines().next() {
+                        captured_srv.lock().unwrap().push(first_line.to_owned());
+                    }
+                    let body = r#"{"action":"scrobble"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        struct MemKey(Mutex<Option<[u8; 32]>>);
+        impl nuvio_core::MasterKeyProvider for MemKey {
+            fn get_key(&self) -> Result<Option<[u8; 32]>, nuvio_core::AppError> {
+                Ok(*self.0.lock().unwrap())
+            }
+            fn set_key(&self, key: &[u8; 32]) -> Result<(), nuvio_core::AppError> {
+                *self.0.lock().unwrap() = Some(*key);
+                Ok(())
+            }
+            fn delete_key(&self) -> Result<(), nuvio_core::AppError> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "nuvio_simkl_session_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = nuvio_core::AppPaths::from_roots(tmp.clone(), tmp.join("cache"), None);
+        let storage = Arc::new(
+            AppStorage::open_with_key_provider(paths, Arc::new(MemKey(Mutex::new(None)))).unwrap(),
+        );
+        let cfg = SimklConfig::new("simkl-test-client").with_base_url(format!("http://{addr}"));
+        let client = SimklClient::new(cfg, storage).unwrap();
+        client
+            .save_tokens(
+                1,
+                &SimklAuthTokens {
+                    access_token: "tok-simkl".to_owned(),
+                    account_type: Some("pro".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        client.set_rewatch_mode(SimklRewatchMode::SemiAutomatic, Some("pro".to_owned()));
+
+        let ep = |season: i32, episode: i32, progress: f64| ScrobbleEvent {
+            playback_id: (season * 100 + episode) as u64,
+            item: TrackerMediaItem {
+                content_id: "tt0903747".to_owned(),
+                content_type: "series".to_owned(),
+                kind: TrackerMediaKind::Episode,
+                title: Some("Breaking Bad".to_owned()),
+                year: Some(2008),
+                ids: ExternalIds {
+                    imdb: Some("tt0903747".to_owned()),
+                    ..Default::default()
+                },
+                season: Some(season),
+                episode: Some(episode),
+                episode_title: None,
+                episode_tmdb_id: None,
+                episode_tvdb_id: None,
+            },
+            progress_percent: progress,
+            duration_ms: 2_700_000,
+            outro_start_ms: None,
+        };
+
+        let s1e1 = ep(1, 1, 5.0);
+        let s1e2 = ep(1, 2, 5.0);
+        let s1e1_stop = ep(1, 1, 95.0);
+        let s1e2_stop = ep(1, 2, 95.0);
+        let s1e3_stop = ep(1, 3, 95.0);
+
+        client.scrobble(1, ScrobbleAction::Start, &s1e1).await.unwrap();
+        client.scrobble(1, ScrobbleAction::Start, &s1e2).await.unwrap();
+        client.scrobble(1, ScrobbleAction::Stop, &s1e1_stop).await.unwrap();
+        client.scrobble(1, ScrobbleAction::Stop, &s1e2_stop).await.unwrap();
+        client.scrobble(1, ScrobbleAction::Stop, &s1e3_stop).await.unwrap();
+
+        let reqs = captured_queries.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[2].contains("allow_rewatch=yes"), "S1E1 stop: {}", reqs[2]);
+        assert!(
+            reqs[3].contains("allow_rewatch=yes"),
+            "S1E1 stop must not clear S1E2 running session: {}",
+            reqs[3]
+        );
+        assert!(
+            !reqs[4].contains("allow_rewatch=yes"),
+            "unstarted S1E3 stop must not inherit rewatch session: {}",
+            reqs[4]
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

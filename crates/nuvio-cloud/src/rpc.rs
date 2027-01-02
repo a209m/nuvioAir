@@ -439,9 +439,10 @@ pub struct PartySource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyMedia {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "null_to_default")]
     pub media_type: String,
     pub meta_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub meta_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_id: Option<String>,
@@ -449,7 +450,7 @@ pub struct PartyMedia {
     pub season: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_title: Option<String>,
@@ -472,12 +473,12 @@ pub struct PartyPlayback {
     pub member_id: Option<String>,
     pub paused: bool,
     pub position_ms: i64,
-    #[serde(default = "default_rate")]
+    #[serde(default = "default_rate", deserialize_with = "null_to_default_rate")]
     pub rate: f32,
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub waiting: bool,
 }
 
@@ -497,9 +498,9 @@ pub struct PartyPreview {
     pub media: Option<PartyMedia>,
     #[serde(default)]
     pub host: Option<PartyMember>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub members: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub max_members: i32,
     #[serde(default)]
     pub error: Option<String>,
@@ -511,12 +512,15 @@ pub struct PartyInfo {
     pub code: String,
     #[serde(default)]
     pub host_member_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub host_only: bool,
     pub media: PartyMedia,
     #[serde(default)]
     pub playback: Option<PartyPlayback>,
-    #[serde(default = "default_max_members")]
+    #[serde(
+        default = "default_max_members",
+        deserialize_with = "null_to_default_max_members"
+    )]
     pub max_members: i32,
 }
 
@@ -524,7 +528,7 @@ pub struct PartyInfo {
 pub struct PartySnapshot {
     #[serde(default)]
     pub party: Option<PartyInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub members: Vec<PartyMember>,
     #[serde(default)]
     pub member_id: Option<String>,
@@ -540,7 +544,7 @@ pub struct PartySnapshot {
 pub struct PartyChatPayload {
     pub id: i64,
     pub member_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -549,9 +553,9 @@ pub struct PartyChatPayload {
     pub body: String,
     #[serde(default)]
     pub client_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub sent_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub mine: bool,
 }
 
@@ -565,7 +569,7 @@ pub struct PartyChatSendResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartyChatHistory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub messages: Vec<PartyChatPayload>,
     #[serde(default)]
     pub error: Option<String>,
@@ -589,6 +593,28 @@ fn default_rate() -> f32 {
 
 fn default_max_members() -> i32 {
     3
+}
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn null_to_default_rate<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(default_rate))
+}
+
+fn null_to_default_max_members<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_max_members))
 }
 
 /// Complete 59-RPC surface matching `a5-accounts-sync-tracking.md` §1.7 verbatim.
@@ -1278,17 +1304,35 @@ impl SupabaseClient {
         playback: Option<&PartyPlayback>,
         max_members: Option<i32>,
     ) -> Result<PartySnapshot, SupabaseError> {
-        let mut obj = identity_map(identity);
-        obj.insert("p_media".to_owned(), serde_json::to_value(media)?);
-        obj.insert(
-            "p_playback".to_owned(),
-            match playback {
-                Some(p) => serde_json::to_value(p)?,
-                None => Value::Null,
-            },
-        );
-        if let Some(limit) = max_members {
-            obj.insert("p_max_members".to_owned(), json!(limit));
+        let obj = {
+            let mut obj = identity_map(identity);
+            obj.insert("p_media".to_owned(), serde_json::to_value(media)?);
+            obj.insert(
+                "p_playback".to_owned(),
+                match playback {
+                    Some(p) => serde_json::to_value(p)?,
+                    None => Value::Null,
+                },
+            );
+            obj
+        };
+        if let Some(limit) = max_members
+            && self.supports_watch_party_max_members()
+        {
+            let mut with_limit = obj.clone();
+            with_limit.insert("p_max_members".to_owned(), json!(limit));
+            return match self
+                .party_call_with_profile("watch_party_create", identity.profile_index, with_limit)
+                .await
+            {
+                Ok(snapshot) => Ok(snapshot),
+                Err(err) if err.is_pgrst202() => {
+                    self.set_supports_watch_party_max_members(false);
+                    self.party_call_with_profile("watch_party_create", identity.profile_index, obj)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
         }
         self.party_call_with_profile("watch_party_create", identity.profile_index, obj)
             .await
@@ -1505,11 +1549,16 @@ fn identity_map(identity: &PartyIdentity) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("p_device_id".to_owned(), json!(identity.device_id));
     obj.insert("p_display_name".to_owned(), json!(identity.display_name));
-    if let Some(url) = &identity.avatar_url {
-        obj.insert("p_avatar_url".to_owned(), json!(url));
-    }
-    if let Some(color) = &identity.avatar_color {
-        obj.insert("p_avatar_color".to_owned(), json!(color));
-    }
+    obj.insert(
+        "p_avatar_url".to_owned(),
+        identity.avatar_url.as_deref().map_or(Value::Null, |url| json!(url)),
+    );
+    obj.insert(
+        "p_avatar_color".to_owned(),
+        identity
+            .avatar_color
+            .as_deref()
+            .map_or(Value::Null, |color| json!(color)),
+    );
     obj
 }

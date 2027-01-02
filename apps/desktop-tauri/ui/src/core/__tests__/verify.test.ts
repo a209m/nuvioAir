@@ -101,10 +101,12 @@ const {
   discoveryIpc,
   evalCriticallyDampedSpring,
   formatRemainingTime,
+  getHoverPreviewMuted,
   HERO_SWIPE_THRESHOLD_FRACTION,
   heroImageWidthHint,
   heroPageForItem,
   heroPageVisibility,
+  HOME_PREFS_CHANGED_EVENT,
   isPreblurredImageUrl,
   modIndex,
   normalizeDiscoveryError,
@@ -112,6 +114,8 @@ const {
   resolveDiscoveryImageUrl,
   resolveTrailerThumbnailUrl,
   resolveHeroTargetPage,
+  setHoverPreviewMuted,
+  subscribeHoverPreviewMuted,
 } = await import("../discoveryIpc.ts");
 const { librarySourcesIpc, resolveArtworkUrl } = await import("../librarySourcesIpc.ts");
 const {
@@ -1971,4 +1975,46 @@ test("server trust warning 4 branches and focus gate toggle safety", () => {
     router.selectTab("Home");
     setFocusPreferences({ soundEnabled: true, controllerEnabled: true });
   }
+});
+
+test("Addons route carries manifestUrl across distinct launchSingleTop pushes", () => {
+  const r = createRouter();
+  r.push({ name: "Addons", manifestUrl: "https://a.example/manifest.json" }, { launchSingleTop: true });
+  r.push(
+    { name: "Addons", manifestUrl: "https://a.example/manifest.json" },
+    { launchSingleTop: true },
+  );
+  assert.equal(r.getSnapshot().stack.length, 2);
+
+  r.push(
+    { name: "Addons", manifestUrl: "https://b.example/manifest.json" },
+    { launchSingleTop: true, popUpTo: "Addons", inclusive: true },
+  );
+  const top = r.getSnapshot().current.route;
+  assert.equal(r.getSnapshot().stack.length, 2);
+  assert.equal(top.name, "Addons");
+  if (top.name === "Addons") {
+    assert.equal(top.manifestUrl, "https://b.example/manifest.json");
+  }
+});
+
+test("hoverPreviewMuted shared signal notifies subscribers and deduplicates", () => {
+  assert.equal(HOME_PREFS_CHANGED_EVENT, "nuvio:home-prefs-changed");
+  const seen: boolean[] = [];
+  const initial = getHoverPreviewMuted();
+  const unsub = subscribeHoverPreviewMuted((muted) => seen.push(muted));
+  try {
+    setHoverPreviewMuted(false);
+    setHoverPreviewMuted(false);
+    setHoverPreviewMuted(true);
+    assert.equal(getHoverPreviewMuted(), true);
+    assert.deepEqual(seen, initial ? [false, true] : [true]);
+  } finally {
+    unsub();
+    setHoverPreviewMuted(initial);
+  }
+  const countAfterUnsub = seen.length;
+  setHoverPreviewMuted(!initial);
+  setHoverPreviewMuted(initial);
+  assert.equal(seen.length, countAfterUnsub);
 });

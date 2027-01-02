@@ -870,15 +870,14 @@ fn configure_before_init(
 
     #[cfg(target_os = "windows")]
     {
-        let (vo, is_gpu_next) = resolve_vo_backend(cfg.renderer_backend.as_deref());
+        let (vo, _) = resolve_vo_backend(cfg.renderer_backend.as_deref());
         api.set_opt(ctx, "vo", vo)?;
         let gpu_api_override = std::env::var("NUVIO_MPV_GPU_API").ok();
         let gpu_api = resolve_windows_gpu_api(rtx_active, gpu_api_override.as_deref());
         api.set_opt(ctx, "gpu-api", gpu_api)?;
+        // Leave fbo-format unset so gpu-next uses default rgba16hf (preserves HDR10/DV precision
+        // and full alpha bits for ASS subtitles, and remains safe on vo=gpu fallback).
         // Windows-only memory/swapchain tuning; NEVER port to macOS or Linux.
-        if is_gpu_next {
-            set_opt_logged(api, ctx, "fbo-format", "rgb10_a2", false);
-        }
         let hwdec = resolve_windows_hwdec(cfg.hw_decode.as_deref(), rtx_active);
         api.set_opt(ctx, "hwdec", &hwdec)?;
         set_opt_logged(api, ctx, "swapchain-depth", "2", false);
@@ -1312,10 +1311,26 @@ fn execute_command(
         }
         MpvCommand::Screenshot { mode, path } => match path {
             Some(p) if !p.trim().is_empty() => {
-                let _ = api.run_command(ctx, &["screenshot-to-file", p.trim(), mode.mpv_flag()]);
+                if let Err(err) =
+                    api.run_command(ctx, &["screenshot-to-file", p.trim(), mode.mpv_flag()])
+                {
+                    tracing::warn!(
+                        target: "nuvio_mpv",
+                        mode = mode.mpv_flag(),
+                        error = %err,
+                        "screenshot-to-file failed"
+                    );
+                }
             }
             _ => {
-                let _ = api.run_command(ctx, &["screenshot", mode.mpv_flag()]);
+                if let Err(err) = api.run_command(ctx, &["screenshot", mode.mpv_flag()]) {
+                    tracing::warn!(
+                        target: "nuvio_mpv",
+                        mode = mode.mpv_flag(),
+                        error = %err,
+                        "screenshot failed"
+                    );
+                }
             }
         },
         MpvCommand::FrameStep => {

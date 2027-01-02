@@ -1684,3 +1684,250 @@ async fn addons_sync_pull_preserves_manifest_json_and_name() {
     assert_eq!(rows[3].4.as_deref(), Some("{\"id\":\"dup\"}"));
     assert_eq!(rows[3].5, Some(444));
 }
+
+#[tokio::test]
+async fn library_and_watched_pending_deletes_drain_before_pull_and_clear_on_confirm() {
+    let fail_deletes = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_srv = Arc::clone(&fail_deletes);
+    let lib_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lib_del_srv = Arc::clone(&lib_deleted);
+    let watched_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watched_del_srv = Arc::clone(&watched_deleted);
+
+    let server = MockHttpServer::start(move |req| {
+        if req.target.ends_with("/rpc/sync_delete_library_items") {
+            if fail_srv.load(Ordering::SeqCst) {
+                return MockResp::json(503, json!({ "message": "offline" }));
+            }
+            lib_del_srv.store(true, Ordering::SeqCst);
+            return MockResp::empty(200);
+        }
+        if req.target.ends_with("/rpc/sync_get_library_delta_cursor") {
+            return MockResp::json(200, json!(1));
+        }
+        if req.target.ends_with("/rpc/sync_pull_library") {
+            let items = if lib_del_srv.load(Ordering::SeqCst) {
+                json!([{
+                    "content_id": "tt_keep",
+                    "content_type": "movie",
+                    "name": "Keep",
+                    "poster_shape": "POSTER",
+                    "added_at": 100
+                }])
+            } else {
+                json!([
+                    {
+                        "content_id": "tt_offline_del",
+                        "content_type": "movie",
+                        "name": "Deleted Offline",
+                        "poster_shape": "POSTER",
+                        "added_at": 100
+                    },
+                    {
+                        "content_id": "tt_keep",
+                        "content_type": "movie",
+                        "name": "Keep",
+                        "poster_shape": "POSTER",
+                        "added_at": 100
+                    }
+                ])
+            };
+            return MockResp::json(200, items);
+        }
+        if req.target.ends_with("/rpc/sync_delete_watched_items") {
+            if fail_srv.load(Ordering::SeqCst) {
+                return MockResp::json(503, json!({ "message": "offline" }));
+            }
+            watched_del_srv.store(true, Ordering::SeqCst);
+            return MockResp::empty(200);
+        }
+        if req.target.ends_with("/rpc/sync_get_watched_items_delta_cursor") {
+            return MockResp::json(200, json!(1));
+        }
+        if req.target.ends_with("/rpc/sync_pull_watched_items") {
+            let items = if watched_del_srv.load(Ordering::SeqCst) {
+                json!([{
+                    "content_id": "tt_show",
+                    "content_type": "series",
+                    "title": "Ep 2",
+                    "season": 1,
+                    "episode": 2,
+                    "watched_at": 200
+                }])
+            } else {
+                json!([
+                    {
+                        "content_id": "tt_show",
+                        "content_type": "series",
+                        "title": "Ep 1",
+                        "season": 1,
+                        "episode": 1,
+                        "watched_at": 200
+                    },
+                    {
+                        "content_id": "tt_show",
+                        "content_type": "series",
+                        "title": "Ep 2",
+                        "season": 1,
+                        "episode": 2,
+                        "watched_at": 200
+                    }
+                ])
+            };
+            return MockResp::json(200, items);
+        }
+        MockResp::json(200, json!([]))
+    })
+    .await;
+
+    let tmp = TestDir::new("pending_deletes_sync");
+    let storage = tmp.open_storage(MemKeyProvider::new());
+    storage
+        .set_profile_setting(
+            1,
+            nuvio_cloud::sync::entities::LIBRARY_PENDING_DELETES_NAMESPACE,
+            r#"[{"content_id":"tt_offline_del","content_type":"Movie"}]"#,
+        )
+        .unwrap();
+    storage
+        .set_profile_setting(
+            1,
+            nuvio_cloud::sync::entities::WATCHED_PENDING_DELETES_NAMESPACE,
+            r#"[{"content_id":"tt_show","season":1,"episode":1}]"#,
+        )
+        .unwrap();
+
+    let (client, auth_repo, profile_repo) =
+        make_signed_in_env(&server.base_url, storage.clone(), "user-1").await;
+    let lib = LibrarySync::new(
+        client.clone(),
+        auth_repo.clone(),
+        profile_repo.clone(),
+        storage.clone(),
+    );
+    let watched = WatchedSync::new(client, auth_repo, profile_repo, storage.clone());
+
+    // Offline: pull fails before merging so tombstoned items are not resurrected or cleared.
+    assert!(lib.pull(1).await.is_err());
+    assert!(watched.pull(1).await.is_err());
+    assert_eq!(
+        nuvio_cloud::sync::entities::load_library_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Online: pull drains tombstones first, clears queues, and merges only surviving remote rows.
+    fail_deletes.store(false, Ordering::SeqCst);
+    assert!(lib.pull(1).await.unwrap());
+    assert!(watched.pull(1).await.unwrap());
+    assert!(
+        nuvio_cloud::sync::entities::load_library_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(lib_deleted.load(Ordering::SeqCst));
+    assert!(watched_deleted.load(Ordering::SeqCst));
+
+    let lib_ids: Vec<String> = storage
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT content_id FROM library_items ORDER BY content_id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        })
+        .unwrap();
+    assert_eq!(lib_ids, vec!["tt_keep".to_owned()]);
+
+    let watched_keys: Vec<String> = storage
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT watch_key FROM watched_items ORDER BY watch_key")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+        })
+        .unwrap();
+    assert_eq!(watched_keys, vec!["series:tt_show:s1e2".to_owned()]);
+}
+
+#[tokio::test]
+async fn schedule_dirty_push_drains_library_and_watched_pending_deletes() {
+    let server = MockHttpServer::start(|req| {
+        if req.target.ends_with("/rpc/sync_delete_library_items")
+            || req.target.ends_with("/rpc/sync_delete_watched_items")
+            || req.target.ends_with("/rpc/sync_push_library_items")
+            || req.target.ends_with("/rpc/sync_push_watched_items")
+        {
+            return MockResp::empty(200);
+        }
+        MockResp::json(200, json!([]))
+    })
+    .await;
+
+    let tmp = TestDir::new("schedule_dirty_deletes");
+    let storage = tmp.open_storage(MemKeyProvider::new());
+    storage
+        .set_profile_setting(
+            1,
+            nuvio_cloud::sync::entities::LIBRARY_PENDING_DELETES_NAMESPACE,
+            r#"[{"content_id":"tt_lib_del","content_type":"movie"}]"#,
+        )
+        .unwrap();
+    storage
+        .set_profile_setting(
+            1,
+            nuvio_cloud::sync::entities::WATCHED_PENDING_DELETES_NAMESPACE,
+            r#"[{"content_id":"tt_w_del","season":1,"episode":3}]"#,
+        )
+        .unwrap();
+
+    let (client, auth_repo, profile_repo) =
+        make_signed_in_env(&server.base_url, storage.clone(), "user-1").await;
+    let lib = Arc::new(
+        Arc::try_unwrap(LibrarySync::new(
+            client.clone(),
+            auth_repo.clone(),
+            profile_repo.clone(),
+            storage.clone(),
+        ))
+        .ok()
+        .unwrap()
+        .with_debounce(Duration::from_millis(5)),
+    );
+    let watched = Arc::new(
+        Arc::try_unwrap(WatchedSync::new(
+            client,
+            auth_repo,
+            profile_repo,
+            storage.clone(),
+        ))
+        .ok()
+        .unwrap()
+        .with_debounce(Duration::from_millis(5)),
+    );
+    let lib_task = lib.schedule_dirty_push(1).await.unwrap();
+    let watched_task = watched.schedule_dirty_push(1).await.unwrap();
+    let lib_count = lib_task.await.unwrap();
+    let watched_count = watched_task.await.unwrap();
+    assert_eq!(lib_count, 1);
+    assert_eq!(watched_count, 1);
+    assert!(
+        nuvio_cloud::sync::entities::load_library_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(&storage, 1)
+            .unwrap()
+            .is_empty()
+    );
+}

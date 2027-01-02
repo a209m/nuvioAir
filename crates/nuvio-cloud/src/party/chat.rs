@@ -125,9 +125,10 @@ pub fn merge_party_chat(
             continue;
         }
         let matching_pending_idx = msg.client_id.as_deref().and_then(|cid| {
-            pending
-                .iter()
-                .position(|p| p.key == cid || p.client_id.as_deref() == Some(cid))
+            pending.iter().position(|p| {
+                p.member_id == msg.member_id
+                    && (p.key == cid || p.client_id.as_deref() == Some(cid))
+            })
         });
         if let Some(idx) = matching_pending_idx {
             let local = pending.remove(idx);
@@ -138,7 +139,7 @@ pub fn merge_party_chat(
             let existing_confirmed_cid = msg.client_id.as_deref().is_some_and(|cid| {
                 confirmed
                     .values()
-                    .any(|c| c.client_id.as_deref() == Some(cid))
+                    .any(|c| c.member_id == msg.member_id && c.client_id.as_deref() == Some(cid))
             });
             if existing_confirmed_cid {
                 continue;
@@ -318,5 +319,99 @@ fn payload_to_message(payload: PartyChatPayload, own_member_ids: &BTreeSet<Strin
         mine,
         client_id: payload.client_id,
         status: PartyChatStatus::Sent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(
+        id: Option<i64>,
+        key: &str,
+        member_id: &str,
+        body: &str,
+        client_id: Option<&str>,
+        mine: bool,
+    ) -> PartyChatMessage {
+        PartyChatMessage {
+            key: key.to_owned(),
+            id,
+            member_id: member_id.to_owned(),
+            name: member_id.to_owned(),
+            avatar_url: None,
+            avatar_color: None,
+            body: body.to_owned(),
+            sent_at: 1000,
+            mine,
+            client_id: client_id.map(str::to_owned),
+            status: if id.is_some() {
+                PartyChatStatus::Sent
+            } else {
+                PartyChatStatus::Sending
+            },
+        }
+    }
+
+    #[test]
+    fn merge_party_chat_scopes_client_id_dedup_to_member_id() {
+        let pending = vec![msg(None, "cid-shared", "m-self", "mine", Some("cid-shared"), true)];
+        let other_member_collision = vec![msg(
+            Some(10),
+            "id:10",
+            "m-other",
+            "from other",
+            Some("cid-shared"),
+            false,
+        )];
+        let res1 = merge_party_chat(&pending, other_member_collision, false, CHAT_MAX_HISTORY);
+        assert_eq!(res1.added.len(), 1);
+        assert_eq!(res1.messages.len(), 2, "other member must not hijack local pending");
+        assert!(res1.messages.iter().any(|m| m.id.is_none() && m.member_id == "m-self"));
+
+        // Own broadcast echo (mine == false, matching member_id) still replaces pending.
+        let own_echo = vec![msg(
+            Some(11),
+            "id:11",
+            "m-self",
+            "mine",
+            Some("cid-shared"),
+            false,
+        )];
+        let res2 = merge_party_chat(&res1.messages, own_echo, false, CHAT_MAX_HISTORY);
+        assert!(res2.added.is_empty());
+        assert_eq!(res2.messages.len(), 2);
+        let self_confirmed = res2
+            .messages
+            .iter()
+            .find(|m| m.member_id == "m-self")
+            .unwrap();
+        assert_eq!(self_confirmed.id, Some(11));
+        assert_eq!(self_confirmed.key, "cid-shared");
+
+        // Duplicate confirmed client_id from same member is dropped; different member is kept.
+        let same_member_dup = vec![msg(
+            Some(12),
+            "id:12",
+            "m-self",
+            "mine dup",
+            Some("cid-shared"),
+            false,
+        )];
+        let res3 = merge_party_chat(&res2.messages, same_member_dup, false, CHAT_MAX_HISTORY);
+        assert!(res3.added.is_empty());
+        assert_eq!(res3.messages.len(), 2);
+
+        let third_member_collision = vec![msg(
+            Some(13),
+            "id:13",
+            "m-third",
+            "third",
+            Some("cid-shared"),
+            false,
+        )];
+        let res4 = merge_party_chat(&res3.messages, third_member_collision, false, CHAT_MAX_HISTORY);
+        assert_eq!(res4.added.len(), 1);
+        assert_eq!(res4.messages.len(), 3);
     }
 }

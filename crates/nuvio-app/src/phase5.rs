@@ -246,6 +246,8 @@ pub struct OnlineSubtitlesRequestDto {
     pub episode: Option<i32>,
     #[serde(default)]
     pub filename: Option<String>,
+    #[serde(default)]
+    pub headers: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,7 +690,140 @@ fn is_remote_http_url(raw: &str) -> bool {
     nuvio_core::validate_url_for_ssrf(raw, false).is_ok()
 }
 
+fn sanitize_subtitle_hash_headers(raw: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
+    let Some(map) = raw else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || val.is_empty()
+            || key.eq_ignore_ascii_case("range")
+            || key.eq_ignore_ascii_case("host")
+            || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("accept-encoding")
+        {
+            continue;
+        }
+        out.push((key.to_owned(), val.to_owned()));
+    }
+    out
+}
+
+fn merge_missing_headers(target: &mut Vec<(String, String)>, defaults: Vec<(String, String)>) {
+    for (k, v) in defaults {
+        if !target.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&k)) {
+            target.push((k, v));
+        }
+    }
+}
+
 impl AppFacade {
+    fn media_server_auth_headers_for_connection(
+        &self,
+        profile_index: i64,
+        conn: &nuvio_streams::servers::ServerConnection,
+    ) -> Vec<(String, String)> {
+        let Ok((Some(token), _)) = self.media_server_store.load_tokens(profile_index, &conn.id) else {
+            return Vec::new();
+        };
+        if token.trim().is_empty() {
+            return Vec::new();
+        }
+        match conn.provider_id.as_str() {
+            nuvio_streams::servers::PLEX_ID => {
+                vec![(nuvio_streams::servers::PLEX_TOKEN_HEADER.to_owned(), token)]
+            }
+            nuvio_streams::servers::JELLYFIN_ID => self
+                .jellyfin_provider
+                .authorization_headers(&token)
+                .into_iter()
+                .collect(),
+            nuvio_streams::servers::EMBY_ID => self
+                .emby_provider
+                .authorization_headers(&token)
+                .into_iter()
+                .collect(),
+            nuvio_streams::servers::SILO_ID => match nuvio_streams::servers::parse_credential(&token)
+            {
+                Ok(cred) => {
+                    let mut headers = vec![
+                        ("Authorization".to_owned(), format!("Bearer {}", cred.access)),
+                        ("X-Profile-Id".to_owned(), cred.profile_id),
+                    ];
+                    if let Some(pt) = cred.profile_token {
+                        headers.push(("X-Profile-Token".to_owned(), pt));
+                    }
+                    headers
+                }
+                Err(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolves `(allow_private_network, same_origin_headers)` for OpenSubtitles byte hashing.
+    /// Grants `allow_private_network = true` strictly for the active P2P loopback stream, active
+    /// Usenet sidecar loopback stream, or an enabled configured media-server origin.
+    async fn resolve_subtitle_hash_target(
+        &self,
+        profile_index: i64,
+        video_url: &str,
+        request_headers: Option<&BTreeMap<String, String>>,
+    ) -> Option<(bool, Vec<(String, String)>)> {
+        let trimmed = video_url.trim();
+        let parsed = url::Url::parse(trimmed).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return None;
+        }
+        let is_public = is_remote_http_url(trimmed);
+        let target_origin = parsed.origin().ascii_serialization();
+        let mut headers = sanitize_subtitle_hash_headers(request_headers);
+
+        if self
+            .p2p_backend
+            .active_playback_stream_url()
+            .await
+            .as_deref()
+            .is_some_and(|u| u.trim() == trimmed)
+        {
+            return Some((true, headers));
+        }
+
+        if let Some((active_url, usenet_headers)) =
+            self.usenet_sidecar.active_playback_context().await
+            && active_url.trim() == trimmed
+        {
+            merge_missing_headers(&mut headers, usenet_headers);
+            return Some((true, headers));
+        }
+
+        if let Ok(servers) = self.media_server_store.list(profile_index)
+            && let Some(conn) = servers.into_iter().find(|c| {
+                c.enabled
+                    && url::Url::parse(c.address.trim())
+                        .ok()
+                        .is_some_and(|u| u.origin().ascii_serialization() == target_origin)
+            })
+        {
+            let auth_headers = self.media_server_auth_headers_for_connection(profile_index, &conn);
+            merge_missing_headers(&mut headers, auth_headers);
+            return Some((!is_public, headers));
+        }
+
+        if is_public {
+            Some((false, headers))
+        } else {
+            None
+        }
+    }
     pub fn subtitle_fonts_dir(&self) -> PathBuf {
         self.storage.paths().cache_dir.join(SUBTITLE_FONTS_DIR_NAME)
     }
@@ -1116,14 +1251,22 @@ impl AppFacade {
             video_size: req.video_size_bytes,
             filename: req.filename.clone(),
         };
-        // Use pooled SSRF-guarded client (`SafeDnsResolver(false)` + `Policy::none()`) so automatic
-        // redirects cannot bypass `is_remote_http_url`; `compute_opensubtitles_hash_http` manually
-        // follows up to 5 SSRF-validated redirects and applies `OPENSUBTITLES_HASH_TIMEOUT` per request.
-        if let Some(url) = req.video_url.as_deref().filter(|u| is_remote_http_url(u))
-            && let Ok(hash_http) = nuvio_core::shared_ssrf_http_client(false)
+        // Use pooled SSRF-guarded client (`SafeDnsResolver` + `Policy::none()`): allow private
+        // network ONLY for active P2P/Usenet loopback streams or configured media-server origins,
+        // and forward same-origin headers so authenticated remote/LAN servers can compute hashes.
+        if let Some(url) = req.video_url.as_deref()
+            && let Some((allow_private, hash_headers)) = self
+                .resolve_subtitle_hash_target(profile_index, url, req.headers.as_ref())
+                .await
+            && let Ok(hash_http) = nuvio_core::shared_ssrf_http_client(allow_private)
             && let Ok(Some((hash, size))) =
-                nuvio_streams::subtitles::compute_opensubtitles_hash_http(&hash_http, url, &[])
-                    .await
+                nuvio_streams::subtitles::compute_opensubtitles_hash_http_with_policy(
+                    &hash_http,
+                    url,
+                    &hash_headers,
+                    allow_private,
+                )
+                .await
         {
             base_extras.video_hash = Some(hash);
             if base_extras.video_size.is_none() {
@@ -1797,6 +1940,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_subtitle_hash_target_scopes_private_network_and_headers() {
+        let (root, facade) = setup("sub-hash-target");
+        let pidx = facade.active_profile_index();
+
+        // Untrusted loopback URL is rejected.
+        assert!(
+            facade
+                .resolve_subtitle_hash_target(pidx, "http://127.0.0.1:9999/secret.mkv", None)
+                .await
+                .is_none()
+        );
+
+        // Untrusted public URL keeps allow_private = false and forwards sanitized headers.
+        let mut pub_hdrs = BTreeMap::new();
+        pub_hdrs.insert("Authorization".to_owned(), "Bearer pub-tok".to_owned());
+        pub_hdrs.insert("Range".to_owned(), "bytes=0-1".to_owned());
+        let (allow_priv, hdrs) = facade
+            .resolve_subtitle_hash_target(
+                pidx,
+                "https://cdn.example.com/movie.mkv",
+                Some(&pub_hdrs),
+            )
+            .await
+            .expect("public url allowed");
+        assert!(!allow_priv);
+        assert_eq!(
+            hdrs,
+            vec![("Authorization".to_owned(), "Bearer pub-tok".to_owned())]
+        );
+
+        // Configured enabled LAN Jellyfin origin grants allow_private = true and injects auth header.
+        let conn = nuvio_streams::servers::ServerConnection {
+            id: "jf-lan-1".to_owned(),
+            provider_id: nuvio_streams::servers::JELLYFIN_ID.to_owned(),
+            name: "Home Jellyfin".to_owned(),
+            address: "http://192.168.1.50:8096".to_owned(),
+            remote_server_id: "srv-1".to_owned(),
+            remote_user_id: "usr-1".to_owned(),
+            user_name: "alice".to_owned(),
+            credential_ref: "p1:server:jf-lan-1:token".to_owned(),
+            libraries: Vec::new(),
+            enabled: true,
+            use_catalog_metadata: false,
+            import_watch_state: false,
+        };
+        facade
+            .media_server_store
+            .save(pidx, &conn, "jf-secret-token", None)
+            .unwrap();
+        let (allow_priv_jf, jf_hdrs) = facade
+            .resolve_subtitle_hash_target(pidx, "http://192.168.1.50:8096/Videos/1/stream", None)
+            .await
+            .expect("configured LAN Jellyfin origin allowed");
+        assert!(allow_priv_jf);
+        assert!(
+            jf_hdrs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.contains("jf-secret-token")),
+            "expected Jellyfin auth header, got {jf_hdrs:?}"
+        );
+
+        // Different LAN port/origin remains rejected.
+        assert!(
+            facade
+                .resolve_subtitle_hash_target(pidx, "http://192.168.1.50:9000/other.mkv", None)
+                .await
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn subtitle_hash_client_does_not_follow_redirect_to_loopback() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -1819,8 +2035,11 @@ mod tests {
 
         let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let redirector_addr = redirector.local_addr().unwrap();
+        let redirector_hit = Arc::new(AtomicBool::new(false));
+        let redirector_hit_srv = Arc::clone(&redirector_hit);
         let redirector_srv = tokio::spawn(async move {
             if let Ok((mut sock, _)) = redirector.accept().await {
+                redirector_hit_srv.store(true, Ordering::Release);
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
                 let resp = format!(
@@ -1830,16 +2049,37 @@ mod tests {
             }
         });
 
-        let hash_http = nuvio_core::shared_ssrf_http_client(false).unwrap();
-        let res = nuvio_streams::subtitles::compute_opensubtitles_hash_http(
-            &hash_http,
+        // Public policy rejects loopback before connecting.
+        let pub_http = nuvio_core::shared_ssrf_http_client(false).unwrap();
+        let pub_res = nuvio_streams::subtitles::compute_opensubtitles_hash_http(
+            &pub_http,
             &format!("http://{redirector_addr}/video.mkv"),
             &[],
         )
         .await;
-        assert_eq!(res.unwrap(), None);
+        assert_eq!(pub_res.unwrap(), None);
+        assert!(!redirector_hit.load(Ordering::Acquire));
+
+        // Private-origin policy genuinely hits the redirector socket and MUST reject the
+        // cross-origin 302 redirect to a different loopback origin/port.
+        let priv_http = nuvio_core::shared_ssrf_http_client(true).unwrap();
+        let priv_res = nuvio_streams::subtitles::compute_opensubtitles_hash_http_with_policy(
+            &priv_http,
+            &format!("http://{redirector_addr}/video.mkv"),
+            &[],
+            true,
+        )
+        .await;
+        assert_eq!(priv_res.unwrap(), None);
+        assert!(
+            redirector_hit.load(Ordering::Acquire),
+            "redirector socket must actually be hit to exercise redirect rejection"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!target_hit.load(Ordering::Acquire), "redirect target must not be requested");
+        assert!(
+            !target_hit.load(Ordering::Acquire),
+            "redirect target must not be requested"
+        );
 
         redirector_srv.abort();
         target_srv.abort();

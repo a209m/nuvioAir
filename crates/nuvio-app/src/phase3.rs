@@ -65,7 +65,10 @@ use nuvio_catalog::{
     PosterShape, TmdbEntityBrowseData, TmdbEntityKind, TmdbEntityMediaType, TmdbEntityRailType,
     TmdbSettings,
 };
-use nuvio_cloud::{LibrarySyncItem, LibrarySyncKey, WatchedDeleteKey, WatchedItemRecord};
+use nuvio_cloud::sync::entities::WATCHED_PENDING_DELETES_NAMESPACE;
+use nuvio_cloud::{
+    LibrarySyncItem, LibrarySyncKey, WatchedDeleteKey, WatchedItemRecord, watched_item_key,
+};
 use nuvio_core::{AppError, AppStorage, redact_sensitive};
 use nuvio_streams::{AddonClient, AddonRepository, ManagedAddon};
 use serde::{Deserialize, Serialize};
@@ -1634,6 +1637,54 @@ fn is_content_watched(storage: &AppStorage, profile_index: i64, content_type: &s
             Ok(rows.next()?.is_some())
         })
         .unwrap_or(false)
+}
+
+macro_rules! mutate_watched_pending_deletes_sql {
+    ($conn:expr, $profile_index:expr, $now_ms:expr, $insert_if_missing:expr, $mutate:expr) => {{
+        let raw: Option<String> = {
+            let mut stmt = $conn.prepare(
+                "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+            )?;
+            let mut rows =
+                stmt.query_map(($profile_index, WATCHED_PENDING_DELETES_NAMESPACE), |r| {
+                    r.get::<_, String>(0)
+                })?;
+            match rows.next() {
+                Some(row) => Some(row?),
+                None => None,
+            }
+        };
+        if raw.is_some() || $insert_if_missing {
+            let mut keys: Vec<WatchedDeleteKey> = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            keys.retain(|k| !is_server_id(&k.content_id));
+            let changed: bool = ($mutate)(&mut keys);
+            if changed {
+                let clean: Vec<&WatchedDeleteKey> = keys
+                    .iter()
+                    .filter(|k| !is_server_id(&k.content_id))
+                    .collect();
+                let json = serde_json::to_string(&clean)?;
+                if $insert_if_missing {
+                    $conn.execute(
+                        "INSERT INTO profile_settings (profile_index, namespace, payload_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(profile_index, namespace)
+                         DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                        ($profile_index, WATCHED_PENDING_DELETES_NAMESPACE, &json, $now_ms),
+                    )?;
+                } else {
+                    $conn.execute(
+                        "UPDATE profile_settings SET payload_json = ?1, updated_at = ?2
+                         WHERE profile_index = ?3 AND namespace = ?4",
+                        (&json, $now_ms, $profile_index, WATCHED_PENDING_DELETES_NAMESPACE),
+                    )?;
+                }
+            }
+        }
+    }};
 }
 
 fn load_calendar_progress_and_watched(
@@ -3485,7 +3536,7 @@ impl AppFacade {
         if let Some(h) = handle {
             let sync = Arc::clone(&self.sync_manager.services().library);
             h.spawn(async move {
-                let _ = sync.delete_items(profile_index as i32, &filtered).await;
+                let _ = sync.flush_pending_deletes(profile_index as i32).await;
             });
         }
     }
@@ -3507,7 +3558,7 @@ impl AppFacade {
         if let Some(h) = handle {
             let sync = Arc::clone(&self.sync_manager.services().watched);
             h.spawn(async move {
-                let _ = sync.delete_items(profile_index as i32, &filtered).await;
+                let _ = sync.flush_pending_deletes(profile_index as i32).await;
             });
         }
     }
@@ -5279,15 +5330,17 @@ impl AppFacade {
         content_id: &str,
     ) -> Result<(), AppError> {
         let profile_index = self.active_profile_index();
+        let norm_content_id = content_id.trim();
+        let norm_content_type = content_type.trim().to_ascii_lowercase();
         let removed = self
             .library_store
-            .remove_item(profile_index, content_id, content_type)?;
+            .remove_item(profile_index, norm_content_id, &norm_content_type)?;
         if removed {
             self.schedule_library_delete(
                 profile_index,
                 vec![LibrarySyncKey {
-                    content_id: content_id.to_owned(),
-                    content_type: content_type.to_owned(),
+                    content_id: norm_content_id.to_owned(),
+                    content_type: norm_content_type,
                 }],
             );
         }
@@ -5319,37 +5372,73 @@ impl AppFacade {
     pub fn library_toggle_watched(&self, req: ToggleWatchedReq) -> Result<(), AppError> {
         let profile_index = self.active_profile_index();
         let now = catalog_now_epoch_ms();
+        let content_id = req.content_id.trim().to_owned();
         let norm_content_type = req.content_type.trim().to_ascii_lowercase();
-        let watch_key = match (req.season, req.episode) {
-            (Some(s), Some(e)) => format!("{}:{s}:{e}", req.content_id),
-            _ => format!("{norm_content_type}:{}", req.content_id),
-        };
+        let watch_key = watched_item_key(&norm_content_type, &content_id, req.season, req.episode);
+        let is_srv = is_server_id(&content_id);
         if req.watched {
-            let title = req.title.unwrap_or_else(|| req.content_id.clone());
+            let title = req.title.unwrap_or_else(|| content_id.clone());
             self.storage.with_conn(|conn| {
-                conn.execute(
-                    "INSERT INTO watched_items
-                        (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local', 1)
-                     ON CONFLICT(profile_index, watch_key, provider)
-                     DO UPDATE SET title = excluded.title, watched_at = excluded.watched_at, dirty = 1",
-                    (
-                        profile_index,
-                        &watch_key,
-                        &req.content_id,
-                        &norm_content_type,
-                        &title,
-                        req.season,
-                        req.episode,
-                        now,
-                    ),
-                )?;
-                Ok(())
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<(), AppError> = (|| {
+                    conn.execute(
+                        "INSERT INTO watched_items
+                            (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local', 1)
+                         ON CONFLICT(profile_index, watch_key, provider)
+                         DO UPDATE SET title = excluded.title, watched_at = excluded.watched_at, dirty = 1",
+                        (
+                            profile_index,
+                            &watch_key,
+                            &content_id,
+                            &norm_content_type,
+                            &title,
+                            req.season,
+                            req.episode,
+                            now,
+                        ),
+                    )?;
+                    if let (Some(s), Some(e)) = (req.season, req.episode) {
+                        conn.execute(
+                            "DELETE FROM watched_items
+                             WHERE profile_index = ?1 AND provider = 'local'
+                               AND content_id = ?2 AND season = ?3 AND episode = ?4 AND watch_key != ?5",
+                            (profile_index, &content_id, s, e, &watch_key),
+                        )?;
+                    }
+                    if !is_srv {
+                        mutate_watched_pending_deletes_sql!(
+                            conn,
+                            profile_index,
+                            now,
+                            false,
+                            |keys: &mut Vec<WatchedDeleteKey>| {
+                                let target = (content_id.clone(), req.season, req.episode);
+                                let before = keys.len();
+                                keys.retain(|k| {
+                                    (k.content_id.trim().to_owned(), k.season, k.episode) != target
+                                });
+                                keys.len() != before
+                            }
+                        );
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
             })?;
             self.schedule_watched_push(
                 profile_index,
                 vec![WatchedItemRecord {
-                    content_id: req.content_id,
+                    content_id,
                     content_type: norm_content_type,
                     title,
                     season: req.season,
@@ -5359,21 +5448,73 @@ impl AppFacade {
                 }],
             );
         } else {
-            self.storage.with_conn(|conn| {
-                conn.execute(
-                    "DELETE FROM watched_items WHERE profile_index = ?1 AND watch_key = ?2 AND provider = 'local'",
-                    (profile_index, &watch_key),
-                )?;
-                Ok(())
+            let deleted = self.storage.with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<usize, AppError> = (|| {
+                    let count = match (req.season, req.episode) {
+                        (Some(s), Some(e)) => {
+                            let legacy_key = format!("{content_id}:{s}:{e}");
+                            conn.execute(
+                                "DELETE FROM watched_items
+                                 WHERE profile_index = ?1 AND provider = 'local'
+                                   AND (watch_key = ?2 OR watch_key = ?3
+                                        OR (content_id = ?4 AND season = ?5 AND episode = ?6))",
+                                (profile_index, &watch_key, &legacy_key, &content_id, s, e),
+                            )?
+                        }
+                        _ => conn.execute(
+                            "DELETE FROM watched_items
+                             WHERE profile_index = ?1 AND provider = 'local'
+                               AND (watch_key = ?2 OR (content_id = ?3 AND season IS NULL AND episode IS NULL))",
+                            (profile_index, &watch_key, &content_id),
+                        )?,
+                    };
+                    if count > 0 && !is_srv {
+                        let target = (content_id.clone(), req.season, req.episode);
+                        mutate_watched_pending_deletes_sql!(
+                            conn,
+                            profile_index,
+                            now,
+                            true,
+                            |keys: &mut Vec<WatchedDeleteKey>| {
+                                if keys.iter().any(|k| {
+                                    (k.content_id.trim().to_owned(), k.season, k.episode) == target
+                                }) {
+                                    false
+                                } else {
+                                    keys.push(WatchedDeleteKey {
+                                        content_id: content_id.clone(),
+                                        season: req.season,
+                                        episode: req.episode,
+                                    });
+                                    true
+                                }
+                            }
+                        );
+                    }
+                    Ok(count)
+                })();
+                match res {
+                    Ok(v) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(v)
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
             })?;
-            self.schedule_watched_delete(
-                profile_index,
-                vec![WatchedDeleteKey {
-                    content_id: req.content_id,
-                    season: req.season,
-                    episode: req.episode,
-                }],
-            );
+            if deleted > 0 {
+                self.schedule_watched_delete(
+                    profile_index,
+                    vec![WatchedDeleteKey {
+                        content_id,
+                        season: req.season,
+                        episode: req.episode,
+                    }],
+                );
+            }
         }
         self.invalidate_home_cache();
         Ok(())
@@ -5415,34 +5556,74 @@ impl AppFacade {
     ) -> Result<u32, AppError> {
         let profile_index = self.active_profile_index();
         if !watched {
-            let to_delete: Vec<WatchedDeleteKey> = self
-                .storage
-                .with_conn(|conn| {
+            let norm_content_id = content_id.trim();
+            let now = catalog_now_epoch_ms();
+            let (count, to_delete) = self.storage.with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let res: Result<(usize, Vec<WatchedDeleteKey>), AppError> = (|| {
                     let mut stmt = conn.prepare(
                         "SELECT content_id, season, episode FROM watched_items
                          WHERE profile_index = ?1 AND content_id = ?2 AND season = ?3 AND provider = 'local'",
                     )?;
-                    let rows = stmt.query_map((profile_index, content_id, season), |r| {
+                    let rows = stmt.query_map((profile_index, norm_content_id, season), |r| {
                         Ok(WatchedDeleteKey {
                             content_id: r.get(0)?,
                             season: r.get(1)?,
                             episode: r.get(2)?,
                         })
                     })?;
-                    let mut out = Vec::new();
+                    let mut seen: HashSet<(String, Option<i32>, Option<i32>)> = HashSet::new();
+                    let mut keys = Vec::new();
                     for row in rows {
-                        out.push(row?);
+                        let k = row?;
+                        let dedup = (k.content_id.trim().to_owned(), k.season, k.episode);
+                        if !is_server_id(&dedup.0) && seen.insert(dedup.clone()) {
+                            keys.push(WatchedDeleteKey {
+                                content_id: dedup.0,
+                                season: dedup.1,
+                                episode: dedup.2,
+                            });
+                        }
                     }
-                    Ok(out)
-                })
-                .unwrap_or_default();
-            let count = self.storage.with_conn(|conn| {
-                conn.execute(
-                    "DELETE FROM watched_items
-                     WHERE profile_index = ?1 AND content_id = ?2 AND season = ?3 AND provider = 'local'",
-                    (profile_index, content_id, season),
-                )
-                .map_err(AppError::from)
+                    drop(stmt);
+                    let deleted = conn.execute(
+                        "DELETE FROM watched_items
+                         WHERE profile_index = ?1 AND content_id = ?2 AND season = ?3 AND provider = 'local'",
+                        (profile_index, norm_content_id, season),
+                    )?;
+                    if !keys.is_empty() {
+                        mutate_watched_pending_deletes_sql!(
+                            conn,
+                            profile_index,
+                            now,
+                            true,
+                            |pending: &mut Vec<WatchedDeleteKey>| {
+                                let mut changed = false;
+                                for k in &keys {
+                                    let target = (k.content_id.trim().to_owned(), k.season, k.episode);
+                                    if !pending.iter().any(|p| {
+                                        (p.content_id.trim().to_owned(), p.season, p.episode) == target
+                                    }) {
+                                        pending.push(k.clone());
+                                        changed = true;
+                                    }
+                                }
+                                changed
+                            }
+                        );
+                    }
+                    Ok((deleted, keys))
+                })();
+                match res {
+                    Ok(v) => {
+                        conn.execute_batch("COMMIT")?;
+                        Ok(v)
+                    }
+                    Err(err) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(err)
+                    }
+                }
             })?;
             if !to_delete.is_empty() {
                 self.schedule_watched_delete(profile_index, to_delete);
@@ -7213,6 +7394,148 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored_key, "movie:tt0133093");
+    }
+
+    #[tokio::test]
+    async fn episode_watch_key_canonical_dedupes_legacy_and_persists_pending_deletes() {
+        let dir = TempDir::new("lib_watched_canonical");
+        let facade = build_facade(&dir, "http://127.0.0.1:9", "http://127.0.0.1:9");
+
+        // Pre-seed legacy episode watch_key row (old "{id}:{s}:{e}" format).
+        facade
+            .storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO watched_items (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                     VALUES (1, 'tt0903747:1:1', 'tt0903747', 'series', 'Pilot', 1, 1, 1000, 'local', 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Toggling watched=true writes canonical key and removes legacy duplicate.
+        facade
+            .library_toggle_watched(ToggleWatchedReq {
+                content_type: "Series".to_owned(),
+                content_id: "tt0903747".to_owned(),
+                season: Some(1),
+                episode: Some(1),
+                watched: true,
+                title: Some("Pilot".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let keys_after_watch: Vec<String> = facade
+            .storage
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT watch_key FROM watched_items WHERE profile_index = 1 AND content_id = 'tt0903747'",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+            })
+            .unwrap();
+        assert_eq!(keys_after_watch, vec!["series:tt0903747:s1e1".to_owned()]);
+
+        // Unwatching removes canonical row and records watched_pending_deletes tombstone.
+        facade
+            .library_toggle_watched(ToggleWatchedReq {
+                content_type: "series".to_owned(),
+                content_id: "tt0903747".to_owned(),
+                season: Some(1),
+                episode: Some(1),
+                watched: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let pending = nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(
+            &facade.storage,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            pending,
+            vec![WatchedDeleteKey {
+                content_id: "tt0903747".to_owned(),
+                season: Some(1),
+                episode: Some(1),
+            }]
+        );
+
+        // Pre-seed legacy row + canonical row for S01E02 and verify unwatch deletes both.
+        facade
+            .storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO watched_items (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                     VALUES (1, 'tt0903747:1:2', 'tt0903747', 'series', 'Ep2 legacy', 1, 2, 1000, 'local', 0)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO watched_items (profile_index, watch_key, content_id, content_type, title, season, episode, watched_at, provider, dirty)
+                     VALUES (1, 'series:tt0903747:s1e2', 'tt0903747', 'series', 'Ep2 canon', 1, 2, 1000, 'local', 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let removed_s1 = facade
+            .library_mark_season_watched("tt0903747", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(removed_s1, 2);
+        let remaining: i64 = facade
+            .storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM watched_items WHERE profile_index = 1 AND content_id = 'tt0903747'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(AppError::from)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let pending_after_season =
+            nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(&facade.storage, 1)
+                .unwrap();
+        assert_eq!(pending_after_season.len(), 2);
+        assert!(pending_after_season.iter().any(|k| k.episode == Some(2)));
+
+        // Re-watching S01E01 clears its tombstone.
+        facade
+            .library_toggle_watched(ToggleWatchedReq {
+                content_type: "series".to_owned(),
+                content_id: "tt0903747".to_owned(),
+                season: Some(1),
+                episode: Some(1),
+                watched: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let pending_after_rewatch =
+            nuvio_cloud::sync::entities::load_watched_pending_deletes_sync(&facade.storage, 1)
+                .unwrap();
+        assert_eq!(pending_after_rewatch.len(), 1);
+        assert_eq!(pending_after_rewatch[0].episode, Some(2));
+
+        // library_remove_item normalizes content_type in stored library_pending_deletes.
+        facade
+            .library_add_item(LibraryItemInputDto {
+                content_type: "Movie".to_owned(),
+                content_id: "tt0133093".to_owned(),
+                name: "The Matrix".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        facade.library_remove_item("  Movie  ", " tt0133093 ").unwrap();
+        let lib_pending =
+            nuvio_cloud::sync::entities::load_library_pending_deletes_sync(&facade.storage, 1)
+                .unwrap();
+        assert_eq!(lib_pending.len(), 1);
+        assert_eq!(lib_pending[0].content_id, "tt0133093");
+        assert_eq!(lib_pending[0].content_type, "movie");
     }
 
     #[tokio::test]

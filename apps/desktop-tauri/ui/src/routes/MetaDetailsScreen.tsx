@@ -18,6 +18,8 @@ import {
   Skeleton,
 } from "../components/Primitives";
 import { RATING_ASSET_PATHS, RatingBadges, RatingChip } from "../components/RatingBadges";
+import { TrailerPlayer } from "../components/TrailerPlayer";
+import { IconVolume, IconVolumeMuted } from "../components/player/PlayerIcons";
 import { safeHexColor } from "../core/customTheme";
 import {
   BACKDROP_LIGHT_SCROLLBAR_LUMINANCE,
@@ -54,6 +56,7 @@ import {
 } from "../core/icons";
 import { ipc, isLowRamTier } from "../core/ipc";
 import { safeExternalUrl } from "../core/librarySourcesIpc";
+import { settingsGetAll } from "../core/phase78Ipc";
 import { router } from "../core/router";
 import styles from "./MetaDetailsScreen.module.css";
 
@@ -335,6 +338,12 @@ export function MetaDetailsScreen(props: {
   const [logoFailed, setLogoFailed] = createSignal(false);
   const [brokenImgs, setBrokenImgs] = createSignal<Set<string>>(new Set());
   const [heroScrollOffset, setHeroScrollOffset] = createSignal(0);
+  const [layoutShowCast, setLayoutShowCast] = createSignal(true);
+  const [layoutShowTrailers, setLayoutShowTrailers] = createSignal(true);
+  const [heroTrailerReady, setHeroTrailerReady] = createSignal(false);
+  const [heroTrailerFinished, setHeroTrailerFinished] = createSignal(false);
+  const [heroTrailerMuted, setHeroTrailerMuted] = createSignal(true);
+  const [heroTrailerScrolledAway, setHeroTrailerScrolledAway] = createSignal(false);
 
   const markImgBroken = (url: string) => {
     setBrokenImgs((prev) => {
@@ -354,6 +363,7 @@ export function MetaDetailsScreen(props: {
     if (isCinematic()) {
       setHeroScrollOffset(Math.min(heroH, Math.max(0, y)));
     }
+    setHeroTrailerScrolledAway(y >= 240);
     if (scrolledCoverEl?.isConnected) {
       scrolledCoverEl.style.opacity = String(detailScrolledBackgroundAlpha(y, heroH));
     }
@@ -396,6 +406,19 @@ export function MetaDetailsScreen(props: {
     setLogoFailed(false);
     setBrokenImgs(new Set<string>());
     setHeroScrollOffset(0);
+    setHeroTrailerReady(false);
+    setHeroTrailerFinished(false);
+    setHeroTrailerMuted(true);
+    setHeroTrailerScrolledAway(false);
+    void settingsGetAll()
+      .then((all) => {
+        if (!alive || seq !== reqSeq || !all?.layout) return;
+        setLayoutShowCast(all.layout.meta_show_cast !== false);
+        setLayoutShowTrailers(all.layout.meta_show_trailers !== false);
+      })
+      .catch(() => {
+        // Keep section toggles enabled if layout settings cannot be loaded.
+      });
     if (scrolledCoverEl) scrolledCoverEl.style.opacity = "0";
     if (typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "instant" });
@@ -695,10 +718,10 @@ export function MetaDetailsScreen(props: {
       if (cfg.key === "ACTIONS" || cfg.key === "OVERVIEW") return false;
       if (cfg.key === "COLLECTION") return !hasEpisodes() && m.collection_items.length > 0;
       if (cfg.key === "EPISODES") return hasEpisodes();
-      if (cfg.key === "CAST") return m.cast.length > 0;
+      if (cfg.key === "CAST") return layoutShowCast() && m.cast.length > 0;
       if (cfg.key === "PRODUCTION") return m.production_companies.length > 0 || m.networks.length > 0;
       if (cfg.key === "COMMENTS") return (data()?.comments.length ?? 0) > 0;
-      if (cfg.key === "TRAILERS") return m.trailers.length > 0;
+      if (cfg.key === "TRAILERS") return layoutShowTrailers() && m.trailers.length > 0;
       if (cfg.key === "MORE_LIKE_THIS") return m.more_like_this.length > 0;
       return true;
     });
@@ -1409,6 +1432,61 @@ export function MetaDetailsScreen(props: {
     return `radial-gradient(circle at 72% 24%, hsl(${hue} 34% 22% / 0.65), var(--color-bg) 78%)`;
   });
 
+  const heroTrailerSource = createMemo(() => {
+    const list = meta()?.trailers ?? [];
+    const pick =
+      list.find((t) => t.type.toLowerCase() === "trailer" && (t.key || t.url)) ??
+      list.find((t) => Boolean(t.key || t.url));
+    return pick?.key?.trim() || pick?.url?.trim() || null;
+  });
+
+  const canHeroTrailer = createMemo(() =>
+    Boolean(
+      !loading() &&
+        usesBackdrop() &&
+        settings()?.hero_trailer_playback &&
+        layoutShowTrailers() &&
+        heroTrailerSource() &&
+        !heroTrailerFinished() &&
+        !heroTrailerScrolledAway(),
+    ),
+  );
+
+  createEffect(() => {
+    if (!canHeroTrailer()) {
+      setHeroTrailerReady(false);
+      return;
+    }
+    const tid = window.setTimeout(() => setHeroTrailerReady(true), 800);
+    onCleanup(() => window.clearTimeout(tid));
+  });
+
+  const renderHeroTrailer = () => (
+    <Show when={canHeroTrailer() && heroTrailerReady() && heroTrailerSource()}>
+      {(src) => (
+        <div
+          style={{
+            position: "absolute",
+            inset: "0",
+            "pointer-events": "none",
+            overflow: "hidden",
+          }}
+          data-trailer-slot="details-hero"
+          data-muted={heroTrailerMuted() ? "true" : "false"}
+        >
+          <TrailerPlayer
+            youtubeKeyOrUrl={src()}
+            muted={heroTrailerMuted()}
+            hideMuteButton
+            onMutedChange={setHeroTrailerMuted}
+            onEnded={() => setHeroTrailerFinished(true)}
+            onError={() => setHeroTrailerFinished(true)}
+          />
+        </div>
+      )}
+    </Show>
+  );
+
   const isShufflePinned = createMemo(
     () => Boolean(data()?.shuffle_available && data()?.shuffle_enabled && shuffleOpen()),
   );
@@ -1454,6 +1532,7 @@ export function MetaDetailsScreen(props: {
                 onError={() => setBgFailed(true)}
               />
             </Show>
+            {renderHeroTrailer()}
           </div>
           <div class={styles.fadeNonCinematicSide} aria-hidden="true" />
           <div class={styles.fadeNonCinematicBottomRadial} aria-hidden="true" />
@@ -1571,22 +1650,37 @@ export function MetaDetailsScreen(props: {
                         onError={() => setBgFailed(true)}
                       />
                     </Show>
+                    {renderHeroTrailer()}
                   </div>
                   <div class={styles.fadeTop} aria-hidden="true" />
                   <div class={styles.fadeSideCinematic} aria-hidden="true" />
                 </div>
               </Show>
 
-              <Show when={props.onToggleFullscreen}>
+              <Show when={props.onToggleFullscreen || (canHeroTrailer() && heroTrailerReady())}>
                 <div class={styles.heroTopEnd}>
-                  <button
-                    type="button"
-                    class={styles.circleBtn}
-                    aria-label={appFullscreen() ? "Exit fullscreen" : "Fullscreen"}
-                    onClick={props.onToggleFullscreen}
-                  >
-                    <FullscreenIcon size={24} />
-                  </button>
+                  <Show when={canHeroTrailer() && heroTrailerReady()}>
+                    <button
+                      type="button"
+                      class={styles.circleBtn}
+                      aria-label={heroTrailerMuted() ? "Unmute trailer" : "Mute trailer"}
+                      onClick={() => setHeroTrailerMuted((m) => !m)}
+                    >
+                      <Show when={heroTrailerMuted()} fallback={<IconVolume size={22} />}>
+                        <IconVolumeMuted size={22} />
+                      </Show>
+                    </button>
+                  </Show>
+                  <Show when={props.onToggleFullscreen}>
+                    <button
+                      type="button"
+                      class={styles.circleBtn}
+                      aria-label={appFullscreen() ? "Exit fullscreen" : "Fullscreen"}
+                      onClick={props.onToggleFullscreen}
+                    >
+                      <FullscreenIcon size={24} />
+                    </button>
+                  </Show>
                 </div>
               </Show>
 

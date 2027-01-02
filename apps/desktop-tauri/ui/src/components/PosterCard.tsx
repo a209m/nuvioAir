@@ -105,6 +105,14 @@ export function PosterCard(props: {
   });
   const logoUrl = createMemo(() => resolveDiscoveryImageUrl(props.item.logo, 500));
   const hue = createMemo(() => posterFallbackHue(props.item.id || props.item.name));
+  createEffect(() => {
+    void imageUrl();
+    setImgFailed(false);
+  });
+  createEffect(() => {
+    void logoUrl();
+    setLogoFailed(false);
+  });
   const detailLine = createMemo(() => {
     const raw = props.item.release_info?.trim();
     if (!raw) return null;
@@ -184,7 +192,11 @@ export function PosterCard(props: {
     const io = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
-        if (entry) setNearViewport(entry.isIntersecting);
+        if (entry?.isIntersecting) {
+          setNearViewport(true);
+          io.unobserve(el);
+          io.disconnect();
+        }
       },
       { rootMargin: "600px" },
     );

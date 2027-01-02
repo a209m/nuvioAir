@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nuvio_app::{
@@ -186,18 +187,18 @@ impl UiHost for TauriUiHost {
     }
 
     fn open_file_dialog(&self, spec: FileDialogSpec) -> BoxFuture<'static, Option<PathBuf>> {
+        let owner_hwnd = main_window_hwnd(&self.app);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            run_file_dialog_async(move || {
                 if spec.extensions.is_empty() {
-                    pick_media_file_native().map(PathBuf::from)
+                    pick_media_file_native(owner_hwnd)
                 } else {
                     let filter_spec = build_win32_filter_spec(&spec.title, &spec.extensions);
-                    pick_file_with_filter_native(&filter_spec).map(PathBuf::from)
+                    pick_file_with_filter_native(&filter_spec, owner_hwnd)
                 }
             })
             .await
-            .ok()
-            .flatten()
+            .map(PathBuf::from)
         })
     }
 
@@ -206,13 +207,13 @@ impl UiHost for TauriUiHost {
         spec: FileDialogSpec,
         default_name: String,
     ) -> BoxFuture<'static, Option<PathBuf>> {
+        let owner_hwnd = main_window_hwnd(&self.app);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                save_file_native(&spec.extensions, &default_name).map(PathBuf::from)
+            run_file_dialog_async(move || {
+                save_file_native(&spec.extensions, &default_name, owner_hwnd)
             })
             .await
-            .ok()
-            .flatten()
+            .map(PathBuf::from)
         })
     }
 
@@ -277,7 +278,99 @@ fn run_dialog_command(cmd: &str, args: &[String]) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
-pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
+static FILE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct FileDialogGuard;
+
+impl FileDialogGuard {
+    fn try_acquire() -> Option<Self> {
+        FILE_DIALOG_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for FileDialogGuard {
+    fn drop(&mut self) {
+        FILE_DIALOG_OPEN.store(false, Ordering::Release);
+    }
+}
+
+pub fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        app.get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_in_sta_apartment<R>(f: impl FnOnce() -> R) -> R {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComUninitGuard;
+    impl Drop for ComUninitGuard {
+        fn drop(&mut self) {
+            // SAFETY: Matches successful CoInitializeEx on this dedicated STA thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // SAFETY: Fresh dedicated OS thread has no pre-existing COM apartment.
+    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    let _com_guard = if hr >= 0 {
+        Some(ComUninitGuard)
+    } else {
+        if hr != RPC_E_CHANGED_MODE {
+            tracing::warn!(hr, "CoInitializeEx(COINIT_APARTMENTTHREADED) failed for file dialog");
+        }
+        None
+    };
+    f()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_in_sta_apartment<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Runs a native file dialog on a dedicated STA thread while preventing overlapping dialogs.
+pub async fn run_file_dialog_async<F>(f: F) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    let guard = FileDialogGuard::try_acquire()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("nuvio-file-dialog".to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            let result = run_in_sta_apartment(f);
+            drop(_guard);
+            let _ = tx.send(result);
+        });
+    if let Err(err) = spawn_res {
+        tracing::warn!(%err, "failed to spawn native file dialog thread");
+        return None;
+    }
+    rx.await.ok().flatten()
+}
+
+pub fn pick_file_with_filter_native(filter_spec: &str, owner_hwnd: Option<isize>) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -285,8 +378,12 @@ pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
         };
         let filter: Vec<u16> = filter_spec.encode_utf16().collect();
         let mut file_buf = vec![0u16; 1024];
+        let hwnd_owner = owner_hwnd
+            .filter(|&h| h != 0)
+            .map_or(std::ptr::null_mut(), |h| h as windows_sys::Win32::Foundation::HWND);
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: hwnd_owner,
             lpstrFilter: filter.as_ptr(),
             lpstrFile: file_buf.as_mut_ptr(),
             nMaxFile: file_buf.len() as u32,
@@ -305,6 +402,7 @@ pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = owner_hwnd;
         let exts = parse_filter_extensions(filter_spec);
         let script = if exts.is_empty() {
             "POSIX path of (choose file)".to_owned()
@@ -320,6 +418,7 @@ pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
+        let _ = owner_hwnd;
         let exts = parse_filter_extensions(filter_spec);
         let mut zenity_args = vec!["--file-selection".to_owned()];
         if !exts.is_empty() {
@@ -347,21 +446,26 @@ pub fn pick_file_with_filter_native(filter_spec: &str) -> Option<String> {
     }
 }
 
-pub fn pick_media_file_native() -> Option<String> {
+pub fn pick_media_file_native(owner_hwnd: Option<isize>) -> Option<String> {
     pick_file_with_filter_native(
         "Media Files\0*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.ts;*.m3u8\0All Files\0*.*\0\0",
+        owner_hwnd,
     )
 }
 
-pub fn pick_executable_native() -> Option<String> {
-    pick_file_with_filter_native("Executables\0*.exe\0All Files\0*.*\0\0")
+pub fn pick_executable_native(owner_hwnd: Option<isize>) -> Option<String> {
+    pick_file_with_filter_native("Executables\0*.exe\0All Files\0*.*\0\0", owner_hwnd)
 }
 
-pub fn pick_font_file_native() -> Option<String> {
-    pick_file_with_filter_native("Font Files\0*.ttf;*.otf\0All Files\0*.*\0\0")
+pub fn pick_font_file_native(owner_hwnd: Option<isize>) -> Option<String> {
+    pick_file_with_filter_native("Font Files\0*.ttf;*.otf\0All Files\0*.*\0\0", owner_hwnd)
 }
 
-pub fn save_file_native(extensions: &[String], default_name: &str) -> Option<String> {
+pub fn save_file_native(
+    extensions: &[String],
+    default_name: &str,
+    owner_hwnd: Option<isize>,
+) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -382,8 +486,12 @@ pub fn save_file_native(extensions: &[String], default_name: &str) -> Option<Str
         for (idx, unit) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
             file_buf[idx] = unit;
         }
+        let hwnd_owner = owner_hwnd
+            .filter(|&h| h != 0)
+            .map_or(std::ptr::null_mut(), |h| h as windows_sys::Win32::Foundation::HWND);
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: hwnd_owner,
             lpstrFilter: filter.as_ptr(),
             lpstrFile: file_buf.as_mut_ptr(),
             nMaxFile: file_buf.len() as u32,
@@ -402,13 +510,14 @@ pub fn save_file_native(extensions: &[String], default_name: &str) -> Option<Str
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = owner_hwnd;
         let safe_name = default_name.replace('\\', "").replace('"', "");
         let script = format!("POSIX path of (choose file name default name \"{safe_name}\")");
         run_dialog_command("osascript", &["-e".to_owned(), script])
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = extensions;
+        let _ = (extensions, owner_hwnd);
         let mut zenity_args = vec![
             "--file-selection".to_owned(),
             "--save".to_owned(),

@@ -63,7 +63,28 @@ async fn send_with_safe_redirects(
     headers: &[(String, String)],
     range: Option<&str>,
     allow_private_network: bool,
-) -> Result<Option<(String, Vec<(String, String)>, reqwest::Response)>, AppError> {
+) -> Result<Option<(String, Vec<(String, String)>, bool, reqwest::Response)>, AppError> {
+    send_with_safe_redirects_inner(
+        http,
+        method,
+        initial_url,
+        headers,
+        range,
+        allow_private_network,
+        true,
+    )
+    .await
+}
+
+async fn send_with_safe_redirects_inner(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    initial_url: &str,
+    headers: &[(String, String)],
+    range: Option<&str>,
+    allow_private_network: bool,
+    pin_private_to_initial_origin: bool,
+) -> Result<Option<(String, Vec<(String, String)>, bool, reqwest::Response)>, AppError> {
     if validate_url_for_ssrf(initial_url, allow_private_network).is_err() {
         return Ok(None);
     }
@@ -72,11 +93,14 @@ async fn send_with_safe_redirects(
     } else {
         "opensubtitles range read failed"
     };
+    let initial_origin = origin_key(initial_url);
     let mut current_url = initial_url.to_owned();
     let mut current_headers = headers.to_vec();
+    let mut current_allow_private = allow_private_network;
+    let mut current_http = http.clone();
 
     for hop in 0..=MAX_OPENSUBTITLES_REDIRECTS {
-        let mut req = http
+        let mut req = current_http
             .request(method.clone(), &current_url)
             .timeout(OPENSUBTITLES_HASH_TIMEOUT);
         if let Some(range_val) = range {
@@ -97,18 +121,44 @@ async fn send_with_safe_redirects(
             let Some(location) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
                 return Ok(None);
             };
-            let Some(next_url) =
-                resolve_safe_redirect_target(&current_url, location, allow_private_network)
+            let trimmed_loc = location.trim();
+            if trimmed_loc.is_empty() {
+                return Ok(None);
+            }
+            let Some(joined) = reqwest::Url::parse(&current_url)
+                .ok()
+                .and_then(|u| u.join(trimmed_loc).ok())
             else {
                 return Ok(None);
             };
+            let hop_allow_private = if !allow_private_network {
+                false
+            } else if pin_private_to_initial_origin {
+                initial_origin.is_some() && origin_key(joined.as_str()) == initial_origin
+            } else {
+                true
+            };
+            let Some(next_url) =
+                resolve_safe_redirect_target(&current_url, joined.as_str(), hop_allow_private)
+            else {
+                return Ok(None);
+            };
+            if hop_allow_private != current_allow_private {
+                current_http = shared_ssrf_http_client(hop_allow_private)?;
+                current_allow_private = hop_allow_private;
+            }
             current_headers =
                 strip_sensitive_headers_if_cross_origin(&current_url, &next_url, current_headers);
             current_url = next_url;
             continue;
         }
 
-        return Ok(Some((current_url, current_headers, resp)));
+        return Ok(Some((
+            current_url,
+            current_headers,
+            current_allow_private,
+            resp,
+        )));
     }
 
     Ok(None)
@@ -170,7 +220,7 @@ pub async fn compute_opensubtitles_hash_http_with_policy(
     if validate_url_for_ssrf(url, allow_private_network).is_err() {
         return Ok(None);
     }
-    let Some((resolved_url, resolved_headers, file_size)) =
+    let Some((resolved_url, resolved_headers, resolved_allow_private, file_size)) =
         fetch_range_capable_length(http, url, headers, allow_private_network).await?
     else {
         return Ok(None);
@@ -178,17 +228,30 @@ pub async fn compute_opensubtitles_hash_http_with_policy(
     if file_size < OPENSUBTITLES_MIN_FILE_SIZE {
         return Ok(None);
     }
-    let Some(head) =
-        fetch_range_chunk(http, &resolved_url, &resolved_headers, 0, allow_private_network).await?
+    let downgraded_http;
+    let range_http = if resolved_allow_private != allow_private_network {
+        downgraded_http = shared_ssrf_http_client(resolved_allow_private)?;
+        &downgraded_http
+    } else {
+        http
+    };
+    let Some(head) = fetch_range_chunk(
+        range_http,
+        &resolved_url,
+        &resolved_headers,
+        0,
+        resolved_allow_private,
+    )
+    .await?
     else {
         return Ok(None);
     };
     let Some(tail) = fetch_range_chunk(
-        http,
+        range_http,
         &resolved_url,
         &resolved_headers,
         file_size - OPENSUBTITLES_HASH_CHUNK_SIZE as u64,
-        allow_private_network,
+        resolved_allow_private,
     )
     .await?
     else {
@@ -203,8 +266,8 @@ async fn fetch_range_capable_length(
     url: &str,
     headers: &[(String, String)],
     allow_private_network: bool,
-) -> Result<Option<(String, Vec<(String, String)>, u64)>, AppError> {
-    let Some((final_url, final_headers, resp)) = send_with_safe_redirects(
+) -> Result<Option<(String, Vec<(String, String)>, bool, u64)>, AppError> {
+    let Some((final_url, final_headers, final_allow_private, resp)) = send_with_safe_redirects(
         http,
         reqwest::Method::HEAD,
         url,
@@ -236,7 +299,7 @@ async fn fetch_range_capable_length(
     else {
         return Ok(None);
     };
-    Ok(Some((final_url, final_headers, length)))
+    Ok(Some((final_url, final_headers, final_allow_private, length)))
 }
 
 async fn fetch_range_chunk(
@@ -248,7 +311,7 @@ async fn fetch_range_chunk(
 ) -> Result<Option<Vec<u8>>, AppError> {
     let end = offset + OPENSUBTITLES_HASH_CHUNK_SIZE as u64 - 1;
     let range_header = format!("bytes={offset}-{end}");
-    let Some((_, _, resp)) = send_with_safe_redirects(
+    let Some((_, _, _, resp)) = send_with_safe_redirects(
         http,
         reqwest::Method::GET,
         url,
@@ -473,17 +536,19 @@ mod tests {
             ("X-Emby-Authorization".to_owned(), "MediaBrowser Token=emby".to_owned()),
             ("User-Agent".to_owned(), "NuvioTest/1.0".to_owned()),
         ];
-        let (final_url, final_headers, _) = send_with_safe_redirects(
+        let (final_url, final_headers, final_allow_private, _) = send_with_safe_redirects_inner(
             &client,
             reqwest::Method::HEAD,
             &format!("http://{addr_a}/start"),
             &headers,
             None,
             true,
+            false,
         )
         .await
         .unwrap()
         .expect("redirect chain should succeed");
+        assert!(final_allow_private);
         let final_req = srv_a.await.unwrap().to_ascii_lowercase();
         srv_b.await.unwrap();
 
@@ -492,5 +557,49 @@ mod tests {
         assert!(!final_req.contains("authorization:"));
         assert!(!final_req.contains("x-emby-authorization:"));
         assert!(final_req.contains("user-agent: nuviotest/1.0"));
+    }
+
+    #[tokio::test]
+    async fn head_cross_origin_redirect_from_private_origin_blocks_subsequent_range_private_ip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let l_private = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_priv = l_private.local_addr().unwrap();
+        let l_other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_other = l_other.local_addr().unwrap();
+
+        let srv_priv = tokio::spawn(async move {
+            let (mut s, _) = l_private.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_other}/video.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let srv_other = tokio::spawn(async move {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                l_other.accept(),
+            )
+            .await;
+            res.is_ok()
+        });
+
+        let client = shared_ssrf_http_client(true).unwrap();
+        let head_res = send_with_safe_redirects(
+            &client,
+            reqwest::Method::HEAD,
+            &format!("http://{addr_priv}/start"),
+            &[],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(head_res.is_none(), "cross-origin redirect from private origin must downgrade allow_private_network to false");
+        srv_priv.await.unwrap();
+        assert!(!srv_other.await.unwrap(), "downgraded client must not contact other loopback port");
     }
 }

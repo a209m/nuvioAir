@@ -219,6 +219,9 @@ fn handle_request(
             resume_state,
             main_pid,
         } => {
+            if stop_flag.load(Ordering::Acquire) {
+                return DaemonResponse::err("daemon is shutting down");
+            }
             if let Err(err) = save_resume_state_atomic(state_path, &resume_state) {
                 return DaemonResponse::err(format!("failed to save resume state: {err}"));
             }
@@ -934,6 +937,37 @@ mod tests {
             ]
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn handle_request_rejects_handoff_when_stop_flag_is_set() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nuvio-daemon-stop-handoff-test-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state_path = crate::state::resume_state_path(&tmp_dir);
+        let stop = AtomicBool::new(true);
+        let events: Mutex<Vec<DaemonEvent>> = Mutex::new(Vec::new());
+        let resp = handle_request(
+            DaemonRequest::Handoff {
+                resume_state: UiResumeState {
+                    route: "/library".to_owned(),
+                    profile_index: 1,
+                    scroll_anchor: 0.0,
+                    updated_at_ms: crate::state::now_epoch_ms(),
+                },
+                main_pid: 1234,
+            },
+            &state_path,
+            &stop,
+            &|ev| events.lock().unwrap().push(ev),
+        );
+        assert!(matches!(resp, DaemonResponse::Ack { ok: false, .. }));
+        assert!(events.lock().unwrap().is_empty());
+        assert!(!state_path.exists());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

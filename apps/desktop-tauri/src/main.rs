@@ -67,7 +67,8 @@ use tauri::{
 };
 
 use crate::tauri_ui_host::{
-    TauriUiHost, pick_executable_native, pick_font_file_native, pick_media_file_native,
+    TauriUiHost, main_window_hwnd, pick_executable_native, pick_font_file_native,
+    pick_media_file_native, run_file_dialog_async,
 };
 use crate::tray::{build_tray, focus_main_window, update_tray_and_window_icon};
 
@@ -1777,12 +1778,9 @@ fn window_toggle_fullscreen(
 }
 
 #[tauri::command]
-async fn pick_media_file() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(pick_media_file_native)
-        .await
-        .inspect_err(|err| tracing::warn!(%err, "pick_media_file dialog task failed"))
-        .ok()
-        .flatten()
+async fn pick_media_file(app: AppHandle) -> Option<String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    run_file_dialog_async(move || pick_media_file_native(owner_hwnd)).await
 }
 
 fn validate_player_open_target(target: &str) -> Result<(), String> {
@@ -2073,6 +2071,7 @@ fn player_open_blocking(
             demuxer_override,
             is_local_media: is_local_media_target(&trimmed),
             gpu_shader_cache_dir,
+            sub_codepage: std::env::var("NUVIO_SUB_CODEPAGE").ok(),
             ..Default::default()
         },
         hw_decode: Some(playback_cfg.hw_decode),
@@ -2238,9 +2237,16 @@ fn player_set_overlay_idle(
     idle: bool,
     skip_windows: Option<Vec<(f64, f64)>>,
 ) {
-    state.overlay_idle_requested.store(idle, Ordering::Release);
+    let effective_idle = idle && !state.facade().ok().is_some_and(|f| f.party_is_active());
+    state
+        .overlay_idle_requested
+        .store(effective_idle, Ordering::Release);
     if let Ok(mut saved) = state.overlay_idle_skip_windows.lock() {
-        *saved = if idle { skip_windows.clone() } else { None };
+        *saved = if effective_idle {
+            skip_windows.clone()
+        } else {
+            None
+        };
     }
     if let Some(player) = state
         .player
@@ -2248,9 +2254,9 @@ fn player_set_overlay_idle(
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
-        player.set_overlay_idle(idle, skip_windows);
+        player.set_overlay_idle(effective_idle, if effective_idle { skip_windows } else { None });
     }
-    sync_windows_idle_playback_visibility(&app, &window, &state, idle);
+    sync_windows_idle_playback_visibility(&app, &window, &state, effective_idle);
 }
 
 #[tauri::command]
@@ -2936,10 +2942,9 @@ fn external_players_launch(
 }
 
 #[tauri::command]
-async fn external_player_pick_custom() -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(pick_executable_native)
-        .await
-        .map_err(|e| e.to_string())
+async fn external_player_pick_custom(app: AppHandle) -> Result<Option<String>, String> {
+    let owner_hwnd = main_window_hwnd(&app);
+    Ok(run_file_dialog_async(move || pick_executable_native(owner_hwnd)).await)
 }
 
 #[tauri::command]
@@ -3113,12 +3118,11 @@ fn subtitles_list_fonts(state: State<'_, Arc<AppState>>) -> Result<Vec<SubtitleF
 
 #[tauri::command]
 async fn subtitles_import_font(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<SubtitleFontDto>, String> {
-    let Some(path) = tauri::async_runtime::spawn_blocking(pick_font_file_native)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
+    let owner_hwnd = main_window_hwnd(&app);
+    let Some(path) = run_file_dialog_async(move || pick_font_file_native(owner_hwnd)).await else {
         return Ok(None);
     };
     let dto = state
@@ -4254,7 +4258,10 @@ fn handle_os_media_command(app: &AppHandle, state: &Arc<AppState>, cmd: MediaCon
                 notify_party_local_playback(state, effective_paused, pos_ms, None, false);
             }
         }
-        MediaControlCommand::Stop => teardown_player(app, state),
+        MediaControlCommand::Stop => {
+            teardown_player(app, state);
+            let _ = app.emit("player:stopped", ());
+        }
         MediaControlCommand::SeekRelativeMs(delta_ms) => {
             let guard = state.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(player) = guard.as_ref() {
@@ -4656,7 +4663,11 @@ fn should_wake_on_mouse_move(
 
 #[cfg(any(target_os = "windows", test))]
 fn should_ignore_keydown_repeat(vk: u32, lparam: isize) -> bool {
-    (lparam & 0x4000_0000) != 0 && matches!(vk, 0x20 | 0x1B | 0x46 | 0x4B | 0x4D)
+    (lparam & 0x4000_0000) != 0
+        && matches!(
+            vk,
+            0x20 | 0x1B | 0x46 | 0x4B | 0x4D | 0x50 | 0x43 | 0x41 | 0x49 | 0x53 | 0x7A
+        )
 }
 
 fn write_bench_telemetry(state: &AppState, snap: Option<&TelemetrySnapshot>, force: bool) {
@@ -4884,8 +4895,9 @@ unsafe extern "system" fn idle_playback_subclass_proc(
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN,
+        GetCursorPos, SIZE_MAXIMIZED, SIZE_RESTORED, WM_ACTIVATE, WM_EXITSIZEMOVE, WM_KEYDOWN,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN,
     };
 
     if msg == WM_NCDESTROY {
@@ -4958,6 +4970,18 @@ unsafe extern "system" fn idle_playback_subclass_proc(
                     let vk = wparam as u32;
                     if !should_ignore_keydown_repeat(vk, lparam) {
                         trigger_idle_wake(&ctx.app, &ctx.state, "keydown", Some(vk));
+                    }
+                }
+                WM_EXITSIZEMOVE => {
+                    trigger_idle_wake(&ctx.app, &ctx.state, "resizemove", None);
+                }
+                WM_SYSKEYDOWN => {
+                    // Omit vk so Alt+Enter / Alt+<key> wakes WebView2 without firing bare shortcuts.
+                    trigger_idle_wake(&ctx.app, &ctx.state, "syskeydown", None);
+                }
+                WM_SIZE => {
+                    if wparam == SIZE_MAXIMIZED as usize || wparam == SIZE_RESTORED as usize {
+                        trigger_idle_wake(&ctx.app, &ctx.state, "size", None);
                     }
                 }
                 _ => {}
@@ -6427,7 +6451,7 @@ mod tests {
     #[test]
     fn should_ignore_keydown_repeat_only_ignores_repeated_toggle_keys() {
         let repeat = 0x4000_0000isize;
-        for vk in [0x20, 0x1B, 0x46, 0x4B, 0x4D] {
+        for vk in [0x20, 0x1B, 0x46, 0x4B, 0x4D, 0x50, 0x43, 0x41, 0x49, 0x53, 0x7A] {
             assert!(should_ignore_keydown_repeat(vk, repeat));
             assert!(!should_ignore_keydown_repeat(vk, 0));
         }

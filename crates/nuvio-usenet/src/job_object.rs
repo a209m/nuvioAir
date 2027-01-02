@@ -133,39 +133,17 @@ pub use imp::KillOnCloseJob;
 
 /// Configures parent-death termination on the child command before spawning.
 ///
-/// - Linux: installs `PR_SET_PDEATHSIG(SIGTERM)` inside `pre_exec` with a `getppid()` race check.
-/// - macOS: relies on the open `stdin` pipe EOF watchdog held by `RunningSidecar` (plus `kill_on_drop`).
+/// - Linux & macOS: rely on the parent-held open `stdin` pipe EOF watchdog kept alive by
+///   `RunningSidecar` (plus `kill_on_drop`). Avoids `PR_SET_PDEATHSIG(SIGTERM)` on Linux because
+///   it fires on spawning-thread exit rather than parent-process exit when called from async
+///   Tokio worker threads.
 /// - Windows: handled by [`attach_kill_on_close_tokio`] after spawn via Job Object.
 #[cfg(target_os = "linux")]
-pub fn configure_parent_death_signal(cmd: &mut tokio::process::Command) {
-    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
-    const SIGTERM: std::ffi::c_int = 15;
-    unsafe extern "C" {
-        fn prctl(
-            option: std::ffi::c_int,
-            arg2: std::ffi::c_ulong,
-            arg3: std::ffi::c_ulong,
-            arg4: std::ffi::c_ulong,
-            arg5: std::ffi::c_ulong,
-        ) -> std::ffi::c_int;
-        fn getppid() -> i32;
-        fn raise(sig: std::ffi::c_int) -> std::ffi::c_int;
-    }
-
-    let expected_parent = std::process::id() as i32;
-    // SAFETY: `pre_exec` executes only async-signal-safe libc calls (`prctl`, `getppid`, `raise`)
-    // between `fork` and `exec` without allocating or taking Rust locks.
-    unsafe {
-        cmd.pre_exec(move || {
-            if prctl(PR_SET_PDEATHSIG, SIGTERM as std::ffi::c_ulong, 0, 0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if getppid() != expected_parent {
-                let _ = raise(SIGTERM);
-            }
-            Ok(())
-        });
-    }
+pub fn configure_parent_death_signal(_cmd: &mut tokio::process::Command) {
+    tracing::debug!(
+        target: "nuvio_usenet::job_object",
+        "Linux sidecar relies on parent-held stdin-EOF watchdog and kill_on_drop for parent-death cleanup"
+    );
 }
 
 #[cfg(target_os = "macos")]

@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 
@@ -504,17 +504,16 @@ impl NuvioEngineLibrary {
 
         Ok(NuvioEngineHandle {
             library: Arc::clone(self),
-            ptr: RwLock::new(Some(EnginePtr(nn))),
+            ptr: Mutex::new(Some(EnginePtr(nn))),
         })
     }
 }
 
 struct EnginePtr(NonNull<c_void>);
 
-// Safety: `nuvio_engine` handle operations are safe to invoke across threads; `RwLock` write
-// access guarantees exclusive destruction on `shutdown` / `Drop` once all in-flight calls return.
+// Safety: `nuvio_engine` handle ownership may move across threads; `Mutex` serializes every
+// C ABI invocation and guarantees exclusive destruction on `shutdown` / `Drop`.
 unsafe impl Send for EnginePtr {}
-unsafe impl Sync for EnginePtr {}
 
 /// RAII wrapper around an opaque `nuvio_engine` instance handle.
 ///
@@ -522,7 +521,7 @@ unsafe impl Sync for EnginePtr {}
 /// `Arc<NuvioEngineLibrary>` so the dynamic library cannot unload before the handle is destroyed.
 pub struct NuvioEngineHandle {
     library: Arc<NuvioEngineLibrary>,
-    ptr: RwLock<Option<EnginePtr>>,
+    ptr: Mutex<Option<EnginePtr>>,
 }
 
 impl NuvioEngineHandle {
@@ -803,7 +802,7 @@ impl NuvioEngineHandle {
     pub fn shutdown(&self) {
         let taken = self
             .ptr
-            .write()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(EnginePtr(nn)) = taken {
@@ -814,7 +813,7 @@ impl NuvioEngineHandle {
     fn with_handle<T>(&self, f: impl FnOnce(*mut c_void) -> Result<T, P2pError>) -> Result<T, P2pError> {
         let guard = self
             .ptr
-            .read()
+            .lock()
             .unwrap_or_else(|e| e.into_inner());
         let ptr = guard
             .as_ref()
@@ -921,4 +920,15 @@ fn path_to_cstring(path: &Path, field: &str) -> Result<CString, P2pError> {
         )));
     }
     str_to_cstring(&raw, field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NuvioEngineHandle;
+
+    #[test]
+    fn engine_handle_is_send_and_sync_via_mutex() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<NuvioEngineHandle>();
+    }
 }

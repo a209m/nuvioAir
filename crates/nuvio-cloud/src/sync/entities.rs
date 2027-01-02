@@ -184,6 +184,54 @@ macro_rules! upsert_watched_row {
         )?;
     }};
 }
+
+fn library_pending_key(content_id: &str, content_type: &str) -> String {
+    format!(
+        "{}:{}",
+        content_type.trim().to_ascii_lowercase(),
+        content_id.trim()
+    )
+}
+
+fn watched_delete_dedup_key(key: &WatchedDeleteKey) -> (String, Option<i32>, Option<i32>) {
+    (key.content_id.trim().to_owned(), key.season, key.episode)
+}
+
+macro_rules! query_pending_library_deletes {
+    ($conn:expr, $profile_index:expr) => {{
+        let raw: Option<String> = query_first_opt!(
+            $conn,
+            "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+            ($profile_index, LIBRARY_PENDING_DELETES_NAMESPACE),
+            |r| r.get(0)
+        );
+        let keys: Vec<LibrarySyncKey> = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        keys.into_iter()
+            .filter(|k| !is_server_item_id(&k.content_id))
+            .collect::<Vec<LibrarySyncKey>>()
+    }};
+}
+
+macro_rules! query_pending_watched_deletes {
+    ($conn:expr, $profile_index:expr) => {{
+        let raw: Option<String> = query_first_opt!(
+            $conn,
+            "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+            ($profile_index, WATCHED_PENDING_DELETES_NAMESPACE),
+            |r| r.get(0)
+        );
+        let keys: Vec<WatchedDeleteKey> = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        keys.into_iter()
+            .filter(|k| !is_server_item_id(&k.content_id))
+            .collect::<Vec<WatchedDeleteKey>>()
+    }};
+}
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -211,6 +259,8 @@ pub const LIBRARY_SNAPSHOT_PAGE_SIZE: i32 = 500;
 pub const LIBRARY_DELTA_PAGE_SIZE: i32 = 500;
 pub const LIBRARY_MUTATION_BATCH_SIZE: usize = 500;
 pub const LIBRARY_PUSH_DEBOUNCE_MS: u64 = 500;
+pub const LIBRARY_PENDING_DELETES_NAMESPACE: &str = "library_pending_deletes";
+pub const WATCHED_PENDING_DELETES_NAMESPACE: &str = "watched_pending_deletes";
 
 pub const WATCH_PROGRESS_DELTA_PAGE_SIZE: i32 = 900;
 pub const WATCH_PROGRESS_DEDUP_WINDOW_MS: u64 = 5_000;
@@ -1486,6 +1536,22 @@ impl LibrarySync {
         }
 
         let storage = self.storage.clone();
+        let pending_deletes = run_blocking("load_pending_lib_deletes", move || {
+            load_library_pending_deletes_sync(&storage, profile_id)
+        })
+        .await?;
+        if !pending_deletes.is_empty() {
+            self.delete_items_locked(&guard, cancel, &pending_deletes)
+                .await?;
+            if !guard
+                .is_current(&self.client, &self.auth_repo, &self.profile_repo, cancel)
+                .await
+            {
+                return Ok(false);
+            }
+        }
+
+        let storage = self.storage.clone();
         let cursor = run_blocking("load_lib_cursor", move || {
             load_sync_cursor_sync(&storage, profile_id, CURSOR_ENTITY_LIBRARY)
         })
@@ -1521,14 +1587,23 @@ impl LibrarySync {
                 storage.ensure_profile_exists(profile_id as i64)?;
                 storage.with_conn(|conn| {
                     let tx = conn.unchecked_transaction()?;
-                    // Preserve all local dirty != 0 items during bootstrap.
+                    // Preserve all local dirty != 0 items and skip pending deletes during bootstrap.
                     tx.execute(
                         "DELETE FROM library_items WHERE profile_index = ?1 AND dirty = 0",
                         [profile_id as i64],
                     )?;
-                    let dirty_keys = query_dirty_library_keys!(tx, profile_id as i64);
+                    let dirty_keys: HashSet<String> = query_dirty_library_keys!(tx, profile_id as i64)
+                        .into_iter()
+                        .map(|(cid, ctype)| library_pending_key(&cid, &ctype))
+                        .collect();
+                    let pending_delete_keys: HashSet<String> =
+                        query_pending_library_deletes!(tx, profile_id as i64)
+                            .into_iter()
+                            .map(|k| library_pending_key(&k.content_id, &k.content_type))
+                            .collect();
                     for item in &snapshot {
-                        if dirty_keys.contains(&(item.content_id.clone(), item.content_type.clone())) {
+                        let norm_key = library_pending_key(&item.content_id, &item.content_type);
+                        if dirty_keys.contains(&norm_key) || pending_delete_keys.contains(&norm_key) {
                             continue;
                         }
                         upsert_library_item!(tx, profile_id as i64, item, false);
@@ -1581,9 +1656,18 @@ impl LibrarySync {
             storage.ensure_profile_exists(profile_id as i64)?;
             storage.with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                let dirty_keys = query_dirty_library_keys!(tx, profile_id as i64);
-                for (key, ev) in latest_events {
-                    if dirty_keys.contains(&key) {
+                let dirty_keys: HashSet<String> = query_dirty_library_keys!(tx, profile_id as i64)
+                    .into_iter()
+                    .map(|(cid, ctype)| library_pending_key(&cid, &ctype))
+                    .collect();
+                let pending_delete_keys: HashSet<String> =
+                    query_pending_library_deletes!(tx, profile_id as i64)
+                        .into_iter()
+                        .map(|k| library_pending_key(&k.content_id, &k.content_type))
+                        .collect();
+                for (_key, ev) in latest_events {
+                    let norm_key = library_pending_key(&ev.content_id, &ev.content_type);
+                    if dirty_keys.contains(&norm_key) {
                         continue;
                     }
                     if ev.operation.eq_ignore_ascii_case("delete") {
@@ -1591,7 +1675,7 @@ impl LibrarySync {
                             "DELETE FROM library_items WHERE profile_index = ?1 AND content_id = ?2 AND content_type = ?3",
                             (profile_id as i64, ev.content_id.as_str(), ev.content_type.as_str()),
                         )?;
-                    } else {
+                    } else if !pending_delete_keys.contains(&norm_key) {
                         let item = LibrarySyncItem {
                             content_id: ev.content_id,
                             content_type: ev.content_type,
@@ -1682,7 +1766,8 @@ impl LibrarySync {
         Ok(filtered.len())
     }
 
-    /// Deletes items strictly excluding `srv1:*` media-server items, chunked by `500`.
+    /// Deletes items strictly excluding `srv1:*` media-server items, chunked by `500`,
+    /// and clears confirmed keys from `library_pending_deletes`.
     pub async fn delete_items(
         &self,
         profile_id: i32,
@@ -1699,27 +1784,72 @@ impl LibrarySync {
             return Ok(0);
         };
         let _lock = self.sync_mutex.lock().await;
+        self.delete_items_locked(&guard, None, keys).await
+    }
+
+    pub async fn flush_pending_deletes(&self, profile_id: i32) -> Result<usize, SupabaseError> {
+        let Some(guard) = SyncScopeGuard::capture(
+            &self.client,
+            &self.auth_repo,
+            &self.profile_repo,
+            profile_id,
+        )
+        .await
+        else {
+            return Ok(0);
+        };
+        let _lock = self.sync_mutex.lock().await;
+        let storage = self.storage.clone();
+        let pid = guard.profile_id;
+        let pending = run_blocking("load_pending_lib_deletes", move || {
+            load_library_pending_deletes_sync(&storage, pid)
+        })
+        .await?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        self.delete_items_locked(&guard, None, &pending).await
+    }
+
+    async fn delete_items_locked(
+        &self,
+        guard: &SyncScopeGuard,
+        cancel: Option<&CancellationToken>,
+        keys: &[LibrarySyncKey],
+    ) -> Result<usize, SupabaseError> {
         let filtered: Vec<LibrarySyncKey> = keys
             .iter()
             .filter(|k| !is_server_item_id(&k.content_id))
-            .cloned()
+            .map(|k| LibrarySyncKey {
+                content_id: k.content_id.trim().to_owned(),
+                content_type: k.content_type.trim().to_ascii_lowercase(),
+            })
             .collect();
         if filtered.is_empty() {
             return Ok(0);
         }
         let origin_id = self.client.origin_client_id().await?;
+        let mut deleted = 0usize;
         for chunk in filtered.chunks(LIBRARY_MUTATION_BATCH_SIZE) {
             if !guard
-                .is_current(&self.client, &self.auth_repo, &self.profile_repo, None)
+                .is_current(&self.client, &self.auth_repo, &self.profile_repo, cancel)
                 .await
             {
-                return Ok(0);
+                return Ok(deleted);
             }
             self.client
-                .rpc_sync_delete_library_items(profile_id, chunk, &origin_id)
+                .rpc_sync_delete_library_items(guard.profile_id, chunk, &origin_id)
                 .await?;
+            let storage = self.storage.clone();
+            let confirmed = chunk.to_vec();
+            let pid = guard.profile_id;
+            run_blocking("clear_pending_lib_deletes", move || {
+                remove_library_pending_deletes_sync(&storage, pid, &confirmed)
+            })
+            .await?;
+            deleted += chunk.len();
         }
-        Ok(filtered.len())
+        Ok(deleted)
     }
 
     pub async fn schedule_dirty_push(
@@ -1744,15 +1874,94 @@ impl LibrarySync {
                         return 0;
                     }
                     let storage = this.storage.clone();
+                    let storage_del = this.storage.clone();
                     let pid = guard.profile_id;
-                    let Ok(dirty) = run_blocking("load_dirty_lib", move || load_dirty_library_items_sync(&storage, pid)).await else {
-                        return 0;
-                    };
-                    this.push_items(pid, &dirty).await.unwrap_or(0)
+                    let dirty = run_blocking("load_dirty_lib", move || load_dirty_library_items_sync(&storage, pid))
+                        .await
+                        .unwrap_or_default();
+                    let mut pushed = 0usize;
+                    if !dirty.is_empty() {
+                        pushed += this.push_items(pid, &dirty).await.unwrap_or(0);
+                    }
+                    let pending_deletes = run_blocking("load_pending_lib_deletes", move || {
+                        load_library_pending_deletes_sync(&storage_del, pid)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !pending_deletes.is_empty() {
+                        pushed += this.delete_items(pid, &pending_deletes).await.unwrap_or(0);
+                    }
+                    pushed
                 }
             }
         }))
     }
+}
+
+pub fn load_library_pending_deletes_sync(
+    storage: &AppStorage,
+    profile_id: i32,
+) -> Result<Vec<LibrarySyncKey>, AppError> {
+    storage.with_conn(|conn| Ok(query_pending_library_deletes!(conn, profile_id as i64)))
+}
+
+fn remove_library_pending_deletes_sync(
+    storage: &AppStorage,
+    profile_id: i32,
+    confirmed: &[LibrarySyncKey],
+) -> Result<(), AppError> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let remove_set: HashSet<String> = confirmed
+        .iter()
+        .map(|k| library_pending_key(&k.content_id, &k.content_type))
+        .collect();
+    storage.with_conn(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), AppError> = (|| {
+            let raw: Option<String> = query_first_opt!(
+                conn,
+                "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+                (profile_id as i64, LIBRARY_PENDING_DELETES_NAMESPACE),
+                |r| r.get(0)
+            );
+            let Some(raw_json) = raw else {
+                return Ok(());
+            };
+            let mut keys: Vec<LibrarySyncKey> =
+                serde_json::from_str(&raw_json).unwrap_or_default();
+            let before = keys.len();
+            keys.retain(|k| {
+                !is_server_item_id(&k.content_id)
+                    && !remove_set.contains(&library_pending_key(&k.content_id, &k.content_type))
+            });
+            if keys.len() != before {
+                let json = serde_json::to_string(&keys)?;
+                conn.execute(
+                    "UPDATE profile_settings SET payload_json = ?1, updated_at = ?2
+                     WHERE profile_index = ?3 AND namespace = ?4",
+                    (
+                        &json,
+                        now_unix_ms(),
+                        profile_id as i64,
+                        LIBRARY_PENDING_DELETES_NAMESPACE,
+                    ),
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    })
 }
 
 fn load_dirty_library_items_sync(
@@ -2441,6 +2650,8 @@ pub struct WatchedSync {
     profile_repo: Arc<ProfileRepository>,
     storage: Arc<AppStorage>,
     sync_mutex: Mutex<()>,
+    debounce_slot: DebouncedTaskSlot,
+    debounce_duration: Duration,
 }
 
 impl WatchedSync {
@@ -2456,7 +2667,18 @@ impl WatchedSync {
             profile_repo,
             storage,
             sync_mutex: Mutex::new(()),
+            debounce_slot: DebouncedTaskSlot::default(),
+            debounce_duration: Duration::from_millis(LIBRARY_PUSH_DEBOUNCE_MS),
         })
+    }
+
+    pub fn with_debounce(mut self, debounce: Duration) -> Self {
+        self.debounce_duration = debounce;
+        self
+    }
+
+    pub fn clear_account_state(&self) {
+        self.debounce_slot.cancel();
     }
 
     pub async fn pull(&self, profile_id: i32) -> Result<bool, SupabaseError> {
@@ -2484,6 +2706,22 @@ impl WatchedSync {
             .await
         {
             return Ok(false);
+        }
+
+        let storage = self.storage.clone();
+        let pending_deletes = run_blocking("load_pending_watched_deletes", move || {
+            load_watched_pending_deletes_sync(&storage, profile_id)
+        })
+        .await?;
+        if !pending_deletes.is_empty() {
+            self.delete_items_locked(&guard, cancel, &pending_deletes)
+                .await?;
+            if !guard
+                .is_current(&self.client, &self.auth_repo, &self.profile_repo, cancel)
+                .await
+            {
+                return Ok(false);
+            }
         }
 
         let storage = self.storage.clone();
@@ -2527,9 +2765,15 @@ impl WatchedSync {
                         [profile_id as i64],
                     )?;
                     let dirty_keys = query_dirty_watched_keys!(tx, profile_id as i64);
+                    let pending_delete_keys: HashSet<(String, Option<i32>, Option<i32>)> =
+                        query_pending_watched_deletes!(tx, profile_id as i64)
+                            .into_iter()
+                            .map(|k| watched_delete_dedup_key(&k))
+                            .collect();
                     for item in &snapshot {
                         let wk = watched_item_key(&item.content_type, &item.content_id, item.season, item.episode);
-                        if dirty_keys.contains(&wk) {
+                        let dedup_key = (item.content_id.trim().to_owned(), item.season, item.episode);
+                        if dirty_keys.contains(&wk) || pending_delete_keys.contains(&dedup_key) {
                             continue;
                         }
                         let ts = normalize_watched_marked_at_epoch_ms(item.watched_at);
@@ -2591,6 +2835,11 @@ impl WatchedSync {
             storage.ensure_profile_exists(profile_id as i64)?;
             storage.with_conn(|conn| {
                 let tx = conn.unchecked_transaction()?;
+                let pending_delete_keys: HashSet<(String, Option<i32>, Option<i32>)> =
+                    query_pending_watched_deletes!(tx, profile_id as i64)
+                        .into_iter()
+                        .map(|k| watched_delete_dedup_key(&k))
+                        .collect();
                 for ev in events {
                     let exact_key = watched_item_key(&ev.content_type, &ev.content_id, ev.season, ev.episode);
                     let ts = normalize_watched_marked_at_epoch_ms(ev.watched_at);
@@ -2625,6 +2874,10 @@ impl WatchedSync {
                             }
                         }
                     } else {
+                        let dedup_key = (ev.content_id.trim().to_owned(), ev.season, ev.episode);
+                        if pending_delete_keys.contains(&dedup_key) {
+                            continue;
+                        }
                         let existing: Option<(i64, i64)> = query_first_opt!(
                             tx,
                             "SELECT watched_at, dirty FROM watched_items WHERE profile_index = ?1 AND provider = 'local' AND watch_key = ?2",
@@ -2683,9 +2936,12 @@ impl WatchedSync {
             return Ok(0);
         };
         let _lock = self.sync_mutex.lock().await;
-        let payload: Vec<WatchedSyncItem> = items
+        let filtered: Vec<&WatchedItemRecord> = items
             .iter()
             .filter(|i| !is_server_item_id(&i.content_id))
+            .collect();
+        let payload: Vec<WatchedSyncItem> = filtered
+            .iter()
             .map(|i| WatchedSyncItem {
                 content_id: i.content_id.clone(),
                 content_type: i.content_type.clone(),
@@ -2708,9 +2964,32 @@ impl WatchedSync {
         self.client
             .rpc_sync_push_watched_items(profile_id, &payload, &origin_id)
             .await?;
+        let storage = self.storage.clone();
+        let clean_keys: Vec<(String, Option<i32>, Option<i32>, i64)> = filtered
+            .iter()
+            .map(|i| (i.content_id.clone(), i.season, i.episode, i.watched_at))
+            .collect();
+        run_blocking("clear_watched_dirty", move || {
+            storage.with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                for (cid, season, episode, watched_at) in clean_keys {
+                    tx.execute(
+                        "UPDATE watched_items SET dirty = 0
+                         WHERE profile_index = ?1 AND provider = 'local'
+                           AND content_id = ?2 AND season IS ?3 AND episode IS ?4 AND watched_at = ?5",
+                        (profile_id as i64, cid.as_str(), season, episode, watched_at),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .await?;
         Ok(payload.len())
     }
 
+    /// Deletes watched items strictly excluding `srv1:*` IDs and clears confirmed keys
+    /// from `watched_pending_deletes`.
     pub async fn delete_items(
         &self,
         profile_id: i32,
@@ -2727,26 +3006,214 @@ impl WatchedSync {
             return Ok(0);
         };
         let _lock = self.sync_mutex.lock().await;
+        self.delete_items_locked(&guard, None, keys).await
+    }
+
+    pub async fn flush_pending_deletes(&self, profile_id: i32) -> Result<usize, SupabaseError> {
+        let Some(guard) = SyncScopeGuard::capture(
+            &self.client,
+            &self.auth_repo,
+            &self.profile_repo,
+            profile_id,
+        )
+        .await
+        else {
+            return Ok(0);
+        };
+        let _lock = self.sync_mutex.lock().await;
+        let storage = self.storage.clone();
+        let pid = guard.profile_id;
+        let pending = run_blocking("load_pending_watched_deletes", move || {
+            load_watched_pending_deletes_sync(&storage, pid)
+        })
+        .await?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        self.delete_items_locked(&guard, None, &pending).await
+    }
+
+    async fn delete_items_locked(
+        &self,
+        guard: &SyncScopeGuard,
+        cancel: Option<&CancellationToken>,
+        keys: &[WatchedDeleteKey],
+    ) -> Result<usize, SupabaseError> {
         let payload: Vec<WatchedDeleteKey> = keys
             .iter()
             .filter(|k| !is_server_item_id(&k.content_id))
-            .cloned()
+            .map(|k| WatchedDeleteKey {
+                content_id: k.content_id.trim().to_owned(),
+                season: k.season,
+                episode: k.episode,
+            })
             .collect();
         if payload.is_empty() {
             return Ok(0);
         }
         let origin_id = self.client.origin_client_id().await?;
-        if !guard
-            .is_current(&self.client, &self.auth_repo, &self.profile_repo, None)
-            .await
-        {
-            return Ok(0);
-        }
-        self.client
-            .rpc_sync_delete_watched_items(profile_id, &payload, &origin_id)
+        let mut deleted = 0usize;
+        for chunk in payload.chunks(LIBRARY_MUTATION_BATCH_SIZE) {
+            if !guard
+                .is_current(&self.client, &self.auth_repo, &self.profile_repo, cancel)
+                .await
+            {
+                return Ok(deleted);
+            }
+            self.client
+                .rpc_sync_delete_watched_items(guard.profile_id, chunk, &origin_id)
+                .await?;
+            let storage = self.storage.clone();
+            let confirmed = chunk.to_vec();
+            let pid = guard.profile_id;
+            run_blocking("clear_pending_watched_deletes", move || {
+                remove_watched_pending_deletes_sync(&storage, pid, &confirmed)
+            })
             .await?;
-        Ok(payload.len())
+            deleted += chunk.len();
+        }
+        Ok(deleted)
     }
+
+    pub async fn schedule_dirty_push(
+        self: &Arc<Self>,
+        profile_id: i32,
+    ) -> Option<tokio::task::JoinHandle<usize>> {
+        let guard = SyncScopeGuard::capture(
+            &self.client,
+            &self.auth_repo,
+            &self.profile_repo,
+            profile_id,
+        )
+        .await?;
+        let token = self.debounce_slot.replace();
+        let delay = self.debounce_duration;
+        let this = self.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = token.cancelled() => 0,
+                _ = tokio::time::sleep(delay) => {
+                    if !guard.is_current(&this.client, &this.auth_repo, &this.profile_repo, Some(&token)).await {
+                        return 0;
+                    }
+                    let storage = this.storage.clone();
+                    let storage_del = this.storage.clone();
+                    let pid = guard.profile_id;
+                    let dirty = run_blocking("load_dirty_watched", move || {
+                        load_dirty_watched_items_sync(&storage, pid)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let mut pushed = 0usize;
+                    if !dirty.is_empty() {
+                        pushed += this.push_items(pid, &dirty).await.unwrap_or(0);
+                    }
+                    let pending_deletes = run_blocking("load_pending_watched_deletes", move || {
+                        load_watched_pending_deletes_sync(&storage_del, pid)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !pending_deletes.is_empty() {
+                        pushed += this.delete_items(pid, &pending_deletes).await.unwrap_or(0);
+                    }
+                    pushed
+                }
+            }
+        }))
+    }
+}
+
+fn load_dirty_watched_items_sync(
+    storage: &AppStorage,
+    profile_id: i32,
+) -> Result<Vec<WatchedItemRecord>, AppError> {
+    storage.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT content_id, content_type, title, season, episode, watched_at
+             FROM watched_items
+             WHERE profile_index = ?1 AND provider = 'local' AND dirty != 0",
+        )?;
+        let rows = stmt.query_map([profile_id as i64], |r| {
+            Ok(WatchedItemRecord {
+                content_id: r.get(0)?,
+                content_type: r.get(1)?,
+                title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                season: r.get(3)?,
+                episode: r.get(4)?,
+                watched_at: r.get(5)?,
+                dirty: true,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })
+}
+
+pub fn load_watched_pending_deletes_sync(
+    storage: &AppStorage,
+    profile_id: i32,
+) -> Result<Vec<WatchedDeleteKey>, AppError> {
+    storage.with_conn(|conn| Ok(query_pending_watched_deletes!(conn, profile_id as i64)))
+}
+
+fn remove_watched_pending_deletes_sync(
+    storage: &AppStorage,
+    profile_id: i32,
+    confirmed: &[WatchedDeleteKey],
+) -> Result<(), AppError> {
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let remove_set: HashSet<(String, Option<i32>, Option<i32>)> =
+        confirmed.iter().map(watched_delete_dedup_key).collect();
+    storage.with_conn(|conn| {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), AppError> = (|| {
+            let raw: Option<String> = query_first_opt!(
+                conn,
+                "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+                (profile_id as i64, WATCHED_PENDING_DELETES_NAMESPACE),
+                |r| r.get(0)
+            );
+            let Some(raw_json) = raw else {
+                return Ok(());
+            };
+            let mut keys: Vec<WatchedDeleteKey> =
+                serde_json::from_str(&raw_json).unwrap_or_default();
+            let before = keys.len();
+            keys.retain(|k| {
+                !is_server_item_id(&k.content_id)
+                    && !remove_set.contains(&watched_delete_dedup_key(k))
+            });
+            if keys.len() != before {
+                let json = serde_json::to_string(&keys)?;
+                conn.execute(
+                    "UPDATE profile_settings SET payload_json = ?1, updated_at = ?2
+                     WHERE profile_index = ?3 AND namespace = ?4",
+                    (
+                        &json,
+                        now_unix_ms(),
+                        profile_id as i64,
+                        WATCHED_PENDING_DELETES_NAMESPACE,
+                    ),
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    })
 }
 
 // ============================================================================

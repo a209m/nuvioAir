@@ -5,19 +5,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nuvio_core::{AppError, read_bounded_bytes, shared_ssrf_http_client, validate_url_for_ssrf};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use nuvio_core::{
+    AppError, is_sensitive_redirect_header, read_bounded_bytes, shared_ssrf_http_client,
+    validate_url_for_ssrf,
+};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION};
 use serde::{Deserialize, Serialize};
 
-use crate::downloads::models::{is_media_server_download_url, is_safe_opaque_id};
+use crate::downloads::models::{
+    is_media_server_download_url, is_safe_opaque_id, is_sensitive_header_name,
+};
 use crate::models::StreamSubtitle;
 
 static SUB_MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SUB_PREFETCH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const SUBTITLES_DIR_NAME: &str = ".subtitles";
 pub const SUBTITLES_MANIFEST_NAME: &str = "manifest.json";
 const SUBTITLE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SUBTITLE_REDIRECTS: usize = 5;
 const SUBTITLE_BATCH_SIZE: usize = 4;
 const SAFE_SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sub"];
 
@@ -263,6 +270,67 @@ fn is_safe_subtitle_file_name(name: &str) -> bool {
         && SAFE_SUBTITLE_EXTENSIONS.contains(&ext)
 }
 
+/// Prefetches a header-authenticated external subtitle into a uniquely named temp file under
+/// `temp_dir` (caller owns cleanup). Keeps auth tokens out of subtitle URLs, scopes
+/// `StreamSubtitle.headers` and optional private-network access strictly to `trusted_origin_url`,
+/// validates redirects manually (max 5 hops), and enforces `MAX_SUBTITLE_BYTES`.
+pub async fn prefetch_authenticated_subtitle_to_temp(
+    track: &StreamSubtitle,
+    trusted_origin_url: &str,
+    allow_private_network: bool,
+    temp_dir: &Path,
+) -> Result<PathBuf, AppError> {
+    let trusted_origin = url::Url::parse(trusted_origin_url.trim())
+        .map_err(|e| AppError::InvalidArgument(format!("invalid trusted subtitle origin: {e}")))?
+        .origin()
+        .ascii_serialization();
+    let track_origin = url::Url::parse(track.url.trim())
+        .ok()
+        .map(|u| u.origin().ascii_serialization());
+    let same_origin = track_origin.as_deref() == Some(trusted_origin.as_str());
+    let scoped_track = StreamSubtitle {
+        url: track.url.clone(),
+        language: track.language.clone(),
+        name: track.name.clone(),
+        headers: same_origin.then(|| track.headers.clone()).flatten(),
+    };
+    let body = fetch_subtitle_bytes(
+        &scoped_track,
+        allow_private_network && same_origin,
+        same_origin.then_some(trusted_origin.as_str()),
+    )
+    .await?;
+    if !body.iter().any(|b| !b.is_ascii_whitespace()) {
+        return Err(AppError::InvalidArgument(
+            "subtitle response body is empty".to_owned(),
+        ));
+    }
+    fs::create_dir_all(temp_dir)?;
+    ensure_not_symlink_or_reparse(temp_dir)?;
+    let ext_probe = String::from_utf8_lossy(&body);
+    let ext = safe_subtitle_extension(&ext_probe, &track.url);
+    let seq = SUB_PREFETCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = temp_dir.join(format!("nuvio-sub-{}-{seq}.{ext}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), AppError> {
+        let mut file = opts.open(&dest)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
 async fn fetch_subtitle_bytes(
     track: &StreamSubtitle,
     allow_media_server_lan: bool,
@@ -280,8 +348,10 @@ async fn fetch_subtitle_bytes(
         } else {
             is_media_server_download_url(raw)
         };
-        let parsed = validate_url_for_ssrf(raw, allow_private)?;
-        let client = shared_ssrf_http_client(allow_private)?;
+        let mut current_url = validate_url_for_ssrf(raw, allow_private)?;
+        let initial_origin = current_url.origin().ascii_serialization();
+        let mut current_allow_private = allow_private;
+        let mut client = shared_ssrf_http_client(allow_private)?;
         let mut headers = HeaderMap::new();
         if let Some(req_headers) = &track.headers {
             for (k, v) in req_headers {
@@ -293,21 +363,66 @@ async fn fetch_subtitle_bytes(
                 }
             }
         }
-        let resp = tokio::time::timeout(
-            SUBTITLE_FETCH_TIMEOUT,
-            client.get(parsed).timeout(SUBTITLE_FETCH_TIMEOUT).headers(headers).send(),
-        )
-        .await
-        .map_err(|_| AppError::Network("subtitle download timed out".to_owned()))?
-        .map_err(|e| AppError::Network(format!("subtitle fetch failed: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(AppError::Http {
-                status: status.as_u16(),
-                message: "subtitle fetch returned non-2xx".to_owned(),
-            });
+        for hop in 0..=MAX_SUBTITLE_REDIRECTS {
+            let resp = tokio::time::timeout(
+                SUBTITLE_FETCH_TIMEOUT,
+                client
+                    .get(current_url.clone())
+                    .timeout(SUBTITLE_FETCH_TIMEOUT)
+                    .headers(headers.clone())
+                    .send(),
+            )
+            .await
+            .map_err(|_| AppError::Network("subtitle download timed out".to_owned()))?
+            .map_err(|e| AppError::Network(format!("subtitle fetch failed: {e}")))?;
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_SUBTITLE_REDIRECTS {
+                    return Err(AppError::Network(
+                        "subtitle fetch exceeded redirect limit".to_owned(),
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::Network("subtitle redirect missing Location header".to_owned())
+                    })?;
+                let next_url = current_url.join(loc).map_err(|e| {
+                    AppError::InvalidArgument(format!("invalid subtitle redirect URL: {e}"))
+                })?;
+                let next_origin = next_url.origin().ascii_serialization();
+                let hop_allow_private = allow_private && next_origin == initial_origin;
+                let validated = validate_url_for_ssrf(next_url.as_str(), hop_allow_private)?;
+                if validated.origin().ascii_serialization()
+                    != current_url.origin().ascii_serialization()
+                {
+                    headers.retain(|name, _| {
+                        !is_sensitive_header_name(name.as_str())
+                            && !is_sensitive_redirect_header(name.as_str())
+                    });
+                }
+                if hop_allow_private != current_allow_private {
+                    client = shared_ssrf_http_client(hop_allow_private)?;
+                    current_allow_private = hop_allow_private;
+                }
+                current_url = validated;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(AppError::Http {
+                    status: status.as_u16(),
+                    message: "subtitle fetch returned non-2xx".to_owned(),
+                });
+            }
+            return read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await;
         }
-        read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await
+        Err(AppError::Network(
+            "subtitle fetch exceeded redirect limit".to_owned(),
+        ))
     } else if lower.starts_with("file:") {
         Err(AppError::InvalidArgument(
             "file:// subtitle URLs are rejected for security".to_owned(),
@@ -431,4 +546,219 @@ fn remove_dir_no_symlink_traversal(dir: &Path) -> Result<(), AppError> {
     }
     fs::remove_dir(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let seq = SUB_PREFETCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio_sub_test_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn fetch_subtitle_bytes_follows_same_origin_302_and_blocks_cross_origin_loopback() {
+        let other = TcpListener::bind("127.0.0.1:0").await.expect("bind other");
+        let other_addr = other.local_addr().expect("other addr");
+        let other_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other_hit_srv = std::sync::Arc::clone(&other_hit);
+        let other_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = other.accept().await {
+                other_hit_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope")
+                    .await;
+            }
+        });
+
+        let main = TcpListener::bind("127.0.0.1:0").await.expect("bind main");
+        let main_addr = main.local_addr().expect("main addr");
+        let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_auth_srv = std::sync::Arc::clone(&seen_auth);
+        let main_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = main.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = req.lines().next().unwrap_or("");
+                if req.to_ascii_lowercase().contains("authorization: bearer sub-tok") {
+                    seen_auth_srv.lock().unwrap().push(line.to_owned());
+                }
+                if line.starts_with("GET /redirect ") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /final.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if line.starts_with("GET /final.srt ") {
+                    let body = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if line.starts_with("GET /ssrf ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/secret.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if let Some(hop_str) = line
+                    .strip_prefix("GET /hop/")
+                    .and_then(|s| s.split_whitespace().next())
+                    && let Ok(hop) = hop_str.parse::<usize>()
+                {
+                    let next = hop + 1;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /hop/{next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let origin = format!("http://{main_addr}");
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer sub-tok".to_owned());
+        let track = StreamSubtitle {
+            url: format!("{origin}/redirect"),
+            language: "en".to_owned(),
+            name: Some("English".to_owned()),
+            headers: Some(headers.clone()),
+        };
+        let bytes = fetch_subtitle_bytes(&track, true, Some(&origin))
+            .await
+            .expect("same-origin 302 should succeed");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(text.contains("Hello"));
+        assert_eq!(seen_auth.lock().unwrap().len(), 2);
+
+        // Cross-origin redirect to another loopback port must be rejected.
+        let ssrf_track = StreamSubtitle {
+            url: format!("{origin}/ssrf"),
+            language: "en".to_owned(),
+            name: None,
+            headers: Some(headers.clone()),
+        };
+        assert!(fetch_subtitle_bytes(&ssrf_track, true, Some(&origin)).await.is_err());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!other_hit.load(Ordering::Acquire));
+
+        // Exceeding 5 redirects must fail.
+        let loop_track = StreamSubtitle {
+            url: format!("{origin}/hop/0"),
+            language: "en".to_owned(),
+            name: None,
+            headers: None,
+        };
+        assert!(fetch_subtitle_bytes(&loop_track, true, Some(&origin)).await.is_err());
+
+        main_srv.abort();
+        other_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn prefetch_authenticated_subtitle_to_temp_scopes_headers_and_writes_unique_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let lower = req.to_ascii_lowercase();
+                if lower.contains("x-plex-token: secret-plex-tok") && !req.contains("secret-plex-tok") {
+                    let _ = sock.write_all(b"HTTP/1.1 500 Err\r\nContent-Length: 0\r\n\r\n").await;
+                } else if lower.contains("x-plex-token: secret-plex-tok") {
+                    let body = if req.contains("/cp1256.srt") {
+                        b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\xC7\xE1\xD3\xE1\xC7\xE3\r\n".to_vec()
+                    } else {
+                        b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n".to_vec()
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let temp_dir = make_temp_dir("prefetch");
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Plex-Token".to_owned(), "secret-plex-tok".to_owned());
+        let track = StreamSubtitle {
+            url: format!("http://{addr}/library/streams/1.vtt"),
+            language: "en".to_owned(),
+            name: Some("English".to_owned()),
+            headers: Some(headers),
+        };
+        assert!(!track.url.contains("secret-plex-tok"));
+
+        // Mismatched trusted origin strips headers and refuses LAN access.
+        let wrong_origin = prefetch_authenticated_subtitle_to_temp(
+            &track,
+            "https://other.example.com/stream",
+            true,
+            &temp_dir,
+        )
+        .await;
+        assert!(wrong_origin.is_err());
+
+        // Matching trusted origin sends header and writes unique temp file.
+        let trusted_stream = format!("http://{addr}/video/1/stream");
+        let path1 = prefetch_authenticated_subtitle_to_temp(&track, &trusted_stream, true, &temp_dir)
+            .await
+            .expect("prefetch 1");
+        let path2 = prefetch_authenticated_subtitle_to_temp(&track, &trusted_stream, true, &temp_dir)
+            .await
+            .expect("prefetch 2");
+        assert_ne!(path1, path2);
+        assert_eq!(path1.extension().and_then(|e| e.to_str()), Some("vtt"));
+        let content = fs::read_to_string(&path1).expect("read temp sub");
+        assert!(content.contains("WEBVTT"));
+
+        // Non-UTF-8 subtitle bytes (Windows-1256 Arabic) must be preserved byte-for-byte.
+        let cp1256_track = StreamSubtitle {
+            url: format!("http://{addr}/cp1256.srt"),
+            language: "ar".to_owned(),
+            name: Some("Arabic".to_owned()),
+            headers: track.headers.clone(),
+        };
+        let path_cp1256 =
+            prefetch_authenticated_subtitle_to_temp(&cp1256_track, &trusted_stream, true, &temp_dir)
+                .await
+                .expect("prefetch cp1256");
+        let raw_cp1256 = fs::read(&path_cp1256).expect("read cp1256 bytes");
+        assert_eq!(
+            raw_cp1256,
+            b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\xC7\xE1\xD3\xE1\xC7\xE3\r\n"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        srv.abort();
+    }
 }

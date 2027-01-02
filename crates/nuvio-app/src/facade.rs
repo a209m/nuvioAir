@@ -120,7 +120,7 @@ pub(crate) const DEVICE_LINK_SESSION_CAP: usize = 16;
 pub(crate) const MDBLIST_OAUTH_SESSION_CAP: usize = 16;
 pub(crate) const PLEX_PENDING_PIN_CAP: usize = 16;
 pub(crate) const PLEX_PENDING_AUTH_TTL: Duration = Duration::from_secs(15 * 60);
-pub(crate) const PLEX_PENDING_AUTH_CAP: usize = 32;
+pub(crate) const PLEX_PENDING_AUTH_CAP: usize = 128;
 
 /// Inserts `(key, value)` into `map`, pruning expired entries before evicting
 /// the oldest/soonest-to-expire entry so stale entries never evict active flows.

@@ -1375,3 +1375,165 @@ async fn cached_bytecode_executes_async_promises_without_uaf() {
         assert_eq!(res[0].url, format!("https://example.test/async-cached-{id}"));
     }
 }
+
+#[tokio::test]
+async fn partial_repository_fetch_succeeds_and_refresh_preserves_failed_scripts() {
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_srv = Arc::clone(&phase);
+    let (port, server) = spawn_http_server(move |path| {
+        let step = phase_srv.load(Ordering::Acquire);
+        async move {
+            match (step, path.as_str()) {
+                (0, "/manifest.json") => (
+                    200,
+                    "OK",
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    br#"{
+                        "name": "Partial Repo",
+                        "version": "1.0.0",
+                        "scrapers": [
+                            {"id": "healthy", "name": "Healthy", "version": "1.0.0", "filename": "healthy.js"},
+                            {"id": "flaky", "name": "Flaky", "version": "1.0.0", "filename": "flaky.js"}
+                        ]
+                    }"#.to_vec(),
+                ),
+                (0, "/healthy.js") => (
+                    200,
+                    "OK",
+                    vec![],
+                    b"module.exports.getStreams = () => [];".to_vec(),
+                ),
+                (0, "/flaky.js") => (500, "Internal Server Error", vec![], b"boom".to_vec()),
+                (1, "/manifest.json") => (
+                    200,
+                    "OK",
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    br#"{
+                        "name": "Partial Repo",
+                        "version": "1.1.0",
+                        "scrapers": [
+                            {"id": "healthy", "name": "Healthy", "version": "1.1.0", "filename": "healthy.js"},
+                            {"id": "flaky", "name": "Flaky", "version": "1.1.0", "filename": "flaky.js"}
+                        ]
+                    }"#.to_vec(),
+                ),
+                (1, "/healthy.js") => (
+                    200,
+                    "OK",
+                    vec![],
+                    b"module.exports.getStreams = () => [{ title: 'v1' }];".to_vec(),
+                ),
+                (1, "/flaky.js") => (
+                    200,
+                    "OK",
+                    vec![],
+                    b"module.exports.getStreams = () => [{ title: 'flaky-v1' }];".to_vec(),
+                ),
+                (2, "/manifest.json") => (
+                    200,
+                    "OK",
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    br#"{
+                        "name": "Partial Repo",
+                        "version": "2.0.0",
+                        "scrapers": [
+                            {"id": "healthy", "name": "Healthy", "version": "2.0.0", "filename": "healthy.js"},
+                            {"id": "flaky", "name": "Flaky", "version": "2.0.0", "filename": "flaky.js"}
+                        ]
+                    }"#.to_vec(),
+                ),
+                (2, "/healthy.js") => (
+                    200,
+                    "OK",
+                    vec![],
+                    b"module.exports.getStreams = () => [{ title: 'v2' }];".to_vec(),
+                ),
+                (2, "/flaky.js") => (404, "Not Found", vec![], b"missing".to_vec()),
+                (3, p) if p.starts_with("/manifest.json") => (
+                    200,
+                    "OK",
+                    vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    br#"{
+                        "name": "All Broken",
+                        "version": "1.0.0",
+                        "scrapers": [
+                            {"id": "a", "name": "A", "version": "1.0.0", "filename": "a.js"},
+                            {"id": "b", "name": "B", "version": "1.0.0", "filename": "b.js"}
+                        ]
+                    }"#.to_vec(),
+                ),
+                _ => (404, "Not Found", vec![], Vec::new()),
+            }
+        }
+    })
+    .await;
+
+    let tmp = TestDir::new("partial_repo");
+    let storage = Arc::new(
+        AppStorage::open_with_key_provider(
+            AppPaths::from_roots(tmp.0.join("data"), tmp.0.join("cache"), None),
+            Arc::new(MemoryKeyProvider::new()),
+        )
+        .unwrap(),
+    );
+    let repo = PluginRepository::new(Arc::clone(&storage));
+    let manifest_url = format!("http://127.0.0.1:{port}/manifest.json");
+
+    // 1. Add with 1 healthy + 1 failing scraper: succeeds partially with warning message.
+    let added = repo.add_repository(1, &manifest_url, true).await.unwrap();
+    assert_eq!(added.scraper_count, 1);
+    assert!(
+        added
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("flaky")),
+        "expected partial failure warning: {:?}",
+        added.error_message
+    );
+    assert_eq!(repo.list_scrapers(1).unwrap().len(), 1);
+
+    // 2. Refresh when both succeed: installs flaky v1.1.0 + updates healthy v1.1.0.
+    phase.store(1, Ordering::Release);
+    let full = repo.refresh_repository(1, &manifest_url, true).await.unwrap();
+    assert_eq!(full.scraper_count, 2);
+    assert!(full.error_message.is_none());
+
+    // Store a vault secret for flaky to ensure partial refresh does not wipe it.
+    let flaky_id = format!("{manifest_url}:flaky");
+    let flaky_secret_key = scraper_secret_vault_key(1, &flaky_id, "apiKey");
+    storage
+        .vault()
+        .set_secret(&flaky_secret_key, "keep-me")
+        .unwrap();
+
+    // 3. Refresh when flaky 404s: updates healthy to v2.0.0 and preserves flaky v1.1.0 + secret.
+    phase.store(2, Ordering::Release);
+    let partial = repo.refresh_repository(1, &manifest_url, true).await.unwrap();
+    assert_eq!(partial.scraper_count, 2);
+    assert!(
+        partial
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("flaky"))
+    );
+    let scrapers = repo.list_scrapers(1).unwrap();
+    let healthy = scrapers.iter().find(|s| s.id.ends_with(":healthy")).unwrap();
+    let flaky = scrapers.iter().find(|s| s.id.ends_with(":flaky")).unwrap();
+    assert_eq!(healthy.version, "2.0.0");
+    assert!(healthy.code.contains("v2"));
+    assert_eq!(flaky.version, "1.1.0");
+    assert!(flaky.code.contains("flaky-v1"));
+    assert_eq!(
+        storage.vault().get_secret(&flaky_secret_key).unwrap().as_deref(),
+        Some("keep-me")
+    );
+
+    // 4. Separate repo where ALL supported scrapers fail still returns Err.
+    phase.store(3, Ordering::Release);
+    let err = repo
+        .add_repository(1, &format!("http://127.0.0.1:{port}/manifest.json?allbad=1"), true)
+        .await;
+    assert!(matches!(err, Err(AppError::Network(_))), "expected Network error: {err:?}");
+
+    server.abort();
+}

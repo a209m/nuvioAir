@@ -982,14 +982,17 @@ fn persist_bulk_watched(
     if episodes.is_empty() {
         return Ok(0);
     }
+    let norm_content_id = content_id.trim();
+    let norm_content_type = content_type.trim().to_ascii_lowercase();
     storage.with_conn(|conn| {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut count = 0usize;
+        let mut marked: HashSet<(String, Option<i32>, Option<i32>)> = HashSet::new();
         let run = (|| -> Result<(), AppError> {
             for ep in episodes {
                 let Some(season) = ep.season else { continue };
                 let Some(episode) = ep.episode else { continue };
-                let watch_key = format!("{content_id}:{season}:{episode}");
+                let watch_key = format!("{norm_content_type}:{norm_content_id}:s{season}e{episode}");
                 let title = (!ep.title.trim().is_empty()).then_some(ep.title.as_str());
                 conn.execute(
                     "INSERT INTO watched_items
@@ -997,14 +1000,81 @@ fn persist_bulk_watched(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'local', 1)
                      ON CONFLICT(profile_index, watch_key, provider)
                      DO UPDATE SET title = excluded.title, watched_at = excluded.watched_at, dirty = 1",
-                    (profile_index, &watch_key, content_id, content_type, title, season, episode, watched_at_ms),
+                    (
+                        profile_index,
+                        &watch_key,
+                        norm_content_id,
+                        &norm_content_type,
+                        title,
+                        season,
+                        episode,
+                        watched_at_ms,
+                    ),
+                )?;
+                conn.execute(
+                    "DELETE FROM watched_items
+                     WHERE profile_index = ?1 AND provider = 'local'
+                       AND content_id = ?2 AND season = ?3 AND episode = ?4 AND watch_key != ?5",
+                    (profile_index, norm_content_id, season, episode, &watch_key),
                 )?;
                 conn.execute(
                     "DELETE FROM watch_progress
                      WHERE profile_index = ?1 AND content_id = ?2 AND season = ?3 AND episode = ?4",
-                    (profile_index, content_id, season, episode),
+                    (profile_index, norm_content_id, season, episode),
                 )?;
+                marked.insert((norm_content_id.to_owned(), Some(season), Some(episode)));
                 count += 1;
+            }
+            if !marked.is_empty() {
+                let raw: Option<String> = {
+                    let mut stmt = conn.prepare(
+                        "SELECT payload_json FROM profile_settings WHERE profile_index = ?1 AND namespace = ?2",
+                    )?;
+                    let mut rows = stmt.query_map(
+                        (profile_index, crate::library::store::WATCHED_PENDING_DELETES_NAMESPACE),
+                        |r| r.get::<_, String>(0),
+                    )?;
+                    match rows.next() {
+                        Some(row) => Some(row?),
+                        None => None,
+                    }
+                };
+                if let Some(raw_json) = raw
+                    && let Ok(mut items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_json)
+                {
+                    let before = items.len();
+                    items.retain(|v| {
+                        let cid = v
+                            .get("content_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let s = v
+                            .get("season")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|n| i32::try_from(n).ok());
+                        let e = v
+                            .get("episode")
+                            .and_then(serde_json::Value::as_i64)
+                            .and_then(|n| i32::try_from(n).ok());
+                        !marked.contains(&(cid, s, e))
+                    });
+                    if items.len() != before {
+                        let json = serde_json::to_string(&items)?;
+                        let now = crate::tmdb::cache::now_unix_ms();
+                        conn.execute(
+                            "UPDATE profile_settings SET payload_json = ?1, updated_at = ?2
+                             WHERE profile_index = ?3 AND namespace = ?4",
+                            (
+                                &json,
+                                now,
+                                profile_index,
+                                crate::library::store::WATCHED_PENDING_DELETES_NAMESPACE,
+                            ),
+                        )?;
+                    }
+                }
             }
             Ok(())
         })();

@@ -673,11 +673,19 @@ pub fn filter_and_sort_debrid_streams(
         .iter()
         .filter(|s| {
             if prefs.cached_only {
-                let is_cached = s
+                if s.client_resolve.is_some() {
+                    let is_cached = s
+                        .debrid_cache_status
+                        .as_ref()
+                        .is_some_and(|st| st.state == StreamDebridCacheState::Cached);
+                    if !is_cached {
+                        return false;
+                    }
+                } else if s
                     .debrid_cache_status
                     .as_ref()
-                    .is_some_and(|st| st.state == StreamDebridCacheState::Cached);
-                if !is_cached {
+                    .is_some_and(|st| st.state == StreamDebridCacheState::NotCached)
+                {
                     return false;
                 }
             }
@@ -885,4 +893,84 @@ fn compare_facts(
         }
     }
     Ordering::Equal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{StreamClientResolve, StreamDebridCacheState, StreamDebridCacheStatus, StreamItem};
+
+    fn make_stream(
+        label: &str,
+        client_resolve: Option<StreamClientResolve>,
+        cache_state: Option<StreamDebridCacheState>,
+    ) -> StreamItem {
+        let mut s = StreamItem::minimal("Addon", "addon:a");
+        s.name = Some(label.to_owned());
+        s.client_resolve = client_resolve;
+        s.debrid_cache_status = cache_state.map(|state| StreamDebridCacheStatus {
+            provider_id: "torbox".to_owned(),
+            provider_name: "TorBox".to_owned(),
+            state,
+            cached_name: None,
+            cached_size: None,
+        });
+        s
+    }
+
+    #[test]
+    fn default_cached_only_keeps_direct_http_unless_explicitly_not_cached() {
+        let direct_unknown = make_stream("direct-unknown.1080p.mkv", None, None);
+        let direct_cached = make_stream(
+            "direct-cached.1080p.mkv",
+            None,
+            Some(StreamDebridCacheState::Cached),
+        );
+        let direct_not_cached = make_stream(
+            "direct-not-cached.1080p.mkv",
+            None,
+            Some(StreamDebridCacheState::NotCached),
+        );
+        let debrid_unknown = make_stream(
+            "debrid-unknown.1080p.mkv",
+            Some(StreamClientResolve::default()),
+            None,
+        );
+        let debrid_not_cached = make_stream(
+            "debrid-not-cached.1080p.mkv",
+            Some(StreamClientResolve::default()),
+            Some(StreamDebridCacheState::NotCached),
+        );
+        let debrid_cached = make_stream(
+            "debrid-cached.1080p.mkv",
+            Some(StreamClientResolve::default()),
+            Some(StreamDebridCacheState::Cached),
+        );
+
+        let prefs = DebridStreamPreferences::default();
+        assert!(prefs.cached_only);
+        let filtered = filter_and_sort_debrid_streams(
+            &[
+                direct_unknown,
+                direct_cached,
+                direct_not_cached,
+                debrid_unknown,
+                debrid_not_cached,
+                debrid_cached,
+            ],
+            &prefs,
+        );
+        let names: Vec<&str> = filtered
+            .iter()
+            .filter_map(|(s, _)| s.name.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "direct-unknown.1080p.mkv",
+                "direct-cached.1080p.mkv",
+                "debrid-cached.1080p.mkv",
+            ]
+        );
+    }
 }

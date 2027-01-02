@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import {
   createEffect,
   createMemo,
@@ -34,6 +35,8 @@ import {
 } from "../core/customTheme";
 import {
   discoveryIpc,
+  HOME_PREFS_CHANGED_EVENT,
+  setHoverPreviewMuted,
   type EpisodeRatingsVisibility,
   type HeroBackgroundMode,
   type HomeRowPreferenceDto,
@@ -637,6 +640,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   const [detailTabLayout, setDetailTabLayout] = createSignal(readBoolPref("nuvio_detail_tab_layout", false));
   const [detailOverallRatings, setDetailOverallRatings] = createSignal(readBoolPref("nuvio_detail_overall_ratings", true));
   const [detailEpRatings, setDetailEpRatings] = createSignal<EpisodeRatingsId>(readStrPref("nuvio_detail_ep_ratings", "show"));
+  const [appVersion, setAppVersion] = createSignal("0.1.5");
 
   // Membership
   const [membership, setMembership] = createSignal<MembershipOverviewDto | null>(null);
@@ -694,6 +698,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
   let homePatchSeq = 0;
   let metaPatchSeq = 0;
   let layoutPatchSeq = 0;
+  let cwFurthestSeq = 0;
   let playbackPatchSeq = 0;
   let systemPatchSeq = 0;
   let autoSyncPatchSeq = 0;
@@ -896,9 +901,21 @@ export function SettingsScreen(props: SettingsScreenProps) {
   });
 
   onMount(() => {
+    if (isTauriRuntime()) {
+      void getVersion()
+        .then((v) => {
+          if (!disposed && v) setAppVersion(v);
+        })
+        .catch(() => {
+          // Keep package fallback version if runtime version lookup is unavailable.
+        });
+    }
     void settingsGetAll()
       .then((all) => {
-        if (!disposed && all) setSettings(all);
+        if (!disposed && all) {
+          setSettings(all);
+          setHoverPreviewMuted(all.layout.hover_preview_muted);
+        }
       })
       .catch((err) => {
         if (!disposed) setSettingsError(normalizeError(err));
@@ -1075,8 +1092,12 @@ export function SettingsScreen(props: SettingsScreenProps) {
 
   const patchLayout = async (patch: Partial<LayoutSettingsDto>) => {
     const seq = ++layoutPatchSeq;
+    const prevMuted = settings().layout.hover_preview_muted;
     setSettingsError(null);
     setSettings((prev) => ({ ...prev, layout: { ...prev.layout, ...patch } }));
+    if (patch.hover_preview_muted !== undefined) {
+      setHoverPreviewMuted(patch.hover_preview_muted);
+    }
     if (patch.layout_mode || patch.nav_bar_style) {
       props.onUpdateShellPrefs({
         ...(patch.layout_mode ? { layout_mode: patch.layout_mode as DesktopNavLayout } : {}),
@@ -1110,9 +1131,21 @@ export function SettingsScreen(props: SettingsScreenProps) {
     }
     try {
       const saved = await settingsUpdateLayout(patch);
-      if (!disposed && seq === layoutPatchSeq) setSettings((prev) => ({ ...prev, layout: saved }));
+      if (!disposed && seq === layoutPatchSeq) {
+        setSettings((prev) => ({ ...prev, layout: saved }));
+        setHoverPreviewMuted(saved.hover_preview_muted);
+      }
     } catch (err) {
-      if (!disposed && seq === layoutPatchSeq) setSettingsError(normalizeError(err));
+      if (!disposed && seq === layoutPatchSeq) {
+        if (patch.hover_preview_muted !== undefined) {
+          setHoverPreviewMuted(prevMuted);
+          setSettings((prev) => ({
+            ...prev,
+            layout: { ...prev.layout, hover_preview_muted: prevMuted },
+          }));
+        }
+        setSettingsError(normalizeError(err));
+      }
     }
   };
 
@@ -2214,6 +2247,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                           const next = !cwVisible();
                           setCwVisible(next);
                           writePref("nuvio_cw_visible", String(next));
+                          window.dispatchEvent(new CustomEvent(HOME_PREFS_CHANGED_EVENT));
                         }}
                       />
                     </div>
@@ -2332,6 +2366,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                           const next = !cwEpThumbs();
                           setCwEpThumbs(next);
                           writePref("nuvio_cw_ep_thumbs", String(next));
+                          window.dispatchEvent(new CustomEvent(HOME_PREFS_CHANGED_EVENT));
                         }}
                       />
                     </div>
@@ -2342,10 +2377,16 @@ export function SettingsScreen(props: SettingsScreenProps) {
                         description="Show next episode based on the furthest watched episode. Disable for rewatches to use the most recently watched episode instead."
                         checked={cwFurthest()}
                         onToggle={() => {
-                          const next = !cwFurthest();
+                          const prev = cwFurthest();
+                          const next = !prev;
+                          const seq = ++cwFurthestSeq;
                           setCwFurthest(next);
                           writePref("nuvio_cw_furthest", String(next));
                           void trackersSetSettings({ prefer_furthest_episode: next }).catch((err) => {
+                            if (seq === cwFurthestSeq) {
+                              setCwFurthest(prev);
+                              writePref("nuvio_cw_furthest", String(prev));
+                            }
                             if (!disposed) setSettingsError(normalizeError(err));
                           });
                         }}
@@ -2361,6 +2402,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
                           const next = !cwUnaired();
                           setCwUnaired(next);
                           writePref("nuvio_cw_unaired", String(next));
+                          window.dispatchEvent(new CustomEvent(HOME_PREFS_CHANGED_EVENT));
                         }}
                       />
                     </div>
@@ -3758,6 +3800,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <AboutPanel
                 mode="about"
                 isFlatpak={settings().system.is_flatpak}
+                appVersion={appVersion()}
                 onOpenSupporters={() => setActivePage("supporters_contributors")}
                 onOpenLicenses={() => setActivePage("licenses_attributions")}
               />
@@ -3767,6 +3810,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <AboutPanel
                 mode="supporters_contributors"
                 isFlatpak={settings().system.is_flatpak}
+                appVersion={appVersion()}
               />
             </Match>
 
@@ -3774,6 +3818,7 @@ export function SettingsScreen(props: SettingsScreenProps) {
               <AboutPanel
                 mode="licenses_attributions"
                 isFlatpak={settings().system.is_flatpak}
+                appVersion={appVersion()}
               />
             </Match>
           </Switch>

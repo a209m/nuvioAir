@@ -145,6 +145,7 @@ struct ActiveTaskEntry {
     cancel: CancellationToken,
     done: Arc<Notify>,
     finished: Arc<AtomicBool>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
     abort_handle: tokio::task::AbortHandle,
 }
 
@@ -383,7 +384,11 @@ impl DownloadEngine {
         if item.status != DownloadStatus::Downloading && item.status != DownloadStatus::Queued {
             return Ok(());
         }
-        self.stop_worker_and_wait(id).await;
+        if !self.stop_worker_and_wait(id).await {
+            return Err(AppError::InvalidArgument(
+                "download worker is still stopping; retry shortly".to_owned(),
+            ));
+        }
         let Some(latest) = self.store.get(id)? else {
             return Ok(());
         };
@@ -420,6 +425,11 @@ impl DownloadEngine {
         if item.status == DownloadStatus::Completed || item.status == DownloadStatus::Downloading {
             return Ok(());
         }
+        if !self.stop_worker_and_wait(id).await {
+            return Err(AppError::InvalidArgument(
+                "download worker is still stopping; retry shortly".to_owned(),
+            ));
+        }
         let part_len = self
             .store
             .part_path(id, &item.meta.extension)
@@ -453,7 +463,11 @@ impl DownloadEngine {
     async fn cancel_and_cleanup(&self, id: &str) -> Result<(), AppError> {
         let item_lock = self.item_lock(id);
         let _item_guard = item_lock.lock().await;
-        self.stop_worker_and_wait(id).await;
+        if !self.stop_worker_and_wait(id).await {
+            return Err(AppError::InvalidArgument(
+                "download worker is still stopping; retry shortly".to_owned(),
+            ));
+        }
         self.speed_tracker.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         DownloadSubtitles::safe_remove_download_dir(self.store.downloads_root(), id)?;
         self.store.delete(id)?;
@@ -495,7 +509,7 @@ impl DownloadEngine {
         Ok(merged)
     }
 
-    async fn stop_worker_and_wait(&self, id: &str) {
+    async fn stop_worker_and_wait(&self, id: &str) -> bool {
         let wait_info = {
             let guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
             guard.get(id).map(|entry| {
@@ -522,17 +536,53 @@ impl DownloadEngine {
             .await;
             if waited.is_err() {
                 abort_handle.abort();
-                finished.store(true, Ordering::Release);
-                done.notify_waiters();
-                let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .get(id)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.finished, &finished))
-                {
-                    guard.remove(id);
+                let join_handle = {
+                    let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .get_mut(id)
+                        .filter(|entry| Arc::ptr_eq(&entry.finished, &finished))
+                        .and_then(|entry| entry.join_handle.take())
+                };
+                let joined_cleanly = if let Some(mut handle) = join_handle {
+                    matches!(
+                        tokio::time::timeout(Duration::from_secs(2), &mut handle).await,
+                        Ok(_)
+                    )
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            let notified = done.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if finished.load(Ordering::Acquire) {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .is_ok()
+                };
+                if joined_cleanly {
+                    finished.store(true, Ordering::Release);
+                    done.notify_waiters();
+                    let mut guard = self.active_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .get(id)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.finished, &finished))
+                    {
+                        guard.remove(id);
+                    }
+                    return true;
                 }
+                tracing::warn!(
+                    id,
+                    "download worker did not exit within abort grace window; deferring task removal"
+                );
+                return false;
             }
         }
+        true
     }
 
     fn spawn_worker(self: &Arc<Self>, item: DownloadItem) {
@@ -569,13 +619,15 @@ impl DownloadEngine {
             let _permit = permit;
             engine.run_download(item, task_cancel).await;
         });
+        let abort_handle = join_handle.abort_handle();
         guard.insert(
             worker_id,
             ActiveTaskEntry {
                 cancel,
                 done,
                 finished,
-                abort_handle: join_handle.abort_handle(),
+                join_handle: Some(join_handle),
+                abort_handle,
             },
         );
     }
@@ -798,6 +850,10 @@ impl DownloadEngine {
             .open_download_stream(source)
             .await
             .map_err(|e| TransferError::Retryable(e.to_string()))?;
+        let close_guard = P2pStreamCloseGuard {
+            hook: Arc::clone(hook),
+            stream_id: Some(stream.id.clone()),
+        };
         let res = self
             .transfer_http_to_part(
                 item,
@@ -809,7 +865,7 @@ impl DownloadEngine {
                 range_restarts_used,
             )
             .await;
-        hook.close_download_stream(&stream.id).await;
+        close_guard.close().await;
         res
     }
 
@@ -1135,6 +1191,37 @@ impl DownloadEngine {
     }
 }
 
+struct P2pStreamCloseGuard {
+    hook: Arc<dyn P2pDownloadHook>,
+    stream_id: Option<String>,
+}
+
+impl P2pStreamCloseGuard {
+    async fn close(mut self) {
+        if let Some(id) = self.stream_id.take() {
+            self.hook.close_download_stream(&id).await;
+        }
+    }
+}
+
+impl Drop for P2pStreamCloseGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.stream_id.take() {
+            let hook = Arc::clone(&self.hook);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    hook.close_download_stream(&id).await;
+                });
+            } else {
+                tracing::warn!(
+                    stream_id = %id,
+                    "dropped P2P download stream guard without active Tokio runtime"
+                );
+            }
+        }
+    }
+}
+
 struct WorkerFinishGuard {
     engine: Arc<DownloadEngine>,
     id: String,
@@ -1232,5 +1319,73 @@ fn resolve_total_bytes(
         Some(starting_bytes.saturating_add(len))
     } else {
         Some(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingP2pHook {
+        closed: Arc<Mutex<Vec<String>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl P2pDownloadHook for RecordingP2pHook {
+        fn open_download_stream<'a>(
+            &'a self,
+            _source: &'a DownloadTorrentSource,
+        ) -> Pin<Box<dyn Future<Output = Result<P2pDownloadStream, AppError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(P2pDownloadStream {
+                    id: "s-1".to_owned(),
+                    url: "http://127.0.0.1/s-1".to_owned(),
+                })
+            })
+        }
+
+        fn close_download_stream<'a>(
+            &'a self,
+            stream_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            let id = stream_id.to_owned();
+            let closed = Arc::clone(&self.closed);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                closed.lock().unwrap().push(id);
+                notify.notify_waiters();
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn p2p_stream_close_guard_closes_on_drop_and_only_once_on_explicit_close() {
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let hook: Arc<dyn P2pDownloadHook> = Arc::new(RecordingP2pHook {
+            closed: Arc::clone(&closed),
+            notify: Arc::clone(&notify),
+        });
+
+        let g_drop = P2pStreamCloseGuard {
+            hook: Arc::clone(&hook),
+            stream_id: Some("aborted-stream".to_owned()),
+        };
+        drop(g_drop);
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("drop guard should spawn close");
+        assert_eq!(*closed.lock().unwrap(), vec!["aborted-stream"]);
+
+        let g_explicit = P2pStreamCloseGuard {
+            hook,
+            stream_id: Some("normal-stream".to_owned()),
+        };
+        g_explicit.close().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            *closed.lock().unwrap(),
+            vec!["aborted-stream", "normal-stream"]
+        );
     }
 }

@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { ipc, isTopBandDoubleClick, isWindowDragCandidate, type TopBandTap } from "../core/ipc";
 import styles from "./WindowTitlebar.module.css";
 
@@ -7,6 +7,7 @@ export interface WindowTitlebarProps {
   playerActive: boolean;
   playerChromeVisible: boolean;
   uiScale: number;
+  onControlsActiveChange?: (active: boolean) => void;
 }
 
 const INTERACTIVE_TARGET_SELECTOR = [
@@ -136,6 +137,8 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
   const handleWindowBlur = () => {
     pendingDrag = null;
     lastValidDown = null;
+    setHovered(false);
+    setFocusWithin(false);
   };
 
   const handleVisibilityChange = () => {
@@ -144,6 +147,12 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
       setFocusWithin(false);
     }
   };
+
+  const controlsActive = () => hovered() || focusWithin();
+
+  createEffect(() => {
+    props.onControlsActiveChange?.(controlsActive());
+  });
 
   onMount(() => {
     const initSeq = maximizeSeq;
@@ -182,6 +191,7 @@ export function WindowTitlebar(props: WindowTitlebarProps) {
 
     onCleanup(() => {
       disposed = true;
+      props.onControlsActiveChange?.(false);
       pendingDrag = null;
       unlistenMaximized?.();
       unlistenMaximized = null;

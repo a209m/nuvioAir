@@ -1,8 +1,10 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import {
+  getHoverPreviewMuted,
   posterFallbackHue,
   resolveDiscoveryImageUrl,
+  subscribeHoverPreviewMuted,
   type MetaPreviewDto,
 } from "../core/discoveryIpc";
 import {
@@ -86,9 +88,14 @@ export function HoverPreviewPopup(props: {
   const [imgFailed, setImgFailed] = createSignal(false);
   const [logoFailed, setLogoFailed] = createSignal(false);
   const [trailerReady, setTrailerReady] = createSignal(false);
-  const [muted, setMuted] = createSignal(true);
+  const [muted, setMuted] = createSignal(getHoverPreviewMuted());
   const [viewportTick, setViewportTick] = createSignal(0);
   let popupRef: HTMLDivElement | undefined;
+
+  createEffect(() => {
+    const unsub = subscribeHoverPreviewMuted((next) => setMuted(next));
+    onCleanup(unsub);
+  });
 
   createEffect(() => {
     const onResize = () => setViewportTick((n) => n + 1);

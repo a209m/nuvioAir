@@ -16,6 +16,7 @@ export interface TrailerPlayerProps {
   youtubeKeyOrUrl: string;
   isHover?: boolean;
   muted?: boolean;
+  hideMuteButton?: boolean;
   onMutedChange?: (muted: boolean) => void;
   onPlaying?: () => void;
   onEnded?: () => void;
@@ -251,7 +252,7 @@ export function TrailerPlayer(props: TrailerPlayerProps) {
           />
         </Show>
 
-        <Show when={ready() && !error()}>
+        <Show when={!props.hideMuteButton && ready() && !error()}>
           <button
             type="button"
             class={styles.muteBtn}

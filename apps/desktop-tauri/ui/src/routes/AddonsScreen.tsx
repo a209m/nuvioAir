@@ -106,15 +106,29 @@ function TrackingAddonConsentDialog(props: {
 export function AddonsScreen(props: {
   onToggleFullscreen?: () => void;
   embedded?: boolean;
+  initialManifestUrl?: string;
 }) {
   const [addons, setAddons] = createSignal<ManagedAddonDto[]>([]);
   const [usenetSources, setUsenetSources] = createSignal<UsenetSources | null>(null);
   const [draggingUrl, setDraggingUrl] = createSignal<string | null>(null);
-  const [installUrl, setInstallUrl] = createSignal("");
+  const [installUrl, setInstallUrl] = createSignal(props.initialManifestUrl?.trim() ?? "");
   const [loading, setLoading] = createSignal(isTauriRuntime());
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [pendingConsent, setPendingConsent] = createSignal<AddAddonResultDto | null>(null);
+  let installInputRef: HTMLInputElement | undefined;
+
+  createEffect(() => {
+    const incoming = props.initialManifestUrl?.trim();
+    if (!incoming) return;
+    setInstallUrl(incoming);
+    queueMicrotask(() => {
+      if (!mounted) return;
+      installInputRef?.scrollIntoView({ block: "center" });
+      installInputRef?.focus();
+      installInputRef?.select();
+    });
+  });
 
   let reqSeq = 0;
   let mounted = true;
@@ -386,6 +400,9 @@ export function AddonsScreen(props: {
         <NuvioSurfaceCard class={styles.installCard}>
           <form class={styles.installForm} onSubmit={(e) => void handleInstall(e)}>
             <input
+              ref={(el) => {
+                installInputRef = el;
+              }}
               type="text"
               class={styles.input}
               aria-label="Addon manifest URL"

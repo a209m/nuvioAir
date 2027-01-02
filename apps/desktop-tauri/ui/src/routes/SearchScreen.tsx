@@ -421,10 +421,18 @@ export function SearchScreen(props: {
   createEffect(() => {
     const dg = discoverGridEl();
     const sl = searchListEl();
-    if ((!dg && !sl) || typeof ResizeObserver === "undefined") return;
+    const targets = new Set<Element>();
+    if (dg) {
+      targets.add(dg);
+      if (dg.parentElement) targets.add(dg.parentElement);
+    }
+    if (sl) {
+      targets.add(sl);
+      if (sl.parentElement) targets.add(sl.parentElement);
+    }
+    if (targets.size === 0 || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measureLayout);
-    if (dg) ro.observe(dg);
-    if (sl) ro.observe(sl);
+    for (const target of targets) ro.observe(target);
     onCleanup(() => ro.disconnect());
   });
 
@@ -559,10 +567,14 @@ export function SearchScreen(props: {
       return discoverRows().length;
     },
     get enabled() {
-      return props.active !== false && isBlankQuery() && !discoverLoading() && discoverRows().length > 0;
+      return isBlankQuery() && !discoverLoading() && discoverRows().length > 0;
     },
     get scrollMargin() {
       return discoverScrollMargin();
+    },
+    getItemKey: (index) => {
+      const first = discoverRows()[index]?.items[0];
+      return first ? `${discoverCols()}:${stableMetaKey(first.type, first.id)}` : `discover-empty-${index}`;
     },
     estimateSize: () => Math.round(332 * uiScale()),
     overscan: 3,
@@ -573,13 +585,37 @@ export function SearchScreen(props: {
       return orderedSections().length;
     },
     get enabled() {
-      return props.active !== false && !isBlankQuery() && orderedSections().length > 0;
+      return !isBlankQuery() && orderedSections().length > 0;
     },
     get scrollMargin() {
       return searchScrollMargin();
     },
+    getItemKey: (index) => orderedSections()[index]?.key ?? index,
     estimateSize: () => Math.round(376 * uiScale()),
     overscan: 2,
+  });
+
+  createEffect(() => {
+    void uiScale();
+    void discoverCols();
+    void discoverRows().length;
+    const first = discoverRows()[0]?.items[0];
+    void (first ? stableMetaKey(first.type, first.id) : "");
+    queueMicrotask(() => {
+      if (alive && props.active !== false && isBlankQuery() && !discoverLoading() && discoverRows().length > 0) {
+        discoverVirtualizer.measure();
+      }
+    });
+  });
+
+  createEffect(() => {
+    void uiScale();
+    void orderedSections().map((s) => s.key).join("|");
+    queueMicrotask(() => {
+      if (alive && props.active !== false && !isBlankQuery() && orderedSections().length > 0) {
+        searchVirtualizer.measure();
+      }
+    });
   });
 
   const measureDiscoverRow = (el: HTMLDivElement) => {
@@ -601,6 +637,8 @@ export function SearchScreen(props: {
     void discoverLoading();
     void discoverItems().length;
     void discoverError();
+    void searchLoading();
+    void searchError();
     void orderedSections().length;
     queueMicrotask(measureLayout);
   });
@@ -847,7 +885,7 @@ export function SearchScreen(props: {
                           ref={measureDiscoverRow}
                           class={styles.virtualGridRow}
                           style={{
-                            transform: `translateY(${vRow.start - discoverVirtualizer.options.scrollMargin}px)`,
+                            transform: `translateY(${vRow.start - discoverScrollMargin()}px)`,
                             "grid-template-columns": `repeat(${discoverCols()}, minmax(0, 1fr))`,
                           }}
                         >
@@ -922,7 +960,7 @@ export function SearchScreen(props: {
                         ref={measureSearchRow}
                         class={styles.virtualSearchRow}
                         style={{
-                          transform: `translateY(${vRow.start - searchVirtualizer.options.scrollMargin}px)`,
+                          transform: `translateY(${vRow.start - searchScrollMargin()}px)`,
                         }}
                       >
                         <section class={styles.searchSection} aria-label={sec().title}>

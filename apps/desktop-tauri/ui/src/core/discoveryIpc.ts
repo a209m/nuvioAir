@@ -718,6 +718,30 @@ export function normalizeDiscoveryError(err: unknown): string {
   return normalizeError(err);
 }
 
+export const HOME_PREFS_CHANGED_EVENT = "nuvio:home-prefs-changed";
+
+let hoverPreviewMutedPref = true;
+const hoverPreviewMutedListeners = new Set<(muted: boolean) => void>();
+
+/** Returns the synced `layout.hover_preview_muted` preference for hover trailer popups. */
+export function getHoverPreviewMuted(): boolean {
+  return hoverPreviewMutedPref;
+}
+
+/** Updates the shared `layout.hover_preview_muted` preference and notifies active subscribers. */
+export function setHoverPreviewMuted(muted: boolean): void {
+  const next = Boolean(muted);
+  if (hoverPreviewMutedPref === next) return;
+  hoverPreviewMutedPref = next;
+  for (const cb of hoverPreviewMutedListeners) cb(next);
+}
+
+/** Subscribes to `layout.hover_preview_muted` updates (pure TS, Node-testable). */
+export function subscribeHoverPreviewMuted(cb: (muted: boolean) => void): () => void {
+  hoverPreviewMutedListeners.add(cb);
+  return () => hoverPreviewMutedListeners.delete(cb);
+}
+
 /* ── Non-Tauri browser preview fixtures (never fabricated inside Tauri IPC) ── */
 
 const MOCK_ITEMS: MetaPreviewDto[] = [

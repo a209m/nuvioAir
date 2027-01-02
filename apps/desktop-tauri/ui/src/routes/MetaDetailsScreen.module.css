@@ -213,6 +213,9 @@
   inset-block-start: max(calc(32 * var(--dp)), calc(var(--window-controls-inset-top, 0px) + 12 * var(--dp)));
   inset-inline-end: var(--space-screen-x);
   z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--dp));
 }
 
 :global(html[dir="rtl"]) .heroTopEnd {
@@ -610,6 +613,7 @@
   align-items: center;
   flex-wrap: nowrap;
   overflow-x: auto;
+  overscroll-behavior-x: none;
   scrollbar-width: none;
 }
 
@@ -710,6 +714,7 @@
   align-items: flex-start;
   gap: calc(16 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block-end: calc(4 * var(--dp));
   scrollbar-width: none;
 }
@@ -829,6 +834,7 @@
   display: flex;
   gap: calc(12 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block: calc(4 * var(--dp)) calc(8 * var(--dp));
   scrollbar-width: none;
 }
@@ -1309,6 +1315,7 @@
   display: flex;
   gap: calc(16 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block: calc(4 * var(--dp)) calc(8 * var(--dp));
   scrollbar-width: none;
 }
@@ -1467,6 +1474,7 @@
   display: flex;
   gap: calc(12 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block: calc(2 * var(--dp)) calc(6 * var(--dp));
   scrollbar-width: none;
 }
@@ -1548,6 +1556,7 @@
   display: flex;
   gap: calc(12 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block: calc(2 * var(--dp)) calc(6 * var(--dp));
   scrollbar-width: none;
 }
@@ -1702,6 +1711,7 @@
   display: flex;
   gap: calc(14 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding: calc(20 * var(--dp));
   margin: calc(-20 * var(--dp));
   scrollbar-width: none;

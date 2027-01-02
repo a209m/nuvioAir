@@ -620,6 +620,7 @@ html[dir="rtl"] .heroLogo {
   gap: calc(10 * var(--dp));
   overflow-x: auto;
   overflow-y: hidden;
+  overscroll-behavior-x: none;
   padding-block: calc(10 * var(--dp)) calc(12 * var(--dp));
   padding-inline-start: calc(var(--sidebar-bleed-inset, 0px) + var(--space-screen-x));
   padding-inline-end: var(--space-screen-x);

@@ -304,10 +304,6 @@ html[data-bp-1440="1"] {
   box-sizing: border-box;
 }
 
-* {
-  overscroll-behavior-x: none;
-}
-
 html,
 body {
   margin: 0;
@@ -316,6 +312,7 @@ body {
   height: 100%;
   overflow-x: clip;
   overscroll-behavior: none;
+  overscroll-behavior-x: none;
   scrollbar-width: none;
   background-color: var(--color-bg);
   color: var(--text-primary);

@@ -92,8 +92,29 @@ export function FolderDetailScreen(props: FolderDetailScreenProps) {
     get scrollMargin() {
       return scrollMargin();
     },
+    getItemKey: (index) => {
+      const first = gridRows()[index]?.[0];
+      return first
+        ? `${gridCols()}:${isLandscapeGrid() ? "l" : "p"}:${first.type}:${first.id}`
+        : `folder-empty-${index}`;
+    },
     estimateSize: () => Math.round((isLandscapeGrid() ? 200 : 320) * uiScale()),
     overscan: 3,
+  });
+
+  createEffect(() => {
+    void uiScale();
+    void gridCols();
+    void isLandscapeGrid();
+    void isDesktop();
+    void gridRows().length;
+    const first = gridRows()[0]?.[0];
+    void (first ? `${first.type}:${first.id}` : "");
+    queueMicrotask(() => {
+      if (mounted && !loading() && gridRows().length > 0) {
+        rowVirtualizer.measure();
+      }
+    });
   });
 
   const measureRow = (el: HTMLDivElement) => {
@@ -266,7 +287,7 @@ export function FolderDetailScreen(props: FolderDetailScreenProps) {
                       ref={measureRow}
                       class={styles.virtualGridRow}
                       style={{
-                        transform: `translateY(${vRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                        transform: `translateY(${vRow.start - scrollMargin()}px)`,
                         "grid-template-columns": colTemplate(),
                       }}
                     >

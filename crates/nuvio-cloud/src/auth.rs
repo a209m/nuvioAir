@@ -335,12 +335,14 @@ impl AuthRepository {
 
     pub async fn sign_in_anonymously(&self) -> Result<AuthState, AppError> {
         self.clear_error();
+        let _commit = self.commit_mutex.lock().await;
         let user_id = generate_uuid_v4();
         let mut flags = self.load_flags().await?;
         flags.anonymous_user_id = Some(user_id.clone());
         flags.signed_out_notice = false;
         self.save_flags(&flags).await?;
         self.client.set_access_token(None).await;
+        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         *self.validated_user_id.lock().await = None;
         let state = AuthState::Authenticated {
             user_id,
@@ -523,13 +525,16 @@ impl AuthRepository {
     pub async fn sign_out(&self) -> Result<(), AppError> {
         self.clear_error();
         // Bump epoch immediately so any in-flight refresh_session() discards its result.
-        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
+        let signout_epoch = self.auth_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let was_anon = self.state().is_anonymous();
         if !was_anon {
             let _ = self.client.auth_logout().await;
         }
         let wipe_res = {
             let _commit = self.commit_mutex.lock().await;
+            if self.auth_epoch() != signout_epoch {
+                return Ok(());
+            }
             let _ = self.delete_stored_session().await;
             self.client.set_access_token(None).await;
             self.client.clear_cached_origin_client_id().await;
@@ -557,10 +562,13 @@ impl AuthRepository {
         }
         self.clear_error();
         self.client.invoke_delete_account().await?;
-        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
+        let signout_epoch = self.auth_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let _ = self.client.auth_logout().await;
         let wipe_res = {
             let _commit = self.commit_mutex.lock().await;
+            if self.auth_epoch() != signout_epoch {
+                return Ok(());
+            }
             let _ = self.delete_stored_session().await;
             self.client.set_access_token(None).await;
             self.client.clear_cached_origin_client_id().await;
@@ -1343,6 +1351,97 @@ mod tests {
             Some("new-access".to_owned())
         );
         assert_eq!(client.access_token().await.as_deref(), Some("new-access"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sign_out_aborts_wipe_when_import_session_races_logout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let logout_started = Arc::new(tokio::sync::Notify::new());
+        let logout_release = Arc::new(tokio::sync::Notify::new());
+        let started_tx = Arc::clone(&logout_started);
+        let release_rx = Arc::clone(&logout_release);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/auth/v1/logout") {
+                        started_tx.notify_one();
+                        release_rx.notified().await;
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let (auth_repo, client, tmp) = make_test_auth_repo("signout-race-import", &base_url);
+        auth_repo
+            .import_session(test_session("old-access", "rt-old"))
+            .await
+            .unwrap();
+
+        let repo_for_signout = Arc::clone(&auth_repo);
+        let signout_task = tokio::spawn(async move { repo_for_signout.sign_out().await });
+
+        logout_started.notified().await;
+        // New login completes while auth_logout() is still in flight.
+        auth_repo
+            .import_session(test_session("new-access", "rt-new"))
+            .await
+            .unwrap();
+
+        logout_release.notify_one();
+        signout_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            auth_repo.load_stored_session().await.unwrap().map(|s| s.access_token),
+            Some("new-access".to_owned())
+        );
+        assert_eq!(client.access_token().await.as_deref(), Some("new-access"));
+        assert!(auth_repo.state().is_registered_authenticated());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sign_in_anonymously_bumps_epoch_and_blocks_stale_refresh() {
+        let (base_url, refresh_started, refresh_release, server) =
+            spawn_gated_refresh_server().await;
+        let (auth_repo, client, tmp) = make_test_auth_repo("anon-epoch", &base_url);
+        auth_repo
+            .import_session(test_session("old-access", "rt-1"))
+            .await
+            .unwrap();
+        let before_epoch = auth_repo.auth_epoch();
+
+        let repo_for_refresh = Arc::clone(&auth_repo);
+        let refresh_task =
+            tokio::spawn(async move { repo_for_refresh.refresh_session("old-access").await });
+
+        refresh_started.notified().await;
+        let anon = auth_repo.sign_in_anonymously().await.unwrap();
+        assert!(anon.is_anonymous());
+        assert!(auth_repo.auth_epoch() > before_epoch);
+
+        refresh_release.notify_one();
+        assert!(refresh_task.await.unwrap().is_err());
+        assert!(auth_repo.state().is_anonymous());
+        assert!(client.access_token().await.is_none());
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

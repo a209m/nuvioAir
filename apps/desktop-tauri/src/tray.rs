@@ -114,7 +114,39 @@ pub fn resolve_daemon_binary() -> PathBuf {
 /// never leave a duplicate tray icon or stale single-instance holder resident.
 pub fn dismiss_running_daemon() {
     let endpoint = IpcEndpoint::default_for_user();
-    let _ = send_request_with_timeout(&endpoint, &DaemonRequest::Quit, Duration::from_millis(150));
+    let sent_quit = matches!(
+        send_request_with_timeout(&endpoint, &DaemonRequest::Quit, Duration::from_millis(150)),
+        Ok(DaemonResponse::Ack { ok: true, .. })
+    );
+    if !sent_quit {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        if send_request_with_timeout(&endpoint, &DaemonRequest::Ping, Duration::from_millis(25))
+            .is_err()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn spawn_daemon_process() -> Result<(), String> {
+    let daemon_bin = resolve_daemon_binary();
+    if !daemon_bin.is_file() {
+        return Err(format!(
+            "nuvio-daemon binary not found at {}",
+            daemon_bin.display()
+        ));
+    }
+    Command::new(&daemon_bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn nuvio-daemon: {e}"))?;
+    Ok(())
 }
 
 /// Spawns `nuvio-daemon` (if not already listening), sends `Handoff` with `resume_state`
@@ -127,35 +159,49 @@ pub fn handoff_to_daemon(resume_state: UiResumeState, main_pid: u32) -> Result<(
     );
 
     if !ping_ok {
-        let daemon_bin = resolve_daemon_binary();
-        if !daemon_bin.is_file() {
-            return Err(format!(
-                "nuvio-daemon binary not found at {}",
-                daemon_bin.display()
-            ));
-        }
-        Command::new(&daemon_bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to spawn nuvio-daemon: {e}"))?;
+        spawn_daemon_process()?;
     }
 
     let req = DaemonRequest::Handoff {
         resume_state,
         main_pid,
     };
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(1500);
+    let mut respawned = false;
     loop {
         match send_request_with_timeout(&endpoint, &req, Duration::from_millis(250)) {
             Ok(DaemonResponse::Ack { ok: true, .. }) => return Ok(()),
             Ok(DaemonResponse::Ack { ok: false, message }) => {
+                if !respawned && message.contains("shutting down") && Instant::now() < deadline {
+                    respawned = true;
+                    let wait_until = (Instant::now() + Duration::from_millis(300)).min(deadline);
+                    while Instant::now() < wait_until {
+                        if send_request_with_timeout(
+                            &endpoint,
+                            &DaemonRequest::Ping,
+                            Duration::from_millis(25),
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    spawn_daemon_process()?;
+                    continue;
+                }
                 return Err(format!("nuvio-daemon rejected handoff: {message}"));
             }
             Err(err) => {
                 if Instant::now() >= deadline {
                     return Err(err.to_string());
+                }
+                if !respawned && started.elapsed() >= Duration::from_millis(400) {
+                    respawned = true;
+                    if let Err(spawn_err) = spawn_daemon_process() {
+                        tracing::warn!(%spawn_err, "nuvio-daemon respawn attempt failed");
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }

@@ -570,6 +570,7 @@ struct PresentationCache {
     rules: Option<StreamBadgeRules>,
     filters: Arc<Vec<CompiledStreamBadgeFilter>>,
     matched: LruCache<[u8; 32], Vec<StreamBadge>>,
+    str_aliases: LruCache<[u8; 32], Option<[u8; 32]>>,
 }
 
 /// Thread-safe badge matcher backed by compiled regex cache + `1024`-entry LRU cache.
@@ -585,11 +586,13 @@ impl Default for StreamBadgePresentation {
 
 impl StreamBadgePresentation {
     pub fn new() -> Self {
+        let cap = NonZeroUsize::new(MATCHED_CACHE_LIMIT).expect("MATCHED_CACHE_LIMIT > 0");
         Self {
             state: Mutex::new(PresentationCache {
                 rules: None,
                 filters: Arc::new(Vec::new()),
-                matched: LruCache::new(NonZeroUsize::new(MATCHED_CACHE_LIMIT).unwrap()),
+                matched: LruCache::new(cap),
+                str_aliases: LruCache::new(cap),
             }),
         }
     }
@@ -605,6 +608,7 @@ impl StreamBadgePresentation {
     pub fn clear_cache(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.matched.clear();
+            guard.str_aliases.clear();
         }
     }
 
@@ -636,7 +640,13 @@ impl StreamBadgePresentation {
     }
 
     pub fn cached_badges(&self, key: &str, rules: &StreamBadgeRules) -> Option<Vec<StreamBadge>> {
-        self.cached_badges_by_hash(hash_str_key(key), rules)
+        let str_hash = hash_str_key(key);
+        let mut guard = self.state.lock().ok()?;
+        if guard.rules.as_ref() != Some(rules) {
+            return None;
+        }
+        let canonical = guard.str_aliases.get(&str_hash).copied().flatten()?;
+        guard.matched.get(&canonical).cloned()
     }
 
     pub fn cached_badges_by_hash(
@@ -657,7 +667,14 @@ impl StreamBadgePresentation {
         key: &str,
         rules: &StreamBadgeRules,
     ) -> Vec<StreamBadge> {
-        self.match_and_cache_by_hash(stream, hash_str_key(key), rules)
+        let canonical = StreamBadgeMatcher::match_key_hash(stream);
+        let badges = self.match_and_cache_by_hash(stream, canonical, rules);
+        if let Ok(mut guard) = self.state.lock()
+            && guard.rules.as_ref() == Some(rules)
+        {
+            record_str_alias(&mut guard.str_aliases, hash_str_key(key), canonical);
+        }
+        badges
     }
 
     pub fn match_and_cache_by_hash(
@@ -672,9 +689,11 @@ impl StreamBadgePresentation {
         }
         let candidates = StreamBadgeMatcher::badge_match_candidates(stream);
         let badges = StreamBadgeMatcher::matched_badges(&candidates, &filters);
+        let str_hash = hash_str_key(&StreamBadgeMatcher::match_key(stream));
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if Arc::ptr_eq(&guard.filters, &filters) {
             guard.matched.put(key, badges.clone());
+            record_str_alias(&mut guard.str_aliases, str_hash, key);
         }
         badges
     }
@@ -714,8 +733,25 @@ impl StreamBadgePresentation {
             guard.filters = Arc::new(StreamBadgeMatcher::compile(rules));
             guard.rules = Some(rules.clone());
             guard.matched.clear();
+            guard.str_aliases.clear();
         }
         Arc::clone(&guard.filters)
+    }
+}
+
+fn record_str_alias(
+    aliases: &mut LruCache<[u8; 32], Option<[u8; 32]>>,
+    str_hash: [u8; 32],
+    canonical: [u8; 32],
+) {
+    match aliases.get(&str_hash).copied() {
+        Some(Some(existing)) if existing != canonical => {
+            aliases.put(str_hash, None);
+        }
+        Some(None) => {}
+        _ => {
+            aliases.put(str_hash, Some(canonical));
+        }
     }
 }
 
@@ -985,9 +1021,25 @@ mod tests {
         );
 
         let key = StreamBadgeMatcher::match_key(&s);
+        assert_eq!(pres.cached_badges(&key, &rules).unwrap()[0].name, "REMUX");
         assert_eq!(pres.match_and_cache(&s, &key, &rules)[0].name, "REMUX");
         assert_eq!(pres.cached_badges(&key, &rules).unwrap()[0].name, "REMUX");
-        assert_eq!(pres.cache_len(), 2);
+        assert_eq!(pres.cache_len(), 1);
+
+        // Colliding string keys must fail closed in cached_badges() while staying distinct by hash.
+        let mut sep1 = StreamItem::minimal("Addon", "addon:a");
+        sep1.name = Some(format!("a{MATCH_KEY_SEPARATOR}b"));
+        sep1.title = Some("c".to_owned());
+        let mut sep2 = StreamItem::minimal("Addon", "addon:a");
+        sep2.name = Some("a".to_owned());
+        sep2.title = Some(format!("b{MATCH_KEY_SEPARATOR}c"));
+        let shared_key = StreamBadgeMatcher::match_key(&sep1);
+        assert_eq!(shared_key, StreamBadgeMatcher::match_key(&sep2));
+        pres.match_and_cache(&sep1, &shared_key, &rules);
+        pres.match_and_cache(&sep2, &shared_key, &rules);
+        assert!(pres.cached_badges(&shared_key, &rules).is_none());
+        assert!(pres.cached_badges_by_hash(StreamBadgeMatcher::match_key_hash(&sep1), &rules).is_some());
+        assert!(pres.cached_badges_by_hash(StreamBadgeMatcher::match_key_hash(&sep2), &rules).is_some());
 
         pres.clear_cache();
         assert_eq!(pres.cache_len(), 0);

@@ -361,6 +361,7 @@ pub struct SupabaseClient {
     origin_client_id: RwLock<Option<String>>,
     token_refresher: std::sync::RwLock<Option<TokenRefresher>>,
     supports_plugins_origin_client_id: AtomicBool,
+    supports_watch_party_max_members: AtomicBool,
 }
 
 impl SupabaseClient {
@@ -388,6 +389,7 @@ impl SupabaseClient {
             origin_client_id: RwLock::new(None),
             token_refresher: std::sync::RwLock::new(None),
             supports_plugins_origin_client_id: AtomicBool::new(true),
+            supports_watch_party_max_members: AtomicBool::new(true),
         })
     }
 
@@ -407,6 +409,7 @@ impl SupabaseClient {
             origin_client_id: RwLock::new(None),
             token_refresher: std::sync::RwLock::new(None),
             supports_plugins_origin_client_id: AtomicBool::new(true),
+            supports_watch_party_max_members: AtomicBool::new(true),
         }))
     }
 
@@ -453,6 +456,15 @@ impl SupabaseClient {
             .store(supported, Ordering::Release);
     }
 
+    pub fn supports_watch_party_max_members(&self) -> bool {
+        self.supports_watch_party_max_members.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_supports_watch_party_max_members(&self, supported: bool) {
+        self.supports_watch_party_max_members
+            .store(supported, Ordering::Release);
+    }
+
     /// Resets active server config, access token, cooldown, cached origin ID, and per-server RPC capability cache.
     pub async fn reset_for_server_switch(&self, new_config: ServerConfiguration) {
         *self.config.write().await = new_config;
@@ -460,6 +472,8 @@ impl SupabaseClient {
         self.clear_cached_origin_client_id().await;
         self.rate_limiter.clear();
         self.supports_plugins_origin_client_id
+            .store(true, Ordering::Release);
+        self.supports_watch_party_max_members
             .store(true, Ordering::Release);
     }
 

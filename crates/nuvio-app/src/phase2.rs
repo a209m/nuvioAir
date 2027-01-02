@@ -1344,6 +1344,20 @@ impl AppFacade {
                 "PIN verification is required before deleting a locked profile.".to_owned(),
             ));
         }
+        if self.active_profile_index() == index
+            && let Some(fallback) = current
+                .iter()
+                .filter(|p| p.profile_index != index)
+                .find(|p| !p.pin_enabled || self.is_profile_unlocked(p.profile_index))
+                .or_else(|| current.iter().find(|p| p.profile_index != index))
+            && fallback.pin_enabled
+            && !self.is_profile_unlocked(fallback.profile_index)
+        {
+            return Err(AppError::Auth(format!(
+                "PIN verification is required for fallback profile {}.",
+                fallback.profile_index
+            )));
+        }
         if self.profile_repo.state().await.profiles.is_empty() {
             let _ = self.profile_repo.load_cached().await;
         }
@@ -3696,5 +3710,59 @@ mod tests {
             .unwrap();
         assert_eq!(updated.name, "Primary Updated");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn profile_delete_rejects_active_delete_when_all_remaining_profiles_pin_locked() {
+        let (_dir, host, facade) = setup_facade("delete_locked_fallback", "");
+        facade.auth_sign_in_offline_guest().await.unwrap();
+        let created = facade
+            .profile_create(ProfileCreateInput {
+                name: "Secondary".to_owned(),
+                avatar_color_hex: "#42A5F5".to_owned(),
+                avatar_id: None,
+                avatar_url: None,
+                uses_primary_addons: Some(true),
+                uses_primary_plugins: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.profile_index, 2);
+
+        facade.switch_profile_async(2).await.unwrap();
+        assert_eq!(facade.active_profile_index(), 2);
+
+        facade
+            .storage()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE profiles SET pin_enabled = 1 WHERE profile_index = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        facade.set_profile_unlocked(1, false);
+        host.events.lock().unwrap().clear();
+
+        let err = facade.profile_delete(2).await.unwrap_err();
+        assert!(matches!(err, AppError::Auth(_)), "unexpected error: {err:?}");
+        assert_eq!(facade.active_profile_index(), 2);
+        let remaining = facade.profile_list().await.unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(
+            host.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e, AppEvent::ProfilesChanged { .. })),
+            "failed profile_delete must not emit ProfilesChanged"
+        );
+
+        facade.set_profile_unlocked(1, true);
+        let after = facade.profile_delete(2).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].profile_index, 1);
+        assert_eq!(facade.active_profile_index(), 1);
     }
 }

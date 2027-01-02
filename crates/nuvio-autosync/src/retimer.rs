@@ -164,6 +164,7 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
     )
     .is_some();
     let mut in_vtt_note = false;
+    let mut at_block_start = true;
     let mut entries = Vec::with_capacity((len / 80).max(16));
     let mut pos = 0usize;
 
@@ -180,9 +181,11 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
         };
         if is_webvtt {
             let line_slice = text.get(pos..content_end).unwrap_or("");
+            let is_blank = line_slice.trim().is_empty();
             if in_vtt_note {
-                if line_slice.trim().is_empty() {
+                if is_blank {
                     in_vtt_note = false;
+                    at_block_start = true;
                 }
                 if line_end >= len {
                     break;
@@ -190,17 +193,25 @@ fn retime_timing_lines<M: SubtitleTimeMapping + ?Sized>(text: &str, mapper: &M) 
                 pos = line_end.saturating_add(1);
                 continue;
             }
-            let trimmed = line_slice.trim_start();
-            if trimmed == "NOTE"
-                || trimmed.starts_with("NOTE ")
-                || trimmed.starts_with("NOTE\t")
-            {
-                in_vtt_note = true;
-                if line_end >= len {
-                    break;
+            if is_blank {
+                at_block_start = true;
+            } else {
+                if at_block_start {
+                    let trimmed = line_slice.trim_start();
+                    if trimmed == "NOTE"
+                        || trimmed.starts_with("NOTE ")
+                        || trimmed.starts_with("NOTE\t")
+                    {
+                        in_vtt_note = true;
+                        at_block_start = false;
+                        if line_end >= len {
+                            break;
+                        }
+                        pos = line_end.saturating_add(1);
+                        continue;
+                    }
                 }
-                pos = line_end.saturating_add(1);
-                continue;
+                at_block_start = false;
             }
         }
         if let Some(arrow_rel) = text.get(pos..content_end).and_then(|s| s.find("-->")) {
@@ -843,5 +854,35 @@ mod tests {
         )
         .unwrap();
         assert!(retimed.contains("-->"));
+    }
+
+    #[test]
+    fn webvtt_note_only_triggers_at_block_start_not_inside_cue_dialogue() {
+        let vtt = concat!(
+            "WEBVTT\n\n",
+            "NOTE skip this comment\n",
+            "00:00:01.000 --> 00:00:02.000\n\n",
+            "00:00:05.000 --> 00:00:06.000\n",
+            "NOTE this is dialogue\n",
+            "00:00:08.000 --> 00:00:09.000\n",
+            "Still retimed\n"
+        );
+        let retimed = AutoSyncSubtitleTextRetimer::retime(
+            vtt,
+            &ConstantDelayMapping { offset_ms: 1_000 },
+        )
+        .expect("vtt should retime");
+        assert!(
+            retimed.contains("NOTE skip this comment\n00:00:01.000 --> 00:00:02.000"),
+            "real NOTE block must remain untouched: {retimed}"
+        );
+        assert!(
+            retimed.contains("00:00:06.000 --> 00:00:07.000\nNOTE this is dialogue"),
+            "cue containing NOTE dialogue must be retimed: {retimed}"
+        );
+        assert!(
+            retimed.contains("00:00:09.000 --> 00:00:10.000\nStill retimed"),
+            "subsequent cue without blank line must still be retimed: {retimed}"
+        );
     }
 }

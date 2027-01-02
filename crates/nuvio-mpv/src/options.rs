@@ -16,6 +16,22 @@ pub struct MpvOptionsConfig {
     pub is_local_media: bool,
     pub gpu_shader_cache_dir: Option<String>,
     pub audio_device: Option<String>,
+    pub sub_codepage: Option<String>,
+}
+
+/// Validates an mpv `sub-codepage` value against safe ASCII charset characters `[A-Za-z0-9_+:-]`.
+pub fn sanitize_sub_codepage(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b':' | b'-'))
+        .then(|| trimmed.to_owned())
 }
 
 /// Returns `true` for local filesystem paths and `file://` URIs without a remote host, and
@@ -142,6 +158,9 @@ pub fn build_core_options(cfg: &MpvOptionsConfig) -> Vec<(&'static str, String)>
         .filter(|s| !s.is_empty())
     {
         opts.push(("audio-device", dev.to_owned()));
+    }
+    if let Some(codepage) = cfg.sub_codepage.as_deref().and_then(sanitize_sub_codepage) {
+        opts.push(("sub-codepage", codepage));
     }
     opts
 }
@@ -1139,5 +1158,35 @@ mod tests {
         let sum_bytes: usize = capped_total.extra_headers.iter().map(|s| s.len()).sum();
         assert!(sum_bytes <= MAX_HTTP_HEADERS_TOTAL_BYTES);
         assert!(!capped_total.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn sub_codepage_emits_only_safe_ascii_charsets() {
+        let find_cp = |val: Option<&str>| {
+            let opts = build_core_options(&MpvOptionsConfig {
+                sub_codepage: val.map(str::to_owned),
+                ..Default::default()
+            });
+            opts.into_iter()
+                .find(|(k, _)| *k == "sub-codepage")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(find_cp(None), None);
+        assert_eq!(find_cp(Some(" windows-1256 ")).as_deref(), Some("windows-1256"));
+        assert_eq!(find_cp(Some("+cp1256")).as_deref(), Some("+cp1256"));
+        assert_eq!(find_cp(Some("Shift_JIS")).as_deref(), Some("Shift_JIS"));
+        assert_eq!(find_cp(Some("utf-8:cp1252")).as_deref(), Some("utf-8:cp1252"));
+
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            "cp1256,osd-level=3",
+            "utf-8\n",
+            "latin 1",
+            too_long.as_str(),
+        ] {
+            assert_eq!(find_cp(Some(bad)), None, "expected rejection for {bad:?}");
+        }
     }
 }

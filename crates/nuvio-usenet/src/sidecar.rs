@@ -597,6 +597,9 @@ impl RunningSidecar {
     ) -> Result<Self, UsenetPreparationError> {
         let token = generate_bearer_token();
         let mut cmd = Command::new(&proc_cfg.binary_path);
+        // Keep `stdin` piped and owned by `RunningSidecar` for the full child lifetime so both
+        // Linux and macOS receive EOF immediately if the parent exits or crashes (avoiding
+        // Linux `PR_SET_PDEATHSIG` firing prematurely when a Tokio worker thread exits).
         cmd.args(&proc_cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -905,6 +908,14 @@ impl UsenetSidecar {
     pub async fn current_port(&self) -> Option<u16> {
         let guard = self.state.lock().await;
         guard.running.as_ref().map(|r| r.ready.port)
+    }
+
+    /// Returns the active loopback playback URL and sidecar bearer headers, if a session is live.
+    pub async fn active_playback_context(&self) -> Option<(String, Vec<(String, String)>)> {
+        let guard = self.state.lock().await;
+        let url = guard.playback_url.clone()?;
+        let headers = guard.running.as_ref()?.client.playback_headers();
+        Some((url, headers))
     }
 
     /// Starts the sidecar (if not already running) and arms the `120s` prewarm idle reaper.

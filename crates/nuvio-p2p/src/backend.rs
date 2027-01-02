@@ -255,6 +255,44 @@ impl NuvioEngineBackend {
         }
     }
 
+    /// Returns the loopback URL of the active playback stream, if any.
+    pub async fn active_playback_stream_url(&self) -> Option<String> {
+        let st = self.state.lock().ok()?;
+        let active_id = st.active_playback_stream_id.as_deref()?;
+        match &st.streams.get(active_id)?.state {
+            P2pStreamingState::Streaming { local_url } => Some(local_url.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_torrent_referenced(&self, torrent_id: &str) -> bool {
+        let tid = torrent_id.trim();
+        if tid.is_empty() {
+            return false;
+        }
+        // Fail closed (skip destructive removal) if state lock is poisoned.
+        self.state.lock().map_or(true, |st| {
+            st.streams
+                .values()
+                .any(|e| e.torrent_id.eq_ignore_ascii_case(tid))
+        })
+    }
+
+    async fn remove_torrent_if_unreferenced(
+        &self,
+        engine: &Arc<NuvioEngineHandle>,
+        torrent_id: &str,
+    ) {
+        if self.is_torrent_referenced(torrent_id) {
+            debug!(
+                torrent_id,
+                "Skipping torrent removal during error cleanup; another stream still references it"
+            );
+            return;
+        }
+        Self::remove_torrent_blocking(engine, torrent_id).await;
+    }
+
     async fn remove_torrent_blocking(engine: &Arc<NuvioEngineHandle>, torrent_id: &str) {
         let engine_rm = Arc::clone(engine);
         let tid_rm = torrent_id.to_owned();
@@ -306,7 +344,8 @@ impl NuvioEngineBackend {
         {
             Ok(ev) => ev,
             Err(P2pError::MetadataTimeout) => {
-                Self::remove_torrent_blocking(&engine, &canonical_hash).await;
+                self.remove_torrent_if_unreferenced(&engine, &canonical_hash)
+                    .await;
                 return Err(P2pError::MetadataTimeout);
             }
             Err(err) => return Err(err),
@@ -334,7 +373,8 @@ impl NuvioEngineBackend {
         {
             Ok(ev) => ev,
             Err(err) => {
-                Self::remove_torrent_blocking(&engine, &torrent_id).await;
+                self.remove_torrent_if_unreferenced(&engine, &torrent_id)
+                    .await;
                 return Err(err);
             }
         };
@@ -346,7 +386,8 @@ impl NuvioEngineBackend {
                 let sid_stop = stream_id.clone();
                 let _ = tokio::task::spawn_blocking(move || engine_stop.stop_stream(&sid_stop)).await;
             }
-            Self::remove_torrent_blocking(&engine, &torrent_id).await;
+            self.remove_torrent_if_unreferenced(&engine, &torrent_id)
+                .await;
             return Err(P2pError::Native {
                 code: -1,
                 message: "StreamPrepared event returned empty stream id or URL".to_owned(),
@@ -377,7 +418,8 @@ impl NuvioEngineBackend {
             let engine_stop = Arc::clone(&engine);
             let sid_stop = stream_id.clone();
             let _ = tokio::task::spawn_blocking(move || engine_stop.stop_stream(&sid_stop)).await;
-            Self::remove_torrent_blocking(&engine, &torrent_id).await;
+            self.remove_torrent_if_unreferenced(&engine, &torrent_id)
+                .await;
             return Err(err);
         }
 
@@ -916,5 +958,41 @@ mod tests {
         assert!(pending.lock().unwrap().is_empty());
         let err = rx_err.await.unwrap().unwrap_err();
         assert!(matches!(err, P2pError::Native { message, .. } if message == "boom"));
+    }
+
+    #[tokio::test]
+    async fn torrent_reference_guard_protects_active_sibling_stream_and_exposes_active_url() {
+        let backend = NuvioEngineBackend::new(
+            PathBuf::from("data"),
+            PathBuf::from("cache"),
+            P2pSettings::default(),
+        );
+        let shared_tid = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c";
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.streams.insert(
+                "dl-1".to_owned(),
+                StreamEntry {
+                    torrent_id: shared_tid.to_owned(),
+                    payload_download_baseline: 0,
+                    state: P2pStreamingState::Streaming {
+                        local_url: "http://127.0.0.1:41000/dl-1".to_owned(),
+                    },
+                },
+            );
+            st.active_playback_stream_id = Some("dl-1".to_owned());
+        }
+
+        assert!(backend.is_torrent_referenced(shared_tid));
+        assert!(backend.is_torrent_referenced(&shared_tid.to_ascii_uppercase()));
+        assert!(!backend.is_torrent_referenced("0123456789abcdef0123456789abcdef01234567"));
+        assert_eq!(
+            backend.active_playback_stream_url().await.as_deref(),
+            Some("http://127.0.0.1:41000/dl-1")
+        );
+
+        backend.state.lock().unwrap().streams.remove("dl-1");
+        assert!(!backend.is_torrent_referenced(shared_tid));
+        assert!(backend.active_playback_stream_url().await.is_none());
     }
 }

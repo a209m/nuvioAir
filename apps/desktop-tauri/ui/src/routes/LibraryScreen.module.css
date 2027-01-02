@@ -149,6 +149,7 @@
   display: flex;
   gap: calc(12 * var(--dp));
   overflow-x: auto;
+  overscroll-behavior-x: none;
   padding-block: calc(4 * var(--dp)) calc(10 * var(--dp));
 }
 

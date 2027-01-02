@@ -39,7 +39,7 @@ import {
   DEFAULT_CUSTOM_GRADIENT,
   resolveCustomGradientForTier,
 } from "./core/customTheme";
-import type { CatalogTargetDto } from "./core/discoveryIpc";
+import { setHoverPreviewMuted, type CatalogTargetDto } from "./core/discoveryIpc";
 import {
   handleGamepadEvent,
   installFocusSystem,
@@ -484,6 +484,7 @@ export function App() {
   const [policy, setPolicy] = createSignal<Record<string, unknown>>({});
   const [startupUnlockProfileIndex, setStartupUnlockProfileIndex] = createSignal<number | null>(null);
   const [startupLockedProfileIndex, setStartupLockedProfileIndex] = createSignal<number | null>(null);
+  let pendingResumeState: { profileIndex: number; route: string; scrollAnchor: number } | null = null;
   const deferredDeepLinks: unknown[] = [];
   let deferredFileDrop: string | null = null;
   const drainDeferredStartupIntents = () => {
@@ -538,25 +539,48 @@ export function App() {
         if (cur.current.route.name !== "Tabs" || cur.activeTab !== "Home") {
           return;
         }
-        const restoreRouteAndScroll = () => {
+        const restoreRouteAndScroll = (route: string, scrollAnchor: number) => {
           if (
-            applyResumedRoute(saved.route) &&
-            Number.isFinite(saved.scroll_anchor) &&
-            saved.scroll_anchor > 0 &&
+            applyResumedRoute(route) &&
+            Number.isFinite(scrollAnchor) &&
+            scrollAnchor > 0 &&
             typeof requestAnimationFrame !== "undefined"
           ) {
-            const anchor = saved.scroll_anchor;
-            requestAnimationFrame(() => {
-              window.scrollTo({ top: anchor, behavior: "instant" as ScrollBehavior });
-            });
+            const afterSnap = router.getSnapshot();
+            if (afterSnap.current.route.name === "Tabs") {
+              tabScrollOffsets.set(afterSnap.activeTab, scrollAnchor);
+              pendingTabScroll.set(afterSnap.activeTab, scrollAnchor);
+              if (afterSnap.activeTab !== "Home" || homeMountedReady) {
+                applyPendingTabScroll(afterSnap.activeTab);
+              }
+            } else {
+              requestAnimationFrame(() => {
+                window.scrollTo({ top: scrollAnchor, behavior: "instant" as ScrollBehavior });
+              });
+            }
           }
         };
         if (saved.profile_index >= 1 && saved.profile_index !== activeProfileIndex()) {
-          void switchProfile(saved.profile_index, true, false).then((ok) => {
-            if (ok && !appDisposed) restoreRouteAndScroll();
+          pendingResumeState = {
+            profileIndex: saved.profile_index,
+            route: saved.route,
+            scrollAnchor: saved.scroll_anchor,
+          };
+          void switchProfile(saved.profile_index, false, false).then((ok) => {
+            if (appDisposed) {
+              pendingResumeState = null;
+              return;
+            }
+            if (ok) {
+              const pending = pendingResumeState;
+              pendingResumeState = null;
+              if (pending) restoreRouteAndScroll(pending.route, pending.scrollAnchor);
+            } else if (startupLockedProfileIndex() !== saved.profile_index) {
+              pendingResumeState = null;
+            }
           });
         } else {
-          restoreRouteAndScroll();
+          restoreRouteAndScroll(saved.route, saved.scroll_anchor);
         }
       })
       .catch((err) => {
@@ -624,7 +648,9 @@ export function App() {
     void (async () => {
       try {
         const s = await settingsGetAll();
-        if (appDisposed || !s.system.auto_check_updates || s.system.is_flatpak) return;
+        if (appDisposed) return;
+        setHoverPreviewMuted(s.layout.hover_preview_muted);
+        if (!s.system.auto_check_updates || s.system.is_flatpak) return;
         const res = await updaterCheck();
         if (!appDisposed && res.available && res.verified_signature) {
           setUpdateInstallError(null);
@@ -679,9 +705,13 @@ export function App() {
   const [homeError, setHomeError] = createSignal<string | null>(null);
   const [telemetry, setTelemetry] = createSignal<TelemetrySnapshot>(EMPTY_TELEMETRY);
   const [p2pStats, setP2pStats] = createSignal<PlayerP2pStats | null>(null);
+  const [streamHeaders, setStreamHeaders] = createSignal<Record<string, string> | undefined>(undefined);
+  const [externalSubtitles, setExternalSubtitles] = createSignal<string[] | undefined>(undefined);
+  const [hasClearKey, setHasClearKey] = createSignal(false);
   const [isFullscreen, setIsFullscreen] = createSignal(false);
   const [pipActive, setPipActive] = createSignal(false);
   const [playerChromeVisible, setPlayerChromeVisible] = createSignal(true);
+  const [windowControlsActive, setWindowControlsActive] = createSignal(false);
 
   let openSeq = 0;
   let activeP2pStreamId: string | null = null;
@@ -783,12 +813,21 @@ export function App() {
   );
 
   createEffect(() => {
-    if (!playerActive()) setPlayerChromeVisible(true);
+    if (!playerActive()) {
+      setPlayerChromeVisible(true);
+    } else {
+      homeMountedReady = false;
+    }
+  });
+  createEffect(() => {
+    if (!showWindowTitlebar()) setWindowControlsActive(false);
   });
 
   const TAB_EVICT_IDLE_MS = 30_000;
   const tabScrollOffsets = new Map<TabName, number>();
+  const pendingTabScroll = new Map<TabName, number>();
   const tabEvictTimers = new Map<TabName, number>();
+  let homeMountedReady = false;
   let prevActiveTab: TabName | null = null;
   let prevRouteWasTabs = false;
   let lastTrackedProfileEpoch = untrack(() => navSnap().profileEpoch);
@@ -798,19 +837,49 @@ export function App() {
     tabEvictTimers.clear();
   };
 
-  createEffect(() => {
-    const snap = navSnap();
-    if (snap.profileEpoch !== lastTrackedProfileEpoch) {
-      lastTrackedProfileEpoch = snap.profileEpoch;
+  const syncProfileEpochIfChanged = (epoch: number) => {
+    if (epoch !== lastTrackedProfileEpoch) {
+      lastTrackedProfileEpoch = epoch;
       clearTabEvictTimers();
       tabScrollOffsets.clear();
+      pendingTabScroll.clear();
+      homeMountedReady = false;
       prevActiveTab = null;
       prevRouteWasTabs = false;
+    }
+  };
+
+  const applyPendingTabScroll = (tab: TabName) => {
+    const savedY = pendingTabScroll.get(tab);
+    if (savedY === undefined) return;
+    const cur = router.getSnapshot();
+    if (cur.current.route.name !== "Tabs" || cur.activeTab !== tab) return;
+    pendingTabScroll.delete(tab);
+    if (typeof requestAnimationFrame !== "undefined") {
+      requestAnimationFrame(() => {
+        const latest = router.getSnapshot();
+        if (
+          latest.current.route.name === "Tabs" &&
+          latest.activeTab === tab &&
+          Math.abs(window.scrollY - savedY) > 2
+        ) {
+          window.scrollTo({ top: savedY, behavior: "instant" as ScrollBehavior });
+        }
+      });
+    }
+  };
+
+  createEffect(() => {
+    const snap = navSnap();
+    syncProfileEpochIfChanged(snap.profileEpoch);
+    if (!snap.visitedTabs.includes("Home")) {
+      homeMountedReady = false;
     }
     if (snap.current.route.name !== "Tabs") {
       if (prevRouteWasTabs && prevActiveTab) {
         tabScrollOffsets.set(prevActiveTab, untrack(scrollY));
       }
+      pendingTabScroll.clear();
       prevRouteWasTabs = false;
       return;
     }
@@ -820,6 +889,7 @@ export function App() {
     if (prevActiveTab && switchedTab && prevRouteWasTabs) {
       // Read the last scroll-event offset rather than window.scrollY, which is already clamped after display:none.
       tabScrollOffsets.set(prevActiveTab, untrack(scrollY));
+      pendingTabScroll.delete(prevActiveTab);
     }
     const existing = tabEvictTimers.get(activeTab);
     if (existing !== undefined) {
@@ -842,17 +912,9 @@ export function App() {
     prevRouteWasTabs = true;
     if (shouldRestore) {
       const savedY = tabScrollOffsets.get(activeTab) ?? 0;
-      if (typeof requestAnimationFrame !== "undefined") {
-        requestAnimationFrame(() => {
-          const cur = router.getSnapshot();
-          if (
-            cur.current.route.name === "Tabs" &&
-            cur.activeTab === activeTab &&
-            Math.abs(window.scrollY - savedY) > 2
-          ) {
-            window.scrollTo({ top: savedY, behavior: "instant" as ScrollBehavior });
-          }
-        });
+      pendingTabScroll.set(activeTab, savedY);
+      if (activeTab !== "Home" || homeMountedReady) {
+        applyPendingTabScroll(activeTab);
       }
     }
   });
@@ -927,6 +989,7 @@ export function App() {
       filename?: string;
       videoSizeBytes?: number;
       headers?: Record<string, string>;
+      externalSubtitles?: string[];
       isServerTarget?: boolean;
       hasClearKey?: boolean;
     },
@@ -947,6 +1010,9 @@ export function App() {
     setMediaPath(trimmed);
     setTelemetry(EMPTY_TELEMETRY);
     setP2pStats(null);
+    setStreamHeaders(opts?.headers);
+    setExternalSubtitles(opts?.externalSubtitles);
+    setHasClearKey(Boolean(opts?.hasClearKey));
     const prevSnap = router.getSnapshot();
     if (prevSnap.current.route.name === "Tabs") {
       const y = window.scrollY;
@@ -1032,6 +1098,9 @@ export function App() {
           activeP2pStreamId = null;
           setP2pStats(null);
         }
+        setStreamHeaders(undefined);
+        setExternalSubtitles(undefined);
+        setHasClearKey(false);
         setPlayerError(normalizeError(err));
       }
     }
@@ -1094,7 +1163,11 @@ export function App() {
       });
     }
     activeP2pStreamId = null;
+    pendingResumeState = null;
     setP2pStats(null);
+    setStreamHeaders(undefined);
+    setExternalSubtitles(undefined);
+    setHasClearKey(false);
     setPipActive(false);
     setMediaPath("");
     setPlayerError(null);
@@ -1109,6 +1182,9 @@ export function App() {
     openSeq++;
     activeP2pStreamId = null;
     setP2pStats(null);
+    setStreamHeaders(undefined);
+    setExternalSubtitles(undefined);
+    setHasClearKey(false);
     setPipActive(false);
     try {
       await ipc.playerCommand({ cmd: "stop" });
@@ -1572,6 +1648,13 @@ export function App() {
           router.resetForProfileSwitch();
           showToast(`Switched to ${target?.name || `profile #${index}`}`);
         }
+        void settingsGetAll()
+          .then((s) => {
+            if (!appDisposed && s?.layout) setHoverPreviewMuted(s.layout.hover_preview_muted);
+          })
+          .catch(() => {
+            // Keep prior mute pref if settings fetch fails.
+          });
         return true;
       }
       try {
@@ -1592,6 +1675,13 @@ export function App() {
           router.resetForProfileSwitch();
           showToast(`Switched to ${target?.name || `profile #${index}`}`);
         }
+        void settingsGetAll()
+          .then((s) => {
+            if (!appDisposed && s?.layout) setHoverPreviewMuted(s.layout.hover_preview_muted);
+          })
+          .catch(() => {
+            // Keep prior mute pref if settings fetch fails.
+          });
         return true;
       } catch (err) {
         if (appDisposed) return false;
@@ -1628,6 +1718,9 @@ export function App() {
       openSeq++;
       activeP2pStreamId = null;
       setP2pStats(null);
+      setStreamHeaders(undefined);
+      setExternalSubtitles(undefined);
+      setHasClearKey(false);
       void ipc.playerCommand({ cmd: "stop" }).catch((err) => {
         console.debug("player_command stop failed on deep link:", normalizeError(err));
       });
@@ -1639,7 +1732,10 @@ export function App() {
     }
     switch (link.kind) {
       case "addon_install":
-        router.push({ name: "Addons" }, { launchSingleTop: true });
+        router.push(
+          { name: "Addons", manifestUrl: link.manifest_url },
+          { launchSingleTop: true, popUpTo: "Addons", inclusive: true },
+        );
         showToast(`Addon install: ${link.manifest_url}`);
         break;
       case "meta":
@@ -1995,7 +2091,7 @@ export function App() {
             setTheme(payload.theme);
             setAmoled(Boolean(payload.amoled));
             applyCustomThemeVars(
-              resolveCustomGradientForTier(customGradient(), hasEntitlement(memberAccess(), "custom_theme")),
+              resolveCustomGradientForTier(customGradient(), Boolean(memberAccess().tier)),
               payload.theme === "custom",
               Boolean(payload.amoled),
             );
@@ -2004,6 +2100,13 @@ export function App() {
         attach(
           ipc.onPlayerStateChanged((payload) => {
             if (payload && payload.active === false && playerActive()) {
+              void exitPlayer();
+            }
+          }),
+        ),
+        attach(
+          listen("player:stopped", () => {
+            if (playerActive()) {
               void exitPlayer();
             }
           }),
@@ -2351,12 +2454,37 @@ export function App() {
                 memberAccess={memberAccess()}
                 meshPaused={focusState().overlayActive}
                 onSelectProfile={(profile) => {
+                  const pending = pendingResumeState;
                   void switchProfile(profile.profile_index, true, !hasEverSelectedProfile()).then(
                     (ok) => {
                       if (ok) {
+                        pendingResumeState = null;
                         setGateFromMain(false);
                         setGate("main");
-                        router.selectTab("Home");
+                        if (pending && pending.profileIndex === profile.profile_index) {
+                          syncProfileEpochIfChanged(router.getSnapshot().profileEpoch);
+                          if (applyResumedRoute(pending.route)) {
+                            const afterSnap = router.getSnapshot();
+                            if (Number.isFinite(pending.scrollAnchor) && pending.scrollAnchor > 0) {
+                              if (afterSnap.current.route.name === "Tabs") {
+                                tabScrollOffsets.set(afterSnap.activeTab, pending.scrollAnchor);
+                                pendingTabScroll.set(afterSnap.activeTab, pending.scrollAnchor);
+                                if (afterSnap.activeTab !== "Home" || homeMountedReady) {
+                                  applyPendingTabScroll(afterSnap.activeTab);
+                                }
+                              } else if (typeof requestAnimationFrame !== "undefined") {
+                                const anchor = pending.scrollAnchor;
+                                requestAnimationFrame(() => {
+                                  window.scrollTo({ top: anchor, behavior: "instant" as ScrollBehavior });
+                                });
+                              }
+                            }
+                          } else {
+                            router.selectTab("Home");
+                          }
+                        } else {
+                          router.selectTab("Home");
+                        }
                         drainDeferredStartupIntents();
                       }
                     },
@@ -2374,6 +2502,7 @@ export function App() {
                 onBack={
                   gateFromMain() && startupLockedProfileIndex() === null
                     ? () => {
+                        pendingResumeState = null;
                         setGateFromMain(false);
                         setGate("main");
                       }
@@ -2450,8 +2579,12 @@ export function App() {
                   initialError={playerError()}
                   telemetry={telemetry()}
                   p2pStats={p2pStats()}
+                  streamHeaders={streamHeaders()}
+                  externalSubtitles={externalSubtitles()}
+                  hasClearKey={hasClearKey()}
                   isFullscreen={isFullscreen()}
                   overlayTitlebarActive={showWindowTitlebar()}
+                  windowControlsActive={windowControlsActive()}
                   globalOverlayOpen={updatePromptOpen() || hasActiveToasts() || splashVisible()}
                   onChromeVisibleChange={setPlayerChromeVisible}
                   onToggleFullscreen={() => void toggleFullscreen()}
@@ -2529,6 +2662,10 @@ export function App() {
                           onPickMedia={() => void openPicker()}
                           onLaunchPlayer={(p) => void launchPlayer(p)}
                           onToggleFullscreen={() => void toggleFullscreen()}
+                          onContentReady={() => {
+                            homeMountedReady = true;
+                            applyPendingTabScroll("Home");
+                          }}
                           overlayTitlebarActive={showWindowTitlebar()}
                           syncRevision={homeSyncRevision()}
                         />
@@ -2724,7 +2861,15 @@ export function App() {
         </Show>
 
         <Show when={currentRoute().name === "Addons"}>
-          <AddonsScreen onToggleFullscreen={() => void toggleFullscreen()} />
+          {(() => {
+            const r = () => currentRoute() as Extract<AppRoute, { name: "Addons" }>;
+            return (
+              <AddonsScreen
+                initialManifestUrl={r().manifestUrl}
+                onToggleFullscreen={() => void toggleFullscreen()}
+              />
+            );
+          })()}
         </Show>
 
         <Show when={currentRoute().name === "Plugins"}>
@@ -3005,6 +3150,7 @@ export function App() {
         playerActive={playerActive()}
         playerChromeVisible={playerChromeVisible()}
         uiScale={uiScale()}
+        onControlsActiveChange={setWindowControlsActive}
       />
     </Show>
     </>

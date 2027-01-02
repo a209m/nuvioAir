@@ -17,6 +17,7 @@ pub const SERVER_ID_PREFIX: &str = "srv1:";
 pub const LIBRARY_DISPLAY_SETTINGS_NAMESPACE: &str = "library_display_settings";
 pub const LIBRARY_CUSTOM_LISTS_NAMESPACE: &str = "library_custom_lists";
 pub const LIBRARY_PENDING_DELETES_NAMESPACE: &str = "library_pending_deletes";
+pub const WATCHED_PENDING_DELETES_NAMESPACE: &str = "watched_pending_deletes";
 
 pub fn is_server_id(id: &str) -> bool {
     id.starts_with(SERVER_ID_PREFIX)
@@ -496,14 +497,15 @@ impl LibraryStore {
                     mutate_pending_deletes_sql!(conn, profile_index, |keys: &mut Vec<LibrarySyncKey>| {
                         let mut changed = false;
                         for t in &types {
-                            let target = library_item_key(id, t);
+                            let norm_t = normalize_content_type(t);
+                            let target = library_item_key(id, &norm_t);
                             if !keys
                                 .iter()
                                 .any(|k| library_item_key(&k.content_id, &k.content_type) == target)
                             {
                                 keys.push(LibrarySyncKey {
                                     content_id: id.to_owned(),
-                                    content_type: t.clone(),
+                                    content_type: norm_t,
                                 });
                                 changed = true;
                             }
