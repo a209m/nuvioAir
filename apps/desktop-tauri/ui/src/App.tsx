@@ -24,13 +24,12 @@ import { listen } from "@tauri-apps/api/event";
 import {
   hasActiveToasts,
   LoadingArc,
-  NuvioDialog,
-  primitiveStyles,
   setAppFullscreen,
   showToast,
   ToastHost,
 } from "./components/Primitives";
 import { SplashLottie } from "./components/SplashLottie";
+import { UpdateAvailableDialog } from "./components/UpdateAvailableDialog";
 import { setActiveBrandIcon, shouldShowLaunchIntro } from "./core/brandLogo";
 import {
   applyCardDepthVars,
@@ -631,6 +630,7 @@ export function App() {
   const [pendingUpdate, setPendingUpdate] = createSignal<UpdateCheckDto | null>(null);
   const [updatePromptOpen, setUpdatePromptOpen] = createSignal(false);
   const [installingUpdate, setInstallingUpdate] = createSignal(false);
+  const [updateInstallStatus, setUpdateInstallStatus] = createSignal<string | null>(null);
   const [updateInstallError, setUpdateInstallError] = createSignal<string | null>(null);
   let didStartupUpdateCheck = false;
 
@@ -654,6 +654,7 @@ export function App() {
         const res = await updaterCheck();
         if (!appDisposed && res.available && res.verified_signature) {
           setUpdateInstallError(null);
+          setUpdateInstallStatus(null);
           setPendingUpdate(res);
           setUpdatePromptOpen(true);
         }
@@ -668,12 +669,16 @@ export function App() {
     if (!info?.available || !info.verified_signature || installingUpdate()) return;
     setInstallingUpdate(true);
     setUpdateInstallError(null);
+    setUpdateInstallStatus(null);
     let keepLocked = false;
     try {
       const res = await updaterInstall(info.latest_version ?? undefined);
       if (!appDisposed) {
         showToast(res.message);
         keepLocked = res.should_exit;
+        if (res.should_exit) {
+          setUpdateInstallStatus(res.message);
+        }
         if (res.action !== "installer_launched" && res.action !== "relaunch_required") {
           setUpdatePromptOpen(false);
         }
@@ -682,6 +687,17 @@ export function App() {
       if (!appDisposed) setUpdateInstallError(normalizeError(err));
     } finally {
       if (!appDisposed && !keepLocked) setInstallingUpdate(false);
+    }
+  };
+
+  const handleOpenUpdateDownloadUrl = (url: string) => {
+    if (!/^https:\/\//i.test(url)) return;
+    if (isTauriRuntime()) {
+      void ipc.openExternalUrl(url).catch((err) => {
+        if (!appDisposed) setUpdateInstallError(normalizeError(err));
+      });
+    } else if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -2260,6 +2276,41 @@ export function App() {
               break;
           }
         }
+        const updatePreview = params.get("update_preview");
+        if (
+          updatePreview === "idle" ||
+          updatePreview === "installing" ||
+          updatePreview === "restarting" ||
+          updatePreview === "error" ||
+          updatePreview === "notes"
+        ) {
+          setSplashVisible(false);
+          setPendingUpdate({
+            available: true,
+            current_version: "0.1.5",
+            latest_version: "0.1.6",
+            release_notes:
+              updatePreview === "notes"
+                ? "• Hardened RSA verification and bounded trailer downloads\n• Fixed Windows named-pipe stall and NNTP line limits\n• Improved startup update flow and progress feedback"
+                : null,
+            download_url:
+              "https://github.com/a209m/nuvioAir/releases/download/v0.1.6/nuvioAir_0.1.6_x64-setup.exe",
+            is_flatpak: false,
+            verified_signature: true,
+          });
+          setInstallingUpdate(updatePreview === "installing" || updatePreview === "restarting");
+          setUpdateInstallStatus(
+            updatePreview === "restarting"
+              ? "Update verified — launching installer and restarting nuvioAir…"
+              : null,
+          );
+          setUpdateInstallError(
+            updatePreview === "error"
+              ? "SHA-256 verification failed or the download connection timed out."
+              : null,
+          );
+          setUpdatePromptOpen(true);
+        }
       } else {
         const loc = getActiveLocale();
         applyDocumentDirection(loc.locale, Boolean(loc.isRtl));
@@ -3090,51 +3141,21 @@ export function App() {
 
       <ToastHost />
 
-      <Show when={updatePromptOpen() && pendingUpdate()}>
-        {(info) => (
-          <NuvioDialog
-            open={true}
-            title="Update Available"
-            onClose={() => {
-              if (!installingUpdate()) setUpdatePromptOpen(false);
-            }}
-            actions={
-              <>
-                <button
-                  type="button"
-                  class={primitiveStyles.btnSecondary}
-                  disabled={installingUpdate()}
-                  onClick={() => setUpdatePromptOpen(false)}
-                >
-                  Later
-                </button>
-                <button
-                  type="button"
-                  class={primitiveStyles.btnPrimary}
-                  disabled={installingUpdate()}
-                  onClick={() => void handleInstallPromptUpdate()}
-                >
-                  {installingUpdate() ? "Downloading & verifying…" : "Install & Restart"}
-                </button>
-              </>
-            }
-          >
-            <div style={{ display: "grid", gap: "10px" }}>
-              <p>
-                Version <strong>{info().latest_version ?? ""}</strong> is ready (current:{" "}
-                {info().current_version}). Signature verified with Ed25519 + SHA-256.
-              </p>
-              <Show when={updateInstallError()}>
-                {(err) => (
-                  <p role="alert" style={{ color: "var(--status-error, #ff6b6b)" }}>
-                    {err()}
-                  </p>
-                )}
-              </Show>
-            </div>
-          </NuvioDialog>
-        )}
-      </Show>
+      <UpdateAvailableDialog
+        open={updatePromptOpen()}
+        info={pendingUpdate()}
+        installing={installingUpdate()}
+        restarting={Boolean(updateInstallStatus())}
+        statusMessage={updateInstallStatus()}
+        error={updateInstallError()}
+        onDismiss={() => {
+          if (!installingUpdate() && !updateInstallStatus()) {
+            setUpdatePromptOpen(false);
+          }
+        }}
+        onInstall={() => void handleInstallPromptUpdate()}
+        onOpenDownloadUrl={handleOpenUpdateDownloadUrl}
+      />
 
       <Show when={splashVisible()}>
         <Show

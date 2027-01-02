@@ -46,6 +46,17 @@ import {
 import { ALL_ROUTE_NAMES, createRouter, routeHidesNav, router, type AppRoute } from "../router.ts";
 import type { DiscoveredServerDto, RememberedStartupDto } from "../types.ts";
 import { applySplashColorway } from "../splashColorway.ts";
+import {
+  buildPosterOverlayActions,
+  computeAnchoredPosterOverlayLayout,
+  formatPosterOverlaySubtitle,
+  resolvePosterOverlayCandidates,
+} from "../posterActionHelpers.ts";
+import {
+  deriveUpdateDialogViewModel,
+  formatVersionTag,
+  safeHttpsUrl,
+} from "../updateDialogHelpers.ts";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -2017,4 +2028,273 @@ test("hoverPreviewMuted shared signal notifies subscribers and deduplicates", ()
   setHoverPreviewMuted(!initial);
   setHoverPreviewMuted(initial);
   assert.equal(seen.length, countAfterUnsub);
+});
+
+test("formatVersionTag prefixes v once and trims whitespace", () => {
+  assert.equal(formatVersionTag("0.1.6"), "v0.1.6");
+  assert.equal(formatVersionTag(" v0.1.6 "), "v0.1.6");
+  assert.equal(formatVersionTag("V2.0.0-beta.1"), "v2.0.0-beta.1");
+  assert.equal(formatVersionTag("   "), "");
+  assert.equal(formatVersionTag(null), "");
+  assert.equal(formatVersionTag(undefined), "");
+});
+
+test("safeHttpsUrl permits only https links", () => {
+  assert.equal(
+    safeHttpsUrl("https://github.com/a209m/nuvioAir/releases/download/v0.1.6/app.exe"),
+    "https://github.com/a209m/nuvioAir/releases/download/v0.1.6/app.exe",
+  );
+  assert.equal(safeHttpsUrl("  HTTPS://example.com/a  "), "HTTPS://example.com/a");
+  assert.equal(safeHttpsUrl("http://example.com/app.exe"), null);
+  assert.equal(safeHttpsUrl("javascript:alert(1)"), null);
+  assert.equal(safeHttpsUrl(""), null);
+  assert.equal(safeHttpsUrl(null), null);
+});
+
+test("deriveUpdateDialogViewModel covers ready, installing, restarting, error, notes, and unverified states", () => {
+  const baseInfo = {
+    current_version: "0.1.5",
+    latest_version: "0.1.6",
+    release_notes: null,
+    download_url: "https://github.com/a209m/nuvioAir/releases/download/v0.1.6/setup.exe",
+    verified_signature: true,
+  };
+
+  const ready = deriveUpdateDialogViewModel({
+    info: baseInfo,
+    installing: false,
+    restarting: false,
+    error: null,
+  });
+  assert.equal(ready.phase, "ready");
+  assert.equal(ready.busy, false);
+  assert.equal(ready.title, "Update Available");
+  assert.equal(ready.currentVersionLabel, "v0.1.5");
+  assert.equal(ready.latestVersionLabel, "v0.1.6");
+  assert.equal(ready.trustLabel, "Ed25519 signed");
+  assert.equal(ready.trustVerified, true);
+  assert.equal(ready.primaryLabel, "Install & Restart");
+  assert.equal(ready.progressStatus, null);
+  assert.equal(
+    ready.helperNote,
+    "The installer is verified against its SHA-256 checksum before nuvioAir restarts.",
+  );
+  assert.equal(ready.releaseNotes, null);
+
+  const withNotes = deriveUpdateDialogViewModel({
+    info: { ...baseInfo, release_notes: "  • Faster startup  " },
+    installing: false,
+    restarting: false,
+    error: null,
+  });
+  assert.equal(withNotes.releaseNotes, "• Faster startup");
+  assert.equal(withNotes.helperNote, null);
+
+  const withError = deriveUpdateDialogViewModel({
+    info: baseInfo,
+    installing: false,
+    restarting: false,
+    error: "Connection timed out",
+  });
+  assert.equal(withError.phase, "ready");
+  assert.equal(withError.primaryLabel, "Retry Install");
+
+  const installing = deriveUpdateDialogViewModel({
+    info: baseInfo,
+    installing: true,
+    restarting: false,
+    error: null,
+  });
+  assert.equal(installing.phase, "installing");
+  assert.equal(installing.busy, true);
+  assert.equal(installing.title, "Installing Update");
+  assert.equal(installing.primaryLabel, "Installing…");
+  assert.equal(
+    installing.progressStatus,
+    "Downloading installer and verifying SHA-256 integrity…",
+  );
+  assert.equal(installing.helperNote, "Keep nuvioAir open until verification completes.");
+
+  const restarting = deriveUpdateDialogViewModel({
+    info: baseInfo,
+    installing: true,
+    restarting: true,
+    statusMessage: "  Ready to relaunch  ",
+    error: null,
+  });
+  assert.equal(restarting.phase, "restarting");
+  assert.equal(restarting.busy, true);
+  assert.equal(restarting.title, "Launching Installer");
+  assert.equal(restarting.primaryLabel, "Restarting…");
+  assert.equal(restarting.progressStatus, "Ready to relaunch");
+  assert.equal(restarting.helperNote, null);
+
+  const unverified = deriveUpdateDialogViewModel({
+    info: { ...baseInfo, verified_signature: false, download_url: "http://insecure.example/a" },
+    installing: false,
+    restarting: false,
+    error: null,
+  });
+  assert.equal(unverified.trustVerified, false);
+  assert.equal(unverified.trustLabel, "Signature unverified");
+  assert.equal(unverified.safeDownloadUrl, null);
+});
+
+test("buildPosterOverlayActions exposes real library/watched/details actions without stub labels", () => {
+  const unsaved = buildPosterOverlayActions({
+    inLibrary: false,
+    watched: false,
+    canOpenDetails: true,
+    canAddToLibrary: true,
+    canToggleWatched: true,
+    canRemoveFromLibrary: true,
+  });
+  assert.deepEqual(
+    unsaved.map((a) => ({ id: a.id, label: a.label, tone: a.tone })),
+    [
+      { id: "open_details", label: "Open details", tone: "default" },
+      { id: "add_library", label: "Add to Library", tone: "default" },
+      { id: "toggle_watched", label: "Mark as watched", tone: "default" },
+    ],
+  );
+  assert.equal(unsaved.some((a) => /ash burn/i.test(a.label)), false);
+
+  const savedWatched = buildPosterOverlayActions({
+    inLibrary: true,
+    watched: true,
+    canOpenDetails: true,
+    canAddToLibrary: true,
+    canToggleWatched: true,
+    canRemoveFromLibrary: true,
+  });
+  assert.deepEqual(
+    savedWatched.map((a) => ({ id: a.id, label: a.label, tone: a.tone, active: a.active })),
+    [
+      { id: "open_details", label: "Open details", tone: "default", active: undefined },
+      { id: "toggle_watched", label: "Mark as unwatched", tone: "default", active: true },
+      { id: "remove_library", label: "Remove from Library", tone: "danger", active: undefined },
+    ],
+  );
+
+  const stubMinimal = buildPosterOverlayActions({
+    inLibrary: true,
+    watched: false,
+    canOpenDetails: false,
+    canAddToLibrary: false,
+    canToggleWatched: false,
+    canRemoveFromLibrary: true,
+  });
+  assert.deepEqual(
+    stubMinimal.map((a) => a.id),
+    ["remove_library"],
+  );
+});
+
+test("formatPosterOverlaySubtitle omits empty parts and avoids duplicate IMDb prefix", () => {
+  assert.equal(formatPosterOverlaySubtitle("series", "2009", "8.7"), "SERIES · 2009 · IMDb 8.7");
+  assert.equal(formatPosterOverlaySubtitle("movie", "2024", "IMDb 8.5"), "MOVIE · 2024 · IMDb 8.5");
+  assert.equal(formatPosterOverlaySubtitle("movie", null, " "), "MOVIE");
+});
+
+test("resolvePosterOverlayCandidates trims, filters empty values, and deduplicates in order", () => {
+  assert.deepEqual(
+    resolvePosterOverlayCandidates(
+      " https://images.example/poster.jpg ",
+      "https://images.example/banner.jpg",
+    ),
+    ["https://images.example/poster.jpg", "https://images.example/banner.jpg"],
+  );
+  assert.deepEqual(
+    resolvePosterOverlayCandidates(
+      "https://images.example/poster.jpg",
+      "https://images.example/poster.jpg",
+    ),
+    ["https://images.example/poster.jpg"],
+  );
+  assert.deepEqual(
+    resolvePosterOverlayCandidates(null, " https://images.example/banner.jpg "),
+    ["https://images.example/banner.jpg"],
+  );
+  assert.deepEqual(resolvePosterOverlayCandidates("  ", undefined), []);
+});
+
+test("computeAnchoredPosterOverlayLayout anchors poster in place and flips menu side to fit viewport", () => {
+  // Far-right card on 1280x800 -> stays on the right, menu opens to the left
+  const rightCard = computeAnchoredPosterOverlayLayout({
+    anchor: { left: 1040, top: 420, width: 176, height: 260 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    scale: 1,
+    sidebarInset: 68,
+    isRtl: false,
+    aspect: "poster",
+    menuWidth: 288,
+    menuHeight: 220,
+  });
+  assert.equal(rightCard.menuPlacement, "left");
+  assert.ok(rightCard.posterLeft >= 1000);
+  assert.ok(rightCard.menuLeft + rightCard.menuWidth < rightCard.posterLeft);
+  assert.ok(rightCard.posterLeft + rightCard.posterWidth <= 1264);
+
+  // Far-left card on 1280x800 with sidebar -> stays left past sidebar, menu opens right
+  const leftCard = computeAnchoredPosterOverlayLayout({
+    anchor: { left: 92, top: 420, width: 176, height: 260 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    scale: 1,
+    sidebarInset: 68,
+    isRtl: false,
+    aspect: "poster",
+    menuWidth: 288,
+    menuHeight: 220,
+  });
+  assert.equal(leftCard.menuPlacement, "right");
+  assert.ok(leftCard.posterLeft >= 84);
+  assert.ok(leftCard.menuLeft > leftCard.posterLeft + leftCard.posterWidth);
+
+  // Bottom-right corner clamps cleanly inside viewport while staying right with menu on left
+  const bottomRight = computeAnchoredPosterOverlayLayout({
+    anchor: { left: 1060, top: 640, width: 176, height: 260 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    scale: 1,
+    sidebarInset: 68,
+    isRtl: false,
+    aspect: "poster",
+    menuWidth: 288,
+    menuHeight: 220,
+  });
+  assert.equal(bottomRight.menuPlacement, "left");
+  assert.ok(bottomRight.posterTop + bottomRight.posterHeight <= 784);
+  assert.ok(bottomRight.menuTop + 220 <= 784);
+
+  // Narrow mobile viewport stacks vertically inside viewport
+  const mobile = computeAnchoredPosterOverlayLayout({
+    anchor: { left: 16, top: 120, width: 152, height: 225 },
+    viewportWidth: 390,
+    viewportHeight: 844,
+    scale: 1,
+    sidebarInset: 0,
+    isRtl: false,
+    aspect: "poster",
+    menuWidth: 288,
+    menuHeight: 220,
+  });
+  assert.equal(mobile.menuPlacement, "bottom");
+  assert.ok(mobile.menuLeft >= 16);
+  assert.ok(mobile.menuLeft + mobile.menuWidth <= 374);
+
+  // RTL mirrors preference (left when space exists on left, right when anchored near left edge)
+  const rtlLeftEdge = computeAnchoredPosterOverlayLayout({
+    anchor: { left: 24, top: 300, width: 176, height: 260 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    scale: 1,
+    sidebarInset: 68,
+    isRtl: true,
+    aspect: "poster",
+    menuWidth: 288,
+    menuHeight: 220,
+  });
+  assert.equal(rtlLeftEdge.menuPlacement, "right");
 });

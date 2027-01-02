@@ -10,6 +10,7 @@ import {
 } from "../core/discoveryIpc";
 import { getFocusState, subscribeFocus } from "../core/focus";
 import { IconBookmark, IconCheck } from "../core/icons";
+import { formatPosterOverlaySubtitle, type AnchorRectLike } from "../core/posterActionHelpers";
 import {
   HOVER_PREVIEW_ANIM_OUT_MS,
   HOVER_PREVIEW_EXIT_GRACE_MS,
@@ -68,6 +69,7 @@ export function PosterCard(props: {
   onLibraryChange?: (item: MetaPreviewDto, inLibrary: boolean) => void;
 }) {
   let rootRef: HTMLButtonElement | undefined;
+  let frameRef: HTMLDivElement | undefined;
   let openTimer = 0;
   let exitGraceTimer = 0;
   let animOutTimer = 0;
@@ -80,7 +82,24 @@ export function PosterCard(props: {
   const [hoverOpen, setHoverOpen] = createSignal(false);
   const [hoverClosing, setHoverClosing] = createSignal(false);
   const [anchorRect, setAnchorRect] = createSignal<DOMRect | null>(null);
+  const [zoomAnchorRect, setZoomAnchorRect] = createSignal<AnchorRectLike | null>(null);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = createSignal(false);
+  const [localInLibrary, setLocalInLibrary] = createSignal<boolean | null>(null);
+  const [localWatched, setLocalWatched] = createSignal<boolean | null>(null);
+  let mutatingLibrary = false;
+  let mutatingWatched = false;
+
+  const isInLibrary = () =>
+    props.inLibrary !== undefined ? props.inLibrary : Boolean(localInLibrary());
+  const isWatched = () =>
+    props.watched !== undefined ? props.watched : Boolean(localWatched());
+
+  createEffect(() => {
+    void props.item.type;
+    void props.item.id;
+    setLocalInLibrary(null);
+    setLocalWatched(null);
+  });
 
   const variant = () => props.variant ?? "shelf";
   const aspect = () => {
@@ -102,6 +121,12 @@ export function PosterCard(props: {
       props.item.poster ?? props.item.banner,
       variant() === "shelf" ? posterShelfWidthHint() : 500,
     );
+  });
+  const fallbackImageUrl = createMemo(() => {
+    if (isLandscape()) {
+      return resolveDiscoveryImageUrl(props.item.poster ?? props.item.banner, 500);
+    }
+    return resolveDiscoveryImageUrl(props.item.banner ?? props.item.landscape_poster, 780);
   });
   const logoUrl = createMemo(() => resolveDiscoveryImageUrl(props.item.logo, 500));
   const hue = createMemo(() => posterFallbackHue(props.item.id || props.item.name));
@@ -213,21 +238,28 @@ export function PosterCard(props: {
   });
 
   const handleToggleWatched = async () => {
-    const next = !props.watched;
+    if (mutatingWatched) return;
+    mutatingWatched = true;
+    const next = !isWatched();
     try {
       await discoveryIpc.libraryToggleWatched({
         content_id: props.item.id,
         content_type: props.item.type,
         watched: next,
       });
+      if (props.watched === undefined) setLocalWatched(next);
       props.onWatchedChange?.(props.item, next);
       showToast(next ? `Marked ${props.item.name} watched` : `Marked ${props.item.name} unwatched`);
     } catch (err) {
       showToast(normalizeDiscoveryError(err));
+    } finally {
+      mutatingWatched = false;
     }
   };
 
   const performLibraryToggle = async (next: boolean) => {
+    if (mutatingLibrary) return;
+    mutatingLibrary = true;
     try {
       if (next) {
         await discoveryIpc.libraryAddItem({
@@ -235,6 +267,11 @@ export function PosterCard(props: {
           content_type: props.item.type,
           name: props.item.name,
           poster: props.item.poster,
+          banner: props.item.banner,
+          logo: props.item.logo,
+          description: props.item.description,
+          poster_shape: props.item.poster_shape,
+          landscape_poster: props.item.landscape_poster,
           release_info: props.item.release_info,
           imdb_rating: props.item.imdb_rating,
         });
@@ -243,22 +280,31 @@ export function PosterCard(props: {
         await discoveryIpc.libraryRemoveItem(props.item.type, props.item.id);
         showToast(`Removed ${props.item.name} from Library`);
       }
+      if (props.inLibrary === undefined) setLocalInLibrary(next);
       props.onLibraryChange?.(props.item, next);
     } catch (err) {
       showToast(normalizeDiscoveryError(err));
+    } finally {
+      mutatingLibrary = false;
     }
   };
 
   const handleToggleLibrary = () => {
-    if (props.inLibrary && props.confirmTrackingRemoval) {
+    if (isInLibrary() && props.confirmTrackingRemoval) {
       dismissHoverImmediately();
       setConfirmRemoveOpen(true);
       return;
     }
-    void performLibraryToggle(!props.inLibrary);
+    void performLibraryToggle(!isInLibrary());
   };
 
   const openZoom = () => {
+    const r = (frameRef ?? rootRef)?.getBoundingClientRect();
+    setZoomAnchorRect(
+      r && r.width > 0 && r.height > 0
+        ? { left: r.left, top: r.top, width: r.width, height: r.height }
+        : null,
+    );
     dismissHoverImmediately();
     setZoomOpen(true);
   };
@@ -283,6 +329,13 @@ export function PosterCard(props: {
           e.preventDefault();
           openZoom();
         }}
+        onKeyDown={(e) => {
+          if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+            e.preventDefault();
+            e.stopPropagation();
+            openZoom();
+          }
+        }}
         onPointerEnter={scheduleHoverOpen}
         onPointerLeave={scheduleHoverClose}
         onPointerDown={(e) => {
@@ -303,6 +356,7 @@ export function PosterCard(props: {
         }}
       >
         <div
+          ref={frameRef}
           class={`${styles.frame} ${props.cardDepth === true ? styles.cardDepth : ""}`}
           data-card-depth={props.cardDepth === true ? "true" : props.cardDepth === false ? "false" : undefined}
           style={{ "aspect-ratio": posterAspectRatio(variant(), aspect()) }}
@@ -334,12 +388,12 @@ export function PosterCard(props: {
           </Show>
 
           {/* Mutually exclusive corner badge: watched takes priority over inLibrary */}
-          <Show when={props.watched}>
+          <Show when={isWatched()}>
             <span class={styles.cornerBadge} title="Watched" aria-label="Watched">
               <IconCheck size={12} class={styles.cornerBadgeIcon} />
             </span>
           </Show>
-          <Show when={props.inLibrary && !props.watched}>
+          <Show when={isInLibrary() && !isWatched()}>
             <span class={styles.cornerBadge} title="In Library" aria-label="In Library">
               <IconBookmark size={12} class={styles.cornerBadgeIcon} />
             </span>
@@ -388,8 +442,8 @@ export function PosterCard(props: {
             item={props.item}
             anchorRect={rect()}
             closing={hoverClosing()}
-            inLibrary={props.inLibrary}
-            isWatched={props.watched}
+            inLibrary={isInLibrary()}
+            isWatched={isWatched()}
             trailerEnabled={props.hoverTrailerEnabled}
             trailerKey={props.trailerKey ?? null}
             onPointerEnter={() => {
@@ -414,11 +468,25 @@ export function PosterCard(props: {
         <PosterZoomActionOverlay
           open={zoomOpen()}
           title={props.item.name}
-          subtitle={[props.item.type.toUpperCase(), props.item.release_info].filter(Boolean).join(" · ")}
+          subtitle={formatPosterOverlaySubtitle(
+            props.item.type,
+            props.item.release_info,
+            props.item.imdb_rating,
+          )}
+          posterUrl={imageUrl()}
+          fallbackPosterUrl={fallbackImageUrl() !== imageUrl() ? fallbackImageUrl() : null}
+          anchorRect={zoomAnchorRect()}
+          aspect={aspect()}
+          fallbackType={props.item.type}
+          monogram={posterMonogram(props.item.name)}
+          inLibrary={isInLibrary()}
+          watched={isWatched()}
+          animateRemove={!props.confirmTrackingRemoval}
           onClose={() => setZoomOpen(false)}
-          onRemove={() => {
-            if (props.inLibrary) handleToggleLibrary();
-          }}
+          onOpenDetails={() => props.onOpenDetails(props.item)}
+          onAddToLibrary={() => void performLibraryToggle(true)}
+          onToggleWatched={() => void handleToggleWatched()}
+          onRemove={() => handleToggleLibrary()}
         />
       </Show>
 
